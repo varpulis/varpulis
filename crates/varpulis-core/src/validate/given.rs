@@ -44,9 +44,7 @@ use std::rc::Rc;
 use super::args::{self, render, TopicPart};
 use super::called::CalledFor;
 use super::calls::{At, Bind, Mode, Use};
-use super::checks::{
-    bare_in_an_aggregate, of_a_constant, one_name, undeclared_field, TOPIC_OF_A_TO,
-};
+use super::checks::{bare_in_an_aggregate, of_a_constant, one_name, undeclared_field};
 use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
@@ -1778,9 +1776,16 @@ fn left_in_a_text(v: &Validator, first: &str, name: &str) -> Option<(String, Str
     Some((format!("`{{{name}}}` has no value here: {why}"), hint))
 }
 
-/// The names that the topic of a `.to()` reads: what is said of one in an
-/// `.emit()` is said here. Refused (E061) are one joined by `+` that holds no
-/// string, and that of a constant, or the path from one, that has no text.
+/// What the topic of a `.to()` is, for what is none.
+const TOPIC_OF_A_TO: &str = "\
+    a topic is a string, a number or a boolean, a name read on the event (`topic: region`, \
+    `topic: Order.region`), or strings and names joined by `+` (`topic: \"events-\" + region`); \
+    compute another value in a `.select()` or an `.emit()` before the `.to()`, and write its name";
+
+/// The topic of a `.to()`, and the names that it reads: what is said of one in an
+/// `.emit()` is said here. Refused (E061) are a value that is the topic of no event
+/// ([`args::topic_parts`]), a name joined by `+` that holds no string, and that of
+/// a constant, or the path from one, that has no text.
 pub(super) fn check_topic(
     v: &mut Validator,
     params: &[ConnectorParam],
@@ -1790,19 +1795,21 @@ pub(super) fn check_topic(
     let Some(topic) = params.iter().find(|param| param.name == args::TOPIC) else {
         return;
     };
-    // What is no topic is refused as such (E061).
-    let Ok(parts) = args::topic_parts(&topic.value) else {
-        return;
+    let written_at = |v: &Validator| super::outputs::written_at(v, &[args::TOPIC], span)[0];
+    let parts = match args::topic_parts(&topic.value) {
+        Ok(parts) => parts,
+        Err(why) => {
+            let (hint, at) = (TOPIC_OF_A_TO.to_string(), written_at(v));
+            return say(v, Severity::Error, NOT_A_TOPIC, why, hint, at);
+        }
     };
     // Joined, each is an operand of a `+`.
     let used = match parts.len() {
         1 => Use::Given(None),
         _ => Use::Read,
     };
-    let written = args::render_config(&topic.value);
-    let written_at = |v: &Validator| super::outputs::written_at(v, &[args::TOPIC], span)[0];
     let refuse = |v: &mut Validator, why: &str, hint: String| {
-        let message = format!("`topic: {written}`: {why}");
+        let message = format!("{}: {why}", args::quoted_topic(&topic.value));
         say(
             v,
             Severity::Error,

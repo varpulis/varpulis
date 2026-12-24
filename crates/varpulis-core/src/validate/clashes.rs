@@ -11,6 +11,7 @@
 //! What the shapes do not know keeps the value of the constant. So does a field
 //! that the type of the event declares, which a warning says (W018).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use super::{constants, names, Diagnostic, HostFunctions, RelatedSpan, Severity, 
 use crate::ast::{
     Arg, ConfigValue, ConnectorParam, Expr, NamedArg, Program, SelectItem, Stmt, StreamOp,
 };
+use crate::constant;
 use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
 
@@ -48,6 +50,9 @@ enum Giver<'p> {
     Step,
     /// A source of a join, for whose events the name stands.
     Source,
+    /// The type of the event, which declares it: in a topic, where the constant has
+    /// nothing to give.
+    Field,
 }
 
 impl Giver<'_> {
@@ -64,6 +69,7 @@ impl Giver<'_> {
             Self::Match => "the key of the match".to_string(),
             Self::Step => "the event of a step".to_string(),
             Self::Source => "the events of a source of the join".to_string(),
+            Self::Field => "a field of the event".to_string(),
         }
     }
 }
@@ -121,19 +127,25 @@ fn each_constant(e: &Expr, f: &mut dyn FnMut(&str)) {
 
 /// The fields of an `emit T(...)` of a function, or of the `.emit as T(...)` of the
 /// stream of this name.
-type Fields<'p> = (Option<&'p str>, &'p [NamedArg]);
+type Emit<'p> = (Option<&'p str>, &'p [NamedArg]);
 
 /// What a program gives by the type of an event, or through a function, which the
 /// shape of the event does not say.
 #[derive(Default)]
 pub(super) struct Clashes<'p> {
-    by_type: HashMap<&'p str, Vec<Fields<'p>>>,
+    by_type: HashMap<&'p str, Vec<Emit<'p>>>,
     functions: BTreeMap<&'p str, Body<'p>>,
     /// The names of the fields that the events of the program declare.
     declared: HashSet<&'p str>,
     /// The constants refused at their declarations.
     said: HashSet<String>,
+    /// What [`Self::is_a_field`] found, by the name of the constant.
+    fields: RefCell<HashMap<String, Fields<'p>>>,
 }
+
+/// Whether a name is a field of each event: held, so that no other event takes its
+/// address.
+type Fields<'p> = HashMap<*const Shape<'p>, (Rc<Shape<'p>>, bool)>;
 
 impl<'p> Clashes<'p> {
     pub(super) fn of(v: &Validator, program: &'p Program) -> Self {
@@ -277,13 +289,21 @@ impl<'p> Clashes<'p> {
     /// Whether the field `name` of `event`, that a `.select(name)` keeps, is
     /// another thing than the constant of that name, which holds `held`.
     fn is_a_field(&self, v: &Validator, event: Rc<Shape<'p>>, name: &str, held: &Expr) -> bool {
-        let mut seen = HashSet::new();
+        let mut fields = self.fields.borrow_mut();
+        let known = fields.entry(name.to_string()).or_default();
+        let first = Rc::clone(&event);
+        let mut seen = Vec::new();
         let mut todo = vec![event];
         let mut is_one = false;
         while let Some(event) = todo.pop().filter(|_| !is_one) {
-            if !seen.insert(Rc::as_ptr(&event)) {
+            let at = Rc::as_ptr(&event);
+            if let Some((_, found)) = known.get(&at) {
+                is_one = *found;
                 continue;
             }
+            // Not so, unless one that it comes from says otherwise.
+            known.insert(at, (Rc::clone(&event), false));
+            seen.push(at);
             let is_given = event.origins().iter().any(|given| given.gives(name));
             // The parser keeps the name of a field that an event declares.
             is_one = !is_given && self.declared.contains(name);
@@ -291,6 +311,12 @@ impl<'p> Clashes<'p> {
                 Some(event) => todo.push(event),
                 None => is_one = true,
             });
+        }
+        if is_one {
+            for at in seen {
+                known.remove(&at);
+            }
+            known.insert(Rc::as_ptr(&first), (first, true));
         }
         is_one
     }
@@ -369,6 +395,14 @@ impl<'p> Clashes<'p> {
         self.say(v, name, &givers, span)
     }
 
+    /// [`Self::refuse_name`], of a constant that has nothing to give a topic: a field
+    /// that the type of the event declares may be meant.
+    fn refuse_left(&mut self, v: &mut Validator, name: &str, at: At<'_, 'p>, span: Span) -> bool {
+        let is_a_field = at.event().is_some_and(|event| event.fields.declares(name));
+        self.refuse_name(v, name, at, span)
+            || is_a_field && self.say(v, name, &BTreeSet::from([Giver::Field]), span)
+    }
+
     /// E018 on each constant that `e` names, read where `at` says, that is a
     /// result there too, and W018 on each that is a declared field. Whether one is
     /// refused: what `e` says is not known then.
@@ -394,7 +428,7 @@ impl<'p> Clashes<'p> {
     }
 
     /// [`Self::refuse`], of the topic of a `.to()`, which keeps the name of a
-    /// constant that has no text.
+    /// constant that has no text, and that in the path to an entry that it has not.
     pub(super) fn refuse_in_a_topic(
         &mut self,
         v: &mut Validator,
@@ -410,9 +444,14 @@ impl<'p> Clashes<'p> {
         let mut refused = false;
         for part in parts.unwrap_or_default() {
             refused |= match part {
-                ConfigValue::Expr(e) => self.refuse(v, e, at, span),
+                ConfigValue::Expr(e) => {
+                    let mut names = constant::names(e).into_iter();
+                    names.any(|name| {
+                        at.leaves_a_constant(name) && self.refuse_left(v, name, at, span)
+                    }) || self.refuse(v, e, at, span)
+                }
                 ConfigValue::Ident(name) if at.leaves_a_constant(name) => {
-                    self.refuse_name(v, name, at, span)
+                    self.refuse_left(v, name, at, span)
                 }
                 _ => false,
             };

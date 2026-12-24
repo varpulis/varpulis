@@ -48,7 +48,7 @@ fn compile_agg_expr_in(
         Expr::Unary {
             op: UnaryOp::Neg,
             expr: inner,
-        } => match inner.as_ref() {
+        } => match inner.literal() {
             Expr::Int(n) => Some((
                 Box::new(crate::aggregation::ConstantAggregate(
                     varpulis_core::Value::Int(n.checked_neg()?),

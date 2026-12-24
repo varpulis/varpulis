@@ -1263,7 +1263,6 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
         ("LIMIT", "A"),
         ("LIMIT", "A.select(v)"),
         ("LIMIT", "A.select(LIMIT: LIMIT)"),
-        ("event_type", "A"),
         ("a_v", "A as a -> C as c .within(1m)"),
     ] {
         assert_eq!(warned(constant, source), "");

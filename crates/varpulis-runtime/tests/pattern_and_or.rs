@@ -1,7 +1,7 @@
 //! `and` / `or` patterns in the runtime: what the compiler builds from the
 //! AST, and a run inside an `and` across a checkpoint and restore.
 
-use varpulis_core::ast::{SasePatternExpr, Stmt};
+use varpulis_core::ast::{Expr, SasePatternExpr, Stmt};
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::compiler::compile_sase_pattern_expr;
@@ -109,15 +109,14 @@ pattern P = (A where id > LIMIT as a) or (B as b and C where id < LIMIT as c)
     }) else {
         panic!("a pattern declaration");
     };
-    let filters: Vec<String> = expr
-        .items()
-        .iter()
-        .filter_map(|i| i.filter.as_ref().map(|f| format!("{f:?}")))
-        .collect();
+    let items = expr.items();
+    let filters: Vec<_> = items.iter().filter_map(|i| i.filter.as_ref()).collect();
     assert_eq!(filters.len(), 2);
-    for f in filters {
-        assert!(!f.contains("LIMIT"), "the constant is left as a name: {f}");
-        assert!(f.contains("100"), "{f}");
+    for filter in filters {
+        let Expr::Binary { right, .. } = filter else {
+            panic!("a comparison: {filter:?}");
+        };
+        assert_eq!(*right.literal(), Expr::Int(100));
     }
 }
 

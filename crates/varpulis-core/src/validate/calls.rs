@@ -219,10 +219,6 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
-    pub(super) const fn is_left_out(self) -> bool {
-        self.left_out
-    }
-
     /// The same place, where nothing gives the event of an `emit` that the
     /// functions of `emitting` reach.
     pub(super) fn unheard(self, emitting: &'a BTreeMap<&'a str, &'a str>) -> Self {

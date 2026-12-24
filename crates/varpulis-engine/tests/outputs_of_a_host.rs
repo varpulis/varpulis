@@ -1981,7 +1981,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst N = 3\n\n\
              stream S = T\n    .to(Bus, qos: 1, topic: \"shard-\" + N)\n    .emit(n: n)\n",
             "5:22",
-            "`topic: \"shard-\" + 3`: `+` joins strings, and `3` is not one",
+            "`topic: \"shard-\" + N`: `+` joins strings, and `N` is not one",
             PER_TO,
         ),
         (
@@ -2015,7 +2015,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst P = \"in.\"\n\
              stream S = T\n    .to(Bus, topic: P + T.region + \"-\" + (n + 1))\n",
             "4:14",
-            "`topic: \"in.\" + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
+            "`topic: P + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
             PER_TO,
         ),
         (

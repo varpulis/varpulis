@@ -1729,13 +1729,13 @@ fn with_parameter(param: &str, value: &str) -> [String; 5] {
 const REFUSED: &str = r#"
 topic | null | `topic: null`: null is not a topic
 topic | 5s | `topic: 5s`: a duration is not a topic
-topic | WAIT | `topic: 5s`: a duration is not a topic
+topic | WAIT | `topic: WAIT`: a duration is not a topic
 topic | ["a"] | `topic: ["a"]`: a list is not a topic
-topic | PAIR | `topic: ["a", 1]`: a list is not a topic
-topic | BOTH | `topic: {"a": 1}`: a map is not a topic
-topic | "x-" + N | `topic: "x-" + 3`: `+` joins strings, and `3` is not one
+topic | PAIR | `topic: PAIR`: a list is not a topic
+topic | BOTH | `topic: BOTH`: a map is not a topic
+topic | "x-" + N | `topic: "x-" + N`: `+` joins strings, and `N` is not one
 topic | "x-" + null | `topic: "x-" + null`: `+` joins strings, and `null` is not one
-topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]` is not one
+topic | "x-" + PAIR | `topic: "x-" + PAIR`: `+` joins strings, and `PAIR` is not one
 topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
@@ -1743,7 +1743,7 @@ topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is n
 topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
 topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
 topic | {"a": "x-" + region} | `topic: {"a": "x-" + region}`: a map is not a topic
-topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": "eu", "b": [region]}]`: a list is not a topic
+topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": REGION, "b": [region]}]`: a list is not a topic
 topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
 topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
 topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
@@ -1753,17 +1753,17 @@ topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
 topic | "x-" + true | `topic: "x-" + true`: `+` joins strings, and `true` is not one
 topic | false + region | `topic: false + region`: `+` joins strings, and `false` is not one
 topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
-topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
+topic | SITES.in | topic: SITES.`in`: a map is not a topic
 topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
 topic | SITES.no | `topic: SITES.no`: the constant `SITES` has no value under `no`
 topic | SITES.eu.x | `topic: SITES.eu.x`: the constant `SITES` has no value under `eu.x`
 topic | REGION.x | `topic: REGION.x`: the constant `REGION` has no value under `x`
-topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
+topic | "x-" + SITES.n | `topic: "x-" + SITES.n`: `+` joins strings, and `SITES.n` is not one
 topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
-topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
+topic | [SITES.eu, SITES.xx] | `topic: [SITES.eu, SITES.xx]`: a list is not a topic
 topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
 topic | SITES["xx"] | `topic: SITES["xx"]`: a topic reads names, and does not compute `SITES["xx"]`
-topic | N + 2 + "-x" | `topic: 5 + "-x"`: `+` joins strings, and `5` is not one
+topic | N + 2 + "-x" | `topic: N + 2 + "-x"`: `+` joins strings, and `N + 2` is not one
 topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
 qos | T.region | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
 qos | upper(SITE) | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
@@ -5115,9 +5115,12 @@ fn w063_is_said_of_a_timer_that_has_a_duration() {
 /// What the engine does not run is said with its value cut, as the rest is.
 #[test]
 fn e102_a_message_on_a_timer_cuts_a_long_value() {
-    let list = vec!["12345"; 500].join(", ");
-    for timer in ["timer(K)", "timer(1m, initial_delay: K)"] {
-        let vpl = format!("const K = [{list}]\nstream S = {timer}\n    .emit(x: 1)\n");
+    let list = format!("[{}]", vec!["12345"; 500].join(", "));
+    for timer in ["timer(@)", "timer(1m, initial_delay: @)"] {
+        let vpl = format!(
+            "stream S = {}\n    .emit(x: 1)\n",
+            timer.replace('@', &list)
+        );
         let said = check_sync_engine_support(&parse(&vpl).unwrap()).diagnostics;
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].code, Some("E102"));

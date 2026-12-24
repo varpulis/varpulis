@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::called::{self, Called};
 use super::calls::{self, At, Mode, Use};
 use super::clashes::Clashes;
-use super::kinds::WITHOUT_A_VALUE;
+use super::kinds::{LeftOut, WITHOUT_A_VALUE};
 use super::shapes::{Reads, Shapes};
 use super::{args, bodies, constants, given, kinds, names, Severity, Validator};
 use crate::ast::{
@@ -471,14 +471,14 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
 /// on its right, `None` in `x is None`, is said with it.
 fn compared_with_another(
     v: &mut Validator,
-    left: &Expr,
-    right: &Expr,
+    (left, right): (&Expr, &Expr),
+    left_out: &LeftOut,
     within: At<'_, '_>,
     span: Span,
 ) {
-    expr(v, left, within, span);
+    part(v, left, left_out, within, span);
     if !matches!(right, Expr::Ident(_)) {
-        expr(v, right, within, span);
+        part(v, right, left_out, within, span);
     }
 }
 
@@ -525,7 +525,7 @@ fn operation(
         kinds::operation(v, e, (left, op, right), within, span);
         return;
     };
-    if is_arithmetic(op) && !within.is_left_out() && arith::binary(op, &l, &r).is_none() {
+    if is_arithmetic(op) && arith::binary(op, &l, &r).is_none() {
         v.emit_with_hint(
             Severity::Error,
             span,
@@ -539,7 +539,12 @@ fn operation(
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
-    let at = at.left_out_when(kinds::is_decided(v, e));
+    part(v, e, &LeftOut::of(v, e), at, span);
+}
+
+/// The same, of `e` in an expression of which the constants leave `left_out` out.
+fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: Span) {
+    let at = at.left_out_when(left_out.has(e));
     let said = v.diagnostics.len();
     calls::check(v, e, at, span);
     let refused = v.diagnostics.len() > said;
@@ -576,16 +581,10 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
             if *op == BinOp::Is && !is_null_there(right) {
                 is_takes_null(v, e, span);
-                return compared_with_another(v, left, right, within, span);
+                return compared_with_another(v, (left, right), left_out, within, span);
             }
-            // Each side of an `and` or of an `or` is read for what the other gives.
-            let beside = |other: &Expr| match op {
-                BinOp::And | BinOp::Or => kinds::leaves_out(v, other, *op == BinOp::And),
-                _ => false,
-            };
-            let (on_left, on_right) = (beside(right), beside(left));
-            expr(v, left, within.left_out_when(on_left), span);
-            expr(v, right, within.left_out_when(on_right), span);
+            part(v, left, left_out, within, span);
+            part(v, right, left_out, within, span);
         }
         // `x is not 3` is `not (x is 3)`: quoted as written.
         Expr::Unary {
@@ -595,7 +594,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         {
             is_takes_null(v, e, span);
             if let Expr::Binary { left, right, .. } = &**inner {
-                compared_with_another(v, left, right, within, span);
+                compared_with_another(v, (left, right), left_out, within, span);
             }
         }
         Expr::Unary { op, expr: inner } => {
@@ -623,7 +622,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             } else {
                 kinds::unary(v, e, (*op, inner), within, span);
             }
-            expr(v, inner, within, span);
+            part(v, inner, left_out, within, span);
         }
         Expr::Call { func, args } => {
             if let (Mode::Item(_), Expr::Ident(name), Some(Arg::Positional(value))) =
@@ -634,42 +633,42 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             match func.as_ref() {
                 // A method, of the value before the dot.
                 Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. } => {
-                    expr(v, of, within, span);
+                    part(v, of, left_out, within, span);
                 }
                 // The name of the function.
                 Expr::Ident(_) => {}
-                func => expr(v, func, within, span),
+                func => part(v, func, left_out, within, span),
             }
             for Arg::Positional(arg) | Arg::Named(_, arg) in args {
-                expr(v, arg, within, span);
+                part(v, arg, left_out, within, span);
             }
         }
         Expr::Member { expr: inner, .. } | Expr::OptionalMember { expr: inner, .. } => {
             if at.needs_a_value() {
                 constants::no_entry(v, e, span);
             }
-            expr(v, inner, within, span);
+            part(v, inner, left_out, within, span);
         }
         Expr::Index { expr: inner, index } => {
             if at.needs_a_value() {
                 constants::no_entry(v, e, span);
             }
-            expr(v, inner, within, span);
-            expr(v, index, within, span);
+            part(v, inner, left_out, within, span);
+            part(v, index, left_out, within, span);
         }
         Expr::Slice {
             expr: inner,
             start,
             end,
         } => {
-            expr(v, inner, within, span);
+            part(v, inner, left_out, within, span);
             for bound in start.iter().chain(end.iter()) {
-                expr(v, bound, within, span);
+                part(v, bound, left_out, within, span);
             }
         }
         Expr::Array(items) => {
             for item in items {
-                expr(v, item, within, span);
+                part(v, item, left_out, within, span);
             }
         }
         Expr::Map(entries) => {
@@ -678,7 +677,13 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                 if !keys.insert(key) {
                     given_twice(v, key, span);
                 }
-                expr(v, value, within.using(Use::Given(Some(key))), span);
+                part(
+                    v,
+                    value,
+                    left_out,
+                    within.using(Use::Given(Some(key))),
+                    span,
+                );
             }
         }
         Expr::Lambda { params, body } => {
@@ -688,7 +693,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             if let Some(place) = at.condition_of_a_lambda() {
                 kinds::test(v, body, within, place, span);
             }
-            expr(v, body, within, span);
+            part(v, body, left_out, within, span);
         }
         Expr::If {
             cond,
@@ -697,32 +702,30 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         } => {
             let tested = within.using(Use::Read).answered_as(at);
             kinds::test(v, cond, tested, "the `if`", span);
-            expr(v, cond, tested, span);
-            for (branch, given) in [(then_branch, true), (else_branch, false)] {
-                let left_out = kinds::leaves_out(v, cond, given);
-                expr(v, branch, within.left_out_when(left_out), span);
-            }
+            part(v, cond, left_out, tested, span);
+            part(v, then_branch, left_out, within, span);
+            part(v, else_branch, left_out, within, span);
         }
         Expr::Coalesce {
             expr: inner,
             default,
         } => {
-            expr(v, inner, within, span);
-            expr(v, default, within, span);
+            part(v, inner, left_out, within, span);
+            part(v, default, left_out, within, span);
         }
         Expr::Range { start, end, .. } => {
             kinds::range(v, e, (start, end), within, span);
-            expr(v, start, within, span);
-            expr(v, end, within, span);
+            part(v, start, left_out, within, span);
+            part(v, end, left_out, within, span);
         }
         Expr::Block { stmts, result } => {
             // Each name is bound from its `let` on.
             let mut bound = within.names(std::iter::empty());
             for (name, _, value, _) in stmts {
-                expr(v, value, within.binding(&bound), span);
+                part(v, value, left_out, within.binding(&bound), span);
                 bound.bind(name);
             }
-            expr(v, result, within.binding(&bound), span);
+            part(v, result, left_out, within.binding(&bound), span);
         }
         // What a constant holds is checked at its declaration.
         Expr::Constant(_)

@@ -29,6 +29,7 @@
 //! same expression and beside it.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use super::args::{self, render};
 use super::calls::{values_given, At, Mode, Use};
@@ -318,9 +319,6 @@ fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String,
 /// The condition `e` of `place` (``the `.where()` ``), by which a stream
 /// keeps an event or drops it.
 pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
-    if at.is_left_out() {
-        return;
-    }
     let kinds = of(v, e, at);
     if tests_nothing(e, kinds) {
         never_holds(v, e, kinds, place, span);
@@ -1303,33 +1301,95 @@ enum Decided {
     ToOne,
 }
 
-/// What the constants say of `e`: of a condition that reads nothing of an event,
-/// `LIMIT == "none"`, and of an `and` or an `or` of which one side says alone what
-/// it gives. `None` for what an event decides, and for what is no condition.
-fn decided(v: &Validator, e: &Expr) -> Option<Decided> {
-    let tests = match e {
-        Expr::Binary {
-            op: op @ (BinOp::And | BinOp::Or),
-            left,
-            right,
-        } => {
-            let alone = Decided::To(*op == BinOp::Or);
-            return match (decided(v, left), decided(v, right)) {
-                (Some(said), _) | (_, Some(said)) if said == alone => Some(alone),
-                (Some(Decided::ToOne), Some(_)) => Some(Decided::ToOne),
-                (Some(_), right) => right,
-                (None, _) => None,
-            };
-        }
-        Expr::Unary {
-            op: UnaryOp::Not,
-            expr,
-        } => {
-            return decided(v, expr).map(|said| match said {
+/// The parts of an expression that the constants of the program decide, as
+/// `LIMIT == "none"`, and those that such a condition leaves out: the other side
+/// of its `and` or of its `or`, and the branch that its `if` does not take.
+#[derive(Default)]
+pub(super) struct LeftOut(BTreeSet<*const Expr>);
+
+impl LeftOut {
+    pub(super) fn of(v: &Validator, e: &Expr) -> Self {
+        let mut parts = Self::default();
+        parts.look(v, e);
+        parts
+    }
+
+    pub(super) fn has(&self, e: &Expr) -> bool {
+        self.0.contains(&std::ptr::from_ref(e))
+    }
+
+    /// Looks at `e` and at all that it holds. What the constants say of `e`: of a
+    /// condition that reads nothing of an event, and of an `and` or an `or` of
+    /// which one side says alone what it gives. `None` for what an event decides,
+    /// and for what is no condition.
+    fn look(&mut self, v: &Validator, e: &Expr) -> Option<Decided> {
+        let said = match e {
+            Expr::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                left,
+                right,
+            } => {
+                let is_and = *op == BinOp::And;
+                let (of_left, of_right) = (self.look(v, left), self.look(v, right));
+                self.read_where(left, of_right, is_and);
+                self.read_where(right, of_left, is_and);
+                let alone = Decided::To(!is_and);
+                match (of_left, of_right) {
+                    (Some(said), _) | (_, Some(said)) if said == alone => Some(alone),
+                    (Some(Decided::ToOne), Some(_)) => Some(Decided::ToOne),
+                    (Some(_), right) => right,
+                    (None, _) => None,
+                }
+            }
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => self.look(v, expr).map(|said| match said {
                 Decided::To(said) => Decided::To(!said),
                 Decided::ToOne => Decided::ToOne,
-            });
+            }),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let said = self.look(v, cond);
+                for (branch, given) in [(then_branch, true), (else_branch, false)] {
+                    self.look(v, branch);
+                    self.read_where(branch, said, given);
+                }
+                None
+            }
+            e => {
+                e.each_child(&mut |child| {
+                    self.look(v, child);
+                });
+                decided(v, e)
+            }
+        };
+        if said.is_some() {
+            self.0.insert(e);
         }
+        said
+    }
+
+    /// `part` is read where a condition, of which the constants say `said`, gives
+    /// `given` alone.
+    fn read_where(&mut self, part: &Expr, said: Option<Decided>, given: bool) {
+        if is_never(said, given) {
+            self.0.insert(part);
+        }
+    }
+}
+
+/// Whether a condition of which the constants say `said` may never be `given`.
+fn is_never(said: Option<Decided>, given: bool) -> bool {
+    said.is_some_and(|said| said != Decided::To(given))
+}
+
+/// What the constants say of `e`, a test that reads nothing of an event.
+fn decided(v: &Validator, e: &Expr) -> Option<Decided> {
+    let tests = match e {
         Expr::Binary { op, .. } => compares(*op) || matches!(op, BinOp::Is | BinOp::Xor),
         Expr::Call { func, .. } => match &**func {
             Expr::Ident(name) | Expr::Member { member: name, .. } => given_by(name) == Kinds::TRUTH,
@@ -1350,16 +1410,11 @@ fn decided(v: &Validator, e: &Expr) -> Option<Decided> {
     }
 }
 
-/// Whether the constants of the program decide the condition `e`.
-pub(super) fn is_decided(v: &Validator, e: &Expr) -> bool {
-    decided(v, e).is_some()
-}
-
 /// Whether the constants may leave out what is read where `e` gives `given`
 /// alone: the other side of an `or`, where it gives `false`, and what a
 /// `.where()` keeps, where it gives `true`.
 pub(super) fn leaves_out(v: &Validator, e: &Expr, given: bool) -> bool {
-    decided(v, e).is_some_and(|said| said != Decided::To(given))
+    is_never(LeftOut::default().look(v, e), given)
 }
 
 /// Whether the constants turn a stream off, of which each event meets a condition

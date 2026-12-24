@@ -4,7 +4,9 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use varpulis_core::ast::{ConfigValue, Expr, NamedArg, SelectItem, Stmt, StreamOp, StreamSource};
+use varpulis_core::ast::{
+    ConfigValue, ConnectorParam, Expr, NamedArg, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
+};
 use varpulis_core::constant::Constant;
 use varpulis_core::span::Spanned;
 use varpulis_parser::parse;
@@ -16,24 +18,37 @@ fn named(source: &str) -> Vec<Spanned<Stmt>> {
 }
 
 /// The statements of `source`, with what each constant holds, and each entry of
-/// one, written out in its place.
+/// one, written out in its place. A constant holds the number `-5`, which the
+/// quantile of a `percentile()` has as it is written.
 fn statements(source: &str) -> Vec<Spanned<Stmt>> {
     fn write_out(e: &mut Expr) {
         if !std::ptr::eq(e.literal(), e) {
             *e = e.literal().clone();
         }
         e.each_child_mut(&mut write_out);
+        if let Expr::Unary { op, expr } = &*e {
+            if let (UnaryOp::Neg, Expr::Int(n)) = (op, &**expr) {
+                *e = Expr::Int(-n);
+            }
+        }
     }
+    let held = |params: &mut Vec<ConnectorParam>| {
+        for param in params {
+            param.value = param.value.held().into_owned();
+        }
+    };
     let mut statements = named(source);
     for stmt in &mut statements {
         match &mut stmt.node {
+            Stmt::ConnectorDecl { params, .. } => held(params),
             Stmt::StreamDecl { source, ops, .. } => {
+                if let StreamSource::FromConnector { params, .. } = source {
+                    held(params);
+                }
                 source.expressions_mut().into_iter().for_each(write_out);
                 for op in ops {
                     if let StreamOp::To { params, .. } = op {
-                        for param in params {
-                            param.value = param.value.held().into_owned();
-                        }
+                        held(params);
                     } else {
                         op.expressions_mut().into_iter().for_each(write_out);
                     }

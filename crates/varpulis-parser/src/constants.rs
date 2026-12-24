@@ -13,8 +13,9 @@
 //!
 //! An [`Expr::Constant`] takes the place of the name: it says what is written
 //! there, and shares what the constant holds with every other place that reads
-//! it. A program holds a constant once, however many read it. A parameter that is
-//! no topic holds no expression, and has the value alone.
+//! it. A program holds a constant once, however many read it. The topic of a
+//! `connector`, of a `.from()` and of a `.to()` says so too. Another parameter
+//! holds the value alone.
 //!
 //! The name is left alone where something closer binds it: a sequence alias, a
 //! lambda parameter, a block's own `let`, the parameters of a function and the
@@ -405,11 +406,11 @@ impl Constants {
     fn put_in_parameters(&self, params: &mut [ConnectorParam], of_an_event: Option<&Bound>) {
         let at_load = Bound::new();
         for param in params {
-            let of_an_event = of_an_event.filter(|_| param.name == TOPIC);
+            let is_a_topic = param.name == TOPIC;
             let read = Parameter {
                 constants: self,
-                bound: of_an_event.unwrap_or(&at_load),
-                is_a_topic: of_an_event.is_some(),
+                bound: of_an_event.filter(|_| is_a_topic).unwrap_or(&at_load),
+                is_a_topic,
             };
             let value = std::mem::replace(&mut param.value, ConfigValue::Bool(false));
             param.value = read.value(value);
@@ -421,8 +422,8 @@ impl Constants {
 struct Parameter<'a> {
     constants: &'a Constants,
     bound: &'a Bound,
-    /// It is the topic of a `.to()`, which says which of its parts are constants:
-    /// any other parameter holds their values.
+    /// It is a topic, which says which of its parts are constants. Any other
+    /// parameter holds their values.
     is_a_topic: bool,
 }
 
@@ -446,10 +447,12 @@ impl Parameter<'_> {
                 .unwrap_or_else(|sum| ConfigValue::Expr(Box::new(sum))),
             ConfigValue::Expr(e) => match self.known(*e) {
                 Expr::Null => ConfigValue::Ident("null".to_string()),
-                e => {
-                    let value = self.without_expression(&e);
-                    value.unwrap_or_else(|| ConfigValue::Expr(Box::new(e)))
-                }
+                mut e => self.without_expression(&e).unwrap_or_else(|| {
+                    if !self.is_a_topic {
+                        write_out(&mut e);
+                    }
+                    ConfigValue::Expr(Box::new(e))
+                }),
             },
             // Each by its name: a new form is to say here what it holds.
             ConfigValue::Str(_)
@@ -562,6 +565,14 @@ impl Parameter<'_> {
             Err(all) => ConfigValue::Concat(all),
         })
     }
+}
+
+/// Writes what each constant that `e` names holds in the place of its name.
+fn write_out(e: &mut Expr) {
+    if let Expr::Constant(constant) = e {
+        *e = constant.literal().clone();
+    }
+    e.each_child_mut(&mut write_out);
 }
 
 /// Adds to `names` those that a function body binds: its variables, its loop

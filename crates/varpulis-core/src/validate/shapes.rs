@@ -373,7 +373,7 @@ pub(super) enum By<'p> {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Emitted<'p> {
     /// Each `emit T(...)` of a function, and each `.emit as T(...)`, of its
-    /// type `T`, which no `event` declares.
+    /// type `T`.
     As(&'p str),
     /// The functions that this expression calls, that of a `.process()`.
     By(&'p Expr),
@@ -1644,6 +1644,7 @@ impl<'p> Shapes<'p> {
                 itself: vec![name],
                 fields: Fields::Of(Rc::clone(&self.declared), types),
                 left_out: self.left_out.get(name).cloned().unwrap_or_default(),
+                emitted: Some(Emitted::As(name)),
                 made_here: self.left_out.contains_key(name) || self.emitted.contains_key(name),
                 ..(*Shape::made()).clone()
             })

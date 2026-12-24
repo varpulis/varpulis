@@ -587,7 +587,10 @@ pub fn entry(e: &Expr) -> Option<&Expr> {
     // Of a list that is written there, each item is a literal; a constant holds
     // nothing else.
     if std::ptr::eq(literal, of) {
-        size(of)?;
+        match of {
+            Expr::Array(_) | Expr::Map(_) => size(of)?,
+            _ => return None,
+        };
     }
     let entry = match (literal, e) {
         (Expr::Array(items), Expr::Index { index, .. }) => {

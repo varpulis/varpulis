@@ -12,7 +12,7 @@ use varpulis_parser::parse;
 fn const_value(src: &str) -> Expr {
     let program = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
     match &program.statements[0].node {
-        Stmt::ConstDecl { value, .. } => value.clone(),
+        Stmt::ConstDecl { value, .. } => value.literal().clone(),
         other => panic!("expected a const, got {other:?}"),
     }
 }

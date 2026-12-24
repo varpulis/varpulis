@@ -19,6 +19,7 @@
 //! A topic is read there too, by [`topic_parts`], for the validator and for
 //! the engine.
 
+use super::given::quoted;
 use crate::arith::integral;
 use crate::ast::{Arg, BinOp, ConfigValue, Expr, NamedArg, StreamSource, UnaryOp};
 use crate::constant::{self, NoLiteral, MOST_VALUES};
@@ -234,7 +235,12 @@ pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
         ConfigValue::Ident(name) if name == NULL => not(NULL),
         ConfigValue::Str(_) | ConfigValue::Ident(_) => part(value).map(|part| vec![part]),
     };
-    read.map_err(|why| format!("`topic: {}`: {why}", render_config(value)))
+    read.map_err(|why| format!("{}: {why}", quoted_topic(value)))
+}
+
+/// The parameter whose value is `value`, as a message quotes it.
+pub(super) fn quoted_topic(value: &ConfigValue) -> String {
+    quoted(&format!("{TOPIC}: {}", render_config(value)))
 }
 
 /// What a topic holds where `value` is a constant.
@@ -247,7 +253,7 @@ fn held(value: &ConfigValue) -> Option<ConfigValue> {
 
 /// Why `written`, a literal, is no part of a concatenation.
 fn no_string(written: &str) -> String {
-    format!("`+` joins strings, and `{written}` is not one")
+    format!("`+` joins strings, and {} is not one", quoted(written))
 }
 
 /// Add to `parts` what `e` is made of: strings, names and paths, joined by
@@ -294,8 +300,8 @@ pub fn declared_topic(value: &ConfigValue) -> Result<String, String> {
     let text = |part: TopicPart| match part {
         TopicPart::Text(text) | TopicPart::Name(text) => Ok(text),
         TopicPart::Path(names) => Err(format!(
-            "`topic: {}`: `{}` is read on an event, and there is none here",
-            render_config(value),
+            "{}: `{}` is read on an event, and there is none here",
+            quoted_topic(value),
             names.join(".")
         )),
     };

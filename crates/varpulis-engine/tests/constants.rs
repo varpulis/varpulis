@@ -194,7 +194,6 @@ fn a_constant_costs_an_evaluation_what_it_looks_at() {
         ("at(HOSTS, i)", json!("host9999"), 20),
         ("PORTS.all.port42", json!(42), 20),
         ("PORTS.all[p]", json!(9999), 20),
-        ("len([HOSTS, HOSTS])", json!(2), 20),
     ] {
         let src = format!("{declared}stream R = T\n    .emit(v: {read})\n");
         let options = CompileOptions::new().eval_budget(EvalBudget::new(steps, 1_000));

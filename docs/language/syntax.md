@@ -208,8 +208,8 @@ constant, read where the event holds something else under that name: what an
 `.aggregate()`, an `.emit()` or a `.select()` gives, in the stream, in one that
 it reads or in a source of its `join()`; a step of the pattern or of the matches
 that are read; and a field that the `emit` of a function gives after a
-`.process()`, or that an `emit T(...)` or an `.emit as T(...)` gives to the
-events `T` that no `event` declares:
+`.process()`, or that an `emit T(...)` or an `.emit as T(...)` gives and no
+`event T` declares:
 
 ```vpl
 const highest = 100
@@ -319,7 +319,8 @@ what it leaves out may be written for another value of them, and is not judged:
 the other side of its `and` or its `or`, as in
 `LIMIT == "none" or n * 2 > LIMIT`, the branch of an `if` that it does not take,
 what follows an `if` that always returns, and a stream whose `.where()` it makes
-false. The rest is judged as anywhere.
+false. The rest is judged as anywhere, and an operation on constants that has no
+value, as `100 / N` for an `N` of 0, is refused wherever it stands.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a

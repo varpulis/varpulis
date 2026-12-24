@@ -570,8 +570,8 @@ fn a_let_without_a_value_is_refused_when_nothing_reads_it() {
     }
 }
 
-/// A message quotes the first 160 characters of a value: a constant may hold
-/// thousands.
+/// A message quotes the first 160 characters of a value, which may hold thousands,
+/// and a constant by its name.
 #[test]
 fn a_message_cuts_a_long_value() {
     let list = format!("[{}]", vec!["12345"; 2_000].join(", "));
@@ -579,44 +579,53 @@ fn a_message_cuts_a_long_value() {
     let window = |of: &str| {
         format!("stream S = A\n    .window({of})\n    .aggregate(x: count())\n    .emit(x: x)\n")
     };
-    let within = "stream S = A as a -> B as b\n    .within(K)\n    .emit(x: 1)\n";
+    let says = |program: &str, code: &str| {
+        let error = refused(program);
+        assert!(
+            error.contains(&format!("error[{code}]")),
+            "{code}\n{error:.2000}"
+        );
+        let quoted = error.split('`').skip(1).step_by(2);
+        let longest = quoted.map(|part| part.chars().count()).max();
+        assert!(longest <= Some(163), "{code} {longest:?}\n{error:.2000}");
+        error
+    };
+    let count = "fn count_of(xs: [int]) -> int:\n    return len(xs)\n";
     for (code, program) in [
-        ("E018", "stream S = A\n    .emit(x: v)\n".to_string()),
-        (
-            "E060",
-            "stream S = A\n    .where(K)\n    .emit(x: v)\n".to_string(),
-        ),
-        ("E061", within.to_string()),
+        ("E060", "stream S = A\n    .where(@)\n    .emit(x: v)\n"),
         (
             "E061",
-            "connector M = nats(url: \"nats://h\", topic: [K])\n".to_string(),
+            "stream S = A as a -> B as b\n    .within(@)\n    .emit(x: 1)\n",
+        ),
+        (
+            "E061",
+            "connector M = nats(url: \"nats://h\", topic: [@])\n",
         ),
         (
             "E062",
-            "stream S = A\n    .where(count_of(xs) - K > 1)\n    .emit(x: v)\n".to_string(),
+            "stream S = A\n    .where(count_of(xs) - @ > 1)\n    .emit(x: v)\n",
         ),
         (
             "E064",
-            "stream S = A\n    .where(K == null)\n    .emit(x: v)\n".to_string(),
+            "stream S = A\n    .where(@ == null)\n    .emit(x: v)\n",
         ),
-        ("E013", window("5, sliding: K")),
-        ("E080", window("5, lag: K")),
-        ("E081", window("5").replace("count()", "percentile(v, K)")),
+        ("E013", &window("5, sliding: @")),
+        ("E080", &window("5, lag: @")),
+        ("E081", &window("5").replace("count()", "percentile(v, @)")),
     ] {
         for value in [&list, &text] {
-            let ty = if code == "E018" { ": bool" } else { "" };
-            let count = "fn count_of(xs: [int]) -> int:\n    return len(xs)\n";
-            let program = format!("const K{ty} = {value}\n{count}{program}");
-            let error = refused(&program);
-            assert!(
-                error.contains(&format!("error[{code}]")),
-                "{code}\n{error:.2000}"
-            );
+            let error = says(&format!("{count}{}", program.replace('@', value)), code);
             assert!(error.contains("...`"), "{code}\n{error:.2000}");
-            let quoted = error.split('`').skip(1).step_by(2);
-            let longest = quoted.map(|part| part.chars().count()).max();
-            assert!(longest <= Some(163), "{code} {longest:?}\n{error:.2000}");
+            let named = program.replace('@', "K");
+            let error = says(&format!("const K = {value}\n{count}{named}"), code);
+            assert!(error.contains('K'), "{code}\n{error:.2000}");
+            assert!(!error.contains(&value[..12]), "{code}\n{error:.2000}");
         }
+    }
+    for value in [&list, &text] {
+        let declared = format!("const K: bool = {value}\nstream S = A\n    .emit(x: v)\n");
+        let error = says(&declared, "E018");
+        assert!(error.contains("...`"), "{error:.2000}");
     }
 }
 

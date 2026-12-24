@@ -174,7 +174,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         v.computed.remove(name);
                     }
                     // The same line written twice says one thing.
-                    if !of_one_kind || values.get(name.as_str()) != Some(&value.literal()) {
+                    if !of_one_kind || values.get(name.as_str()) != Some(&value) {
                         one_name(
                             v,
                             format!("`{name}` is declared twice, and the program reads one value"),
@@ -184,7 +184,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         );
                     }
                 } else {
-                    values.insert(name, value.literal());
+                    values.insert(name, value);
                     let declared = VarInfo { span, mutable };
                     v.symbols.variables.insert(name.clone(), declared);
                     if !mutable {
@@ -1780,12 +1780,6 @@ fn check_connector_params(
 /// A name that is the text of a parameter.
 const ITS_OWN_TEXT: &str = "W082";
 
-/// What the topic of a `.to()` is, for what is none.
-pub(super) const TOPIC_OF_A_TO: &str = "\
-    a topic is a string, a number or a boolean, a name read on the event (`topic: region`, \
-    `topic: Order.region`), or strings and names joined by `+` (`topic: \"events-\" + region`); \
-    compute another value in a `.select()` or an `.emit()` before the `.to()`, and write its name";
-
 /// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
 /// read when the program loads: one that holds nothing the engine can read
 /// is refused at its place (E061), whatever the connector's type. A name that
@@ -1810,14 +1804,12 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
         } else {
             format!("`{name}`")
         };
-        let holds = match ctx {
-            _ if !is_a_topic => {
-                "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
-                 of them, written there, or worked out from them, from a constant (`URL`) or from \
-                 its entry (`URLS.eu`)"
-            }
-            ParamContext::Sink => TOPIC_OF_A_TO,
-            _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
+        let holds = if is_a_topic {
+            "a topic is a string, a number or a boolean, or strings joined by `+`"
+        } else {
+            "a parameter holds a string, a number, a boolean, a duration, or a list or a map of \
+             them, written there, or worked out from them, from a constant (`URL`) or from its \
+             entry (`URLS.eu`)"
         };
         let (severity, code, message, hint) = match held {
             Held::Computed(constant) => {
@@ -1865,14 +1857,14 @@ enum Held {
 
 /// What is to be said of the value of `param`: the first thing that refuses it,
 /// or a name that is its own text. A topic is refused when it is that of no
-/// event ([`args::topic_parts`]), and the names in the topic of a `.to()` are
-/// for [`super::given::check_topic`].
+/// event ([`args::topic_parts`]). That of a `.to()` is read on one, and is for
+/// [`super::given::check_topic`].
 fn held(v: &Validator, param: &ConnectorParam, ctx: ParamContext) -> Option<Held> {
     let mut all = Vec::new();
     if param.name == args::TOPIC {
         match args::topic_parts(&param.value) {
+            _ if matches!(ctx, ParamContext::Sink) => {}
             Err(message) => all.push(Held::NoTopic(message)),
-            Ok(_) if matches!(ctx, ParamContext::Sink) => {}
             Ok(parts) => {
                 let of_parts = parts.iter().filter_map(|part| match part {
                     TopicPart::Text(_) => None,
