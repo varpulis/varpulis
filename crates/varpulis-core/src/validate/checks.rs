@@ -21,6 +21,7 @@ use crate::constant::{self, NoLiteral, MOST_VALUES};
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 use crate::types::Type;
+use crate::Value;
 
 // ---------------------------------------------------------------------------
 // Pass 1: Declaration Collection
@@ -173,7 +174,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         v.computed.remove(name);
                     }
                     // The same line written twice says one thing.
-                    if !of_one_kind || values.get(name.as_str()) != Some(&value) {
+                    if !of_one_kind || values.get(name.as_str()) != Some(&value.literal()) {
                         one_name(
                             v,
                             format!("`{name}` is declared twice, and the program reads one value"),
@@ -183,7 +184,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         );
                     }
                 } else {
-                    values.insert(name, value);
+                    values.insert(name, value.literal());
                     let declared = VarInfo { span, mutable };
                     v.symbols.variables.insert(name.clone(), declared);
                     if !mutable {
@@ -722,7 +723,7 @@ fn check_stream_ops<'p>(
                 // Validate workers value if present
                 for arg in args {
                     if arg.name == "workers" {
-                        if let crate::ast::Expr::Int(n) = &arg.value {
+                        if let crate::ast::Expr::Int(n) = arg.value.literal() {
                             if *n < 1 || *n > 128 {
                                 v.emit(
                                     Severity::Error,
@@ -1947,7 +1948,7 @@ fn held_in_an_expression(v: &Validator, e: &Expr, all: &mut Vec<Held>) {
         Expr::Array(_) | Expr::Map(_) | Expr::Binary { op: BinOp::Add, .. } => {
             e.each_child(&mut |e| held_in_an_expression(v, e, all));
         }
-        e if args::is_literal(e) => {}
+        e if constant::size(e).is_some() => {}
         e => {
             let said = entry(e).and_then(|names| left(v, &names));
             all.push(said.unwrap_or_else(|| computes(e)));
@@ -1963,8 +1964,8 @@ fn entry(e: &Expr) -> Option<Vec<Box<str>>> {
     };
     let mut room = MOST_VALUES;
     let key = match constant::value(index, &mut room) {
-        Ok(Expr::Str(key)) => (*key).into(),
-        Ok(Expr::Int(place)) => place.to_string().into(),
+        Ok(Value::Str(key)) => (*key).into(),
+        Ok(Value::Int(place)) => place.to_string().into(),
         _ => return None,
     };
     let mut names = entry(expr)?;
@@ -1994,8 +1995,8 @@ fn cannot_hold(what: &str) -> Held {
 }
 
 /// What is to be said of `names`, a name or a path that the parser has left where
-/// no event is read: it puts the value of a constant in the place of its name,
-/// and that of an entry in the place of the path to it. `None` for a path that
+/// no event is read: a parameter holds what a constant does in the place of its
+/// name, and an entry in the place of the path to it. `None` for a path that
 /// starts at the name of nothing.
 fn left(v: &Validator, names: &[Box<str>]) -> Option<Held> {
     let (first, under) = names.split_first()?;
@@ -2036,7 +2037,8 @@ fn no_value_of(v: &Validator, name: &str, under: &[Box<str>]) -> Option<String> 
         ));
     }
     let is_none = || format!("the constant `{name}` is not a literal a parameter can hold");
-    (!constants::fits_a_parameter(&constant.value)).then(is_none)
+    let held = ConfigValue::of_literal(constant.held.literal());
+    held.is_none().then(is_none)
 }
 
 // ---------------------------------------------------------------------------

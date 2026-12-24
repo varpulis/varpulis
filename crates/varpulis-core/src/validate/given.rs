@@ -35,12 +35,8 @@
 //! each match of a join it is called for ([`super::called`]).
 //!
 //! A result may have the name of a constant, and a reader may take the name for
-//! either. `varpulis-parser` alone says where that is: it puts the value of a
-//! constant in the place of its name, and leaves the name there. So the name
-//! of a constant that a stream still reads, and that nothing closer binds, is
-//! refused (E018), whether or not it is known here who gives the result.
-//! `None` and `True` are names of fields, where `null` and `true` are meant
-//! (E055).
+//! either: [`super::clashes`] refuses it. `None` and `True` are names of fields,
+//! where `null` and `true` are meant (E055).
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -130,7 +126,7 @@ fn check_read(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
             (expr.as_ref(), member.as_str())
         }
         // `b[0]["x"]` is `b[0].x`. A step, `b` or `m.b`, has no key.
-        Expr::Index { expr, index } => match index.as_ref() {
+        Expr::Index { expr, index } => match index.literal() {
             Expr::Str(key) if !is_a_step(expr) => (expr.as_ref(), &**key),
             _ => return false,
         },
@@ -389,32 +385,17 @@ fn what_every_event_has(name: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// E018 on the bare name `name`, where the parser left it and a constant of the
-/// program has it too.
+/// E018 on the key `name`, that of a constant too: no constant is read there.
 fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> bool {
     let constant = v.constants.get(name).map(|constant| constant.span);
-    let Some(constant) = constant.filter(|_| at.leaves_a_constant(name)) else {
+    let is_a_key = matches!(at.mode, Mode::AtLoad) && at.leaves_a_constant(name);
+    let Some(constant) = constant.filter(|_| is_a_key) else {
         return false;
     };
-    let mut hint = "rename one of them".to_string();
-    let other = match (at.mode, at.event().and_then(|event| event.giver(name))) {
-        // Of what is read at load, a key alone is a name.
-        (Mode::AtLoad, _) => {
-            hint.push_str(": a key is the name of a field, and no constant is read there");
-            "the field to partition by".to_string()
-        }
-        (_, Some(By::Operator(op))) => format!("what the `{op}` before gives"),
-        (_, Some(By::Stream(stream, _))) => format!("a result of `{stream}`"),
-        (_, Some(By::Functions(_))) => "a field that a function emits".to_string(),
-        _ if at.is_a_step(name) => "the event of a step".to_string(),
-        // In a topic, the constant holds nothing that has a text.
-        _ if at.event().is_some_and(|event| event.fields.declares(name)) => {
-            "a field of the event".to_string()
-        }
-        _ => "a result that the stream reads".to_string(),
-    };
-    let message = format!("`{name}` says two things here: a constant, and {other}");
-    one_name(v, message, hint, span, constant);
+    let message =
+        format!("`{name}` says two things here: a constant, and the field to partition by");
+    let hint = "rename one of them: a key is the name of a field, and no constant is read there";
+    one_name(v, message, hint.to_string(), span, constant);
     true
 }
 
@@ -549,13 +530,16 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
                 },
                 args,
             ) => match (function.as_str(), args) {
-                ("get", [.., Arg::Positional(Expr::Str(key))]) => Around::Key(key),
+                ("get", [.., Arg::Positional(key)]) => match key.literal() {
+                    Expr::Str(key) => Around::Key(key),
+                    _ => Around::Operand,
+                },
                 ("is_null", _) => Around::Tested,
                 _ => Around::Operand,
             },
             _ => Around::Operand,
         },
-        Expr::Index { expr, index } => match index.as_ref() {
+        Expr::Index { expr, index } => match index.literal() {
             Expr::Str(key) => Around::Key(key),
             Expr::Ident(index) if index == name => Around::Operand,
             _ if is_a_step(expr) => Around::Looked,
@@ -1100,7 +1084,7 @@ impl OnAMatch<'_, '_> {
         let compared_with_null = matches!(
             at.held,
             Some((Expr::Binary { op: BinOp::Eq | BinOp::NotEq, left, right }, _))
-                if matches!(**left, Expr::Null) || matches!(**right, Expr::Null)
+                if matches!(left.literal(), Expr::Null) || matches!(right.literal(), Expr::Null)
         );
         // Said of the comparison (E064), or of the call.
         if compared_with_null || matches!(around, Around::Looked) {
@@ -1742,22 +1726,10 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
     };
     for (_, name) in args::named_in(text) {
         let first = name.split('.').next().unwrap_or(name);
-        if let Some(constant) = v
-            .constants
-            .get(first)
-            .filter(|_| at.leaves_a_constant(first))
-        {
-            // A step, or a result that is not the constant itself.
-            let is_it =
-                |e: &Expr| *e == constant.value || matches!(e, Expr::Ident(name) if name == first);
-            let is_another = at.is_a_step(first)
-                || event.may_be_given(first)
-                || (event.holds(first) && !event.is_computed_as(first, &is_it));
-            match left_in_a_text(v, first, name).filter(|_| !is_another) {
-                Some((message, hint)) => say(v, Severity::Error, NOT_GIVEN, message, hint, span),
-                None => {
-                    a_constant_too(v, first, at, span);
-                }
+        if v.constants.contains_key(first) && at.leaves_a_constant(first) {
+            // The parser has put its value there, where it has a text.
+            if let Some((message, hint)) = left_in_a_text(v, first, name) {
+                say(v, Severity::Error, NOT_GIVEN, message, hint, span);
             }
             continue;
         }
@@ -1782,10 +1754,9 @@ fn path(names: &str) -> Expr {
 
 /// Why the parser has not put its value in the place of `name` in a text, and
 /// what to write: it reads the constant `first`, which has none by that name, or
-/// whose text has a name in braces. `None` where it has one that
-/// can stand there: a result has the name too.
+/// whose text has a name in braces. `None` where it has one that can stand there.
 fn left_in_a_text(v: &Validator, first: &str, name: &str) -> Option<(String, String)> {
-    let value = &v.constants.get(first)?.value;
+    let value = v.constants.get(first)?.held.literal();
     let read = args::read_by(name, |_| value.clone());
     let mut room = constant::MOST_VALUES;
     let (why, hint) = match constant::text(&read, &mut room) {
@@ -1866,9 +1837,6 @@ pub(super) fn check_topic(
             continue;
         }
         if let TopicPart::Name(name) = part {
-            if a_constant_too(v, name, at, span) {
-                continue;
-            }
             if let Some(constant) = v.constants.get(&**name).map(|constant| constant.span) {
                 // A constant whose name the parser left: an alias, or the name
                 // of a type or a stream that is read here.

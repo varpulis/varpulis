@@ -895,7 +895,7 @@ impl Engine {
                     // meaning of its other items.
                     let has_complex_expr = args.iter().any(|arg| {
                         !matches!(
-                            &arg.value,
+                            arg.value.literal(),
                             varpulis_core::ast::Expr::Str(_)
                                 | varpulis_core::ast::Expr::Int(_)
                                 | varpulis_core::ast::Expr::Float(_)
@@ -917,7 +917,7 @@ impl Engine {
                         let fields: Vec<(std::sync::Arc<str>, EmitSource)> = args
                             .iter()
                             .filter_map(|arg| {
-                                let source = match &arg.value {
+                                let source = match arg.value.literal() {
                                     varpulis_core::ast::Expr::Str(s) => {
                                         EmitSource::Literal(s.clone().into())
                                     }
@@ -954,12 +954,12 @@ impl Engine {
                     for arg in args {
                         match arg.name.as_str() {
                             "level" => {
-                                if let varpulis_core::ast::Expr::Str(s) = &arg.value {
+                                if let varpulis_core::ast::Expr::Str(s) = arg.value.literal() {
                                     level = s.to_string();
                                 }
                             }
                             "message" => {
-                                if let varpulis_core::ast::Expr::Str(s) = &arg.value {
+                                if let varpulis_core::ast::Expr::Str(s) = arg.value.literal() {
                                     message = Some(s.to_string());
                                 }
                             }
@@ -978,7 +978,7 @@ impl Engine {
                     let mut message_template = None;
                     for arg in args {
                         if let ("message", varpulis_core::ast::Expr::Str(s)) =
-                            (arg.name.as_str(), &arg.value)
+                            (arg.name.as_str(), arg.value.literal())
                         {
                             message_template = Some(s.to_string());
                         }

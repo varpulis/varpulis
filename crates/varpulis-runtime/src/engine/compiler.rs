@@ -38,17 +38,11 @@ fn compile_agg_expr_in(
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
-    match expr {
+    match expr.literal() {
         // A literal: `pipeline_id: "device-stats"`, the `8` of
         // `(max(x) - min(x)) * 8`, the `-1` of `sum(x) * -1`.
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null => {
-            let value = match expr {
-                Expr::Int(n) => varpulis_core::Value::Int(*n),
-                Expr::Float(f) => varpulis_core::Value::Float(*f),
-                Expr::Str(s) => s.clone().into(),
-                Expr::Bool(b) => varpulis_core::Value::Bool(*b),
-                _ => varpulis_core::Value::Null,
-            };
+            let value = expr_to_value(expr).unwrap_or(varpulis_core::Value::Null);
             Some((Box::new(crate::aggregation::ConstantAggregate(value)), None))
         }
         Expr::Unary {
@@ -224,7 +218,7 @@ fn compile_agg_expr_in(
             // would give a field without a value.
             if [left, right]
                 .iter()
-                .any(|e| matches!(e.as_ref(), Expr::Str(_) | Expr::Bool(_) | Expr::Null))
+                .any(|e| matches!(e.literal(), Expr::Str(_) | Expr::Bool(_) | Expr::Null))
             {
                 warn!(
                     "A literal that is not a number in aggregate arithmetic: {:?}",
@@ -880,7 +874,7 @@ fn expr_to_value(expr: &varpulis_core::ast::Expr) -> Option<varpulis_core::Value
     use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    match expr {
+    match expr.literal() {
         Expr::Int(n) => Some(Value::Int(*n)),
         Expr::Float(f) => Some(Value::Float(*f)),
         Expr::Str(s) => Some(s.clone().into()),

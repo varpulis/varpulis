@@ -2,10 +2,16 @@
 //!
 //! The value of a top-level `let` or `const` is known when the program is read
 //! if its expression is made of literals, of other constants and of operators:
-//! `2 * 5s`, `PORTS[0]`, `if STRICT then 5 else 50`. The parser puts it in the
-//! place of the name, and the checker tells such a constant from one whose
-//! value is computed (`let SITE = upper("eu")`), which nothing reads. Both ask
-//! [`literal`], once the values of the other constants are in the expression.
+//! `2 * 5s`, `PORTS[0]`, `if STRICT then 5 else 50`. The parser puts a
+//! [`Constant`] in the place of each name, which holds the name and what the
+//! constant holds: a program holds a constant once, however many places read it.
+//! What reads an expression asks [`Expr::literal`] for the literal that it is,
+//! and answers the same for a value that the program writes out and for the name
+//! of a constant.
+//!
+//! The checker tells such a constant from one whose value is computed
+//! (`let SITE = upper("eu")`), which nothing reads. The parser and the checker
+//! both ask [`literal`], once the other constants are in the expression.
 //!
 //! The value is the one that the evaluator gives the expression on an event:
 //! the arithmetic is [`crate::arith`], an equality is [`Value::vpl_eq`], and
@@ -30,6 +36,77 @@ pub const MOST_VALUES: usize = 1_000_000;
 /// The bytes of a text that count as one value.
 const BYTES: usize = 64;
 
+/// A constant of a program, at a place that reads it or declares it: what is
+/// written there, and what it holds, which a copy shares.
+#[derive(Debug, Clone)]
+pub struct Constant {
+    /// `None` where the literal itself is written: `const LIMIT = 50`.
+    written: Option<Expr>,
+    literal: Arc<Expr>,
+    size: Size,
+    value: Option<Value>,
+}
+
+impl Constant {
+    /// The constant that holds `literal`, where the program writes it out.
+    /// `None` when that is no literal.
+    pub fn new(literal: Expr) -> Option<Self> {
+        let size = size(&literal)?;
+        // Of a range, which counts its bounds alone, no list is made here.
+        let value = (!has_a_range(&literal)).then(|| value(&literal, &mut 0).ok());
+        Some(Self {
+            written: None,
+            literal: Arc::new(literal),
+            size,
+            value: value.flatten(),
+        })
+    }
+
+    /// The same constant, where the program writes `written`: its name, a path
+    /// from it to a value, `LIMITS.high`, or an operation, `LIMIT * 2`.
+    pub fn written_as(&self, written: Expr) -> Self {
+        Self {
+            written: Some(written),
+            ..self.clone()
+        }
+    }
+
+    /// What the program writes there, for a message and for a rule on names.
+    pub fn written(&self) -> &Expr {
+        self.written.as_ref().unwrap_or(&self.literal)
+    }
+
+    /// The literal it stands for.
+    pub fn literal(&self) -> &Expr {
+        &self.literal
+    }
+
+    /// How large the literal is.
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Its value, for the price of a count. `None` when the literal holds a
+    /// range, of which the evaluator makes a list where it needs one.
+    pub const fn value(&self) -> Option<&Value> {
+        self.value.as_ref()
+    }
+}
+
+impl PartialEq for Constant {
+    fn eq(&self, other: &Self) -> bool {
+        self.written == other.written
+            && (Arc::ptr_eq(&self.literal, &other.literal) || self.literal == other.literal)
+    }
+}
+
+/// The literal, as a program that writes it out has it in its tree.
+impl serde::Serialize for Constant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.literal.serialize(serializer)
+    }
+}
+
 /// How large a literal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -41,7 +118,11 @@ pub struct Size {
 }
 
 /// The size of `e` when it is a literal as it is written: a number, a text, a
-/// range of numbers, a list or a map of literals. `None` for anything else.
+/// range of numbers, a list or a map of literals, a constant or an entry of
+/// one. `None` for anything else.
+///
+/// These are the forms that count as a constant, for the parser and for the
+/// checker.
 pub fn size(e: &Expr) -> Option<Size> {
     let one = |values| Size { depth: 1, values };
     let all = |items: &mut dyn Iterator<Item = &Expr>| {
@@ -68,23 +149,24 @@ pub fn size(e: &Expr) -> Option<Size> {
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some(Size {
-            depth: 2,
-            values: 2,
-        }),
+        } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some(one(1)),
+        Expr::Constant(constant) => Some(constant.size),
         // Its bounds alone, however long the list is.
         Expr::Range { start, end, .. } if is_number(start) && is_number(end) => {
             all(&mut [&**start, &**end].into_iter())
         }
         Expr::Array(items) => all(&mut items.iter()),
         Expr::Map(entries) => all(&mut entries.iter().map(|(_, value)| value)),
-        _ => None,
+        e => {
+            let entry = e.literal();
+            (!std::ptr::eq(entry, e)).then(|| size(entry)).flatten()
+        }
     }
 }
 
 /// Whether `e` is a number: `5`, `-5`.
 fn is_number(e: &Expr) -> bool {
-    match e {
+    match e.literal() {
         Expr::Int(_) | Expr::Float(_) => true,
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -96,7 +178,7 @@ fn is_number(e: &Expr) -> bool {
 
 /// The integer that the literal `e` is, if it is one: `5`, `-5`.
 pub(crate) fn integer(e: &Expr) -> Option<i64> {
-    match e {
+    match e.literal() {
         Expr::Int(n) => Some(*n),
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -121,34 +203,22 @@ pub enum NoLiteral<'e> {
     TooLarge,
 }
 
-/// The literal that `e` stands for: `e` itself, or the value of an expression
-/// of literals.
+/// The literal that `e` stands for: [`Expr::literal`], or the value of an
+/// expression of literals.
 ///
 /// The values of the ranges and of the texts computed on the way are taken from
 /// `room`, [`MOST_VALUES`] for a program.
 pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLiteral<'e>> {
-    if size(e).is_some() {
-        return Ok(Cow::Borrowed(e));
+    let read = e.literal();
+    // What a constant holds is one.
+    if !std::ptr::eq(read, e) || size(read).is_some() {
+        return Ok(Cow::Borrowed(read));
     }
-    value(e, room).map(Cow::Owned)
+    value(e, room).map(|value| Cow::Owned(written(&value)))
 }
 
-/// The value of `e` as a literal without a range: `[1, 2]` for `1..3`.
-pub fn value<'e>(e: &'e Expr, room: &mut usize) -> Result<Expr, NoLiteral<'e>> {
-    read(e, room).map(|value| written(&value))
-}
-
-/// The value of `e` as an `.alert()` writes it in its text, where the value of
-/// a field is written so. A text takes from `room` what a literal that holds it
-/// counts.
-pub fn text<'e>(e: &'e Expr, room: &mut usize) -> Result<String, NoLiteral<'e>> {
-    let text = read(e, room)?.to_string();
-    let left = room.checked_sub(1 + text.len() / BYTES);
-    *room = left.ok_or(NoLiteral::TooLarge)?;
-    Ok(text)
-}
-
-fn read<'e>(e: &'e Expr, room: &mut usize) -> Result<Value, NoLiteral<'e>> {
+/// The value of `e`, an expression of literals: `[1, 2]` for `1..3`.
+pub fn value<'e>(e: &'e Expr, room: &mut usize) -> Result<Value, NoLiteral<'e>> {
     let mut reading = Reading { room, lost: None };
     let value = reading.value(e)?;
     match reading.lost {
@@ -157,9 +227,22 @@ fn read<'e>(e: &'e Expr, room: &mut usize) -> Result<Value, NoLiteral<'e>> {
     }
 }
 
+/// The value of `e` as an `.alert()` writes it in its text, where the value of
+/// a field is written so. A text takes from `room` what a literal that holds it
+/// counts.
+pub fn text<'e>(e: &'e Expr, room: &mut usize) -> Result<String, NoLiteral<'e>> {
+    let text = value(e, room)?.to_string();
+    let left = room.checked_sub(1 + text.len() / BYTES);
+    *room = left.ok_or(NoLiteral::TooLarge)?;
+    Ok(text)
+}
+
 /// Whether the literal `e` holds a range, of which [`value`] makes a list.
 pub fn has_a_range(e: &Expr) -> bool {
-    let mut found = matches!(e, Expr::Range { .. });
+    let mut found = match e {
+        Expr::Constant(constant) => constant.value.is_none(),
+        e => matches!(e, Expr::Range { .. }),
+    };
     e.each_child(&mut |child| found |= has_a_range(child));
     found
 }
@@ -168,7 +251,7 @@ pub fn has_a_range(e: &Expr) -> bool {
 /// integers divide as integers: `95 / 100` is 0.
 pub fn cut_division(e: &Expr) -> Option<&Expr> {
     let integer = |e| match value(e, &mut { MOST_VALUES }) {
-        Ok(Expr::Int(n)) => Some(n),
+        Ok(Value::Int(n)) => Some(n),
         _ => None,
     };
     if let Expr::Binary {
@@ -229,7 +312,7 @@ pub fn names(e: &Expr) -> Vec<&str> {
 }
 
 /// The literal that a program writes for `value`.
-fn written(value: &Value) -> Expr {
+pub fn written(value: &Value) -> Expr {
     match value {
         Value::Null => Expr::Null,
         Value::Bool(b) => Expr::Bool(*b),
@@ -266,6 +349,10 @@ impl<'e> Reading<'_, 'e> {
             Expr::Str(text) => Ok(Value::Str(text.clone())),
             Expr::Duration(ns) => Ok(Value::Duration(*ns)),
             Expr::Timestamp(ns) => Ok(Value::Timestamp(*ns)),
+            Expr::Constant(constant) => match &constant.value {
+                Some(value) => Ok(value.clone()),
+                None => self.value(&constant.literal),
+            },
             Expr::Array(items) => {
                 let items = items.iter().map(|item| self.value(item));
                 Ok(Value::array(items.collect::<Result<_, _>>()?))
@@ -288,7 +375,7 @@ impl<'e> Reading<'_, 'e> {
                 BinOp::And => Ok(Value::Bool(self.holds(left)? && self.holds(right)?)),
                 BinOp::Or => Ok(Value::Bool(self.holds(left)? || self.holds(right)?)),
                 BinOp::Xor => Ok(Value::Bool(self.holds(left)? ^ self.holds(right)?)),
-                BinOp::Is => match **right {
+                BinOp::Is => match right.literal() {
                     Expr::Null => {
                         let left = self.perhaps(left)?;
                         Ok(Value::Bool(matches!(left, None | Some(Value::Null))))
@@ -299,7 +386,7 @@ impl<'e> Reading<'_, 'e> {
                     let left = self.value(left)?;
                     // Looked up by the two ends of a range, of which no list
                     // is made.
-                    if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, &**right) {
+                    if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.literal()) {
                         let found = arith::in_range(&left, self.ends(right)?);
                         return Ok(Value::Bool(found == (*op == BinOp::In)));
                     }
@@ -370,7 +457,7 @@ impl<'e> Reading<'_, 'e> {
             start,
             end,
             inclusive,
-        } = e
+        } = e.literal()
         else {
             return Err(without);
         };
@@ -484,33 +571,51 @@ fn position(index: &Value, len: usize) -> Option<usize> {
     usize::try_from(from_start).ok().filter(|at| *at < len)
 }
 
-/// The entry of a literal that the path `e` reads, as it is written there.
+/// The entry of a list or of a map that the path `e` reads, where it is written:
+/// `[80, 443][0]`, `LIMITS.high` in the map that the constant `LIMITS` holds.
 ///
-/// `{high: 5000}.high`, `[80, 443][0]`, `"abc"[0]`: without a copy of the rest.
-/// `None` where the literal holds nothing there, and for any other expression.
-pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
-    let (of, key) = match e {
-        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (expr, Value::str(member))
-        }
-        // No range is made a list for a key.
-        Expr::Index { expr, index } => (expr, read(index, &mut 0).ok()?),
+/// `None` where nothing is there, or a null, which is no value (the checker
+/// refuses the path, E062), and for any other expression.
+pub fn entry(e: &Expr) -> Option<&Expr> {
+    let of = match e {
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Index { expr, .. } => &**expr,
         _ => return None,
     };
-    size(of)?;
-    match &**of {
-        Expr::Array(items) => items.get(position(&key, items.len())?).map(Cow::Borrowed),
-        // Of a key given twice, the last.
-        Expr::Map(entries) => {
-            let mut entries = entries.iter().rev();
-            let of_the_key = entries.find(|(name, _)| Some(&**name) == key.as_str());
-            of_the_key.map(|(_, value)| Cow::Borrowed(value))
-        }
-        Expr::Str(text) if matches!(e, Expr::Index { .. }) => {
-            Some(Cow::Owned(Expr::Str(character(text, &key)?)))
-        }
-        _ => None,
+    let literal = of.literal();
+    // Of a list that is written there, each item is a literal; a constant holds
+    // nothing else.
+    if std::ptr::eq(literal, of) {
+        size(of)?;
     }
+    let entry = match (literal, e) {
+        (Expr::Array(items), Expr::Index { index, .. }) => {
+            items.get(position(&value(index, &mut 0).ok()?, items.len())?)?
+        }
+        (Expr::Map(entries), Expr::Index { index, .. }) => {
+            entry_of(of, entries, value(index, &mut 0).ok()?.as_str()?)?
+        }
+        (Expr::Map(entries), Expr::Member { member, .. } | Expr::OptionalMember { member, .. }) => {
+            entry_of(of, entries, member)?
+        }
+        _ => return None,
+    };
+    (!matches!(entry.literal(), Expr::Null)).then_some(entry)
+}
+
+/// What `entries`, the map that `of` is, holds under `key`: of a key given
+/// twice, the last.
+fn entry_of<'e>(of: &Expr, entries: &'e [(String, Expr)], key: &str) -> Option<&'e Expr> {
+    let place = match of {
+        // A constant knows the place of each of its keys.
+        Expr::Constant(constant) => match &constant.value {
+            Some(Value::Map(map)) if map.len() == entries.len() => map.get_index_of(key),
+            _ => entries.iter().rposition(|(name, _)| name == key),
+        },
+        _ => entries.iter().rposition(|(name, _)| name == key),
+    };
+    Some(&entries[place?].1)
 }
 
 /// `of[start:end]`: elements of a list, characters of a text. A bound below 0

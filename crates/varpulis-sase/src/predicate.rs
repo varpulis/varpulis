@@ -256,7 +256,7 @@ fn truth<H: Held>(
             Truth::NotBool => Truth::Missing,
             Truth::Cut => Truth::Cut,
         },
-        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+        Predicate::Expr(expr) => match (expr.literal(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
             (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all()), eval),
@@ -298,7 +298,7 @@ pub(crate) fn predicate_verdict<H: Held>(
             let (r, r_without_value) = predicate_verdict(right, event, captured, evaluator);
             (r, !r && (l_without_value || r_without_value))
         }
-        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+        Predicate::Expr(expr) => match (expr.literal(), evaluator) {
             (varpulis_core::ast::Expr::Bool(b), _) => (*b, false),
             (_, Some(eval)) => eval.verdict(expr, event, captured.all()),
             (_, None) => (false, true),

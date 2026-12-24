@@ -110,9 +110,9 @@ pub(super) struct At<'a, 'p> {
     operand: bool,
     /// It is in a `.where()`, which may be the condition of the last step.
     filters: bool,
-    /// The constants of the program decide a condition of the statement
-    /// ([`super::kinds::decided`]).
-    decided: bool,
+    /// The constants of the program decide it, or leave it out
+    /// ([`super::kinds::leaves_out`]).
+    left_out: bool,
     /// Something around it has a value when it has none: a `??`, an `is null`,
     /// an `or`, a branch ([`answers`]).
     answered: bool,
@@ -190,7 +190,7 @@ impl<'a, 'p> At<'a, 'p> {
             counted: false,
             operand: false,
             filters: false,
-            decided: false,
+            left_out: false,
             answered: false,
             unheard: None,
         }
@@ -210,10 +210,17 @@ impl<'a, 'p> At<'a, 'p> {
         self.filters && self.event().is_some_and(|event| event.ends_with(alias))
     }
 
-    /// The same place, in a statement of which a constant decides a
-    /// condition.
-    pub(super) fn decided(self, decided: bool) -> Self {
-        Self { decided, ..self }
+    /// The same place, which the constants of the program decide or leave out
+    /// when `left_out`.
+    pub(super) fn left_out_when(self, left_out: bool) -> Self {
+        Self {
+            left_out: self.left_out || left_out,
+            ..self
+        }
+    }
+
+    pub(super) const fn is_left_out(self) -> bool {
+        self.left_out
     }
 
     /// The same place, where nothing gives the event of an `emit` that the
@@ -268,7 +275,7 @@ impl<'a, 'p> At<'a, 'p> {
     /// argument read at load or an item of an `.aggregate()`, of which other
     /// checks say what they hold.
     pub(super) fn judged(self) -> bool {
-        !self.decided && matches!(self.mode, Mode::Step(_) | Mode::Event(_))
+        !self.left_out && matches!(self.mode, Mode::Step(_) | Mode::Event(_))
     }
 
     /// Whether nothing around it has a value when it has none, in a stream or a
@@ -278,7 +285,7 @@ impl<'a, 'p> At<'a, 'p> {
         let is_a_flag = matches!(self.held, Some((Expr::Binary { op: BinOp::And, .. }, _)));
         self.events.is_some()
             && !matches!(self.mode, Mode::AtLoad)
-            && !(self.decided || self.answered || is_a_flag)
+            && !(self.left_out || self.answered || is_a_flag)
     }
 
     /// The same place, where what is around it answers for it as in `at`.
@@ -436,10 +443,9 @@ impl<'a, 'p> At<'a, 'p> {
         self.events.is_some_and(|events| events.contains(name))
     }
 
-    /// Whether `name`, there where a constant of the program has it, is the
-    /// name of a field: a stream or a pattern reads it, and nothing binds it.
-    /// The parser has put the value of the constant in the place of every
-    /// other.
+    /// Whether nothing of the stream or of the pattern that reads `name` there
+    /// binds it: where a constant of the program has it, it is that constant, or
+    /// the field that a key or a `.select(name)` names.
     pub(super) fn leaves_a_constant(self, name: &str) -> bool {
         self.events.is_some() && !self.names_an_event(name) && !self.binds(name)
     }
@@ -488,7 +494,7 @@ impl<'a, 'p> At<'a, 'p> {
             _ => element_of(v, e)?,
         };
         let is_the_first = match e {
-            Expr::Index { index, .. } => matches!(**index, Expr::Int(0)),
+            Expr::Index { index, .. } => matches!(index.literal(), Expr::Int(0)),
             Expr::Call { func, .. } => matches!(&**func, Expr::Ident(name) if name == "first"),
             _ => false,
         };
@@ -581,14 +587,6 @@ impl<'a, 'p> At<'a, 'p> {
         } else {
             Names::None
         }
-    }
-
-    /// Whether `name` is the alias of a step, of the match or before a clause.
-    pub(super) fn is_a_step(self, name: &str) -> bool {
-        matches!(
-            self.stands_for(name, true),
-            Names::Match(_) | Names::Step(_) | Names::RefusedElsewhere
-        )
     }
 
     /// The step whose event `e` is, by its alias: `b`, the last it took,
@@ -716,7 +714,7 @@ fn answers(v: &Validator, e: &Expr) -> bool {
 fn element_of<'e>(v: &Validator, e: &'e Expr) -> Option<&'e Expr> {
     match e {
         // `b["x"]` reads a key.
-        Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => Some(expr),
+        Expr::Index { expr, index } if !matches!(index.literal(), Expr::Str(_)) => Some(expr),
         Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
             (Expr::Ident(name), [Arg::Positional(list)])
                 if matches!(name.as_str(), "first" | "last")
@@ -807,7 +805,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
         }
         // `f["x"]` reads a key; a position is one of the step's events.
-        Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => {
+        Expr::Index { expr, index } if !matches!(index.literal(), Expr::Str(_)) => {
             if let Expr::Ident(alias) = expr.as_ref() {
                 if let Names::Step(_) = check.names(alias, false) {
                     let read = render(e);
@@ -894,7 +892,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     fn never_a_list(&self, e: &Expr, over: bool) -> Option<String> {
         let no_list = || Some(format!("`{}` is no list", render(e)));
         let declared = |ty: &crate::types::Type| format!("`{}` is declared `{ty}`", render(e));
-        match e {
+        match e.literal() {
             Expr::Null
             | Expr::Bool(_)
             | Expr::Int(_)
@@ -975,6 +973,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     .flatten()
             }
             Expr::Array(_)
+            | Expr::Constant(_)
             | Expr::Range { .. }
             | Expr::Slice { .. }
             | Expr::Index { .. }
@@ -1585,8 +1584,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             (WRONG_ARGUMENTS, "a value")
         };
         let method = written.strip_prefix(alias).unwrap_or_default();
-        let hint = match (name, args) {
-            ("get", [Arg::Positional(Expr::Str(field))]) => format!("write `{alias}.{field}`"),
+        let key = match args {
+            [Arg::Positional(key)] => key.literal(),
+            _ => &Expr::Null,
+        };
+        let hint = match (name, key) {
+            ("get", Expr::Str(field)) => format!("write `{alias}.{field}`"),
             _ => in_a_window(name, alias)
                 .unwrap_or_else(|| format!("call it on a field of the event, `{alias}.x{method}`")),
         };
@@ -1898,10 +1901,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
 
     /// Report a number that is read as an integer and equals none, for which
     /// there is no value on any event: `xs[2.5]`, `round(x, 0.5)`,
-    /// `n & 1.5`. A constant has given its value in place of its name.
+    /// `n & 1.5`.
     fn no_integer(&mut self, e: &Expr) {
         use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
-        let literal = |e: &Expr| matches!(e, Expr::Int(_) | Expr::Float(_));
+        let literal = |e: &Expr| matches!(e.literal(), Expr::Int(_) | Expr::Float(_));
         let (read, takes): (Vec<&Expr>, _) = match e {
             Expr::Index { index, .. } => {
                 let takes = "an index is an integer, or in a map a text".to_string();
@@ -2051,7 +2054,9 @@ fn quoted_usage(signature: &Signature) -> String {
 fn with_field_of(e: &Expr, alias: &str, to: &str) -> Option<Expr> {
     let is_the_alias = |e: &Expr| matches!(e, Expr::Ident(name) if name == alias);
     let is_an_event = |e: &Expr| match e {
-        Expr::Index { expr, index } => is_the_alias(expr) && !matches!(**index, Expr::Str(_)),
+        Expr::Index { expr, index } => {
+            is_the_alias(expr) && !matches!(index.literal(), Expr::Str(_))
+        }
         Expr::Call { func, args } => {
             matches!(&**func, Expr::Ident(name) if matches!(name.as_str(), "first" | "last"))
                 && matches!(args.as_slice(), [Arg::Positional(of)] if is_the_alias(of))
@@ -2065,7 +2070,8 @@ fn with_field_of(e: &Expr, alias: &str, to: &str) -> Option<Expr> {
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => e.clone(),
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => e.clone(),
         Expr::Ident(name) => {
             if name == alias {
                 return None;

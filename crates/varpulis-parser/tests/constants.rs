@@ -1,15 +1,58 @@
-//! The value of a constant stands in the place of its name: a statement that
-//! names one is, once read, the statement that has the value written there.
+//! What a constant holds stands in the place of its name: a statement that names
+//! one is, once read, the statement that has the value written there.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use varpulis_core::ast::{ConfigValue, Expr, NamedArg, SelectItem, Stmt, StreamOp, StreamSource};
+use varpulis_core::constant::Constant;
 use varpulis_core::span::Spanned;
 use varpulis_parser::parse;
 
-fn statements(source: &str) -> Vec<Spanned<Stmt>> {
+/// The statements of `source`, with the name of each constant.
+fn named(source: &str) -> Vec<Spanned<Stmt>> {
     let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
     program.statements
+}
+
+/// The statements of `source`, with what each constant holds, and each entry of
+/// one, written out in its place.
+fn statements(source: &str) -> Vec<Spanned<Stmt>> {
+    fn write_out(e: &mut Expr) {
+        if !std::ptr::eq(e.literal(), e) {
+            *e = e.literal().clone();
+        }
+        e.each_child_mut(&mut write_out);
+    }
+    let mut statements = named(source);
+    for stmt in &mut statements {
+        match &mut stmt.node {
+            Stmt::StreamDecl { source, ops, .. } => {
+                source.expressions_mut().into_iter().for_each(write_out);
+                for op in ops {
+                    if let StreamOp::To { params, .. } = op {
+                        for param in params {
+                            param.value = param.value.held().into_owned();
+                        }
+                    } else {
+                        op.expressions_mut().into_iter().for_each(write_out);
+                    }
+                }
+            }
+            Stmt::PatternDecl { expr, within, .. } => {
+                let steps = expr.items_mut().into_iter();
+                let filters = steps.filter_map(|step| step.filter.as_mut());
+                filters.chain(within).for_each(write_out);
+            }
+            Stmt::FnDecl { body, .. } => {
+                for stmt in body {
+                    stmt.node.each_expr_mut(&mut write_out);
+                }
+            }
+            stmt => stmt.each_expr_mut(&mut write_out),
+        }
+    }
+    statements
 }
 
 /// A value of each kind.
@@ -282,6 +325,88 @@ fn a_parameter_holds_what_its_expression_gives() {
     }
 }
 
+/// A constant is held once, however many places read it, in a stream, in a
+/// function or in another constant; and each place says what is written there.
+#[test]
+fn all_that_reads_a_constant_shares_what_it_holds() {
+    let source = "const SITES = {eu: [\"a\", \"b\"], us: []}\nlet KNOWN = SITES\n\
+                  const LIMIT = 4\nconst ALL = [KNOWN, SITES]\n\
+                  stream S = A as a\n    .where(k in SITES.eu or v > LIMIT * 2)\n    \
+                  .emit(x: SITES[k], y: xs.map(e => KNOWN), z: LIMIT)\n\
+                  fn f(k: str) -> any:\n    for e in SITES:\n        return {all: ALL}\n";
+    fn constants<'e>(e: &'e Expr, all: &mut Vec<&'e Arc<Constant>>) {
+        if let Expr::Constant(constant) = e {
+            all.push(constant);
+            constants(constant.written(), all);
+        }
+        e.each_child(&mut |child| constants(child, all));
+    }
+    let statements = named(source);
+    let mut all = Vec::new();
+    for stmt in &statements {
+        match &stmt.node {
+            Stmt::StreamDecl { ops, .. } => {
+                let read = ops.iter().flat_map(StreamOp::expressions);
+                read.for_each(|e| constants(e, &mut all));
+            }
+            Stmt::FnDecl { body, .. } => {
+                for stmt in body {
+                    let mut read = |e, _| constants(e, &mut all);
+                    stmt.node.each_expr(stmt.span, &mut read);
+                }
+            }
+            other => other.each_expr(stmt.span, &mut |e, _| constants(e, &mut all)),
+        }
+    }
+    for (name, places) in [("SITES", 5), ("KNOWN", 2), ("LIMIT", 2), ("ALL", 1)] {
+        let is_named = |e: &Expr| matches!(e, Expr::Ident(written) if written == name);
+        let named: Vec<_> = all.iter().filter(|c| is_named(c.written())).collect();
+        assert_eq!(named.len(), places, "{name}");
+        let held = named[0].literal();
+        assert!(
+            named.iter().all(|c| std::ptr::eq(c.literal(), held)),
+            "{name}"
+        );
+    }
+    let of = |name: &str| {
+        let is_named = |e: &Expr| matches!(e, Expr::Ident(written) if written == name);
+        all.iter()
+            .find(|c| is_named(c.written()))
+            .unwrap()
+            .literal()
+    };
+    assert!(std::ptr::eq(of("SITES"), of("KNOWN")));
+}
+
+/// The serialized tree has what a constant holds, as that of a program that writes
+/// it in the place of the name.
+#[test]
+fn a_constant_is_serialized_as_what_it_holds() {
+    let declared =
+        "connector K = console()\nconst LIMIT = 12345\nconst TOP = \"t\"\nconst LIST = [12]\n\
+                    const ENTRY = {a: 1}\n";
+    let named = "stream S = E as e\n    .where(v > LIMIT * 2 or v in LIST)\n    \
+                 .emit(x: [LIMIT, k], y: ENTRY)\n    .to(K, topic: TOP + k)\n    .to(K, topic: TOP)\n\
+                 fn f(k: int) -> any:\n    return if k == LIMIT then LIST else TOP\n";
+    // As long as the names, for the places in the tree.
+    let values = [
+        ("LIMIT", "12345"),
+        ("TOP", "\"t\""),
+        ("LIST", "[12]"),
+        ("ENTRY", "{a:1}"),
+    ];
+    let written = values
+        .iter()
+        .fold(named.to_string(), |program, (name, value)| {
+            program.replace(name, value)
+        });
+    let json = |streams: &str| {
+        let program = parse(&format!("{declared}{streams}")).unwrap_or_else(|e| panic!("{e}"));
+        serde_json::to_value(program.statements).unwrap()
+    };
+    assert_eq!(json(named), json(&written));
+}
+
 /// The parameters of a `connector`, of a `.from()` and of a `.to()` hold a
 /// value, or what `+` joins.
 #[test]
@@ -316,6 +441,7 @@ fn a_name_alone_in_a_select_is_the_constant() {
     let gives = |items: Vec<SelectItem>| StreamOp::Select(items);
     let v = || SelectItem::Field("v".to_string());
     let constant = || SelectItem::Alias("LIMIT".to_string(), Expr::Int(5));
+    assert_eq!(select("", "LIMIT"), gives(vec![constant()]));
     for event in ["", "event F:\n    other: int\n"] {
         for items in ["v, LIMIT", "v, LIMIT: LIMIT", "v, LIMIT: 5"] {
             assert_eq!(

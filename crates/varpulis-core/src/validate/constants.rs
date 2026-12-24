@@ -1,8 +1,8 @@
 //! What the constants of a program say of themselves, and the reads of one
 //! that has no value to give.
 //!
-//! The parser puts the value of a `let` or a `const` in the place of its name
-//! when its text says what the value is: literals, other constants and
+//! The parser puts what a `let` or a `const` holds in the place of its name, with
+//! the name, when its text says what the value is: literals, other constants and
 //! operators on them ([`crate::constant`]). One that is computed otherwise,
 //! `let SITE = upper("eu")`, or `base + 1` where `base` is a `var`, has no value
 //! where a stream, a function or an operator reads it: it is refused then, at
@@ -15,7 +15,8 @@
 //! has no value (E062).
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::args::{self, render};
 use super::kinds::quoted;
@@ -26,6 +27,7 @@ use crate::ast::{Expr, Program, Stmt};
 use crate::constant::{self, cut_division, NoLiteral, MOST_VALUES};
 use crate::span::Span;
 use crate::types::Type;
+use crate::Value;
 
 /// A constant with no value where it is read.
 const NOT_GIVEN: &str = "E055";
@@ -45,11 +47,8 @@ const CUT_AT_LOAD: &str = "W063";
 pub(super) struct Constant {
     /// Its declaration.
     pub(super) span: Span,
-    /// The literal, which the parser has put in the place of its name.
-    pub(super) value: Expr,
-    /// What its declaration says, when a division there leaves a fraction out:
-    /// `95 / 100`.
-    cut: Option<Expr>,
+    /// The literal, and what the declaration writes for it.
+    pub(super) held: Arc<constant::Constant>,
 }
 
 /// A `let` or a `const` whose text does not say what its value is.
@@ -84,12 +83,16 @@ fn literal(e: &Expr) -> Result<Cow<'_, Expr>, NoLiteral<'_>> {
 pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
     let why = match literal(value) {
         Ok(literal) => {
-            let constant = Constant {
-                span,
-                value: literal.into_owned(),
-                cut: cut_division(value).map(|_| value.clone()),
+            let held = match value {
+                Expr::Constant(held) => Some(Arc::clone(held)),
+                // One that a `var` has the name of too.
+                value => constant::Constant::new(literal.into_owned())
+                    .map(|held| Arc::new(held.written_as(value.clone()))),
             };
-            v.constants.insert(name.to_string(), constant);
+            if let Some(held) = held {
+                v.constants
+                    .insert(name.to_string(), Constant { span, held });
+            }
             return;
         }
         Err(NoLiteral::Computed(Expr::Ident(read))) => Why::Reads(read.clone()),
@@ -107,132 +110,61 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
     v.computed.insert(name.to_string(), computed);
 }
 
-/// The constants that the text at `span` names, in the order it names them.
-fn named_at(v: &Validator, span: Span) -> impl Iterator<Item = (&String, &Constant)> {
-    named_in(v, v.snippet(span).unwrap_or_default())
-}
-
-/// Those that `text` names, each once.
-fn named_in<'v>(
-    v: &'v Validator,
-    text: &'v str,
-) -> impl Iterator<Item = (&'v String, &'v Constant)> {
-    let mut seen = HashSet::new();
-    let names = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-    let names = names.filter(move |name| seen.insert(*name));
-    names.filter_map(|name| v.constants.get_key_value(name))
-}
-
-/// The division that leaves a fraction out of `second`, an argument of `name` in
-/// the statement at `span`: it is written there, or in the declaration of the
-/// constant that is written there. With the names it is written with.
-pub(super) fn cut_argument(
-    v: &Validator,
-    name: &str,
-    second: &Expr,
-    span: Span,
-) -> Option<(Expr, Expr)> {
-    let (cut, at) = if let Some(cut) = cut_division(second) {
-        (cut, span)
-    } else {
-        let text = v.snippet(span)?;
-        let mut calls = text.match_indices(name).filter_map(|(at, _)| {
-            let args = text[at + name.len()..].trim_start().strip_prefix('(')?;
-            let mut open = 1;
-            let end = args.find(|c| {
-                open += i32::from(c == '(') - i32::from(c == ')');
-                open == 0
-            })?;
-            let mut constants = named_in(v, &args[..end]);
-            constants.find_map(|(_, of)| Some((cut_division(of.cut.as_ref()?)?, of)))
-        });
-        let (cut, of) = calls.find(|(_, of)| of.value == *second)?;
-        (cut, of.span)
+/// The division of integers that leaves a fraction out of `e`, read once when the
+/// program loads, and the whole that holds it: `e`, or what the declaration of
+/// the constant that `e` names writes.
+pub(super) fn cut_in<'e>(v: &'e Validator, e: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+    let whole = match e {
+        Expr::Constant(constant) => match constant.written() {
+            Expr::Ident(name) => v.constants.get(name)?.held.written(),
+            written => written,
+        },
+        e => e,
     };
-    Some((cut.clone(), as_named(v, cut, at)))
+    Some((cut_division(whole)?, whole))
 }
 
 /// W063 where a division of integers leaves a fraction out of `arg`, a duration or
 /// a count of events that `written` reads once, when the program loads. It is
 /// written there, or in the declaration of the constant that is written there.
 pub(super) fn warn_of_a_cut(v: &mut Validator, arg: &Expr, written: &str, span: Span) {
-    let there = cut_division(arg).map(|_| (arg, span));
-    let held = || {
-        let mut held = named_at(v, span).filter(|(_, of)| of.value == *arg);
-        held.find_map(|(_, of)| Some((of.cut.as_ref()?, of.span)))
-    };
-    let Some((whole, at)) = there.or_else(held) else {
+    let Some((cut, whole)) = cut_in(v, arg) else {
         return;
     };
-    let Some(cut) = cut_division(whole) else {
-        return;
-    };
-    let named = |cut: &Expr| as_named(v, cut, at);
-    let meant = args::literal(&exact(whole, &Expr::clone));
-    let hint = match meant {
+    let exact = exact(whole);
+    let hint = match args::literal(&exact) {
         meant if meant == args::literal(whole) => return,
         // A number of events.
         Some(Expr::Float(n)) if n.fract() == 0.0 || n < 1.0 => format!("write `{}`", n.ceil()),
         Some(Expr::Float(n)) => format!("write `{}` or `{}`", n.floor(), n.ceil()),
-        _ => format!("write {}", quoted(&exact(whole, &named))),
+        _ => format!("write {}", quoted(&exact)),
     };
     let value = args::literal(cut).unwrap_or_else(|| cut.clone());
     let message = format!(
         "`{}`: {} is {}, since two integers divide as integers",
         written.replace("{}", &render(whole)),
-        quoted(&named(cut)),
+        quoted(cut),
         render(&value)
     );
     v.emit_with_hint(Severity::Warning, span, CUT_AT_LOAD, message, hint);
 }
 
 /// `e` with the fraction that its divisions of integers leave out:
-/// `3 / 2.0 * 10s` for `3 / 2 * 10s`. `named` puts names in such a division.
-fn exact(e: &Expr, named: &dyn Fn(&Expr) -> Expr) -> Expr {
+/// `3 / 2.0 * 10s` for `3 / 2 * 10s`.
+pub(super) fn exact(e: &Expr) -> Expr {
     let Expr::Binary { op, left, right } = e else {
         return e.clone();
     };
-    let side = |side: &Expr, whole: Expr| match cut_division(side) {
-        Some(_) => exact(side, named),
-        None => whole,
-    };
     let is_cut = cut_division(e).is_some_and(|cut| std::ptr::eq(cut, e));
-    let sides = match (named(e), args::number(right)) {
-        (Expr::Binary { left: name, .. }, Some(by)) if is_cut => {
-            (side(left, *name), side(right, Expr::Float(by)))
-        }
-        _ => (exact(left, named), exact(right, named)),
+    let right = match args::number(right) {
+        Some(by) if is_cut && cut_division(right).is_none() => Expr::Float(by),
+        _ => exact(right),
     };
     Expr::Binary {
         op: *op,
-        left: Box::new(sides.0),
-        right: Box::new(sides.1),
+        left: Box::new(exact(left)),
+        right: Box::new(right),
     }
-}
-
-/// `e`, an operation on two literals, with the names that the text at `span` has
-/// in their place.
-fn as_named(v: &Validator, e: &Expr, span: Span) -> Expr {
-    let Expr::Binary { op, left, right } = e else {
-        return e.clone();
-    };
-    let text = v.snippet(span).unwrap_or_default();
-    let forms = |of: &Expr| -> Vec<Expr> {
-        let named = named_in(v, text).filter(|(_, constant)| constant.value == *of);
-        let named = named.map(|(name, _)| Expr::Ident(name.clone()));
-        named.chain([of.clone()]).collect()
-    };
-    let rights = forms(right);
-    let each = forms(left).into_iter().flat_map(|left| {
-        let with = move |right: &Expr| Expr::Binary {
-            op: *op,
-            left: Box::new(left.clone()),
-            right: Box::new(right.clone()),
-        };
-        rights.iter().map(with).collect::<Vec<_>>()
-    });
-    let mut each = each.filter(|e| text.contains(&render(e)));
-    each.next().unwrap_or_else(|| e.clone())
 }
 
 /// E062 on `e`, the path to an entry that a literal does not hold, most often
@@ -244,99 +176,34 @@ pub(super) fn no_entry(v: &mut Validator, e: &Expr, span: Span) {
     }
     let (of, key) = match e {
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (expr, Expr::Str(member.as_str().into()))
+            (expr, Some(Value::str(member)))
         }
-        Expr::Index { expr, index } => (expr, (**index).clone()),
+        Expr::Index { expr, index } => (expr, constant::value(index, &mut 0).ok()),
         _ => return,
     };
-    let written = as_written(v, of, e, span);
-    let path = written.as_ref().unwrap_or(e);
-    let whole = match path {
-        Expr::Member { expr, .. }
-        | Expr::OptionalMember { expr, .. }
-        | Expr::Index { expr, .. } => quoted(expr),
-        _ => return,
-    };
+    let whole = quoted(of);
     let mut room = MOST_VALUES;
-    let (why, hint) = match (constant::value(of, &mut room), &key) {
-        (Ok(Expr::Map(entries)), Expr::Str(key)) => {
-            let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
-            let near = did_you_mean(key, &names);
+    let (why, hint) = match (constant::value(of, &mut room), key) {
+        (Ok(Value::Map(entries)), Some(Value::Str(key))) => {
+            let names: Vec<&str> = entries.keys().map(|name| &**name).collect();
+            let near = did_you_mean(&key, &names);
             (
                 format!("{whole} has no entry `{key}`"),
                 format!("its entries are `{}`{near}", names.join(", ")),
             )
         }
-        (Ok(Expr::Array(items)), Expr::Int(_)) => (
+        (Ok(Value::Array(items)), Some(Value::Int(_))) => (
             format!("{whole} holds {} values", items.len()),
             "an index is a place in the list, from 0, or from the end below 0".to_string(),
         ),
         (Ok(value), _) => (
-            format!("{whole} is {}", quoted(&value)),
+            format!("{whole} is {}", quoted(&constant::written(&value))),
             "a map has a value for its keys, a list and a text for a place in them".to_string(),
         ),
         (Err(_), _) => return,
     };
-    let message = format!("{} has no value: {why}", quoted(path));
+    let message = format!("{} has no value: {why}", quoted(e));
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
-}
-
-/// `e`, a path from the literal `of`, as the statement at `span` writes it when a
-/// constant holds `of`: `LIMITS.hihg`, `SITES.eu.prot`.
-fn as_written(v: &Validator, of: &Expr, e: &Expr, span: Span) -> Option<Expr> {
-    /// The path from `at`, which holds `value`, to `of`.
-    fn path_to(of: &Expr, value: &Expr, at: Expr) -> Option<Expr> {
-        if value == of {
-            return Some(at);
-        }
-        let next = |value: &Expr, key: Expr| {
-            let expr = Box::new(at.clone());
-            let at = match key {
-                Expr::Str(member) => Expr::Member {
-                    expr,
-                    member: member.to_string(),
-                },
-                index => Expr::Index {
-                    expr,
-                    index: Box::new(index),
-                },
-            };
-            path_to(of, value, at)
-        };
-        match value {
-            Expr::Map(entries) => {
-                let mut entries = entries.iter();
-                entries.find_map(|(key, value)| next(value, Expr::Str(key.as_str().into())))
-            }
-            Expr::Array(items) => {
-                let mut items = items.iter().zip(0..);
-                items.find_map(|(value, place)| next(value, Expr::Int(place)))
-            }
-            _ => None,
-        }
-    }
-    let paths = named_at(v, span).filter_map(|(name, constant)| {
-        let whole = path_to(of, &constant.value, Expr::Ident(name.clone()))?;
-        let mut path = e.clone();
-        if let Expr::Member { expr, .. }
-        | Expr::OptionalMember { expr, .. }
-        | Expr::Index { expr, .. } = &mut path
-        {
-            **expr = whole;
-        }
-        Some(path)
-    });
-    // Of two that hold the same, the one whose path the text has.
-    let text = v.snippet(span).unwrap_or_default();
-    paths.min_by_key(|path| !text.contains(&render(path)))
-}
-
-/// Whether a parameter of a connector can hold the literal `e`: neither null, a
-/// timestamp nor a range, nor a list or a map of them.
-pub(super) fn fits_a_parameter(e: &Expr) -> bool {
-    let mut fits = !matches!(e, Expr::Null | Expr::Timestamp(_) | Expr::Range { .. });
-    e.each_child(&mut |child| fits &= fits_a_parameter(child));
-    fits
 }
 
 /// What to say of `part`, made of literals, which has no value.
@@ -605,6 +472,7 @@ pub(super) const MOST_ALIASES: usize = 32;
 /// a duration; `null` stands for no value. Nothing is said of a type that
 /// nothing declares.
 fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
+    let e = e.literal();
     let is = |e: &Expr, ty: &Type| may_be(v, e, ty, aliases);
     let number = matches!(e, Expr::Int(_) | Expr::Float(_) | Expr::Unary { .. });
     let text = matches!(e, Expr::Str(_));
@@ -636,81 +504,38 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
     }
 }
 
-/// W018, once and at its declaration, on each constant that the text at `span`
-/// names bare, where `event` is read and its type declares a field of that name:
-/// the constant is read. Not on one of `kept`, the names of a `.select(k)`.
-pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, kept: &[&str], span: Span) {
-    let text = v.snippet(span).unwrap_or_default();
-    let mut kept = kept.to_vec();
-    let read = bare_names(text).into_iter().filter(|name| {
-        // The field, once.
-        if let Some(field) = kept.iter().position(|kept| kept == name) {
-            kept.swap_remove(field);
-            return false;
-        }
-        event.fields.declares(name) && v.constants.contains_key(*name)
+/// W018 on the constant `name`, once and at its declaration, where the program
+/// reads it at `span` on `event`, whose type declares a field of that name: the
+/// constant is read.
+pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &str, span: Span) {
+    let Some(&Constant { span: declared, .. }) = v.constants.get(name) else {
+        return;
+    };
+    let said = |d: &Diagnostic| d.code == Some(A_FIELD_TOO) && d.span == declared;
+    if !event.fields.declares(name) || v.diagnostics.iter().any(said) {
+        return;
+    }
+    let of = event.fields.only_type();
+    let of = of.map_or_else(|| "the event".to_string(), |ty| format!("`event {ty}`"));
+    let message = format!(
+        "`{name}` is a constant and a field of {of}: a stream that reads `{name}` reads the \
+         constant"
+    );
+    let hint = format!(
+        "rename one of them; `.select({name})` gives the field, and so does `e.{name}` where \
+         `e` is the alias of the event"
+    );
+    v.diagnostics.push(Diagnostic {
+        severity: Severity::Warning,
+        span: declared,
+        message,
+        code: Some(A_FIELD_TOO),
+        hint: Some(hint),
+        related: vec![RelatedSpan {
+            span,
+            message: format!("`{name}` is read here"),
+        }],
     });
-    let read: BTreeSet<String> = read.map(String::from).collect();
-    for name in read {
-        let declared = v.constants[&name].span;
-        let said = |d: &Diagnostic| d.code == Some(A_FIELD_TOO) && d.span == declared;
-        if v.diagnostics.iter().any(said) {
-            continue;
-        }
-        let read = render(&Expr::Ident(name));
-        let of = event.fields.only_type();
-        let of = of.map_or_else(|| "the event".to_string(), |ty| format!("`event {ty}`"));
-        let message = format!(
-            "`{read}` is a constant and a field of {of}: a stream that reads `{read}` reads the \
-             constant"
-        );
-        let hint = format!(
-            "rename one of them; `.select({read})` gives the field, and so does `e.{read}` where \
-             `e` is the alias of the event"
-        );
-        v.diagnostics.push(Diagnostic {
-            severity: Severity::Warning,
-            span: declared,
-            message,
-            code: Some(A_FIELD_TOO),
-            hint: Some(hint),
-            related: vec![RelatedSpan {
-                span,
-                message: format!("`{read}` is read here"),
-            }],
-        });
-    }
-}
-
-/// The names that `text` reads alone: not `k` in `e.k`, in `k: e.k`, in a text or
-/// in a comment.
-fn bare_names(text: &str) -> Vec<&str> {
-    let is_name = |c: char| c.is_alphanumeric() || c == '_';
-    let mut names = Vec::new();
-    let mut before = ' ';
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let up_to = |end: Option<usize>| end.map_or(rest.len(), |end| end + first.len_utf8());
-        let inside = &rest[first.len_utf8()..];
-        let length = match first {
-            '"' | '\'' => up_to(inside.find(first)) + usize::from(inside.contains(first)),
-            '#' => up_to(inside.find('\n')),
-            _ if is_name(first) => {
-                let length = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
-                let is_given = rest[length..].trim_start().starts_with(':');
-                if before != '.' && !is_given {
-                    names.push(&rest[..length]);
-                }
-                length
-            }
-            _ => first.len_utf8(),
-        };
-        if !first.is_whitespace() {
-            before = first;
-        }
-        rest = &rest[length..];
-    }
-    names
 }
 
 /// What a `name` alone, the value of a parameter of a connector, is when it is

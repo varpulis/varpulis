@@ -280,7 +280,8 @@ fn paths_through(expr: &varpulis_core::ast::Expr, alias: &str, f: &mut dyn FnMut
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => {}
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => {}
         Expr::Array(items) => items.iter().for_each(each),
         Expr::Map(entries) => entries.iter().for_each(|(_, value)| each(value)),
         Expr::Binary { left, right, .. } => {

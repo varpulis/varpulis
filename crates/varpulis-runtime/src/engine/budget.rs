@@ -102,6 +102,8 @@
 
 use std::cell::Cell;
 
+pub use varpulis_core::limits::MAX_VALUE_DEPTH;
+
 /// What one outermost evaluation may spend, or one input event across the
 /// evaluations it causes: steps, and bytes.
 ///
@@ -205,14 +207,6 @@ const WINDOW_EVENT: u64 = 5_000;
 const fn window_steps(events: usize) -> u64 {
     WINDOW_EVENT.saturating_mul(events as u64)
 }
-
-/// How deep the lists and maps an evaluation builds or reads may nest: a
-/// list of numbers is one level, a list of such lists two. A message's
-/// values nest 32 levels at most when they are decoded.
-///
-/// The maps a pattern's match builds of its events nest no deeper: a field
-/// that would is left out of them.
-pub const MAX_VALUE_DEPTH: usize = 64;
 
 /// Why an evaluation was cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

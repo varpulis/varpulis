@@ -89,12 +89,12 @@ makes) share:
 
 A string, a list and a map are shared: to keep one is to count one more
 holder of it. So a value the evaluation reads and keeps (a name bound to a
-list, a field of the event, an element, a literal of the program, an
-argument, what a function returns) is none that it builds, and a list built
-of such values pays its own allocation and its slots. A function that changes
-a list or a map in place (`push`, `pop`, `set`, `sort`, `reverse`, `unique`)
-changes one that nothing else holds. When something does, the slots or the
-entries are copied first, a step for each, and paid for as a new list or a
+list, a field of the event, an element, a literal or a constant of the
+program, an argument, what a function returns) is none that it builds, and a
+list built of such values pays its own allocation and its slots. A function
+that changes a list or a map in place (`push`, `pop`, `set`, `sort`, `reverse`,
+`unique`) changes one that nothing else holds. When something does, the slots or
+the entries are copied first, a step for each, and paid for as a new list or a
 new map; the values in them are shared.
 
 A string made of pieces (`a + b`, `replace`, `join`, the text of a list) is
@@ -113,13 +113,13 @@ all for the compile of a pattern that an event brings,
 `(?i)^[^\s,]+\s[\W_NAME]+$`. A line searched for each of 200 patterns that
 a program writes took 163 197. Without a regular expression, the most was
 57 855 steps and 520 136 bytes: an `.emit()` of 4 441 fields, each of which
-looks a value up in a range. A constant list of 10 000 strings that `in`
-reads took 10 045 steps and 240 056 bytes: it is built at each evaluation,
-of the strings of the program. A recursive Fibonacci took 1 681 steps, and a
-loop that computes a fractal tile 1 571. The examples took at most 76 steps
-and 2 056 bytes, and the documented programs at most 4 742 steps, a pattern
-searched in a command line, and 2 864 bytes. A rule may take more on other
-input.
+looks a value up in a range. The program holds a constant, and no evaluation
+builds it: to look a value up in one of 10 000 strings takes a step for each
+that `in` compares with it, and no byte. A recursive Fibonacci took 1 681 steps,
+and a loop that computes a fractal tile 1 571. The examples took at most 76
+steps and 2 056 bytes, and the documented programs at most 4 742 steps, a
+pattern searched in a command line, and 2 864 bytes. A rule may take more on
+other input.
 
 No value takes more than `isize::MAX` bytes, the most one allocation may
 take: a budget's bytes past it are taken as `isize::MAX`. A budget past
@@ -239,15 +239,14 @@ programs, on the inputs their tests and event files give them:
 
 | programs | most steps | most bytes of emitted events and of the copies held, their values included |
 |---|---:|---:|
-| the workspace's tests | 1 004 500 | 6 800 000 |
+| the workspace's tests | 247 911 | 6 800 000 |
 | the examples | 117 | 20 955 |
 | the documented programs | 4 742 | 7 582 |
 
-The most steps came from one event read by 100 streams, each of which
-reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
-next most was the 247 911 above. The most bytes came from a deadline that
-completes 10 000 matches of a pattern, one for each subset of a closure's
-events, the most that a run gives. A rule may take more on other input.
+The most steps are those of the one evaluation of 247 911 above. The most bytes
+came from a deadline that completes 10 000 matches of a pattern, one for each
+subset of a closure's events, the most that a run gives. A rule may take more on
+other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and

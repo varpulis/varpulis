@@ -834,15 +834,22 @@ fn a_match_of_a_join_is_judged_as_any_event() {
              .on(T.k == C.k)\n    .window(1m)\n{ops}"
         )
     };
-    let by_its_source = "    .where(T.total > total)\n    .emit(x: T.total)\n";
-    check_fair(&over_a_constant(by_its_source), &json!(5.0));
-    let selected = "    .select(total: T.total + C.v)\n    .where(total > 4)\n    .emit(x: 1)\n";
-    check_refused(
-        &over_a_constant(selected),
-        "8:5",
-        ONE_NAME,
-        &["`total` says two things here: a constant, and what the `.select()` before gives"],
-    );
+    // A name alone is a field of a source, by its first that has it.
+    for (ops, place, gives) in [
+        (
+            "    .where(T.total > total)\n    .emit(x: T.total)\n",
+            "7:5",
+            "a result of `T`",
+        ),
+        (
+            "    .select(total: T.total + C.v)\n    .where(total > 4)\n    .emit(x: 1)\n",
+            "8:5",
+            "what the `.select()` before gives",
+        ),
+    ] {
+        let says = format!("`total` says two things here: a constant, and {gives}");
+        check_refused(&over_a_constant(ops), place, ONE_NAME, &[&says]);
+    }
     // Of a window it does not take, it says what a join takes, and no more.
     let time = "a join needs a time window, `.window(<duration>)`";
     for window in ["1m, sliding: 1ms", "session: 0s", "5, sliding: 10", "0"] {
@@ -1417,10 +1424,96 @@ fn a_test_that_a_constant_decides_loads() {
              .emit(x: v)\n",
             json!(5.0),
         ),
+        // What follows an `if` that always returns.
+        (
+            "const FAST = true\nfn f(v: float) -> float:\n    if FAST:\n        return v\n    \
+             return v * \"slow\"\nstream S = A\n    .emit(x: f(v))\n",
+            json!(5.0),
+        ),
+        // A stream, a step and a pattern that it turns off.
+        (
+            "const ON = false\nstream Off = A\n    .where(ON)\n    .emit(x: v * \"off\")\n\
+             stream S = A\n    .emit(x: v)\n",
+            json!(5.0),
+        ),
+        (
+            "const MODE = \"fast\"\nstream Off = A where (MODE == \"slow\") as a -> C as c\n    \
+             .within(1m)\n    .where(a.v * \"off\" > 1)\n    .emit(x: 1)\nstream S = A\n    \
+             .emit(x: v)\n",
+            json!(5.0),
+        ),
+        (
+            "const ON = false\npattern Off = SEQ(A where (ON) as a, C where (v > \"off\") as c) \
+             within 1m\nstream S = A\n    .emit(x: v)\n",
+            json!(5.0),
+        ),
     ];
     for (program, gives) in programs {
         check_gives(program, gives);
     }
+}
+
+/// What a constant does not leave out is judged, beside what it decides, around
+/// it and below it.
+#[test]
+fn a_test_that_a_constant_decides_excuses_nothing_else() {
+    let written = r#"s == "abc" or "def""#;
+    let says: &[&str] = &[
+        "`\"def\"` is a string, neither true nor false: `or` reads it as false",
+        "hint: write `s in [\"abc\", \"def\"]`",
+    ];
+    let of_a_join = "stream S = join(A, C)\n    .on(A.k == C.k)\n    .window(1m)\n    \
+                     .where(LIMIT > 2)\n    .emit(x: if A.@ then A.v else 0)\n";
+    let programs = [
+        (
+            "const DEBUG = false\nfn f(s: str, v: float) -> any:\n    if DEBUG:\n        return 0\n    \
+             if @:\n        return v\n    return 2\nstream S = A\n    .emit(x: f(s, v))\n",
+            "5:5",
+        ),
+        (
+            "const LEVEL = 3\nfn f(s: str, v: float) -> any:\n    if LEVEL > 2:\n        if @:\n            \
+             return v\n    return 2\nstream S = A\n    .emit(x: f(s, v))\n",
+            "4:9",
+        ),
+        (
+            "const LIMIT = 3\nstream S = A\n    .where(LIMIT > 2 and (@))\n    .emit(x: v)\n",
+            "3:5",
+        ),
+        (
+            "const DEBUG = false\nstream S = A\n    .where(@)\n    .emit(x: if DEBUG then 0 else v)\n",
+            "3:5",
+        ),
+        (
+            "const DEBUG = false\nstream S = A\n    \
+             .emit(x: if @ then v else 0, y: if DEBUG then v else 0)\n",
+            "3:5",
+        ),
+        (
+            "stream S = A\n    .where(1 == 1)\n    .emit(x: if @ then v else 0)\n",
+            "3:5",
+        ),
+        // Another step.
+        (
+            "const LIMIT = 3\nstream S = A where (@) as a -> C where (LIMIT > 2) as c\n    \
+             .within(1m)\n    .emit(x: a.v)\n",
+            "2:1",
+        ),
+        (
+            "const LIMIT = 3\npattern P = SEQ(A where (@) as a, C where (LIMIT > 2) as c) within 1m\n\
+             stream S = P\n    .emit(x: a.v)\n",
+            "2:1",
+        ),
+    ];
+    let rows = programs.map(|(program, place)| (program, written, place, says, json!(5.0)));
+    check(NO_TRUTH, &rows);
+    let of_a_join = format!("const LIMIT = 3\n{of_a_join}");
+    let says: &[&str] = &[
+        "`\"def\"` is a string",
+        "hint: write `A.s in [\"abc\", \"def\"]`",
+    ];
+    let of_a_join = of_a_join.replace("A.@", "@");
+    let written = r#"A.s == "abc" or "def""#;
+    check(NO_TRUTH, &[(&of_a_join, written, "6:5", says, json!(5.0))]);
 }
 
 const IN_A_LOOP: &str = "fn f(xs: [int]) -> any:\n    var out = []\n    for a in xs:\n        \
@@ -1909,19 +2002,65 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "6:5",
         "a field of the event",
     ),
-    // Where several streams give the events, or one that gives no such result
-    // too, who gives it is not said.
     (
         "stream T = A\n    .emit(total: v)\nstream M = merge(T, C)\nstream S = M\n    \
          .where(total > 50)\n    .emit(x: 1)\n",
         "6:5",
-        "a result that the stream reads",
+        "a result of `T`",
     ),
+    // One of the two gives the constant itself.
     (
         "stream L = A\n    .select(total: total, v)\nstream R = C\n    .select(total: v * 2, v)\n\
          stream S = merge(L, R)\n    .where(v > total)\n    .emit(x: 1)\n",
         "7:5",
+        "a result of `R`",
+    ),
+    // Where several give it, who does is not said.
+    (
+        "stream L = A\n    .select(total: v)\nstream R = C\n    .select(total: v * 2)\n\
+         stream S = merge(L, R)\n    .where(total > 50)\n    .emit(x: 1)\n",
+        "7:5",
         "a result that the stream reads",
+    ),
+    // The match of a join, where a name alone is a field of one of its sources.
+    (
+        "stream T = A\n    .emit(k: k, total: v)\nstream S = join(T, C)\n    \
+         .on(T.k == C.k)\n    .window(1m)\n    .where(total > 1)\n    .emit(x: 1)\n",
+        "7:5",
+        "a result of `T`",
+    ),
+    (
+        "stream T = A\n    .emit(k: k, total: v)\nstream S = join(T, C)\n    \
+         .on(T.k == C.k)\n    .window(1m)\n    .select(total)\n    .emit(x: 1)\n",
+        "7:5",
+        "a result of `T`",
+    ),
+    (
+        "stream T = A\n    .emit(k: k, total: v)\nstream J = join(T, C)\n    \
+         .on(T.k == C.k)\n    .window(1m)\nstream S = J\n    .emit(x: total)\n",
+        "8:5",
+        "a result of `T`",
+    ),
+    // Each event of a step that takes them all.
+    (
+        "stream T = A\n    .emit(total: v)\nstream S = all T as t\n    .where(total > 50)\n    \
+         -> C as c\n    .within(1m)\n    .emit(x: count(t))\n",
+        "5:5",
+        "a result of `T`",
+    ),
+    // A field that a `.select()` keeps by its name.
+    (
+        "event A:\n    v: float\n    total: float\nstream T = A\n    .select(total, v)\n\
+         stream S = T\n    .where(total > 50)\n    .emit(x: v)\n",
+        "8:5",
+        "a result of `T`",
+    ),
+    // The fields of an event that no `event` declares, of the one that gives it.
+    (
+        "stream T = A\n    .emit as Sums(total: v)\nstream S = Sums\n    .where(total > 50)\n    \
+         .emit(x: 1)\n",
+        "5:5",
+        "a field that the `.emit as Sums(...)` of `T` gives",
     ),
     // A block's own `let` is read from there on.
     (
@@ -1964,20 +2103,20 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "stream M = A as total -> C as c\n    .within(1m)\nstream S = merge(M, D)\n    \
          .emit(x: total.v)\n",
         "5:5",
-        "a result that the stream reads",
+        "the event of a step",
     ),
     // A field that an `emit` gives, of the function called or of one it calls.
     (
         "fn f(q: float):\n    emit Note(total: q)\nstream S = A\n    .process(f(v))\n    \
          .where(total > 1)\n    .emit(x: 1)\n",
         "6:5",
-        "a result that the stream reads",
+        "a field that a function emits",
     ),
     (
         "fn f(q: float):\n    g(q)\nfn g(q: float):\n    if q > 1:\n        \
          emit Note(total: q)\nstream S = A\n    .process(f(v))\n    .emit(x: total)\n",
         "9:5",
-        "a result that the stream reads",
+        "a field that a function emits",
     ),
     (
         "fn f(q: float):\n    emit Note(total: q)\nstream T = A\n    .process(f(v))\n\
@@ -2034,6 +2173,90 @@ fn a_result_does_not_take_the_name_of_a_constant() {
         &[says, "hint: rename one of them"],
     );
     once(&alias("a"));
+}
+
+/// What every event has, or every match, is no name for a constant that a stream
+/// reads: it is refused where it is declared, once.
+#[test]
+fn a_constant_does_not_take_the_name_of_what_every_event_has() {
+    let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    @\n    .emit(x: 1)\n";
+    let of_an_event =
+        "stream S = A\n    @\n    .emit(x: 1)\nstream T = C\n    @\n    .emit(x: 1)\n";
+    for (name, reads, held) in [
+        ("timestamp", of_an_event, "the time of every event"),
+        ("event_type", of_an_event, "the type of every event"),
+        (
+            "match_duration_ms",
+            of_a_match,
+            "what every match holds under that name",
+        ),
+        (
+            "match_count",
+            of_a_match,
+            "what every match holds under that name",
+        ),
+    ] {
+        for reader in [
+            ".where(@ == 1)",
+            ".where(1 in [@])",
+            ".select(x: @)",
+            ".select(@)",
+            ".print(@)",
+            ".alert(message: \"{@}\")",
+        ] {
+            let program = format!(
+                "const {name} = 1\n{}",
+                reads.replace('@', &reader.replace('@', name))
+            );
+            let says =
+                format!("`{name}` says two things where a stream reads it: a constant, and {held}");
+            let line = if reads == of_a_match { "4:5" } else { "3:5" };
+            check_refused(
+                &program,
+                "1:1",
+                ONE_NAME,
+                &[
+                    &says,
+                    "hint: give the constant another name",
+                    &format!("{line}: `{name}` is read here"),
+                ],
+            );
+            once(&program);
+        }
+        // A function reads no event, nor does a stream that does not name it.
+        let program = format!(
+            "const {name} = 1\nfn most() -> int:\n    return {name}\nstream S = A\n    \
+             .emit(x: most())\n"
+        );
+        check_gives(&program, &json!(1));
+    }
+}
+
+/// A `.select()` names by its place a field that an event of the program declares,
+/// or a result of the event it reads, and the constant of that name otherwise.
+#[test]
+fn a_select_by_place_gives_the_field_or_the_constant() {
+    let declared = "event A:\n    v: float\n    total: float\n";
+    for (events, ops, gives) in [
+        ("", ".select(total)", json!(100)),
+        ("", ".where(v > 1)\n    .select(v, total)", json!(100)),
+        ("event C:\n    v: float\n", ".select(v, total)", json!(100)),
+        ("", ".select(total: total)\n    .select(total)", json!(100)),
+        ("", ".select(total: v)\n    .select(total)", json!(5.0)),
+        (
+            "",
+            ".window(1)\n    .aggregate(total: sum(v))\n    .select(total)",
+            json!(5.0),
+        ),
+        // The event at hand has none.
+        (declared, ".select(total)", Value::Null),
+        (declared, ".select(total, total: v)", json!(5.0)),
+    ] {
+        let stream = format!("stream S = A\n    {ops}\n    .emit()\n");
+        let program = format!("const total = 100\n{events}{stream}");
+        let result = results(&program, &EVENTS[..1]).remove(0);
+        assert_eq!(result["total"], gives, "{program}");
+    }
 }
 
 /// A key is the name of a field: a constant of that name is not read there.

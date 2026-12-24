@@ -210,6 +210,7 @@ fn collect_alias_fields(e: &Expr, alias: &str, out: &mut Vec<String>) {
         | Expr::Str(_)
         | Expr::Duration(_)
         | Expr::Timestamp(_)
+        | Expr::Constant(_)
         | Expr::Ident(_) => {}
     }
 }
@@ -320,6 +321,7 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
         | Expr::Str(_)
         | Expr::Duration(_)
         | Expr::Timestamp(_)
+        | Expr::Constant(_)
         | Expr::Ident(_) => {}
     }
 }
@@ -424,7 +426,8 @@ fn rename_free(e: &mut Expr, from: &str, to: &str) {
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => {}
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => {}
     }
 }
 
@@ -788,13 +791,16 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
     };
     let on = |e: &Expr| on_the_step(e, own, aliases).map(Box::new);
     Some(match condition {
+        // An entry of a constant, `LIMITS.high`.
+        e if !std::ptr::eq(e.literal(), e) => e.clone(),
         Expr::Null
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => condition.clone(),
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => condition.clone(),
         Expr::Ident(name) => {
             let (alias, member) = name.split_once('.')?;
             if member.contains('.') {
@@ -840,9 +846,9 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
                 .map(|(key, value)| Some((key.clone(), on_the_step(value, own, aliases)?)))
                 .collect::<Option<_>>()?,
         ),
-        // The entry of a constant that a field names, `LIMITS[t.country]`: the
-        // constant is written there. An index of a field stays on the match.
-        Expr::Index { expr, index } if matches!(**expr, Expr::Array(_) | Expr::Map(_)) => {
+        // The entry of a constant that a field names, `LIMITS[t.country]`. An index
+        // of a field stays on the match.
+        Expr::Index { expr, index } if matches!(expr.literal(), Expr::Array(_) | Expr::Map(_)) => {
             Expr::Index {
                 expr: on(expr)?,
                 index: on(index)?,

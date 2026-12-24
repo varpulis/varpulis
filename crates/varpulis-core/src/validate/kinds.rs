@@ -21,11 +21,12 @@
 //! is no value: nothing is refused for want of those. The name of a
 //! `.select()`, an `.aggregate()` or an `.emit()` has those of its expression.
 //!
-//! The checker reads the literals that the constants of the program stand
-//! for, and a program may leave an expression out by a constant:
-//! `LIMIT == "none" or n * 2 > LIMIT` orders a number and a string when
-//! `LIMIT` is `"none"`, and then nothing reads the comparison. In a statement
-//! that holds such a test ([`decided`]), the filters alone are judged.
+//! A constant is judged as the literal it holds, but for this: a program may
+//! leave an expression out by a constant. `LIMIT == "none" or n * 2 > LIMIT`
+//! orders a number and a string when `LIMIT` is `"none"`, and then nothing reads
+//! the comparison. A condition on constants alone is not judged, nor is what
+//! nothing reads for what it gives ([`leaves_out`]). All the rest is, in the
+//! same expression and beside it.
 
 use std::borrow::Cow;
 
@@ -34,9 +35,11 @@ use super::calls::{values_given, At, Mode, Use};
 use super::shapes::{may_be_a_list, Shape};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{builtins, constants, Severity, Validator};
-use crate::ast::{Arg, BinOp, Expr, Stmt, StreamOp, UnaryOp};
-use crate::span::{Span, Spanned};
+use crate::ast::{Arg, BinOp, Expr, SasePatternExpr, StreamOp, StreamSource, UnaryOp};
+use crate::constant::{self, NoLiteral};
+use crate::span::Span;
 use crate::types::Type;
+use crate::Value;
 
 /// A condition, or an operand of `and`, `or` or `not`, that is neither true
 /// nor false on any event.
@@ -53,8 +56,8 @@ const IS_A_LIST: &str = "W062";
 pub(super) const WITHOUT_A_VALUE: &str = "an expression with no value drops every event in a \
                                           `.where()` and leaves its field out of every `.emit()`";
 
-/// The most characters of an expression that a message quotes: a constant
-/// may hold a list of thousands.
+/// The most characters of an expression that a message quotes: a program may
+/// write a list of thousands.
 const QUOTED: usize = 160;
 
 /// A set of kinds of value.
@@ -117,6 +120,7 @@ impl std::fmt::Display for Kinds {
 
 /// What `e`, read where `at` says, can be.
 pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
+    let e = e.literal();
     let inner = |held: &Expr| of(v, held, at.within(v, e, false));
     match e {
         Expr::Bool(_) => Kinds::TRUTH,
@@ -139,6 +143,8 @@ pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
         Expr::Null | Expr::Index { .. } => Kinds::ANY,
         Expr::Slice { .. } => Kinds::LIST.or(Kinds::STRING),
         Expr::Ident(_) | Expr::Member { .. } | Expr::OptionalMember { .. } => at.kinds_of(v, e),
+        // `literal` has read through it.
+        Expr::Constant(_) => Kinds::ANY,
         Expr::Binary { op, left, right } => {
             // `and`, `==`: true or false whatever the operands are.
             match of_operation(*op, Kinds::NEVER, Kinds::NEVER) {
@@ -267,7 +273,7 @@ pub(super) fn quoted(e: &Expr) -> String {
 }
 
 /// Cuts each part of `text` between backticks, what a program writes or a value,
-/// to the length that [`quoted`] gives one: a constant may hold thousands.
+/// to the length that [`quoted`] gives one: a list may hold thousands.
 pub(super) fn cut_what_is_quoted(text: &mut String) {
     // As many bytes as characters, at least.
     if text.len() <= QUOTED {
@@ -290,12 +296,12 @@ pub(super) fn cut_what_is_quoted(text: &mut String) {
 /// no value; an operation that never has one is refused as such.
 fn tests_nothing(e: &Expr, kinds: Kinds) -> bool {
     let of_a_kind = !kinds.is_never() || matches!(e, Expr::Lambda { .. });
-    matches!(e, Expr::Null) || (!kinds.meets(Kinds::TRUTH) && of_a_kind)
+    matches!(e.literal(), Expr::Null) || (!kinds.meets(Kinds::TRUTH) && of_a_kind)
 }
 
 /// E060 on `e`, which can be `kinds`, and what comes of it.
 fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String, span: Span) {
-    let what = match e {
+    let what = match e.literal() {
         Expr::Null => String::new(),
         Expr::Lambda { .. } => "a lambda, ".to_string(),
         _ => format!("{kinds}, "),
@@ -312,6 +318,9 @@ fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String,
 /// The condition `e` of `place` (``the `.where()` ``), by which a stream
 /// keeps an event or drops it.
 pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
+    if at.is_left_out() {
+        return;
+    }
     let kinds = of(v, e, at);
     if tests_nothing(e, kinds) {
         never_holds(v, e, kinds, place, span);
@@ -396,6 +405,11 @@ fn idle_operand<'e>(
 ) -> Option<(Vec<&'e Expr>, usize, Kinds)> {
     let mut chain = Vec::new();
     flatten(e, op, &mut chain);
+    // An operand that says alone what the chain gives may leave the others out.
+    let leaves_one_out = |operand: &&Expr| leaves_out(v, operand, op == BinOp::And);
+    if chain.iter().any(leaves_one_out) {
+        return None;
+    }
     let within = at.within(v, e, false);
     let mut kinds = chain.iter().map(|operand| of(v, operand, within));
     let (idle, kinds) = kinds
@@ -425,11 +439,11 @@ fn flatten<'e>(e: &'e Expr, op: BinOp, chain: &mut Vec<&'e Expr>) {
 /// true.
 pub(super) fn negated(v: &mut Validator, e: &Expr, within: At<'_, '_>, span: Span) {
     let kinds = of(v, e, within);
-    if !within.judged() || matches!(e, Expr::Null) || !tests_nothing(e, kinds) {
+    if !within.judged() || matches!(e.literal(), Expr::Null) || !tests_nothing(e, kinds) {
         return;
     }
     let hint = test_of(e, kinds, false);
-    if reads_nothing(v, e, &mut false) {
+    if reads_nothing(v, e) {
         no_truth(v, e, kinds, "`not` of it has no value".into(), hint, span);
         return;
     }
@@ -470,7 +484,7 @@ fn one_or_zero(e: &Expr) -> Expr {
 
 /// Whether `e` is a literal of one value.
 fn is_plain(e: &Expr) -> bool {
-    match e {
+    match e.literal() {
         Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {
             true
         }
@@ -500,7 +514,7 @@ const fn compares(op: BinOp) -> bool {
 /// or, for a `not` of it, one that does not.
 fn test_of(e: &Expr, kinds: Kinds, holds: bool) -> String {
     let x = || Expr::Ident("x".to_string());
-    let (left, does, does_not, right) = match e {
+    let (left, does, does_not, right) = match e.literal() {
         Expr::Lambda { .. } => {
             return "write the condition alone, on the fields of the event: `x > 5`".to_string();
         }
@@ -544,7 +558,10 @@ fn meant(
             // `status == "failed" or null`.
             Expr::Binary {
                 op: compared, left, ..
-            } if compares(*compared) && op == BinOp::Or && matches!(chain[idle], Expr::Null) => {
+            } if compares(*compared)
+                && op == BinOp::Or
+                && matches!(chain[idle].literal(), Expr::Null) =>
+            {
                 let missing = binary(BinOp::Is, (**left).clone(), Expr::Null);
                 Some(binary(op, before.clone(), missing))
             }
@@ -660,10 +677,19 @@ pub(super) fn operation(
     let on_right = beside(right, on_right, on_left);
     // The values that `left` is compared with, one or those of a list. Nothing
     // is said of an empty one, which a constant holds to be filled.
-    let listed = match (op, right) {
-        (BinOp::In | BinOp::NotIn, Expr::Array(items)) => {
-            let kinds = items.iter().map(|item| of(v, item, within));
-            Some(kinds.fold(Kinds::NEVER, Kinds::or)).filter(|kinds| !kinds.is_never())
+    let listed = match (op, right.literal()) {
+        (BinOp::In | BinOp::NotIn, list @ Expr::Array(items)) => {
+            let place = std::ptr::from_ref(list);
+            let known = v.listed.get(&place).copied();
+            let kinds = known.unwrap_or_else(|| {
+                let kinds = items.iter().map(|item| of(v, item, within));
+                kinds.fold(Kinds::NEVER, Kinds::or)
+            });
+            // That of a constant, once for all that read it.
+            if !std::ptr::eq(right, list) {
+                v.listed.insert(place, kinds);
+            }
+            Some(kinds).filter(|kinds| !kinds.is_never())
         }
         (BinOp::Eq | BinOp::NotEq, _) => Some(on_right),
         _ => None,
@@ -687,11 +713,11 @@ pub(super) fn operation(
     let known: Vec<_> = [(left, on_left), (right, on_right)]
         .iter()
         .filter(|(_, kinds)| *kinds != Kinds::ANY)
-        .map(|(e, kinds)| match e {
+        .map(|(e, kinds)| match e.literal() {
             Expr::Array(_) if listed.is_some() && std::ptr::eq(*e, right) => {
                 format!("each value of {} is {kinds}", quoted(e))
             }
-            e => format!("{} is {kinds}", quoted(e)),
+            _ => format!("{} is {kinds}", quoted(e)),
         })
         .collect();
     let known = known.join(" and ");
@@ -733,8 +759,9 @@ fn equals_a_range(
         BinOp::NotEq => false,
         _ => return false,
     };
-    let (range, value) = match (left, right) {
-        (value, range @ Expr::Range { .. }) | (range @ Expr::Range { .. }, value) => (range, value),
+    let (range, value) = match (left.literal(), right.literal()) {
+        (_, Expr::Range { .. }) => (right, left),
+        (Expr::Range { .. }, _) => (left, right),
         _ => return false,
     };
     let kinds = of(v, value, within);
@@ -769,7 +796,7 @@ fn equals_a_range(
 /// what lies between the two ends is meant, and a range is the list of its
 /// integers.
 fn no_integer(v: &Validator, value: &Expr, range: &Expr, within: At<'_, '_>) -> Option<String> {
-    let Expr::Range { start, end, .. } = range else {
+    let Expr::Range { start, end, .. } = range.literal() else {
         return None;
     };
     let ends = [start, end];
@@ -787,7 +814,7 @@ fn between(value: &Expr, is_in: bool, range: &Expr) -> Expr {
         start,
         end,
         inclusive,
-    } = range
+    } = range.literal()
     else {
         return range.clone();
     };
@@ -818,7 +845,9 @@ fn looked_up_in_a_range(
     };
     let joined =
         |all: Expr, one: Expr| binary(if is_in { BinOp::Or } else { BinOp::And }, all, one);
-    let (message, hint) = match right {
+    let (message, hint) = match right.literal() {
+        // A list of thousands that a constant holds is not gone through.
+        _ if matches!(right, Expr::Constant(constant) if constant.value().is_some()) => return,
         Expr::Range { .. } => {
             let Some(why) = no_integer(v, left, right, within) else {
                 return;
@@ -830,7 +859,7 @@ fn looked_up_in_a_range(
             (message, between(left, is_in, right))
         }
         Expr::Array(items) => {
-            let is_a_range = |item: &&Expr| matches!(item, Expr::Range { .. });
+            let is_a_range = |item: &&Expr| matches!(item.literal(), Expr::Range { .. });
             let Some(range) = items.iter().find(is_a_range) else {
                 return;
             };
@@ -881,7 +910,7 @@ fn is_a_float(v: &Validator, e: &Expr, at: At<'_, '_>) -> bool {
 
 /// Whether `e` gives a float, `is_one` saying it of what is no operation.
 fn gives_a_float(e: &Expr, is_one: &dyn Fn(&Expr) -> bool) -> bool {
-    match e {
+    match e.literal() {
         Expr::Float(_) => true,
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -1044,7 +1073,7 @@ fn instead(
             .flatten();
     }
     // `len(tags) in ["1", "2"]`.
-    if let (BinOp::In | BinOp::NotIn, Expr::Array(items)) = (op, right) {
+    if let (BinOp::In | BinOp::NotIn, Expr::Array(items)) = (op, right.literal()) {
         let number = |item| as_a_number(item, left).filter(|_| on_left == Kinds::NUMBER);
         let numbers = items.iter().map(number).collect::<Option<Vec<_>>>()?;
         let (beside, why) = (numbers[0].beside, numbers[0].why.clone());
@@ -1122,7 +1151,7 @@ fn as_a_number<'e>(e: &Expr, beside: &'e Expr) -> Option<AsANumber<'e>> {
         })
     };
     let evaluated = args::literal(e);
-    match evaluated.as_ref().unwrap_or(e) {
+    match evaluated.as_ref().unwrap_or_else(|| e.literal()) {
         Expr::Duration(ns) => {
             let (beside, unit, why) = match (unit(beside), difference(beside)) {
                 (Some(MS), _) => (beside, MS, "a time is a number of milliseconds: ".into()),
@@ -1265,102 +1294,124 @@ pub(super) fn aggregate(
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
-/// Whether the constants of the program decide a condition in `stmt`, and
-/// may leave out what stands beside it or after it: two of them are compared
-/// (`"none" == "none"`), or one that is `true` or `false` says alone what an
-/// `and`, an `or`, an `if` or a filter gives.
-pub(super) fn decided(v: &Validator, stmt: &Stmt) -> bool {
-    let decides = |e: &Expr| {
-        let mut found = false;
-        reads_nothing(v, e, &mut found);
-        found
-    };
-    let one_of = |body: &[Spanned<Stmt>]| body.iter().any(|s| decided(v, &s.node));
-    let tests = |e: &Expr| matches!(e, Expr::Bool(_)) || decides(e);
-    match stmt {
-        Stmt::StreamDecl { source, ops, .. } => {
-            let drops_all = |op: &StreamOp| {
-                matches!(
-                    op,
-                    StreamOp::Where(Expr::Bool(false)) | StreamOp::Having(Expr::Bool(false))
-                )
-            };
-            source.expressions().into_iter().any(decides)
-                || ops
-                    .iter()
-                    .any(|op| drops_all(op) || op.expressions().into_iter().any(decides))
-        }
-        Stmt::PatternDecl { expr, .. } => {
-            let mut filters = expr.items().into_iter().filter_map(|i| i.filter.as_ref());
-            filters.any(decides)
-        }
-        Stmt::VarDecl { value, .. }
-        | Stmt::ConstDecl { value, .. }
-        | Stmt::Assignment { value, .. }
-        | Stmt::Expr(value)
-        | Stmt::Return(Some(value)) => decides(value),
-        Stmt::Emit { fields, .. } => fields.iter().any(|field| decides(&field.value)),
-        Stmt::FnDecl { body, .. } => one_of(body),
-        Stmt::For { iter, body, .. } => decides(iter) || one_of(body),
-        // `while true` leaves nothing out.
-        Stmt::While { cond, body } => decides(cond) || one_of(body),
-        Stmt::If {
-            cond,
-            then_branch,
-            elif_branches,
-            else_branch,
+/// What the constants of the program say alone of a condition.
+#[derive(Clone, Copy, PartialEq)]
+enum Decided {
+    /// It is `true` on every event, or `false` on every one.
+    To(bool),
+    /// It is the same on every event, and not worked out: `is_null(LIMIT)`.
+    ToOne,
+}
+
+/// What the constants say of `e`: of a condition that reads nothing of an event,
+/// `LIMIT == "none"`, and of an `and` or an `or` of which one side says alone what
+/// it gives. `None` for what an event decides, and for what is no condition.
+fn decided(v: &Validator, e: &Expr) -> Option<Decided> {
+    let tests = match e {
+        Expr::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            left,
+            right,
         } => {
-            tests(cond)
-                || one_of(then_branch)
-                || elif_branches
-                    .iter()
-                    .any(|(cond, branch)| tests(cond) || one_of(branch))
-                || else_branch.as_deref().is_some_and(one_of)
+            let alone = Decided::To(*op == BinOp::Or);
+            return match (decided(v, left), decided(v, right)) {
+                (Some(said), _) | (_, Some(said)) if said == alone => Some(alone),
+                (Some(Decided::ToOne), Some(_)) => Some(Decided::ToOne),
+                (Some(_), right) => right,
+                (None, _) => None,
+            };
         }
-        _ => false,
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => {
+            return decided(v, expr).map(|said| match said {
+                Decided::To(said) => Decided::To(!said),
+                Decided::ToOne => Decided::ToOne,
+            });
+        }
+        Expr::Binary { op, .. } => compares(*op) || matches!(op, BinOp::Is | BinOp::Xor),
+        Expr::Call { func, .. } => match &**func {
+            Expr::Ident(name) | Expr::Member { member: name, .. } => given_by(name) == Kinds::TRUTH,
+            _ => false,
+        },
+        e => matches!(e.literal(), Expr::Bool(_)),
+    };
+    if !tests || !reads_nothing(v, e) {
+        return None;
+    }
+    match constant::value(e, &mut 0) {
+        Ok(Value::Bool(said)) => Some(Decided::To(said)),
+        // An entry that a constant does not hold is refused there (E062).
+        Err(NoLiteral::WithoutValue(
+            Expr::Member { .. } | Expr::OptionalMember { .. } | Expr::Index { .. },
+        )) => None,
+        _ => Some(Decided::ToOne),
     }
 }
 
-/// Whether `e` reads nothing of an event; `found` says whether a condition
-/// in it is decided.
-fn reads_nothing(v: &Validator, e: &Expr, found: &mut bool) -> bool {
-    // The name of a built-in is no value.
-    let built_in = match e {
-        Expr::Call { func, .. } => match func.as_ref() {
-            Expr::Ident(name) if !v.symbols.functions.contains_key(name) => Some(&**func),
-            _ => None,
-        },
+/// Whether the constants of the program decide the condition `e`.
+pub(super) fn is_decided(v: &Validator, e: &Expr) -> bool {
+    decided(v, e).is_some()
+}
+
+/// Whether the constants may leave out what is read where `e` gives `given`
+/// alone: the other side of an `or`, where it gives `false`, and what a
+/// `.where()` keeps, where it gives `true`.
+pub(super) fn leaves_out(v: &Validator, e: &Expr, given: bool) -> bool {
+    decided(v, e).is_some_and(|said| said != Decided::To(given))
+}
+
+/// Whether the constants turn a stream off, of which each event meets a condition
+/// that they decide. It gives nothing, and is written for another value of them.
+pub(super) fn turned_off(v: &Validator, source: &StreamSource, ops: &[StreamOp]) -> bool {
+    let of_the_source = match source {
+        // Of a branch alone.
+        StreamSource::Merge(_) => Vec::new(),
+        source => source.expressions(),
+    };
+    let of_the_ops = ops.iter().filter_map(|op| match op {
+        StreamOp::Where(e) | StreamOp::Having(e) => Some(e),
+        StreamOp::FollowedBy(step) => step.filter.as_ref(),
         _ => None,
-    };
-    let mut nothing = !matches!(e, Expr::Ident(_) | Expr::Lambda { .. } | Expr::Block { .. });
-    e.each_child(&mut |child| {
-        if !built_in.is_some_and(|name| std::ptr::eq(name, child)) {
-            nothing &= reads_nothing(v, child, found);
-        }
     });
-    let is = |e: &Expr, value: bool| matches!(e, Expr::Bool(b) if *b == value);
-    *found |= match e {
-        Expr::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } => is(left, false) || is(right, false),
-        Expr::Binary {
-            op: BinOp::Or,
-            left,
-            right,
-        } => is(left, true) || is(right, true),
-        Expr::Binary { op, .. } => nothing && (compares(*op) || *op == BinOp::Is),
-        Expr::Call { func, .. } => match func.as_ref() {
-            Expr::Ident(name) | Expr::Member { member: name, .. } => {
-                nothing && given_by(name) == Kinds::TRUTH
-            }
-            _ => false,
-        },
-        Expr::If { cond, .. } => matches!(**cond, Expr::Bool(_)),
-        _ => false,
-    };
-    nothing
+    let mut all = of_the_source.into_iter().chain(of_the_ops);
+    all.any(|e| leaves_out(v, e, true))
+}
+
+/// Whether the constants leave `pattern` without a match.
+pub(super) fn never_matches(v: &Validator, pattern: &SasePatternExpr) -> bool {
+    match pattern {
+        SasePatternExpr::Seq(steps) => {
+            let mut filters = steps.iter().filter_map(|step| step.filter.as_ref());
+            filters.any(|e| leaves_out(v, e, true))
+        }
+        SasePatternExpr::FollowedBy(parts) | SasePatternExpr::And(parts) => {
+            parts.iter().any(|part| never_matches(v, part))
+        }
+        SasePatternExpr::Or(parts) => parts.iter().all(|part| never_matches(v, part)),
+    }
+}
+
+/// Whether `e` reads nothing of an event: it is made of literals, of constants
+/// and of calls of built-ins.
+fn reads_nothing(v: &Validator, e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::Lambda { .. } | Expr::Block { .. } => false,
+        Expr::Call { func, args } => {
+            let called = match &**func {
+                Expr::Ident(name) => !v.symbols.functions.contains_key(name),
+                func => reads_nothing(v, func),
+            };
+            let mut args = args.iter();
+            called && args.all(|(Arg::Positional(e) | Arg::Named(_, e))| reads_nothing(v, e))
+        }
+        e => {
+            let mut nothing = true;
+            e.each_child(&mut |child| nothing = nothing && reads_nothing(v, child));
+            nothing
+        }
+    }
 }
 
 #[cfg(test)]

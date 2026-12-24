@@ -1419,7 +1419,7 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
         }
         Some((alias.clone(), member.clone()))
     };
-    let number = |e: &Expr| match e {
+    let number = |e: &Expr| match e.literal() {
         Expr::Int(i) => Some(Value::Int(*i)),
         Expr::Float(f) => Some(Value::Float(*f)),
         _ => None,

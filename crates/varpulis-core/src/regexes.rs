@@ -10,6 +10,8 @@
 //! first use, and no evaluation pays for it. So the validator prices all
 //! the texts of such a program: nothing else bounds that time and memory.
 
+use std::collections::HashSet;
+
 use indexmap::IndexSet;
 use regex_automata::nfa::thompson::{self, State, WhichCaptures, NFA};
 use regex_syntax::ast::parse::ParserBuilder;
@@ -445,31 +447,50 @@ impl<'p> Literals<'p> {
             .iter()
             .any(|s| matches!(&s.node, Stmt::FnDecl { name, .. } if name == REGEX_MATCH));
         let mut written = Self::default();
+        let mut constants = HashSet::new();
         program.each_expr(&mut |e, span| match e {
-            Expr::Str(text) => {
-                written.texts.insert(text);
+            // Those of a constant, once for all that read it.
+            Expr::Constant(constant) => {
+                if constants.insert(std::ptr::from_ref(constant.literal())) {
+                    written.add(constant.literal());
+                }
             }
-            // `keys()` gives them as values.
-            Expr::Map(entries) => written.texts.extend(entries.iter().map(|(key, _)| &**key)),
             Expr::Call { func, args } => {
                 let pattern = match (func.as_ref(), args.as_slice()) {
                     (Expr::Ident(name), [_, pattern]) if name == REGEX_MATCH && !own => pattern,
                     (Expr::Member { member, .. }, [pattern]) if member == REGEX_MATCH => pattern,
                     _ => return,
                 };
-                match pattern {
-                    Arg::Positional(Expr::Str(text)) | Arg::Named(_, Expr::Str(text)) => {
-                        written.patterns.push((text, span));
-                    }
+                let (Arg::Positional(pattern) | Arg::Named(_, pattern)) = pattern;
+                match pattern.literal() {
+                    Expr::Str(text) => written.patterns.push((text, span)),
                     _ => written.from_a_value = written.from_a_value.or(Some(span)),
                 }
             }
-            _ => {}
+            e => written.add_text(e),
         });
         if written.from_a_value.is_none() {
             written.texts.clear();
         }
         written
+    }
+
+    /// Adds the texts of the literal `e`, at any depth.
+    fn add(&mut self, e: &'p Expr) {
+        self.add_text(e.literal());
+        e.literal().each_child(&mut |child| self.add(child));
+    }
+
+    /// Adds the text that `e` writes itself.
+    fn add_text(&mut self, e: &'p Expr) {
+        match e {
+            Expr::Str(text) => {
+                self.texts.insert(text);
+            }
+            // `keys()` gives them as values.
+            Expr::Map(entries) => self.texts.extend(entries.iter().map(|(key, _)| &**key)),
+            _ => {}
+        }
     }
 }
 

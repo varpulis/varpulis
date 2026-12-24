@@ -28,9 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::called::{self, Called};
 use super::calls::{self, At, Mode, Use};
+use super::clashes::Clashes;
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
-use super::{args, bodies, constants, given, kinds, names, outputs, Severity, Validator};
+use super::{args, bodies, constants, given, kinds, names, Severity, Validator};
 use crate::ast::{
     Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
@@ -71,8 +72,9 @@ pub(super) fn check_program<'p>(
     emitting: &Emitting<'_>,
 ) {
     let called = called::of_functions(v, program, shapes);
+    let mut clashes = Clashes::of(v, program);
     for stmt in &program.statements {
-        statement(v, shapes, emitting, &called, stmt);
+        statement(v, shapes, &mut clashes, emitting, &called, stmt);
     }
 }
 
@@ -80,9 +82,13 @@ pub(super) fn check_program<'p>(
 /// It is computed for no event: what a name there holds is not looked at.
 fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>, value: &Expr) {
     let said = v.diagnostics.len();
-    let decided = kinds::decided(v, &stmt.node);
     let anywhere = Reads::anywhere();
-    let at = At::of(&anywhere).decided(decided).unheard(emitting);
+    let at = At::of(&anywhere).unheard(emitting);
+    // What the declaration of a constant writes.
+    let value = match value {
+        Expr::Constant(constant) => constant.written(),
+        value => value,
+    };
     expr(v, value, at.using(Use::Given(None)), stmt.span);
     let refused = is_refused(v, said);
     constants::check_declaration(v, &stmt.node, refused, stmt.span);
@@ -94,12 +100,12 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 fn statement<'p>(
     v: &mut Validator,
     shapes: &Shapes<'p>,
+    clashes: &mut Clashes<'p>,
     emitting: &Emitting<'_>,
     called: &BTreeMap<&str, Called<'_>>,
     stmt: &'p Spanned<Stmt>,
 ) {
     let span = stmt.span;
-    let decided = kinds::decided(v, &stmt.node);
     match &stmt.node {
         // Their values are checked before ([`check_declarations`]).
         Stmt::VarDecl { .. } | Stmt::ConstDecl { .. } => {}
@@ -110,7 +116,7 @@ fn statement<'p>(
             let named = params.iter().map(|p| p.name.as_str());
             bodies::parameters(v, &format!("function '{name}'"), named, span);
             let called = called.get(name.as_str());
-            bodies::check(v, params, body, emitting, called, decided);
+            bodies::check(v, params, body, emitting, called);
         }
         Stmt::StreamDecl {
             name,
@@ -121,8 +127,9 @@ fn statement<'p>(
         } => {
             let reads = shapes.stream(v, name, source, ops);
             let events = names::of_the_events(source, ops);
+            let is_off = kinds::turned_off(v, source, ops);
             for (e, reads) in &reads.source {
-                let at = At::of(reads).decided(decided).over(&events);
+                let at = At::of(reads).left_out_when(is_off).over(&events);
                 let at = at.unheard(emitting);
                 let place = match (reads, source) {
                     (Reads::Step(step), _) => step.place(),
@@ -135,13 +142,7 @@ fn statement<'p>(
                         continue;
                     }
                 };
-                filter(v, e, at, &place, span);
-                if let Some(event) = at.event() {
-                    // What the statement writes before its operators.
-                    let end = op_spans.first().map_or(span.end, |first| first.start);
-                    let source = Span::new(span.start, end);
-                    constants::instead_of_a_field(v, event, &[], source);
-                }
+                filter(v, clashes, e, at, &place, span);
             }
             for key in &reads.keys {
                 let written = key.at.and_then(|at| op_spans.get(at));
@@ -149,7 +150,7 @@ fn statement<'p>(
             }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                let at = At::of(reads).decided(decided).over(&events);
+                let at = At::of(reads).left_out_when(is_off).over(&events);
                 let at = match op {
                     StreamOp::Process(_) => at,
                     _ => at.unheard(emitting),
@@ -159,10 +160,13 @@ fn statement<'p>(
                         for item in items {
                             match item {
                                 SelectItem::Field(field) => {
-                                    given::check_field(v, field, at, op_span);
+                                    if !clashes.refuse_field(v, field, at, op_span) {
+                                        given::check_field(v, field, at, op_span);
+                                    }
                                 }
                                 SelectItem::Alias(name, e) => {
-                                    expr(v, e, at.using(Use::Given(Some(name))), op_span);
+                                    let at = at.using(Use::Given(Some(name)));
+                                    read(v, clashes, e, at, op_span);
                                 }
                             }
                         }
@@ -170,12 +174,12 @@ fn statement<'p>(
                     StreamOp::Emit { fields, .. } => {
                         for field in fields {
                             let at = at.using(Use::Given(Some(&field.name)));
-                            expr(v, &field.value, at, op_span);
+                            read(v, clashes, &field.value, at, op_span);
                         }
                     }
                     StreamOp::Print(_) | StreamOp::Log(_) | StreamOp::Tap(_) => {
                         for e in op.expressions() {
-                            expr(v, e, at.using(Use::Given(None)), op_span);
+                            read(v, clashes, e, at.using(Use::Given(None)), op_span);
                         }
                     }
                     StreamOp::Where(e) => {
@@ -183,42 +187,49 @@ fn statement<'p>(
                             Reads::Step(step) => step.place(),
                             _ => "the `.where()`".to_string(),
                         };
-                        filter(v, e, at.filtering(), &place, op_span);
+                        filter(v, clashes, e, at.filtering(), &place, op_span);
                     }
-                    StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
-                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
+                    StreamOp::Having(e) => {
+                        filter(v, clashes, e, at, "the `.having()`", op_span);
+                    }
+                    StreamOp::To { params, .. } => {
+                        if !clashes.refuse_in_a_topic(v, params, at, op_span) {
+                            given::check_topic(v, params, at, op_span);
+                        }
+                    }
+                    StreamOp::Alert(args) => {
+                        for arg in args {
+                            if clashes.refuse(v, &arg.value, at, op_span) {
+                                continue;
+                            }
+                            expr(v, &arg.value, at, op_span);
+                            let text = args::message(arg);
+                            let text =
+                                text.filter(|text| !clashes.refuse_in_a_text(v, text, at, op_span));
+                            if let Some(text) = text {
+                                given::check_text(v, text, at, op_span);
+                            }
+                        }
+                    }
+                    StreamOp::Enrich(spec) => {
+                        read(v, clashes, &spec.key_expr, at, op_span);
+                        // Those are read when the program loads.
+                        let others = [&spec.cache_ttl, &spec.timeout, &spec.fallback];
+                        for e in others.into_iter().flatten() {
+                            expr(v, e, at, op_span);
+                        }
+                    }
                     op => {
                         for e in op.expressions() {
                             match reads {
                                 // The `where` of a `->` or of a `.not()`.
-                                Reads::Step(step) => filter(v, e, at, &step.place(), op_span),
-                                _ => expr(v, e, at, op_span),
+                                Reads::Step(step) => {
+                                    filter(v, clashes, e, at, &step.place(), op_span);
+                                }
+                                _ => read(v, clashes, e, at, op_span),
                             }
                         }
                     }
-                }
-                if let Some(event) = at.event() {
-                    let (mut kept, mut read_at) = (Vec::new(), op_span);
-                    match op {
-                        StreamOp::Select(items) => {
-                            kept.extend(items.iter().filter_map(|item| match item {
-                                SelectItem::Field(name) => Some(name.as_str()),
-                                SelectItem::Alias(..) => None,
-                            }));
-                        }
-                        // Its other parameters are read when the program loads.
-                        StreamOp::To { params, .. } => {
-                            let names: Vec<&str> = params.iter().map(|p| &*p.name).collect();
-                            let written = outputs::written_at(v, &names, op_span);
-                            let topic = names.iter().position(|name| *name == args::TOPIC);
-                            let start = topic.map_or(op_span.end, |topic| written[topic].start);
-                            let next = written.iter().map(|name| name.start);
-                            let end = next.filter(|next| *next > start).min();
-                            read_at = Span::new(start, end.unwrap_or(op_span.end));
-                        }
-                        _ => {}
-                    }
-                    constants::instead_of_a_field(v, event, &kept, read_at);
                 }
                 match op {
                     StreamOp::Aggregate(items) => {
@@ -230,13 +241,6 @@ fn statement<'p>(
                         monotonic: Some(trend),
                         ..
                     }) => given::check_trend(v, trend.field(), at, op_span),
-                    StreamOp::Alert(args) => {
-                        for arg in args {
-                            if let (args::MESSAGE, Expr::Str(text)) = (&*arg.name, &arg.value) {
-                                given::check_text(v, text, at, op_span);
-                            }
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -248,10 +252,11 @@ fn statement<'p>(
             ..
         } => {
             let events = names::of_the_steps(pattern);
+            let is_off = kinds::never_matches(v, pattern);
             for (e, reads) in &shapes.pattern(pattern) {
                 if let Reads::Step(step) = reads {
-                    let at = At::of(reads).decided(decided).over(&events);
-                    filter(v, e, at.unheard(emitting), &step.place(), span);
+                    let at = At::of(reads).left_out_when(is_off).over(&events);
+                    filter(v, clashes, e, at.unheard(emitting), &step.place(), span);
                 }
             }
             for item in pattern.items() {
@@ -280,15 +285,30 @@ fn statement<'p>(
         | Stmt::Break
         | Stmt::Continue
         | Stmt::Emit { .. } => {
-            bodies::check(v, &[], std::slice::from_ref(stmt), emitting, None, decided);
+            bodies::check(v, &[], std::slice::from_ref(stmt), emitting, None);
         }
     }
 }
 
+/// The checks of `e`, read by an operator of a stream: of one that names a
+/// result by the name of a constant, nothing more is said.
+fn read<'p>(v: &mut Validator, clashes: &mut Clashes<'p>, e: &Expr, at: At<'_, 'p>, span: Span) {
+    if !clashes.refuse(v, e, at, span) {
+        expr(v, e, at, span);
+    }
+}
+
 /// The checks of `e`, the condition of `place` ([`kinds::filter`]).
-fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
+fn filter<'p>(
+    v: &mut Validator,
+    clashes: &mut Clashes<'p>,
+    e: &Expr,
+    at: At<'_, 'p>,
+    place: &str,
+    span: Span,
+) {
     let said = v.diagnostics.len();
-    expr(v, e, at, span);
+    read(v, clashes, e, at, span);
     if !is_refused(v, said) {
         kinds::filter(v, e, at, place, span);
     }
@@ -302,7 +322,7 @@ fn is_refused(v: &Validator, said: usize) -> bool {
 
 /// A literal's value, for an operation on literals.
 fn literal(e: &Expr) -> Option<Value> {
-    Some(match e {
+    Some(match e.literal() {
         Expr::Int(n) => Value::Int(*n),
         Expr::Float(f) => Value::Float(*f),
         Expr::Str(s) => Value::Str(s.clone()),
@@ -339,7 +359,7 @@ pub(super) fn is_no_integer(e: &Expr) -> bool {
 /// The number that a literal, or arithmetic on some, gives.
 fn number(e: &Expr) -> Option<Value> {
     use BinOp::{Add, Div, Mod, Mul, Pow, Sub};
-    match e {
+    match e.literal() {
         Expr::Int(_) | Expr::Float(_) => literal(e),
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -480,20 +500,13 @@ fn is_null(v: &Validator, tested: &Expr, is: &str, at: At<'_, '_>) -> String {
     )
 }
 
-/// E049 on the key `key` of a map, given twice. The map of a constant is
-/// refused at its declaration, and not again where the program reads it.
+/// E049 on the key `key` of a map, given twice.
 fn given_twice(v: &mut Validator, key: &str, span: Span) {
-    let message = format!("a map gives its key `{key}` twice, and keeps the last");
-    let of_a_constant = |at: Span| v.constants.values().any(|constant| constant.span == at);
-    let mut said = v.diagnostics.iter();
-    if !of_a_constant(span) && said.any(|d| d.message == message && of_a_constant(d.span)) {
-        return;
-    }
     v.emit_with_hint(
         Severity::Error,
         span,
         GIVEN_TWICE,
-        message,
+        format!("a map gives its key `{key}` twice, and keeps the last"),
         "take one out, or give it another name".to_string(),
     );
 }
@@ -512,7 +525,7 @@ fn operation(
         kinds::operation(v, e, (left, op, right), within, span);
         return;
     };
-    if is_arithmetic(op) && arith::binary(op, &l, &r).is_none() {
+    if is_arithmetic(op) && !within.is_left_out() && arith::binary(op, &l, &r).is_none() {
         v.emit_with_hint(
             Severity::Error,
             span,
@@ -526,6 +539,7 @@ fn operation(
 /// The checks of `e`, read where `at` says, and of every expression it
 /// holds.
 pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
+    let at = at.left_out_when(kinds::is_decided(v, e));
     let said = v.diagnostics.len();
     calls::check(v, e, at, span);
     let refused = v.diagnostics.len() > said;
@@ -542,14 +556,11 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             if matches!(op, BinOp::And | BinOp::Or) {
                 kinds::operands(v, e, *op, at, span);
             }
+            let is_null_there = |side: &Expr| matches!(side.literal(), Expr::Null);
             if matches!(op, BinOp::Eq | BinOp::NotEq)
-                && (matches!(**left, Expr::Null) || matches!(**right, Expr::Null))
+                && (is_null_there(left) || is_null_there(right))
             {
-                let tested = if matches!(**right, Expr::Null) {
-                    left
-                } else {
-                    right
-                };
+                let tested = if is_null_there(right) { left } else { right };
                 let is = if *op == BinOp::Eq { "is" } else { "is not" };
                 v.emit_with_hint(
                     Severity::Error,
@@ -563,18 +574,24 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                     is_null(v, tested, is, at),
                 );
             }
-            if *op == BinOp::Is && !matches!(**right, Expr::Null) {
+            if *op == BinOp::Is && !is_null_there(right) {
                 is_takes_null(v, e, span);
                 return compared_with_another(v, left, right, within, span);
             }
-            expr(v, left, within, span);
-            expr(v, right, within, span);
+            // Each side of an `and` or of an `or` is read for what the other gives.
+            let beside = |other: &Expr| match op {
+                BinOp::And | BinOp::Or => kinds::leaves_out(v, other, *op == BinOp::And),
+                _ => false,
+            };
+            let (on_left, on_right) = (beside(right), beside(left));
+            expr(v, left, within.left_out_when(on_left), span);
+            expr(v, right, within.left_out_when(on_right), span);
         }
         // `x is not 3` is `not (x is 3)`: quoted as written.
         Expr::Unary {
             op: UnaryOp::Not,
             expr: inner,
-        } if matches!(&**inner, Expr::Binary { op: BinOp::Is, right, .. } if !matches!(**right, Expr::Null)) =>
+        } if matches!(&**inner, Expr::Binary { op: BinOp::Is, right, .. } if !matches!(right.literal(), Expr::Null)) =>
         {
             is_takes_null(v, e, span);
             if let Expr::Binary { left, right, .. } = &**inner {
@@ -681,8 +698,10 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             let tested = within.using(Use::Read).answered_as(at);
             kinds::test(v, cond, tested, "the `if`", span);
             expr(v, cond, tested, span);
-            expr(v, then_branch, within, span);
-            expr(v, else_branch, within, span);
+            for (branch, given) in [(then_branch, true), (else_branch, false)] {
+                let left_out = kinds::leaves_out(v, cond, given);
+                expr(v, branch, within.left_out_when(left_out), span);
+            }
         }
         Expr::Coalesce {
             expr: inner,
@@ -705,7 +724,9 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
             expr(v, result, within.binding(&bound), span);
         }
-        Expr::Null
+        // What a constant holds is checked at its declaration.
+        Expr::Constant(_)
+        | Expr::Null
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)

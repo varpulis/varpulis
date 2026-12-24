@@ -763,7 +763,8 @@ fn check_types_compared(
     else {
         return;
     };
-    let ((read, Expr::Str(text)) | (Expr::Str(text), read)) = (&**left, &**right) else {
+    let ((read, Expr::Str(text)) | (Expr::Str(text), read)) = (left.literal(), right.literal())
+    else {
         return;
     };
     let is_read = |i: usize, step: &Step<'_>| match read {

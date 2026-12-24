@@ -678,7 +678,7 @@ fn lazy_range(
     functions: &FxHashMap<String, UserFunction>,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<Option<(i64, i64, bool)>> {
-    match iter {
+    match iter.literal() {
         Expr::Range {
             start,
             end,
@@ -3495,6 +3495,11 @@ fn eval_inner(
         Expr::Str(s) => Some(Value::Str(s.clone())),
         Expr::Bool(b) => Some(Value::Bool(*b)),
         Expr::Duration(ns) => Some(Value::Duration(*ns)),
+        Expr::Constant(constant) => match constant.value() {
+            Some(value) => Some(value.clone()),
+            // One that holds a range is made each time.
+            None => eval_inner(constant.literal(), event, ctx, functions, bindings),
+        },
 
         // Array literal: [1, 2, 3]. An element with no value leaves the
         // list without one: dropping it moved every element after it.
@@ -3727,7 +3732,7 @@ fn eval_inner(
             right,
         } => {
             pay_steps(1)?;
-            match right.as_ref() {
+            match right.literal() {
                 Expr::Null => Some(Value::Bool(matches!(
                     eval_ref(left, event, ctx, functions, bindings).as_deref(),
                     None | Some(Value::Null)
@@ -3740,7 +3745,9 @@ fn eval_inner(
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
             // `port in 1..1024` compares with the two ends: it answers as
             // the list of the range does, and builds none.
-            if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.as_ref()) {
+            if matches!(op, BinOp::In | BinOp::NotIn)
+                && matches!(right.literal(), Expr::Range { .. })
+            {
                 let ends = lazy_range(right, event, ctx, functions, bindings)??;
                 let found = varpulis_core::arith::in_range(&left_val, ends);
                 return Some(Value::Bool(found == (*op == BinOp::In)));
@@ -4298,7 +4305,8 @@ pub(super) fn calls_only_builtins(
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => true,
         Expr::Array(items) => items.iter().all(walk),
         Expr::Map(entries) => entries.iter().all(|(_, e)| walk(e)),
         Expr::Binary { left, right, .. } => walk(left) && walk(right),

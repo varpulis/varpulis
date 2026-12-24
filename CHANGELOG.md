@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a constant is held once, and names no result
+
+- Every place that reads a top-level `let` or `const`, in a stream, a pattern, a
+  function or another constant, reads the one value that the program holds. A
+  hundred streams that look a host up in a list of 10,000 hold that list once,
+  and no evaluation builds it: `in`, `len()`, an index or a `for` over it takes
+  no step for its elements but those that it looks at. An entry, `LIMITS.high`,
+  is found once, when the program loads.
+- The name of a constant is refused (E018) wherever the event that is read holds
+  a result of that name, and the message says what gives it. So it is after an
+  `.emit()`, an `.aggregate()` or a `.select()`, by place too (`.select(total)`),
+  in the stream, in one that it reads, in a source of its `join()` and in the
+  match of an `all Trade as t`; for a step of the pattern or of the matches that
+  are read; and for a field that a function emits or that an `.emit as T(...)`
+  gives, where no `event` declares it. Rename one of them. An alias says which of
+  the two is read: `Sums.total` is the result.
+- A constant named `timestamp`, `event_type`, `match_duration_ms` or
+  `match_count` is refused at its declaration (E018), once a stream reads that
+  name: every event, or every match, has something under it.
+- Where constants alone decide a condition, what it leaves out is not judged:
+  the other side of an `and` or of an `or` (`LIMIT == "none" or n > LIMIT`), the
+  branch of an `if` that it does not take, and a stream whose `.where()` it makes
+  false. All the rest is judged as if the program wrote the value of the constant
+  in the place of its name, and a message quotes the name.
+- A constant nests lists and maps 64 deep at most, as any value does. One deeper
+  is refused at its declaration.
+- `Expr` of `varpulis-core` has a variant `Constant`, which holds what the program
+  writes there and what the constant holds; `Expr::literal` gives the literal that
+  an expression is, whether the program writes it out or names a constant.
+
 ### Changed (breaking): a string, a list and a map are shared
 
 - To keep a value that is already there, a string, a list or a map, counts one
@@ -869,10 +899,7 @@ on any event, with its line and what to write instead.
   values that are never of one kind, which says the same of every event: for
   `n: count()`, `n == "none"` is true on none and `n != "none"` on each, and
   `n in ["1", "2"]` looks for a number among strings. So is a `for` over a
-  string or a duration, which runs no pass. In a stream or a function where a
-  constant decides a test (`LIMIT == "none" or n > LIMIT`), of these two only
-  the conditions of a `.where()`, a `.having()` and a `where` are judged, each
-  as a whole.
+  string or a duration, which runs no pass.
 - A statement of a function that does nothing (E019): a call or an operation
   before the last statement whose value nothing reads, for which a list or a
   map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands
@@ -883,13 +910,10 @@ on any event, with its line and what to write instead.
 - One name for two things (E018): two `let`, `const` or `var` of one name at
   the top level, unless they are the same line twice; a field that an `event`
   declares twice, with two types; two parameters of a function or of a lambda,
-  unless they start with `_`; the name of a constant,
-  read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
-  or of the stream that is read, gives a result of that name, unless it gives
-  the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
-  `.partition_by(user)` or `partition by user`, that has the name of a
-  constant. Rename one of the two. After a `join()`, a result is read under
-  the name of its source, `Sums.total`, and `total` alone is the constant.
+  unless they start with `_`; the name of a constant, read where the event has a
+  result of that name, unless that is the constant itself (`limit: limit`,
+  `limit: last(limit)`); and a key, `.partition_by(user)` or
+  `partition by user`, that has the name of a constant. Rename one of the two.
 - A key given twice in a map (E049), and an argument given twice in a
   `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).
 - `True`, `False`, `None` or `NULL` read as a field that no event declares
@@ -925,8 +949,8 @@ function, another declaration and the parameters of a connector. See
 [Constants](docs/language/syntax.md#constants).
 
 - `.select(user, LIMIT)` gives the constant under its name, unless an event of
-  the program declares a field `LIMIT`, and `{LIMIT}` or `{LIMITS.high}` in the
-  text of an `.alert()` is its value.
+  the program declares a field `LIMIT` or what the stream reads there gives one,
+  and `{LIMIT}` or `{LIMITS.high}` in the text of an `.alert()` is its value.
 - An entry of a constant is its value too, `LIMITS.high` or `PORTS[0]`. One that
   the constant does not hold, `LIMITS.hihg`, is refused where a stream or a
   pattern reads it (E062), with the entries it has; not where a `??`,
@@ -955,10 +979,6 @@ function, another declaration and the parameters of a connector. See
 - A constant that is of another type than the one it is declared with,
   `const PORT: int = "1024"` or `const N: int = 2.5`, is refused (E018). `5` may
   be a `float` and `5.0` an `int`, and a text may be a time or a duration.
-- A name that is a constant and the step of the pattern or of the matches that a
-  stream reads, or a field that the `emit` of a function gives, is refused where
-  the stream reads it (E018), as one that an `.emit()` gives is: rename one of
-  them.
 - An `event` that extends a `type`, or a name that no `event` declares, has no
   field of it, and is refused (E021).
 - A pattern made of constants, `regex_match(s, PREFIX + "[0-9]+")`, is judged

@@ -20,8 +20,9 @@
 //! the engine.
 
 use crate::arith::integral;
-use crate::ast::{Arg, BinOp, ConfigValue, Expr, StreamSource, UnaryOp};
+use crate::ast::{Arg, BinOp, ConfigValue, Expr, NamedArg, StreamSource, UnaryOp};
 use crate::constant::{self, NoLiteral, MOST_VALUES};
+use crate::Value;
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -74,9 +75,9 @@ impl std::fmt::Display for NotADuration {
 /// See the module documentation for what is accepted.
 pub fn duration_ns(expr: &Expr) -> Result<u64, NotADuration> {
     match value(expr) {
-        Ok(Expr::Duration(ns)) if ns <= MAX_DURATION_NS => Ok(ns),
-        Ok(Expr::Duration(_)) => Err(NotADuration::TooLarge),
-        Ok(Expr::Int(_) | Expr::Float(_)) => Err(NotADuration::NoUnit),
+        Ok(Value::Duration(ns)) if ns <= MAX_DURATION_NS => Ok(ns),
+        Ok(Value::Duration(_)) => Err(NotADuration::TooLarge),
+        Ok(Value::Int(_) | Value::Float(_)) => Err(NotADuration::NoUnit),
         Err(NoLiteral::Computed(Expr::Ident(name))) => Err(NotADuration::Name(name.clone())),
         Err(NoLiteral::WithoutValue(part)) => Err(no_duration(part)),
         Ok(_) | Err(NoLiteral::Computed(_) | NoLiteral::TooLarge) => Err(NotADuration::NotConstant),
@@ -84,14 +85,14 @@ pub fn duration_ns(expr: &Expr) -> Result<u64, NotADuration> {
 }
 
 /// The value of `expr` as that of a constant is worked out.
-fn value(expr: &Expr) -> Result<Expr, NoLiteral<'_>> {
+fn value(expr: &Expr) -> Result<Value, NoLiteral<'_>> {
     let mut room = MOST_VALUES;
     constant::value(expr, &mut room)
 }
 
 /// Why `part`, an operation on literals that has no value, is no duration.
 fn no_duration(part: &Expr) -> NotADuration {
-    use Expr::{Duration, Float, Int};
+    use Value::{Duration, Float, Int};
     let (op, left, right) = match part {
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -134,8 +135,10 @@ fn no_duration(part: &Expr) -> NotADuration {
 /// the argument is then refused, with why.
 pub fn literal(expr: &Expr) -> Option<Expr> {
     match value(expr).ok()? {
-        Expr::Duration(ns) if ns > MAX_DURATION_NS => None,
-        value @ (Expr::Duration(_) | Expr::Int(_) | Expr::Float(_)) => Some(value),
+        Value::Duration(ns) if ns > MAX_DURATION_NS => None,
+        value @ (Value::Duration(_) | Value::Int(_) | Value::Float(_)) => {
+            Some(constant::written(&value))
+        }
         _ => None,
     }
 }
@@ -204,10 +207,14 @@ pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     let part = |value: &ConfigValue| match value {
         ConfigValue::Str(text) => Ok(TopicPart::Text(text.as_str().into())),
         ConfigValue::Ident(name) if name != NULL => Ok(TopicPart::Name(name.as_str().into())),
-        other => Err(no_string(&render_config(other))),
+        other => match held(other) {
+            Some(ConfigValue::Str(text)) => Ok(TopicPart::Text(text.into())),
+            _ => Err(no_string(&render_config(other))),
+        },
     };
     let not = |what: &str| Err(format!("{what} is not a topic"));
-    let read = match value {
+    let held = held(value);
+    let read = match held.as_ref().unwrap_or(value) {
         ConfigValue::Concat(parts) => parts.iter().map(part).collect(),
         ConfigValue::Expr(e) => match &**e {
             Expr::Timestamp(_) => not("a timestamp"),
@@ -230,6 +237,14 @@ pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     read.map_err(|why| format!("`topic: {}`: {why}", render_config(value)))
 }
 
+/// What a topic holds where `value` is a constant.
+fn held(value: &ConfigValue) -> Option<ConfigValue> {
+    match value {
+        ConfigValue::Expr(e) => ConfigValue::of_literal(e),
+        _ => None,
+    }
+}
+
 /// Why `written`, a literal, is no part of a concatenation.
 fn no_string(written: &str) -> String {
     format!("`+` joins strings, and `{written}` is not one")
@@ -238,7 +253,7 @@ fn no_string(written: &str) -> String {
 /// Add to `parts` what `e` is made of: strings, names and paths, joined by
 /// `+`.
 fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
-    parts.push(match e {
+    parts.push(match e.literal() {
         Expr::Binary {
             op: BinOp::Add,
             left,
@@ -249,7 +264,7 @@ fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
         }
         Expr::Str(text) => TopicPart::Text((**text).into()),
         Expr::Ident(name) => TopicPart::Name(name.as_str().into()),
-        e if is_literal(e) => return Err(no_string(&render(e))),
+        _ if constant::size(e).is_some() => return Err(no_string(&render(e))),
         e => {
             let names = path(e).ok_or_else(|| {
                 format!("a topic reads names, and does not compute `{}`", render(e))
@@ -287,33 +302,11 @@ pub fn declared_topic(value: &ConfigValue) -> Result<String, String> {
     topic_parts(value)?.into_iter().map(text).collect()
 }
 
-/// Whether `e` is a literal: the parser puts a constant that holds one in the
-/// place of its name.
-pub(super) fn is_literal(e: &Expr) -> bool {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
-        Expr::Array(items) => items.iter().all(is_literal),
-        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
-        _ => false,
-    }
-}
-
 /// The word for a null, which the value of a parameter holds as a name.
 pub(super) const NULL: &str = "null";
 
-/// The topic `value` as a program writes it, with the value of each constant in
-/// the place of its name. Another parameter may hold a credential: its value
-/// goes in no message.
+/// The topic `value` as a program writes it. Another parameter may hold a
+/// credential: its value goes in no message.
 pub(super) fn render_config(value: &ConfigValue) -> String {
     let all = |values: &[ConfigValue], between: &str| {
         let written: Vec<String> = values.iter().map(render_config).collect();
@@ -331,18 +324,35 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
             format!("{{{}}}", entries.join(", "))
         }
         ConfigValue::Concat(parts) => all(parts, " + "),
+        ConfigValue::Expr(e) => render(e),
         ConfigValue::Ident(_)
         | ConfigValue::Bool(_)
         | ConfigValue::Int(_)
         | ConfigValue::Float(_)
-        | ConfigValue::Duration(_)
-        | ConfigValue::Expr(_) => value.to_text(),
+        | ConfigValue::Duration(_) => value.to_text(),
     }
 }
 
 /// The parameter of `.alert()` whose text reads names in braces.
 #[doc(hidden)]
 pub const MESSAGE: &str = "message";
+
+/// The text of the `message:` of an `.alert()`, with the names in braces that the
+/// program writes: the parser keeps it beside the one where the value of each
+/// constant stands in the place of its name.
+pub(super) fn message(arg: &NamedArg) -> Option<&str> {
+    let written = match &arg.value {
+        Expr::Constant(message) => match message.written() {
+            text @ (Expr::Str(_) | Expr::Constant(_)) => text,
+            _ => &arg.value,
+        },
+        text => text,
+    };
+    match written.literal() {
+        Expr::Str(text) if arg.name == MESSAGE => Some(&**text),
+        _ => None,
+    }
+}
 
 /// The names in braces in `text`, `{limit}` or `{a.x}`, as an `.alert()` looks
 /// for them, each with the place of its brace. Braces around anything else are
@@ -429,9 +439,10 @@ pub fn source_text(source: &StreamSource) -> String {
 /// (`(-8.0) ** 0.5`, `(a + b) * c`). A name is between backticks where the
 /// grammar reads it only that way (`` `cs-uri` ``, `` x.`if` ``), and the
 /// least integer, which has no literal, is `(-9223372036854775807 - 1)`. A
-/// block is `...`.
+/// block is `...`, and a constant what is written there: its name.
 pub fn render(expr: &Expr) -> String {
     match expr {
+        Expr::Constant(constant) => render(constant.written()),
         Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
         Expr::Int(n) => n.to_string(),
         Expr::Float(f) => float_literal(*f),
@@ -601,6 +612,7 @@ const fn op_tightness(op: BinOp) -> u8 {
 /// sign, so it holds as a `-` before a number does.
 fn tightness(e: &Expr) -> u8 {
     match e {
+        Expr::Constant(constant) => tightness(constant.written()),
         Expr::Binary { op, .. } => op_tightness(*op),
         Expr::Unary {
             op: UnaryOp::Not, ..
@@ -632,6 +644,10 @@ fn operand(e: &Expr, at: u8) -> String {
 /// what computes or compares is in parentheses, and a literal before a `??`
 /// too, whose default nothing would read.
 fn beside_coalesce(e: &Expr, before: bool) -> String {
+    let e = match e {
+        Expr::Constant(constant) => constant.written(),
+        e => e,
+    };
     let is_a_literal = |e: &Expr| match e {
         Expr::Int(n) => *n != i64::MIN,
         Expr::Bool(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {

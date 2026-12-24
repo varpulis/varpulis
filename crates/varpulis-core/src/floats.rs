@@ -464,6 +464,11 @@ impl Floats {
     }
 
     fn walk_literal(&self, literal: &mut Expr, held: &Held) {
+        // What another constant holds, as this type has it.
+        let read = literal.literal();
+        if !std::ptr::eq(read, literal) {
+            *literal = read.clone();
+        }
         match (held, literal) {
             (Held::Float, literal) => {
                 if let Some(n) = constant::integer(literal) {

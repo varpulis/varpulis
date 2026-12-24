@@ -622,7 +622,7 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
 fn params_to_json(params: &[ConnectorParam]) -> serde_json::Value {
     let param = |p: &ConnectorParam| {
         if p.name == TOPIC {
-            serde_json::json!({ "name": p.name, "value": config_value_to_string(&p.value) })
+            serde_json::json!({ "name": p.name, "value": config_value_to_string(&p.value.held()) })
         } else {
             serde_json::json!({ "name": p.name })
         }
@@ -693,6 +693,7 @@ fn expr_to_short_string(expr: &Expr) -> String {
         Expr::Duration(ns) => format_duration_ns(*ns),
         Expr::Timestamp(ns) => format!("@{ns}"),
         Expr::Ident(name) => name.clone(),
+        Expr::Constant(constant) => expr_to_short_string(constant.written()),
         Expr::Array(items) => {
             let parts: Vec<String> = items.iter().map(expr_to_short_string).collect();
             format!("[{}]", parts.join(", "))

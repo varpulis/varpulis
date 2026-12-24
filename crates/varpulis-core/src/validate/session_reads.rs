@@ -707,7 +707,7 @@ fn structural_reads(expr: &Expr, alias: &str, is_alias: &dyn Fn(&str) -> bool) -
             {
                 return expr.reads_alias(alias);
             }
-            match right.as_ref() {
+            match right.literal() {
                 Expr::Member { expr: object, .. } => match object.as_ref() {
                     Expr::Ident(name) if is_alias(name) => name == alias,
                     _ => expr.reads_alias(alias),

@@ -169,8 +169,8 @@ stream ManyFailures = AuthEvent
 It is read by a stream, a pattern, a function, the parameters of a `connector`,
 of a `.from()` and of a `.to()` (`url: API_URL`), and the text of an
 [`.alert()`](#alert-notifications). `.select(user, LIMIT)` gives it under its
-name, unless an event of the program declares a field `LIMIT`, which it gives
-then.
+name, unless an event of the program declares a field `LIMIT`, or the event read
+there holds a result of that name: it gives that field then.
 
 An entry of a constant is its value as well: `LIMITS.high`, `LIMITS["high"]`,
 `PORTS[0]`. One that the constant does not hold, `LIMITS.hihg`, is refused where
@@ -204,11 +204,12 @@ parameters and the names its body gives a value, a block's own `let`; and
 A name says one thing. Two `let`, `const` or `var` of one name at the top
 level are refused (E018), unless they are the same line twice, and so is a
 field that an `event` declares twice, with two types. So is the name of a
-constant, read where an `.aggregate()`, an `.emit()` or a
-`.select(total: ...)` above, or of the stream that is read, gives a result of
-that name, where the pattern or the matches that are read have a step of that
-name, and where the `emit` of a function gives a field of it, after a
-`.process()` or by the type it emits:
+constant, read where the event holds something else under that name: what an
+`.aggregate()`, an `.emit()` or a `.select()` gives, in the stream, in one that
+it reads or in a source of its `join()`; a step of the pattern or of the matches
+that are read; and a field that the `emit` of a function gives after a
+`.process()`, or that an `emit T(...)` or an `.emit as T(...)` gives to the
+events `T` that no `event` declares:
 
 ```vpl
 const highest = 100
@@ -221,15 +222,20 @@ stream Sums = Sale
 ```
 
 Were the constant named `total`, the `total` of the `.where()` would say
-either of the two: rename one of them. A constant given on under its own name
-is the constant still: `limit: limit`, and in an `.aggregate()` also
-`limit: last(limit)`, or `first`, `min` or `max` of it. After a `join()`, a
-result of a source is read under the name of the source, `Sums.total`, and
-`total` alone is the constant. A key is the name of a field, and is refused
-where a constant has that name: `.partition_by(user)` next to a `const user`.
+either of the two: rename one of them. An alias says which: `s.total`, or
+`Sums.total` after a `join()`, is the result. A constant given on under its own
+name is the constant still: `limit: limit`, and in an `.aggregate()` also
+`limit: last(limit)`, or `first`, `min` or `max` of it. A key is the name of a
+field, and is refused where a constant has that name: `.partition_by(user)` next
+to a `const user`. Every event has a `timestamp` and an `event_type`, and every
+match a `match_duration_ms` and a `match_count`: a constant of one of these names
+is refused where it is declared, once a stream reads that name.
 
-The constants of a program, copied in each other, hold at most 1,000,000
-values, and a program past that is refused when it is read.
+A program holds a constant once, however many places read it: a hundred streams
+that look a field up in a list of 10,000 addresses share the list. The constants
+of a program, copied in each other and in the texts that name them, hold at most
+1,000,000 values, and one of them nests lists and maps 64 deep at most, as any
+value does. A program past either is refused when it is read.
 
 ### What is read once, at load
 
@@ -308,10 +314,12 @@ number among strings.
 A field may hold a value of any kind, and so may what a function of the
 program gives: nothing is refused for those. A name that an `.aggregate()`, a
 `.select()` or an `.emit()` gives is what its expression gives, a number for
-`n: count()`. Where a constant decides a test, as `LIMIT == "none"` does in
-`LIMIT == "none" or n * 2 > LIMIT`, the rest of the stream, or of the function,
-may be written for another value of the constant: only the conditions of its
-`.where()`, `.having()` and `where` are judged, each as a whole.
+`n: count()`. Where constants alone decide a condition, as `LIMIT == "none"`,
+what it leaves out may be written for another value of them, and is not judged:
+the other side of its `and` or its `or`, as in
+`LIMIT == "none" or n * 2 > LIMIT`, the branch of an `if` that it does not take,
+what follows an `if` that always returns, and a stream whose `.where()` it makes
+false. The rest is judged as anywhere.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a

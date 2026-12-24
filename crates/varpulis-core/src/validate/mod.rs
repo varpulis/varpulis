@@ -11,6 +11,7 @@ pub mod builtins;
 mod called;
 mod calls;
 mod checks;
+mod clashes;
 mod constants;
 mod declared;
 pub mod filters;
@@ -31,9 +32,12 @@ mod values;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[doc(hidden)]
+pub use clashes::put_by_place;
 use constants::{Computed, Constant};
 use declared::Declared;
 pub(crate) use declared::MOST_EXTENDED;
+use kinds::Kinds;
 use scope::SymbolTable;
 use shapes::Shapes;
 
@@ -200,10 +204,11 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
-    /// The `let`s and the `const`s of the program that hold a literal. The
-    /// parser puts the value in the place of the name, but where a result has
-    /// that name.
+    /// The `let`s and the `const`s of the program that hold a literal.
     constants: HashMap<String, Constant>,
+    /// What the items of a list are, for each list of a constant that an `in`
+    /// looks a value up in.
+    listed: HashMap<*const crate::ast::Expr, Kinds>,
     /// The others, whose value is computed.
     computed: HashMap<String, Computed>,
     /// What each `type A = B` stands for.
@@ -221,6 +226,7 @@ impl Validator {
             declared: Rc::default(),
             parameters: HashMap::new(),
             constants: HashMap::new(),
+            listed: HashMap::new(),
             computed: HashMap::new(),
             aliases: HashMap::new(),
         }

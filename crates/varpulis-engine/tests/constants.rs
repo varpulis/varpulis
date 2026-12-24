@@ -8,7 +8,8 @@
 mod common;
 
 use common::assert_linear;
-use varpulis_engine::Program;
+use serde_json::json;
+use varpulis_engine::{CompileOptions, EvalBudget, Program};
 
 fn fires(src: &str, json: &str) -> bool {
     let mut program = Program::compile(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
@@ -92,14 +93,13 @@ fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
             let src = format!("{}\nstream R = T\n    .emit(v: k{n})\n", chain(n, "[K]"));
             let error = Program::check(&src).expect_err("too deep");
             let message = error.to_string();
-            assert!(message.contains("nesting exceeds"), "{message}");
-            // `k0` is one level, so `k256`, line 257, is the first past 256.
-            assert!(message.contains("Line 257"), "{message}");
-            assert!(message.contains("`k255`"), "{message}");
+            // `k64`, line 65, is the last that nests no deeper than a value.
+            assert!(message.contains("Line 66"), "{message}");
+            let says = "The constant `k65` nests lists or maps deeper than 64 levels";
+            assert!(message.contains(says), "{message}");
             src
         };
-        // Each `[k]` nests one level more: 4000 overflowed the stack.
-        for n in [300, 4000, 20_000] {
+        for n in [65, 4000, 20_000] {
             let src = refused(n);
             assert!(Program::compile(&src).is_err());
         }
@@ -111,30 +111,21 @@ fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
 }
 
 #[test]
-fn a_constant_that_makes_a_stream_too_deep_is_refused_there() {
+fn a_constant_nests_as_deep_as_a_value() {
     on_worker_stack(|| {
-        // A map nested 60 levels is a value, and is emitted.
-        let src = format!("{}\nstream R = T\n    .emit(v: k60)\n", chain(60, "{a: K}"));
-        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
-        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
-        assert_eq!(emits.len(), 1);
-        let consts = chain(250, "{a: K}");
-        // 250 fits, alone and in a shallow expression, as an expression: the
-        // map it builds nests past the 64 levels a value may, so its
-        // evaluation is cut and counted.
-        let src = format!("{consts}\nstream R = T\n    .emit(v: k250)\n");
-        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
-        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
-        assert!(emits.is_empty());
-        assert_eq!(program.losses().calls_cut, 1);
-        // Ten levels further down, it does not.
-        let deep = format!("{}k250", "1 ** ".repeat(10));
-        let src = format!("{consts}\nstream R = T\n    .emit(v: {deep})\n");
-        let error = Program::compile(&src).expect_err("too deep once substituted");
-        let message = error.to_string();
-        assert!(message.contains("nesting exceeds"), "{message}");
-        assert!(message.contains("`k250`"), "{message}");
-        assert!(Program::check(&src).is_err());
+        for wrap in ["[K]", "{a: K}", "{a: [K]}"] {
+            let n = if wrap.len() > 6 { 32 } else { 64 };
+            let gives = |value: String| {
+                let consts = chain(n, wrap);
+                let src = format!("{consts}\nstream R = T\n    .emit(v: {value})\n");
+                let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+                let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
+                (emits.len(), program.losses().calls_cut)
+            };
+            assert_eq!(gives(format!("k{n}")), (1, 0), "{wrap}");
+            // One level more is no value: the evaluation that makes it is cut.
+            assert_eq!(gives(format!("[k{n}]")), (0, 1), "{wrap}");
+        }
     });
 }
 
@@ -183,4 +174,50 @@ fn a_large_constant_read_by_many_streams_is_not_refused() {
     let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
     let emits = program.feed_json("T", br#"{"n": "ioc42"}"#).unwrap();
     assert_eq!(emits.len(), 100);
+}
+
+/// The program holds a constant, and no evaluation builds it: one that reads it
+/// pays for what it looks at.
+#[test]
+fn a_constant_costs_an_evaluation_what_it_looks_at() {
+    let joined = |write: fn(u32) -> String| (0..10_000).map(write).collect::<Vec<_>>().join(", ");
+    let declared = format!(
+        "const HOSTS = [{}]\nconst PORTS = {{all: {{{}}}}}\n\
+         fn at(hosts: [str], i: int) -> str:\n    return hosts[i]\n\n",
+        joined(|i| format!("'host{i}'")),
+        joined(|i| format!("port{i}: {i}")),
+    );
+    for (read, gives, steps) in [
+        ("n in HOSTS", json!(true), 60),
+        ("len(HOSTS)", json!(10_000), 20),
+        ("HOSTS[i]", json!("host9999"), 20),
+        ("at(HOSTS, i)", json!("host9999"), 20),
+        ("PORTS.all.port42", json!(42), 20),
+        ("PORTS.all[p]", json!(9999), 20),
+        ("len([HOSTS, HOSTS])", json!(2), 20),
+    ] {
+        let src = format!("{declared}stream R = T\n    .emit(v: {read})\n");
+        let options = CompileOptions::new().eval_budget(EvalBudget::new(steps, 1_000));
+        let mut program = Program::compile_with(&src, &options).unwrap_or_else(|e| panic!("{e}"));
+        let event = br#"{"n": "host42", "i": 9999, "p": "port9999"}"#;
+        let emits = program.feed_json("T", event).unwrap();
+        assert_eq!(program.losses(), Default::default(), "{read}");
+        assert_eq!(emits[0].to_json()["v"], gives, "{read}");
+    }
+}
+
+/// An entry of a constant is found once for each place that reads it, whatever
+/// else the constant holds.
+#[test]
+fn entries_of_a_constant_are_read_in_linear_time() {
+    assert_linear("entries of a constant", 250, 3, |n| {
+        let joined = |write: &dyn Fn(usize) -> String| {
+            let all: Vec<String> = (0..n).map(write).collect();
+            all.join(", ")
+        };
+        let entries = joined(&|i| format!("k{i}: {i}"));
+        let reads = joined(&|i| format!("x{i}: BIG.k{i}"));
+        let src = format!("const BIG = {{{entries}}}\nstream R = T\n    .emit({reads})\n");
+        assert!(fires(&src, "{}"));
+    });
 }
