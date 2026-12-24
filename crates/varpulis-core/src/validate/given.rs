@@ -693,6 +693,7 @@ impl<'a, 'p> Stood<'a, 'p> {
 /// operator has given other fields ([`the_event_before`]).
 fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
     let (event, steps, judged) = match at.mode {
+        Mode::Step(reads) if reads.key == Some(name) => return None,
         Mode::Step(reads) => (&*reads.event, &reads.steps, Some(&reads.steps[reads.at])),
         Mode::Event(event) => (event, &event.matched, None),
         Mode::Item(_) | Mode::AtLoad => return None,

@@ -163,8 +163,10 @@ pub(super) fn of_functions<'p>(
                     todo.extend(functions.map(|function| (function, call.clone())));
                 }
             }
-            Stmt::PatternDecl { expr, .. } => {
-                for (condition, reads) in shapes.pattern(expr) {
+            Stmt::PatternDecl {
+                expr, partition_by, ..
+            } => {
+                for (condition, reads) in shapes.pattern(expr, partition_by.as_ref()) {
                     if let Reads::Step(step) = reads {
                         let call = Call::InAStep(step, stmt.span);
                         let functions = called_in(condition).into_iter();

@@ -248,7 +248,7 @@ fn statement<'p>(
             ..
         } => {
             let events = names::of_the_steps(pattern);
-            for (e, reads) in &shapes.pattern(pattern) {
+            for (e, reads) in &shapes.pattern(pattern, partition_by.as_ref()) {
                 if let Reads::Step(step) = reads {
                     let at = At::of(reads).decided(decided).over(&events);
                     filter(v, e, at.unheard(emitting), &step.place(), span);

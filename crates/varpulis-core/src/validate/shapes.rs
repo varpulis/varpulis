@@ -1544,6 +1544,8 @@ pub(super) struct StepReads<'p> {
     /// field of an alias not bound yet is refused (E039). Not so between
     /// the operands of an `and` or an `or`.
     pub(super) in_order: bool,
+    /// The key written with the pattern, a field of the event of each step.
+    pub(super) key: Option<&'p str>,
 }
 
 impl<'p> StepReads<'p> {
@@ -1968,8 +1970,14 @@ impl<'p> Shapes<'p> {
             .collect()
     }
 
-    /// The condition of each step of a named pattern that has one.
-    pub(super) fn pattern(&self, pattern: &'p SasePatternExpr) -> Vec<(&'p Expr, Reads<'p>)> {
+    /// The condition of each step of a named pattern that has one, by its
+    /// `partition by`. The key that a stream gives the pattern is not read here:
+    /// another may give none.
+    pub(super) fn pattern(
+        &self,
+        pattern: &'p SasePatternExpr,
+        key: Option<&'p Expr>,
+    ) -> Vec<(&'p Expr, Reads<'p>)> {
         let steps = self.read_by_alias(self.pattern_steps(pattern));
         let in_order = matches!(
             pattern,
@@ -1986,6 +1994,7 @@ impl<'p> Shapes<'p> {
                     at,
                     moved: false,
                     in_order,
+                    key: key.and_then(key_field),
                 });
                 Some((item.filter.as_ref()?, reads))
             })
@@ -2005,6 +2014,10 @@ impl<'p> Shapes<'p> {
             .iter()
             .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
         let steps = self.read_by_alias(self.steps(source, ops, last_arrow));
+        let written = ops.iter().enumerate().find_map(|(at, op)| match op {
+            StreamOp::PartitionBy(e) => Some((key_field(e)?, key_of(e), Some(at))),
+            _ => None,
+        });
         let judged = |at: usize, moved: bool| {
             Reads::Step(StepReads {
                 event: self.event(steps[at].event_type),
@@ -2012,6 +2025,7 @@ impl<'p> Shapes<'p> {
                 at,
                 moved,
                 in_order: true,
+                key: written.map(|(field, ..)| field),
             })
         };
         // The key of a pattern is the stream's.
@@ -2040,10 +2054,6 @@ impl<'p> Shapes<'p> {
             }
             shape
         } else {
-            let written = ops.iter().enumerate().find_map(|(at, op)| match op {
-                StreamOp::PartitionBy(e) => Some((key_field(e)?, key_of(e), Some(at))),
-                _ => None,
-            });
             // The numbers of the match, but where a step `match` may have a
             // field `count`.
             let a_step = steps.iter().any(|step| step.alias == Some("match"));

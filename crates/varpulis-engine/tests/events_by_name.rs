@@ -572,6 +572,53 @@ fn a_field_of_the_event_at_hand_comes_first() {
     assert_eq!(results(&tested, fed), vec![json!({ "x": 5 })]);
 }
 
+/// The key of a pattern is a field of the event of each step, so it is that field
+/// in a condition too, where a step has its name. One that a stream gives to a
+/// named pattern is not: another stream may read the pattern without it.
+#[test]
+fn the_key_of_a_pattern_is_a_field_in_its_conditions() {
+    let fed: Events<'_> = &[
+        ("Login", r#""id": 1, "user": "ann""#),
+        ("Action", r#""of": 1, "n": 5, "user": "ann""#),
+    ];
+    let functions = "fn is_ann(user: any) -> any:\n    return user == \"ann\"\n\n\
+                     fn id_of(event: any) -> any:\n    return event.id\n\n";
+    for condition in [
+        "is_ann(user)",
+        "user is not null",
+        "[user][0] == \"ann\"",
+        "len(user) == 3",
+        "user.id == of and is_ann(user)",
+    ] {
+        for program in [
+            format!(
+                "stream S = Login as user -> Action where {condition} as a\n    .within(1h)\n    \
+                 .partition_by(user)\n    .emit(x: a.n)\n"
+            ),
+            format!(
+                "stream S = Login as user -> Action as a\n    .where({condition})\n    .within(1h)\n    \
+                 .partition_by(a.user)\n    .emit(x: a.n)\n"
+            )
+            .replace("== of", "== a.of"),
+            format!(
+                "pattern P = Login as user -> Action where {condition} as a within 1h partition by user\n\
+                 stream S = P\n    .emit(x: a.n)\n"
+            ),
+        ] {
+            let program = format!("{functions}{program}");
+            assert_eq!(warnings(&program), Vec::<String>::new(), "{program}");
+            assert_eq!(results(&program, fed), [json!({ "x": 5 })], "{program}");
+        }
+    }
+    for by in ["", "\n    .partition_by(user)"] {
+        let program = format!(
+            "{functions}pattern P = Login as user -> Action where id_of(user) == of as a within 1h\n\
+             stream S = P{by}\n    .emit(x: a.n)\n"
+        );
+        assert_eq!(results(&program, fed), [json!({ "x": 5 })], "{program}");
+    }
+}
+
 /// The events of a type that nothing declares may have a field of any name: `o`
 /// is that field, but where it is given to a function or under another name.
 #[test]
