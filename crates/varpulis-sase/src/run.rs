@@ -275,8 +275,10 @@ impl Run {
     /// starts at the run's latest event, and no hidden event is inside it.
     /// The parts of each forbidden event's condition that read the event
     /// alone are those the engine read once for the event (`EventParts`).
-    pub(crate) fn absence_sees_in(
-        &self,
+    /// Where an `and` holds an event that came before it, that one may have
+    /// ended the absence: it is noted, as an event that the run does not hide.
+    pub(crate) fn absence_ends_with(
+        &mut self,
         event: &varpulis_core::Event,
         evaluator: Option<&dyn ExprEvaluator>,
         parts: &EventParts,
@@ -287,6 +289,7 @@ impl Run {
                 .pending_negations
                 .iter()
                 .any(|n| n.violated_in(event, &self.captured, evaluator, parts))
+            && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
     }
 
     /// Whether the earliest event the run has taken whose time was read is

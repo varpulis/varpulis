@@ -48,6 +48,20 @@ fn gives_and_loses(program: &str, of: &[(&'static str, &str, i64)]) -> (Vec<Valu
     (given, loaded.losses().and_events_evicted)
 }
 
+/// What `program` gives for events of one user, each stamped at its second,
+/// which is its `n` too.
+fn gives_at(program: &str, of: &[(&str, i64)]) -> Vec<Value> {
+    let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+    let mut out = Vec::new();
+    for (kind, at) in of {
+        let time = format!("2026-12-22T10:00:{at:02}Z");
+        let json = format!(r#"{{"@timestamp": "{time}", "u": "ann", "n": {at}}}"#);
+        out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
+    }
+    out.extend(loaded.end_of_input().unwrap());
+    out.iter().map(fields_of).collect()
+}
+
 fn fields_of(emit: &varpulis_engine::Emit) -> Value {
     let mut json = emit.to_json();
     let map = json.as_object_mut().unwrap();
@@ -302,22 +316,12 @@ fn events_that_can_no_longer_be_taken_leave_their_place() {
 fn a_forbidden_event_stamped_before_the_one_that_waits_is_let_pass() {
     let pattern = "Vpn as v and Badge where u == v.u as b";
     let vpl = program(pattern, "\n    .not(Cancel)", "v: v.n, b: b.n");
-    let gives = |of: [(&str, i64); 3]| {
-        let mut loaded = Program::compile(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
-        let mut out = Vec::new();
-        for (kind, at) in of {
-            let time = format!("2026-12-22T10:00:{at:02}Z");
-            let json = format!(r#"{{"@timestamp": "{time}", "u": "ann", "n": {at}}}"#);
-            out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
-        }
-        out.iter().map(fields_of).collect::<Vec<Value>>()
-    };
     for last in [6, 4] {
-        let given = gives([("Badge", 5), ("Cancel", 3), ("Vpn", last)]);
+        let given = gives_at(&vpl, &[("Badge", 5), ("Cancel", 3), ("Vpn", last)]);
         assert_eq!(given, [json!({"v": last, "b": 5})], "a Vpn at {last} s");
     }
     for (forbidden, last) in [(3, 3), (3, 2), (5, 6), (6, 7)] {
-        let given = gives([("Badge", 5), ("Cancel", forbidden), ("Vpn", last)]);
+        let given = gives_at(&vpl, &[("Badge", 5), ("Cancel", forbidden), ("Vpn", last)]);
         assert!(given.is_empty(), "a Cancel at {forbidden} s: {given:?}");
     }
 }
@@ -482,6 +486,23 @@ fn an_event_that_waits_ends_the_absence_before_the_and_only_if_it_is_taken() {
     assert_eq!(gives(&vpl, &[order, other, mine, login]), matched);
     // A cancellation after an operand took an event is past the absence.
     assert_eq!(gives(&vpl, &[order, login, cancel, mine]), matched);
+}
+
+/// So does one that is read late, stamped inside the closure that the absence
+/// follows: it comes after the event that waits, which an operand takes.
+#[test]
+fn an_event_that_waits_ends_the_absence_before_a_forbidden_one_that_is_late() {
+    let pattern =
+        "Order as o -> all Print as p -> NOT Cancel -> (Vpn as v and Badge where u == v.u as b)";
+    let vpl = program(pattern, "\n    .longest()", "p: count(p), v: v.n, b: b.n");
+    let printed = [("Order", 0), ("Print", 5), ("Print", 8)];
+    let gives = |of: [(&str, i64); 3]| gives_at(&vpl, &[&printed[..], &of[..]].concat());
+    for late in [6, 9] {
+        let given = gives([("Badge", 10), ("Cancel", late), ("Vpn", 12)]);
+        assert_eq!(given, [json!({"p": 2, "v": 12, "b": 10})], "at {late} s");
+        let given = gives([("Cancel", late), ("Badge", 10), ("Vpn", 12)]);
+        assert!(given.is_empty(), "first, at {late} s: {given:?}");
+    }
 }
 
 /// The same in an alternative of an `or`, and in a program put back from its

@@ -4231,7 +4231,7 @@ impl SaseEngine {
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
                 if ordered && run.hides(event.timestamp) {
-                    if run.absence_sees_in(&event, evaluator, parts) {
+                    if run.absence_ends_with(&event, evaluator, parts) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
                         }
@@ -4636,7 +4636,7 @@ impl SaseEngine {
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere.
             if event_time && run.hides(event.timestamp) {
-                if run.absence_sees_in(&event, self.evaluator.as_deref(), &self.parts) {
+                if run.absence_ends_with(&event, self.evaluator.as_deref(), &self.parts) {
                     if !run.or_families.is_empty() {
                         pass.release(&self.nfa, run);
                     }
