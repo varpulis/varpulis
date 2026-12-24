@@ -80,10 +80,11 @@ holds within its window ([Window Interaction](#window-interaction)). An inner
 join emits one result per event that finds a match on every other source.
 An event that two sources give, `Order` and
 `stream Large = Order.where(amount > 100)`, comes by each in turn: first by
-the source it reaches through fewer streams. When it goes through as many to
-reach each, its two ways part at two streams, and it comes first by the way of
-the one declared first. So `left_join(Order, Large)` gives a large order
-matched with itself, and any other alone.
+the source it reaches through fewer streams, those with no operator left out.
+When it goes through as many to reach each, its two ways part at two streams,
+and it comes first by the way of the one declared first. So
+`left_join(Order, Large)` gives a large order matched with itself, and any
+other alone.
 
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the
@@ -221,6 +222,11 @@ source reads, is refused too (E024): the join takes the events of such a source
 as they come, so the setting would not reach it. Write it on the join, after
 `join(...)`, where it applies to every source.
 
+An outer join closes on the clock, so neither of its sources is a session
+window or a count window whose events go on without an `.aggregate()`, or reads
+one through any chain of streams (E017,
+[When windows close](windows-aggregations.md#when-windows-close)).
+
 A refused form, for reference:
 
 <!-- engine-refuses: E016 -->
@@ -341,7 +347,8 @@ payment can come any more:
 
 - **The clock of the payments is past 9:05.** It is the slowest clock of the
   event types feeding the other source, each held back by the `.watermark()`
-  of the streams on the way, as the clock of a window is
+  of the streams on the way, and by the length of a window there whose events
+  go on without an `.aggregate()`, as the clock of a window is
   ([When windows close](windows-aggregations.md#when-windows-close)). Each
   event of those types moves it, whatever its key, and those that a filter of
   the source stops too. A type that has not been read yet holds the order, as
@@ -349,8 +356,8 @@ payment can come any more:
   source and no transfer yet, a card payment of 9:06 does not let the order
   out.
 - **Or the payments are too far behind**: the newest clock of all the types
-  feeding the join, each held back in the same way, less the join's lag, is
-  past 9:05. The lag is one window unless `lag:` sets it
+  feeding the join, each held back by those `.watermark()`s alone, less the
+  join's lag, is past 9:05. The lag is one window unless `lag:` sets it
   ([Clocks and Bounds](#clocks-and-bounds)), so when no payment comes at all,
   the order comes out at the first order stamped after 9:10.
 - **The join's delay comes on top**: with `.watermark(out_of_order: 30s)` or
@@ -396,6 +403,10 @@ stream UnpaidOrders = left_join(Order, Payment)
     .emit(order: Order.order_id, amount: Order.amount)
 ```
 
+An order whose `order_id` is `null` matches a payment whose `order_id` is
+`null`, and that pair passes the `.where()` as well. Where a key can be
+`null`, write `Payment.timestamp is null`: every payment has a time.
+
 An absence says it of the payments that come after the order:
 
 ```vpl
@@ -409,18 +420,22 @@ stream UnpaidOrders = Unpaid
 ```
 
 When each order has a key of its own and no payment comes before its order,
-the two give the same orders at the same times. They differ in four ways:
+the two give the same orders at the same times. They differ where:
 
-- a payment stamped up to 5 minutes before its order pays it in the join, and
-  does not in the absence;
-- one payment pays one order of its key in the join, the last one taken; it
-  ends the wait of each of them in the absence;
-- the join gives up the payments that are further behind the orders than its
-  lag, one window unless `lag:` sets it. The absence waits for the clock of the
-  payments, however far the orders have gone, and says nothing before the first
-  payment;
-- at the end of the input, the join gives every order left. An absence whose
-  5 minutes no event has passed gives nothing.
+- a payment is stamped up to 5 minutes before its order: it pays it in the
+  join, and does not in the absence;
+- two orders have one key: a payment pays one of them in the join, the last one
+  taken, and ends the wait of both in the absence;
+- the payments are further behind the orders than the join's lag, one window
+  unless `lag:` sets it: the join gives them up. The absence waits for the
+  clock of the payments, however far the orders have gone, and says nothing
+  before the first payment;
+- an order has no `order_id`, or comes too late for the join
+  ([Events Out of Order](#events-out-of-order)): the absence gives it, and the
+  join leaves it out and counts it, in `filters_without_value` or in
+  `late_events`;
+- the input ends: the join gives every order left. An absence whose 5 minutes
+  no event has passed gives nothing.
 
 ---
 
@@ -565,9 +580,12 @@ those without a key included
 For the pairs, a source that reads several types,
 `stream Paid = merge(Card, Transfer)`, is as far as the one that is ahead. With
 `.window(5m)`, a card payment of 9:06 lets the order of 9:00 go from the pairs,
-and a transfer of 9:04 that comes after it does not match the order. Write how
-far one type comes behind the other in the `.watermark()` of the join: with
-`.watermark(out_of_order: 2m)`, that transfer does.
+and a transfer of 9:04 that comes after it does not match the order. A
+`.watermark()` on a stream above the join changes nothing there: the order waits
+for it before it comes out alone, and a payment of 9:04 that comes meanwhile
+does not match it. Write how far the payments come behind one another in the
+`.watermark()` of the join: with `.watermark(out_of_order: 2m)`, that transfer
+matches the order.
 
 Each source of a join has a clock: the latest time of an event the join has
 taken from it, none before its first. The newest clock is the latest of
