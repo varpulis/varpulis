@@ -342,9 +342,9 @@ fn of(event_type: &str, name: &'static str, kind: usize) -> Event {
 }
 
 /// The kinds of `x` in the results of `S`.
-fn passed(emits: &[Emit]) -> Vec<usize> {
+fn passed<'e>(emits: impl IntoIterator<Item = &'e Emit>) -> Vec<usize> {
     let kinds = emits
-        .iter()
+        .into_iter()
         .map(|emit| emit.event.get_int("x").unwrap() as usize);
     let mut kinds: Vec<_> = kinds.collect();
     kinds.sort_unstable();
@@ -410,6 +410,58 @@ fn a_comparison_with_what_the_program_writes() {
     }
 }
 
+/// Whether each event of a closure, one of each kind that holds it in `held`, is asked
+/// alone what comes after the closure: `test`, in turn with an event of each kind that
+/// holds it in `read`. A step gives a match for those that it `holds` for, and an absence
+/// and a `.not()` for the others.
+fn each_waits(
+    events: &str,
+    test: &str,
+    [held, read]: [&'static str; 2],
+    holds: impl Fn(usize, usize) -> bool,
+) {
+    let declared = if events.is_empty() {
+        ""
+    } else {
+        "event First:\n    turn: int\nevent Last:\n    turn: int\n"
+    };
+    // A turn is over when the next one begins.
+    let within = KINDS.len() + 3;
+    let program = format!(
+        "{events}{declared}\
+         stream Step = First as f\n    -> all A as a\n    -> B where {test}\n    \
+         .within({within}s)\n    .emit(x: a.kind, turn: f.turn)\n\
+         pattern Alone = First as f\n    -> all A as a\n    -> NOT B where {test}\n    \
+         within {within}s\n\
+         stream Absence = Alone\n    .emit(x: a.kind, turn: f.turn)\n\
+         stream Not = First as f\n    -> all A as a\n    -> Last as l\n    \
+         .within({within}s)\n    .not(B where {test})\n    .emit(x: a.kind, turn: f.turn)"
+    );
+    let first = |turn: usize| Event::new("First").with_field("turn", turn as i64);
+    let kinds = || 0..KINDS.len();
+    let mut fed = Vec::new();
+    for turn in kinds() {
+        fed.push(first(turn));
+        fed.extend(kinds().map(|kind| of("A", held, kind)));
+        fed.extend([of("B", read, turn), Event::new("Last"), Event::new("Last")]);
+    }
+    fed.push(first(KINDS.len()));
+    let (emits, _) = run(&program, fed);
+    for (turn, at_hand) in KINDS.iter().enumerate() {
+        for (stream, fit) in [("Step", true), ("Absence", false), ("Not", false)] {
+            let given = emits.iter().filter(|e| {
+                *e.event.event_type == *stream && e.event.get_int("turn") == Some(turn as i64)
+            });
+            let expected: Vec<_> = kinds().filter(|kind| holds(*kind, turn) == fit).collect();
+            assert_eq!(
+                passed(given),
+                expected,
+                "{stream}, {at_hand} at hand\n{program}"
+            );
+        }
+    }
+}
+
 /// In a step: the runs of an earlier step that hold a value of each kind, few of
 /// them, which are read one by one, or many, which the engine files by their
 /// values.
@@ -422,8 +474,16 @@ fn a_comparison_in_a_step() {
                 "stream S = A as a\n    -> B where {test} as b\n    .within(1h)\n    \
                  .emit(x: a.kind)"
             );
+            let (held, read) = if left == "l" { ("r", "l") } else { ("l", "r") };
+            each_waits("", &test, [held, read], |kind, at_hand| {
+                let (l, r) = if left == "l" {
+                    (at_hand, kind)
+                } else {
+                    (kind, at_hand)
+                };
+                says(l, r) == Some(true)
+            });
             for copies in [1, 4] {
-                let (held, read) = if left == "l" { ("r", "l") } else { ("l", "r") };
                 for (at_hand, its_kind) in KINDS.iter().enumerate() {
                     let kinds = (0..copies).flat_map(|_| 0..KINDS.len());
                     let mut events: Vec<_> = kinds.map(|kind| of("A", held, kind)).collect();
@@ -619,31 +679,32 @@ fn a_step_on_a_field_declared_a_duration_or_a_date() {
                     ("l", "a.r")
                 };
                 let test_there = written(test, left, right);
-                let events = if held == "l" {
+                let declaring = if held == "l" {
                     declared.events("A", "B")
                 } else {
                     declared.events("B", "A")
                 };
                 let program = format!(
-                    "{events}stream S = A as a\n    -> B where {test_there} as b\n    \
+                    "{declaring}stream S = A as a\n    -> B where {test_there} as b\n    \
                      .within(1h)\n    .emit(x: a.kind)"
                 );
                 let read = if held == "l" { "r" } else { "l" };
+                let holds = |kind: usize, at_hand: usize| {
+                    let (l, r) = match held {
+                        "l" => (kind, at_hand),
+                        _ => (at_hand, kind),
+                    };
+                    declared.says(test, l, r) == Some(true)
+                };
+                each_waits(&declaring, &test_there, [held, read], holds);
                 for copies in [1, 4] {
                     for (at_hand, its_kind) in KINDS.iter().enumerate() {
                         let kinds = (0..copies).flat_map(|_| 0..KINDS.len());
                         let mut events: Vec<_> = kinds.map(|kind| of("A", held, kind)).collect();
                         events.push(of("B", read, at_hand));
                         let (emits, _) = run(&program, events);
-                        let holds = |kind: &usize| {
-                            let (l, r) = match held {
-                                "l" => (*kind, at_hand),
-                                _ => (at_hand, *kind),
-                            };
-                            declared.says(test, l, r) == Some(true)
-                        };
                         let all = (0..KINDS.len()).flat_map(|kind| vec![kind; copies]);
-                        let expected: Vec<_> = all.filter(holds).collect();
+                        let expected: Vec<_> = all.filter(|kind| holds(*kind, at_hand)).collect();
                         assert_eq!(
                             passed(&emits),
                             expected,
@@ -749,6 +810,57 @@ fn a_trend_of_a_field_declared_a_duration_or_a_date() {
                     assert_eq!(passed(&emits), [taken; 4], "{program}\n{first} {second}");
                 }
             }
+        }
+    }
+}
+
+/// A key of a trend is read as its `==` reads it, on either side of it: an event that is
+/// not equal is of another trend, and two trends that begin with equal values are one.
+#[test]
+fn a_key_declared_a_time() {
+    let day = "2026-01-01";
+    let midnight = "2026-01-01T00:00:00Z";
+    let numbers = [
+        Value::Float(5000.0),
+        Value::str("5s"),
+        Value::Int(1),
+        Value::str("1970-01-01T00:00:05Z"),
+        Value::Int(5000),
+    ];
+    let texts = [day, midnight, day].map(Value::str);
+    let two = || vec![Value::str(day), Value::str(midnight)];
+    for (held, own, firsts, keys, counts) in [
+        (
+            "duration",
+            "timestamp",
+            vec![Value::Int(5000)],
+            &numbers[..],
+            &[3][..],
+        ),
+        ("timestamp", "duration", two(), &texts, &[1, 2]),
+        ("timestamp", "timestamp", two(), &texts, &[3]),
+        ("any", "timestamp", two(), &texts, &[3]),
+        ("timestamp", "any", two(), &texts, &[3]),
+        ("any", "any", two(), &texts, &[1, 2]),
+    ] {
+        for key in ["k == a.k", "a.k == k"] {
+            let program = format!(
+                "event A:\n    k: {held}\nevent B:\n    k: {own}\n    v: int\n\
+                 stream S = A as a\n    -> all B where {key} and v > b.v as b\n    \
+                 .within(1h)\n    .emit(x: count(b))"
+            );
+            let begin = firsts
+                .iter()
+                .map(|k| Event::new("A").with_field("k", k.clone()));
+            let next = |(k, v): (&Value, i64)| {
+                let event = Event::new("B").with_field("k", k.clone());
+                event.with_field("v", v)
+            };
+            // The last ones go down, which ends each trend.
+            let events = begin.chain(keys.iter().zip(1..).map(next));
+            let ended = events.chain(keys.iter().zip([0; 5]).map(next));
+            let (emits, _) = run(&program, ended.collect());
+            assert_eq!(passed(&emits), counts, "{program}");
         }
     }
 }

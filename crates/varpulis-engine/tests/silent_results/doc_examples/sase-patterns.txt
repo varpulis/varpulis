@@ -258,6 +258,25 @@ events:
 @21m LoginFailed { user_id: 2 }
 end
 
+example: stream Refunded = Login as l
+says: "Each event waits for its own": "The closure ends at the first event
+  that the step takes for one of its events, and the others wait on for
+  theirs, until the `within`: with purchases of orders 1 and 2, a refund of
+  order 2 gives the match of the second purchase, and a later refund of
+  order 1 that of the first."
+events:
+@0s Login { user: "ann" }
+@60s Purchase { order: 1, amount: 10 }
+@120s Purchase { order: 2, amount: 90 }
+@150s Refund { order: 4 }
+@180s Refund { order: 2 }
+=> Refunded { user: "ann", order: 2, amount: 90 }
+@240s Purchase { order: 3, amount: 5 }
+@300s Refund { order: 3 }
+@360s Refund { order: 1 }
+=> Refunded { user: "ann", order: 1, amount: 10 }
+end
+
 example: stream Alert = BruteForce
 says: `.longest()`: "in `BruteForce` every failure can start a run
   (skip-till-any-match, the default), so three failures then a success give

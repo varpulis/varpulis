@@ -51,6 +51,7 @@ fn losses(entry: &Value) -> Losses {
         sequence_steps_out_of_order: listed("sequence_steps_out_of_order"),
         events_read_early: listed("events_read_early"),
         inputs_cut: listed("inputs_cut"),
+        closure_events_unasked: listed("closure_events_unasked"),
     }
 }
 

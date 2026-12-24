@@ -503,6 +503,9 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
         if rng.chance(50) {
             l.pred = None;
         }
+        if mode == Emission::Subsets {
+            read_no_subset(l);
+        }
     }
     let prog = Prog::Kleene {
         first,
@@ -535,17 +538,26 @@ pub fn kleene_case(rng: &mut Rng, knobs: &Knobs) -> Case {
     (prog, events)
 }
 
+/// Under `.subsets()`, the step after a closure does not read its event: `check`
+/// refuses one that does (E056).
+fn read_no_subset(last: &mut Step) {
+    if last.pred.as_ref().is_some_and(|pred| pred.reads("b")) {
+        last.pred = None;
+    }
+}
+
 /// A closure followed by a step, under `.subsets()`.
 pub fn subsets_case(rng: &mut Rng, knobs: &Knobs) -> Case {
     loop {
         let (mut prog, events) = kleene_case(rng, knobs);
         if let Prog::Kleene {
-            last: Some(_),
+            last: Some(last),
             mode,
             ..
         } = &mut prog
         {
             *mode = Emission::Subsets;
+            read_no_subset(last);
             return (prog, events);
         }
     }

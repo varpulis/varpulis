@@ -56,6 +56,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the first and after the last.
 - `to_float(true)` is 1.0 and `to_float(false)` is 0.0, as `to_int` gives 1 and 0.
 
+### Changed (breaking): each event of a closure waits for its own
+
+- Under `.each()`, the default, what comes after a closure and reads its event is
+  asked of each of its events. `Login as l -> all Purchase as p -> Refund where
+  order == p.order as r` gives a match for each purchase, at the first refund of its
+  order, whatever the order of the refunds, until the `within`. An absence
+  (`NOT Refund where order == p.order`) and a `.not()` are each event's own too:
+  the match of each purchase that no refund answered. In a pattern with two closures
+  it is each event of the second that waits, and the first is read by its last event.
+  For one match, by the last event of the closure, write `.longest()`.
+- A `.where()` after the pattern that reads the closure's event says which of its
+  events give a match, and is judged as in the step: `.where(r.order == p.order)`
+  gives what `Refund where order == p.order` does. An event that fails it waits for
+  nothing, so a later step takes no event for it. To filter the matches as they come,
+  write the condition after an `.emit()`, in a stream that reads this one.
+- An absence, or a `.not()`, that says the same of all the events of a closure ends
+  the run, closure included, in whatever form its condition is written: it reads none
+  of them, or a field that has one value in all of them. The key of `partition by` has
+  one, and so has a field that an `==` holds equal to a constant, to a value of an
+  earlier step or to itself in the event before, in the closure's own `where` or in the
+  filter of the stream that it names. A `.not()` that fits whatever the closure takes
+  ends the run too. In a closure that ends the pattern, which gives a match as each of
+  its events comes, a `.not()` that reads the event ends the run only then.
+- An event past the twenty that a closure lists waits for nothing. Where what comes
+  after the closure asks each of its events, `losses().closure_events_unasked` counts
+  those past the list.
+- The matches of one event, and those of one deadline for each key, come in the order
+  their runs started.
+- Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
+  closure, in a field that does not have one value in all of them, is refused (E056).
+  Write `.each()`, `.longest()`, or the condition in a `.where()` after the last step.
+- Two closures under one alias are refused (E057). Give each its own.
+- `varpulis check` warns (W039) about an operand of an `and` or an `or` after a closure
+  that reads its event: the operand reads the last one that waits.
+- A snapshot in which events of one closure wait apart is of version 3, which an
+  earlier release refuses. One that an earlier release wrote is read, and the runs
+  in it go on by these rules, for the events that come after the restore. Put back in a
+  program that changed, whatever it asks and whatever its mode, an event that waits no
+  more gives no match, and the others go on.
+
 ### Changed (breaking): a host says when an event came, and silence is counted on it
 
 `Program::feed_json_at` and `Program::feed_at` take the arrival of an event: when

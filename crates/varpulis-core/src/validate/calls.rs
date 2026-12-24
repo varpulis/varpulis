@@ -1819,13 +1819,13 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         self.refuse(
             NOT_AGGREGATED,
             format!(
-                "`{written}` counts no event: `{alias}.{field}` is a field of the last event \
+                "`{written}` counts no event: `{alias}.{field}` is a field of one event that \
                  `{alias}` took"
             ),
             format!(
                 "`count({alias})` counts the events `{alias}` took, and \
                  `count_distinct({alias}.{field})` the values of the field; `len({alias}.{field})` \
-                 is the length of a list the last event holds"
+                 is the length of a list that this event holds"
             ),
         );
     }
@@ -1876,7 +1876,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             (
                 format!(
                     "a step is judged while the pattern still takes events, and reads `{alias}.x` \
-                     of the last event `{alias}` took"
+                     of one event that `{alias}` took"
                 ),
                 format!("read `{after}` in a `.where()` after the last step, on the whole match"),
             )

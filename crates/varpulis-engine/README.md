@@ -132,7 +132,9 @@ also tries a rule from a script, in any language.
   a sequence's open run did not take because they are stamped before the
   run's latest event (`sequence_steps_out_of_order`), events a stream read
   before what was due before them, once as many as may were waiting
-  (`events_read_early`), and JSON payloads
+  (`events_read_early`), events that a closure took past the twenty that it
+  lists, where what comes after it asks each of its events
+  (`closure_events_unasked`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was

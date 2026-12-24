@@ -99,7 +99,7 @@ What no single event answers filters the match, and holds back no other part:
   (give it `p` or `p.amount` as an argument instead);
 - the event of a step in an `and` or an `or`, and of the step that a trend goes
   from;
-- the event of a closure, `b.x`, where each has its match (`.each()`, `.subsets()`),
+- the event of a closure that ends the pattern, of any closure under `.subsets()`,
   and the last event of a trend;
 - everything after a `.print()`, `.log()`, `.alert()` or `.to()`, which act on
   each match, and after a `.select()`, where a `.where()` reads the values that it
@@ -108,13 +108,11 @@ What no single event answers filters the match, and holds back no other part:
 Under `.longest()` the match has the last event of each closure. The step after the
 closure judges a part that reads `b.x`: the run closes when the last event passes.
 
-Where each event of a closure has its match, the first event of the next step ends the
-closure, and one that would pass after it gives no match. For a closure of the events
-that pass, write the condition in its own step: `all Transfer where amount > 1000 as b`.
-Write a comparison of `b.x` with a later step in that step's `where`, which reads the
-last event of the closure. A part on `b.x`, or on the event of a trend, that an `and`
-joins to a comparison of fields of the last step is judged with it there, by the last
-event.
+Under `.each()`, the default, a part that reads the event of the closure is asked of
+[each of its events](#each-event-waits-for-its-own), and those that fail it give no
+match. They are still in the closure, and in `count(b)`: for a closure of the events
+that pass alone, write the condition in its own step,
+`all Transfer where amount > 1000 as b`.
 
 A part that reads one event can lose a match, where the run took one that fails it
 and could have taken one that passes. `check` warns about each such part (W039), and
@@ -272,7 +270,7 @@ If events arrive `A, X, B` and `X` is of a type the pattern names but does not m
 
 An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds.
 
-In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does.
+In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does. A closure that ends the pattern under `.longest()` or `.subsets()` gives its matches at the `within` once the clock of every type of the pattern has passed it, since an event of any of them ends the closure.
 
 #### `.stnm()` — Skip-Till-Next-Match
 
@@ -333,6 +331,37 @@ stream FailedAttempts = LoginFailed as first
 
 For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. An absence completes a closure as a step does: `Start -> all B as b -> NOT End` gives the 5 matches when the `within` passes without an `End`, each dated at the deadline. In a pattern with two closures the matches are one per event of the second, each with the first closure whole. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
 
+##### Each event waits for its own
+
+What comes after the closure and reads `b` is asked of each B:
+
+```vpl
+# One alert per purchase, at the first refund of its order
+stream Refunded = Login as l
+    -> all Purchase as p
+    -> Refund where order == p.order as r
+    .within(1h)
+    .emit(user: l.user, order: r.order, amount: p.amount)
+```
+
+The closure ends at the first event that the step takes for one of its events, and the others wait on for theirs, until the `within`: with purchases of orders 1 and 2, a refund of order 2 gives the match of the second purchase, and a later refund of order 1 that of the first. It is the same whether the condition stands in the step or in a `.where()` after the pattern (`.where(r.order == p.order)`).
+
+- An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`. An event that both the absence and the closure name is asked of the absence first, for the events before it, then the closure takes it.
+- An absence, or a `.not()`, that says the same of all the events of the closure ends the run, closure included. It reads none of them, or a field that has one value in all of them. The key of `partition by` has one. So has a field that an `==` holds equal to a constant, to a value of an earlier step or to itself in the event before, alone or joined by `and`, in the closure's own `where` or in the filter of the stream that it names. With `user in ["ann"]`, `not (user != l.user)` or a function, each event is asked. `Login as l -> all Fail where user == l.user as f -> NOT Ok where user == f.user` gives nothing once that user has an `Ok`.
+- A `.not()` that fits whatever the closure takes ends the run too: `.not(Cancel where kind == "all" or order == p.order)`, at a `Cancel` of kind `all`, ends the purchases to come with those that wait, since it comes between their start and their end. An absence begins after the purchase: there the purchases to come go on.
+- A closure that ends the pattern gives a match as each of its events comes, so none waits: there a `.not()` ends the run where it fits whatever the closure takes, or says the same of all its events. `Login as l -> all Purchase as p .within(1h).not(Refund where order == p.order)` gives every purchase, and `.not(Refund)` those that come before the refund.
+- A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
+- A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open. When there is no place for it, those purchases wait no more, and `runs_dropped` counts it.
+- The closure lists its first twenty events ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and it is those that wait. One past them waits for nothing: the match that it would have given does not come, and the program counts it in `closure_events_unasked`.
+- In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
+- An `and` or an `or` after the closure reads one of its events, the last that waits, and `check` warns (W039) where another would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
+
+What asks each event costs by their number: an event of the step's type is compared with each event of each run that waits for one. Give the pattern a key (`partition by`), or write an equality with an earlier step beside the condition: with `user == l.user and order == p.order`, the runs of the other users are passed over before their events are asked.
+
+The matches of one event come in the order their runs started, and so do, for each key, those of [one deadline](#timeout-handling). Of one run, the events that a step took for first come first, and those that went on together come in the order of the closure.
+
+For one match, by the last event of the closure, write `.longest()`.
+
 #### `.longest()` — Emit Once at Completion
 
 Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, when the deadline of an absence after it passes, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
@@ -387,6 +416,12 @@ and 3 in the match of `{B1, B2, B3}`, and `sum(b.x)` adds the subset's
 values. In `A -> all B -> NOT C` the same 7 come out at the deadline. A
 pattern with two closures gives a match for each pair of subsets, one of each.
 
+A step, an absence or a `.not()` that reads the event of a closure is refused under
+`.subsets()` (E056): a subset has several events, and the step takes one. It may read a
+field that has [one value in all of them](#each-event-waits-for-its-own). Write
+`.each()`, `.longest()`, or the condition in a `.where()` after the last step, which
+filters each match by the last event of its subset.
+
 **Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use only when you specifically need formal SASE+ verbose semantics or to feed downstream consumers expecting subset enumeration.
 
 > **Warning**: `.subsets()` is for spec compliance and academic correctness. For practical use cases, prefer `.each()` (linear) or `.longest()` (constant).
@@ -422,7 +457,7 @@ stream X = Start -> all Reading as b -> End
 
 | Expression | Meaning |
 |---|---|
-| `b.id` | Field of the **last** captured B (ergonomic shortcut) |
+| `b.id` | Field of the B of the match: each B in turn under `.each()`, the last one under `.longest()` (ergonomic shortcut) |
 | `b.LEN` or `count(b)` | Number of captured Bs |
 | `b[i].field` | Field of the i-th captured B (zero-indexed) |
 | `b[0].field` / `first(b).field` | First captured B's field |
@@ -432,17 +467,18 @@ stream X = Start -> all Reading as b -> End
 | `distinct_count(b.field)` | Number of distinct values for `field` |
 | `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
-**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure: write `first(b).field`. Of a field, `first(b.xs)` is the first element of the list that the last B holds in `xs`: it is refused where `xs` is declared as no list (E046), and warned about where nothing declares it (W055).
+**Note**: `b.field` (without `.LEN` or indexing) returns the field of the B that the match is for, the last that it holds. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure: write `first(b).field`. Of a field, `first(b.xs)` is the first element of the list that the last B holds in `xs`: it is refused where `xs` is declared as no list (E046), and warned about where nothing declares it (W055).
 
-**Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
+**Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's under `.longest()`, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
 
 `b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
 read the whole match, in an operator after the last step and in a stream that
 reads the matches. The `where` of a step is judged on one event while the
 pattern still takes others, and so are a `.where()` written before a `->` and
-the `where` of a `.not()`: there `b.field` reads the last event `b` took, and
-the others are refused (E054). Write the condition in a `.where()` after the
-last step.
+the `where` of a `.not()`: there `b.field` reads the event of `b` that is asked,
+[each in turn](#each-event-waits-for-its-own) under `.each()` and the last under
+`.longest()`, and the others are refused (E054). Write the condition in a
+`.where()` after the last step.
 
 > **Paper reference**: SASE+ (SIGMOD 2008) Query 3 uses `a.LEN` for sequence length and `a[a.LEN]` for the last element. Varpulis uses zero-indexing (`b[0]`, `b[b.LEN - 1]`) following common programming conventions.
 
@@ -986,7 +1022,8 @@ of a step `login` is `login_source.ip` on the match, and `p.login_source.ip` for
 a step `p` that takes the match. Give each step an alias of its own: after
 `A as a -> B as a`, `a.x` is the field of the last event taken under `a`, that
 of `B`, which `varpulis check` warns about (W036). `first(a).x` is that of `A`,
-and `count(a)` and `collect(a.x)` take both. Where one of the two is a closure,
+and `count(a)` and `collect(a.x)` take both. Two closures under one alias are
+refused (E057). Where one of the two is a closure,
 each match has the events of both, and there is one for each event, or each
 subset, of the closure alone. A step that compares its event with the one before
 under the same alias is no such case:

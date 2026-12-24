@@ -7,6 +7,7 @@ use varpulis_core::beside::Time;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
+use super::each::{Asks, Waited};
 use super::run_index::{exclude_each_other, in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
 
@@ -90,6 +91,12 @@ pub struct State {
     /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
     /// matches and reads one condition for each event it takes.
     pub(crate) excludes_next: bool,
+    /// What it asks of the events of the last closure, each of which waits for
+    /// its own ([`Nfa::let_each_wait`]).
+    pub(crate) asks: Asks,
+    /// For the last closure under `.each()`: what an event it lists has to meet
+    /// to give a match ([`crate::SaseEngine::with_matches_where`]).
+    pub(crate) gives: Option<Box<Predicate>>,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -104,8 +111,21 @@ pub struct GroupKey {
     pub path: Vec<String>,
     /// The alias whose event holds the group's value.
     pub alias: String,
-    /// What the field is declared to hold, if it is a time: `==` reads it so.
-    pub(crate) time: Option<Time>,
+    /// What the field is declared to hold, if it is a time, in the event and in that of
+    /// the alias: `==` reads each so.
+    pub(crate) declared: [Option<Time>; 2],
+}
+
+impl GroupKey {
+    /// What two values that events hold under the alias are read as, to tell whether they
+    /// are of one group. Where the event and the alias's are declared two kinds, an event
+    /// is equal to both where they are the same as they came.
+    pub(crate) fn declared_under_the_alias(&self) -> [Option<Time>; 2] {
+        match self.declared {
+            [Some(own), Some(held)] if own != held => [None, None],
+            [own, held] => [own.or(held); 2],
+        }
+    }
 }
 
 /// What a trend's condition says, read once at load, about the trend's
@@ -193,15 +213,14 @@ fn member_path(expr: &varpulis_core::ast::Expr) -> Option<(&str, Vec<&str>)> {
 /// path whose first name is not bound by then is read in the event.
 fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
     use varpulis_core::ast::{BinOp, Expr};
-    let of_one_time = |key: Option<GroupKey>, [own, held]: [Option<Time>; 2]| {
-        let time = own.or(held);
-        key.map(|key| GroupKey { time, ..key })
-    };
     let key = match part {
         Predicate::OfTimes {
             comparison,
             declared,
-        } => return of_one_time(key_of(comparison, bound), *declared),
+        } => GroupKey {
+            declared: *declared,
+            ..key_of(comparison, bound)?
+        },
         Predicate::CompareRef {
             field,
             op: super::types::CompareOp::Eq,
@@ -210,22 +229,18 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
         } if field == ref_field => GroupKey {
             path: vec![field.clone()],
             alias: ref_alias.clone(),
-            time: None,
+            declared: [None, None],
         },
         Predicate::Expr(expr) => {
-            if let Expr::OfTimes {
-                operation,
-                declared,
-            } = expr.as_ref()
-            {
-                let written = Predicate::Expr(operation.clone());
-                return of_one_time(key_of(&written, bound), *declared);
-            }
+            let [of_left, of_right] = match expr.as_ref() {
+                Expr::OfTimes { declared, .. } => *declared,
+                _ => [None, None],
+            };
             let Expr::Binary {
                 op: BinOp::Eq,
                 left,
                 right,
-            } = expr.as_ref()
+            } = expr.as_written()
             else {
                 return None;
             };
@@ -233,11 +248,12 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
                 !path.is_empty() && bound.iter().any(|alias| alias.as_str() == *root)
             };
             let (left, right) = (member_path(left)?, member_path(right)?);
-            let ((alias, path), (root, inside)) = match (of_an_alias(&left), of_an_alias(&right)) {
-                (true, false) => (left, right),
-                (false, true) => (right, left),
-                _ => return None,
-            };
+            let ((alias, path), (root, inside), declared) =
+                match (of_an_alias(&left), of_an_alias(&right)) {
+                    (true, false) => (left, right, [of_right, of_left]),
+                    (false, true) => (right, left, [of_left, of_right]),
+                    _ => return None,
+                };
             let read = std::iter::once(root).chain(inside);
             if !read.eq(path.iter().copied()) {
                 return None;
@@ -245,7 +261,7 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
             GroupKey {
                 path: path.iter().map(|field| (*field).to_string()).collect(),
                 alias: alias.to_string(),
-                time: None,
+                declared,
             }
         }
         _ => return None,
@@ -396,6 +412,8 @@ impl State {
             is_greedy: false,
             trend_group: None,
             excludes_next: false,
+            asks: Asks::Nothing,
+            gives: None,
         }
     }
 
@@ -444,6 +462,9 @@ pub struct Nfa {
     pub accept_states: Vec<usize>,
     /// The `or`s of the pattern, outermost first. See [`OrGroup`].
     pub or_groups: Vec<OrGroup>,
+    /// The closure whose events each wait for their own
+    /// ([`Self::let_each_wait`]). `None` for a pattern that asks nothing of each.
+    pub(crate) waited: Option<Box<Waited>>,
 }
 
 /// An `or` of the pattern, with what a run needs to follow every
@@ -482,6 +503,7 @@ impl Nfa {
             start_state: 0,
             accept_states: Vec::new(),
             or_groups: Vec::new(),
+            waited: None,
         }
     }
 
@@ -540,9 +562,7 @@ impl Nfa {
     /// (`Compiled::ends_on_closure` in `varpulis_core::validate::session_reads`,
     /// for E017 and E045).
     pub fn has_final_kleene(&self) -> bool {
-        self.states
-            .iter()
-            .any(|s| s.state_type == StateType::Kleene && s.self_loop && s.has_epsilon_to_accept)
+        self.states.iter().any(State::is_final_kleene)
     }
 
     /// Whether the pattern has a negated step (`-> NOT B`), the one step that
@@ -948,6 +968,7 @@ impl NfaCompiler {
                     predicate,
                     continue_state,
                     ends_pattern: false,
+                    asks_each: false,
                 });
 
                 let neg_state_id = self.nfa.add_state(neg_state);
@@ -1201,7 +1222,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
 
 /// The aliases `state` binds: its own, and those of the operands of its
 /// `and`.
-fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
+pub(crate) fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
     state
         .alias
         .iter()

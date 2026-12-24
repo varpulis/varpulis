@@ -357,7 +357,7 @@ impl KEmit {
             // "`b[0].field` / `first(b).field`".
             Self::First(al, f) if st.methods => format!("{}[0].{f}", a(al)),
             Self::First(al, f) => format!("first({}).{f}", a(al)),
-            // "`b.id`: Field of the **last** captured B".
+            // "`b.id`: Field of the B of the match", the last that it holds.
             Self::Last(al, f) if st.methods => format!("{}.{f}", a(al)),
             Self::Last(al, f) => format!("last({}).{f}", a(al)),
         }

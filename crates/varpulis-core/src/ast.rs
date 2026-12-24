@@ -1326,6 +1326,16 @@ impl Expr {
         }
     }
 
+    /// The operation that the checks wrote as an [`Expr::OfTimes`], as the program
+    /// has it. Any other expression is itself.
+    #[doc(hidden)]
+    pub fn as_written(&self) -> &Self {
+        match self {
+            Self::OfTimes { operation, .. } => operation,
+            other => other,
+        }
+    }
+
     /// The value that `contains(list, value)` or `list.contains(value)` looks for,
     /// and the list, or the text. `None` for any other expression.
     #[doc(hidden)]

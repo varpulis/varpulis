@@ -411,20 +411,46 @@ fn compare_times(
     }
 }
 
-/// Whether `left == right`, where both are of a field that is declared to hold
-/// `time`, if any.
+/// Whether `left == right`, of two fields that are `declared` to hold a time, if they
+/// are.
 pub(crate) fn equals(
-    left: &Value,
-    right: &Value,
-    time: Option<Time>,
+    (left, right): (&Value, &Value),
+    declared: [Option<Time>; 2],
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let sides = (left, right);
-    let said = match time {
-        Some(_) => compare_times(sides, CompareOp::Eq, [time, time], evaluator),
-        None => compare(left, right, CompareOp::Eq, evaluator),
+    let said = match declared {
+        [None, None] => compare(left, right, CompareOp::Eq, evaluator),
+        declared => compare_times((left, right), CompareOp::Eq, declared, evaluator),
     };
     said == Truth::True
+}
+
+/// What [`compare`] says where nothing walks: `None` for a walk, and for two values
+/// that do not compare.
+#[inline]
+pub(crate) fn compare_at_once(left: &Value, right: &Value, op: CompareOp) -> Option<bool> {
+    match op {
+        CompareOp::Eq | CompareOp::NotEq => {
+            let says = |equal| Some(equal == (op == CompareOp::Eq));
+            left.vpl_equals_at_once(right, says, || None, || None)
+        }
+        _ if left.is_walked() && right.is_walked() => None,
+        _ => left.vpl_ordered(right, |order| orders(order, op)),
+    }
+}
+
+/// [`compare_at_once`], of two values of which one is of a field declared to hold a
+/// time ([`beside::as_declared`]).
+#[inline(never)]
+pub(crate) fn compare_times_at_once(
+    (left, right): (&Value, &Value),
+    op: CompareOp,
+    declared: [Option<Time>; 2],
+) -> Option<bool> {
+    match beside::as_declared([left, right], declared) {
+        Some([left, right]) => compare_at_once(&left, &right, op),
+        None => compare_at_once(left, right, op),
+    }
 }
 
 /// `left op right`, a walk ([`Value::is_walked`]), made by `evaluator`:
