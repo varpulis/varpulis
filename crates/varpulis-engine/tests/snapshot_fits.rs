@@ -454,6 +454,12 @@ fn a_rule_that_holds_nothing_can_be_removed_or_changed() {
             TWO,
         ),
         (matches("    .window(1)\n"), "Y as y", "Z as y", TWO),
+        (
+            matches("    .window(9s)\n").replace("X as x", "X where n > 0 as x"),
+            "Y as y",
+            "Z as y",
+            &[("X", 1, 1), ("Y", 2, 2), ("X", 12, 0), ("Y", 13, 0)],
+        ),
         (window("    .window(9s)\n"), "9s", "20s", CLOSED),
         (window("    .window(9s, sliding: 3s)\n"), "3s", "1s", CLOSED),
         (
@@ -505,6 +511,7 @@ fn a_rule_that_holds_nothing_can_be_removed_or_changed() {
                     ("X", 38, 1),
                     ("X", 39, 1),
                     ("X", 70, 0),
+                    ("Z", 71, 0),
                 ];
                 let given = feed_each(&mut back, &after);
                 let of = |stream: &str| given.iter().filter(|one| one.contains(stream)).count();
@@ -576,14 +583,36 @@ fn a_rule_that_nothing_waits_for_can_be_removed_or_changed() {
         (&*reads_none, all_four),
         (TURNS, &["W", "S", "W"]),
     ] {
-        let given = feed_each(&mut restored(now, &snapshot), &after);
+        let mut back = restored(now, &snapshot);
         let mut added = restored(now, &taken_after(TURNS, TWO_WAIT));
+        let read_by = |program: &Program| read(program)["waiting"]["streams"]["R"].clone();
+        assert_eq!(read_by(&back) == read_by(&added), now != below, "{now}");
+        let given = feed_each(&mut back, &after);
         assert_eq!(given, feed_each(&mut added, &after), "{now}");
         let of = |emit: &String| -> Value {
             let emit: Value = serde_json::from_str(emit).unwrap();
             emit["event_type"].clone()
         };
         assert_eq!(given.iter().map(of).collect::<Vec<_>>(), results, "{now}");
+    }
+
+    // A pattern goes on where it had read, whatever window comes behind it.
+    let counted = "    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let counted = below.replace("    .emit(n: s.n, c: c.n)\n", counted);
+    let snapshot = taken_after(&counted, TWO_WAIT);
+    let by_three = restored(&counted.replace("(2)", "(3)"), &snapshot);
+    assert_eq!(read(&by_three)["waiting"], snapshot["waiting"]);
+
+    // `S` had stopped waiting for a type, until its clock moves: that of a type
+    // that nobody reads does not, and `S` waits again.
+    let mut stopped = taken_after(TURNS, TWO_WAIT);
+    stopped["waiting"]["streams"]["S"]["stopped"] = json!(["W", null]);
+    let (window, _) = TURNS.split_once("\n\n").unwrap();
+    let by_another = format!("{window}\n\n{}", TURNS.replace('W', "V"));
+    for (now, stops) in [(TURNS, json!(["W", null])), (&by_another, Value::Null)] {
+        let waiting = &read(&restored(now, &stopped))["waiting"]["streams"]["S"];
+        assert_eq!(waiting["stopped"], stops, "{now}");
+        assert_eq!(waiting["items"].as_array().map(Vec::len), Some(2), "{now}");
     }
 }
 
@@ -770,6 +799,35 @@ stream S = A as a
         after(THREE, "    .within", "    .strict()\n    .within", 7..10),
         [json!({ "event_type": "S", "a": 7, "c": 9 })]
     );
+    // A condition after the pattern comes, or goes. One that comes ends the
+    // match begun with the `A` of 5 s and the `B` of 6 s, if it refuses either.
+    const NAMED: &str = "\
+pattern P = A as a -> B as b -> C as c within 20s
+
+stream S = P
+    .emit(a: a.n, c: c.n)
+";
+    for (condition, comes, goes) in [
+        ("c.n > 8", &[5, 7][..], &[0, 2, 5, 7][..]),
+        ("c.n > 9", &[], &[0, 2, 5, 7]),
+        ("b.n > 5 and c.n > a.n", &[5, 7], &[0, 2, 5, 7]),
+        ("b.n > 6", &[7], &[0, 2, 5, 7]),
+        ("a.n > 4", &[5, 7], &[5, 7]),
+        ("a.n > 5 and b.n > 0", &[7], &[7]),
+    ] {
+        for vpl in [THREE, NAMED] {
+            let with = format!("    .where({condition})\n    .emit");
+            let conditioned = vpl.replace("    .emit", &with);
+            let of = |given: Vec<Value>| -> Vec<i64> {
+                assert!(given.iter().all(|one| one["c"] == json!(9)), "{given:?}");
+                given.iter().filter_map(|one| one["a"].as_i64()).collect()
+            };
+            assert_eq!(of(after(vpl, "    .emit", &with, 7..10)), comes, "{with}");
+            let gone = after(&conditioned, &with, "    .emit", 7..10);
+            assert_eq!(of(gone), goes, "{with}, gone");
+        }
+    }
+
     let by_constant = format!("const LEAST = 0\n\n{}", THREE.replace("n > 0", "n > LEAST"));
     assert_eq!(after(&by_constant, "= 0", "= 1", 7..10), same);
     assert!(after(&by_constant, "= 0", "= 9", 7..10).is_empty());
@@ -1012,6 +1070,8 @@ stream S = P
     let (both, one) = (given(&taken(SEQUENCE, 3)), given(&cancelled));
     assert_eq!((both.len(), one.len()), (2, 1));
     assert_eq!(one[0], both[1]);
+    let held = &read(&restored(SEQUENCE, &cancelled))["sase_states"]["S"]["active_runs"];
+    assert_eq!(held.as_array().map(Vec::len), Some(1));
 }
 
 /// What waits to be read is put back whole, in the inboxes that it was taken

@@ -34,9 +34,10 @@ snapshot: the window of `Burst` was `Login.window(5m)` when it was taken, and is
   `.allowed_lateness()` of a pattern or of a window, a stream added, a rule that
   holds nothing, removed or changed; what has been let in, and what a stream has
   given, stays as it was. What was begun goes on, until the deadline it had,
-  under the program as it is now. A rule that held nothing and changed starts as
-  one that is added does, and a timer that has another period starts its
-  schedule at the time of the snapshot.
+  under the program as it is now; a match that holds an event which a `.where()`
+  after the pattern refuses is dropped. A rule that held nothing and changed
+  starts as one that is added does, and a timer that has another period starts
+  its schedule at the time of the snapshot.
 - A snapshot of an earlier version does not say how its patterns are built, what
   its windows read nor how long they are, nor the lag and the delay of its joins.
   It is judged by what it holds, and a program of the same source takes it back.

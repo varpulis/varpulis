@@ -14,7 +14,9 @@
 //! What a snapshot does not name starts afresh, and one that says less, as
 //! those of earlier versions do, is judged by what it says. A condition, a
 //! `within` or a mode that changed refuses nothing: what was begun goes on
-//! under those of the program, with what the former ones let in.
+//! under those of the program, with what the former ones let in. A match that
+//! holds an event which a condition after its pattern refuses is dropped once
+//! it is back (`SaseEngine::judge_restored_runs`).
 //!
 //! Each part of the snapshot is taken apart by the names of its fields: a
 //! field added to one does not compile until it says here what it needs of
