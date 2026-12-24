@@ -8,13 +8,11 @@
 //! engine runs, and what it refuses the engine refuses.
 //!
 //! Accepted: a duration literal (`5s`), a `let` or `const` that holds one
-//! (the parser has put its value in place of the name by then), and an
-//! expression of literals and operators, worked out as the value of a constant
-//! is ([`crate::constant`]): `2 * 5s`, `2s + 3s`, `1h / 4`. Refused: a number
-//! with no unit (there is no implicit one), a name that is still a name after
-//! the parser substituted the constants (a `var`, whose value can change at run
-//! time, or an event field), a value below zero or past what the engine holds,
-//! and anything else.
+//! ([`Expr::literal`]), and an expression of literals and operators, worked out as
+//! the value of a constant is ([`crate::constant`]): `2 * 5s`, `2s + 3s`,
+//! `1h / 4`. Refused: a number with no unit (there is no implicit one), a name
+//! that is no constant (a `var`, whose value can change at run time, or an event
+//! field), a value below zero or past what the engine holds, and anything else.
 //!
 //! A topic is read there too, by [`topic_parts`], for the validator and for
 //! the engine.
@@ -138,7 +136,7 @@ pub fn literal(expr: &Expr) -> Option<Expr> {
     match value(expr).ok()? {
         Value::Duration(ns) if ns > MAX_DURATION_NS => None,
         value @ (Value::Duration(_) | Value::Int(_) | Value::Float(_)) => {
-            Some(constant::written(&value))
+            Some(constant::literal_of(&value))
         }
         _ => None,
     }

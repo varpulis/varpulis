@@ -165,10 +165,15 @@ fn many_constants_are_gathered_in_linear_time() {
 #[test]
 fn a_large_constant_read_by_many_streams_is_not_refused() {
     let iocs: Vec<String> = (0..10_000).map(|i| format!("'ioc{i}'")).collect();
-    let mut src = format!("const IOC = [{}]\n\n", iocs.join(", "));
+    let mut src = format!(
+        "const IOC = [{}]\nconst BY_KIND = {{ip: IOC}}\n\n",
+        iocs.join(", ")
+    );
+    // The name of another constant alone, and the path to an entry, are the same list.
     for s in 0..100 {
         src.push_str(&format!(
-            "stream S{s} = T\n    .where(n in IOC)\n    .emit(n: n)\n\n"
+            "const IOC{s} = IOC\nconst IP{s} = BY_KIND.ip\nstream S{s} = T\n    \
+             .where(n in IOC and n in IOC{s} and n in IP{s})\n    .emit(n: n)\n\n"
         ));
     }
     let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
@@ -202,6 +207,59 @@ fn a_constant_costs_an_evaluation_what_it_looks_at() {
         let emits = program.feed_json("T", event).unwrap();
         assert_eq!(program.losses(), Default::default(), "{read}");
         assert_eq!(emits[0].to_json()["v"], gives, "{read}");
+    }
+}
+
+/// A list written as a range is made where it is read. An entry of a constant is
+/// read alone: no range beside it is made, whoever reads the entry, by a key that is
+/// written there or by one that the event gives.
+#[test]
+fn an_entry_is_read_without_the_ranges_beside_it() {
+    let declared = "const NEAR = {a: 1..10, b: 1..5000000, n: 7}\n\
+                    const LISTS = [1..10, 1..5000000, [7, 8]]\n\
+                    const DEEP = {eu: {a: 1..10, b: 1..5000000}, us: 1..5000000}\n";
+    let from_two = json!([2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let reads = [
+        ("len(NEAR.a)", json!(9)),
+        ("NEAR.a[2]", json!(3)),
+        ("NEAR?.a.map(i => i + 1)", from_two.clone()),
+        ("n in NEAR.b", json!(true)),
+        ("n in NEAR[k]", json!(true)),
+        ("NEAR[k][2]", json!(3)),
+        ("NEAR.n + 1", json!(8)),
+        ("NEAR[\"none\"] ?? NEAR.none ?? 5", json!(5)),
+        ("len(LISTS[0])", json!(9)),
+        ("LISTS[i - 3].map(i => i + 1)", from_two.clone()),
+        ("LISTS[-1][i - 2]", json!(8)),
+        ("DEEP.eu.a.map(i => i + 1)", from_two),
+        ("DEEP.eu[k][-1]", json!(9)),
+        ("DEEP[\"e\" + \"u\"].a[2]", json!(3)),
+    ];
+    let of_a_function = "fn read(n: int, k: str, i: int) -> any:\n    return @\n\
+                         stream R = T\n    .emit(v: read(n, k, i))\n";
+    let of_a_step =
+        "stream R = T as a -> T where (@ == a.w) as b\n    .within(1m)\n    .emit(v: b.w)\n";
+    let options = CompileOptions::new().eval_budget(EvalBudget::new(100, 10_000));
+    let check = |program: &str, gives: &serde_json::Value| {
+        let program = format!("{declared}{program}");
+        let mut loaded =
+            Program::compile_with(&program, &options).unwrap_or_else(|e| panic!("{program}\n{e}"));
+        let event = json!({"n": 5, "k": "a", "i": 3, "w": gives}).to_string();
+        let mut emits = loaded.feed_json("T", event.as_bytes()).unwrap();
+        emits.extend(loaded.feed_json("T", event.as_bytes()).unwrap());
+        assert_eq!(loaded.losses(), Default::default(), "{program}");
+        assert_eq!(&emits[0].to_json()["v"], gives, "{program}");
+    };
+    for (read, gives) in &reads {
+        check(&format!("stream R = T\n    .emit(v: {read})\n"), gives);
+        check(&of_a_function.replace('@', read), gives);
+        check(&of_a_step.replace('@', read), gives);
+    }
+    let sum =
+        "fn sum_of(k: str) -> int:\n    var sum = 0\n    for i in @:\n        sum := sum + i\n    \
+               return sum\nstream R = T\n    .emit(v: sum_of(k))\n";
+    for read in ["NEAR.a", "NEAR[k]", "LISTS[0]", "DEEP.eu.a"] {
+        check(&sum.replace('@', read), &json!(45));
     }
 }
 

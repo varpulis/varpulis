@@ -169,8 +169,10 @@ stream ManyFailures = AuthEvent
 It is read by a stream, a pattern, a function, the parameters of a `connector`,
 of a `.from()` and of a `.to()` (`url: API_URL`), and the text of an
 [`.alert()`](#alert-notifications). `.select(user, LIMIT)` gives it under its
-name, unless an event of the program declares a field `LIMIT`, or the event read
-there holds a result of that name: it gives that field then.
+name, unless an event of the program declares a field `LIMIT`, or an `.emit()`, a
+`.select()`, an `.aggregate()` or a function gives the event one: it gives that
+field then. On the match of a `join()`, and on the event of an `.emit as T(...)`,
+that holds a field `LIMIT`, it is refused (E018).
 
 An entry of a constant is its value as well: `LIMITS.high`, `LIMITS["high"]`,
 `PORTS[0]`. One that the constant does not hold, `LIMITS.hihg`, is refused where
@@ -196,8 +198,9 @@ function (W055), which keeps nothing from a call to the next.
 
 A constant comes before a field of the same name: `.where(limit > 3)` reads
 `const limit`, whatever the event carries. A stream that reads it so on an event
-whose type declares a field of that name, or on the match of a `join()` with such
-an event, gives a warning (W018). What binds the name closer wins: a sequence
+whose type declares a field of that name, on the match of a `join()` with such an
+event, or on the match of a pattern that holds the field of a step under that name
+(`t_amount`), gives a warning (W018). What binds the name closer wins: a sequence
 alias (`as a`), a lambda parameter, a function's parameters and the names its body
 gives a value, a block's own `let`; and `lower(x)` stays a call to `lower` even
 next to a `let lower`.
@@ -229,14 +232,19 @@ name is the constant still: `limit: limit`, and in an `.aggregate()` also
 `limit: last(limit)`, or `first`, `min` or `max` of it. A key is the name of a
 field, and is refused where a constant has that name: `.partition_by(user)` next
 to a `const user`. Every event has a `timestamp` and an `event_type`, and every
-match a `match_duration_ms` and a `match_count`: a constant of one of these names
-is refused where it is declared, once a stream reads that name.
+match has
+[fields of its own](builtins.md#sequence-pattern-built-in-variables-implemented),
+as `match_count`: a constant with one of these names is refused where it is
+declared, once a stream reads that name where the event, or the match, has it.
 
-A program holds a constant once, however many places read it: a hundred streams
-that look a field up in a list of 10,000 addresses share the list. The constants
-of a program, copied in each other and in the texts that name them, hold at most
-1,000,000 values, and one of them nests lists and maps 64 deep at most, as any
-value does. A program past either is refused when it is read.
+A program holds a constant once, however many places read it or an entry of it: a
+hundred streams that look a field up in a list of 10,000 addresses share the list.
+Only a parameter that is no topic and the text of an `.alert()` have their own
+copy. What constants read of each other in an expression, `[A, B]`, and what texts
+read of them, is at most 1,000,000 values in a program: the name of a constant
+alone, `const B = A`, and the path to an entry count for none. A constant nests
+lists and maps 64 deep at most, as any value does. A program past either is
+refused when it is read.
 
 ### What is read once, at load
 
@@ -319,9 +327,10 @@ program gives: nothing is refused for those. A name that an `.aggregate()`, a
 what it leaves out may be written for another value of them, and is not judged:
 the other side of its `and` or its `or`, as in
 `LIMIT == "none" or n * 2 > LIMIT`, the branch of an `if` that it does not take,
-what follows an `if` that always returns, and a stream whose `.where()` it makes
-false. The rest is judged as anywhere, and an operation on constants that has no
-value, as `100 / N` for an `N` of 0, is refused wherever it stands.
+the body of a `while` that it never enters (`while DEBUG:`), what follows an `if`
+that always returns, and a stream whose `.where()` it makes false. The rest is
+judged as anywhere, and an operation on constants that has no value, as `100 / N`
+for an `N` of 0, is refused wherever it stands.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a

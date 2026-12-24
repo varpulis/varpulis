@@ -11,11 +11,11 @@
 //! `.to()`, and in the value of another `let` or of a `var`. So a constant reads
 //! the same in `.within(W)` as its value in `.within(2 * 5s)`.
 //!
-//! An [`Expr::Constant`] takes the place of the name: it says what is written
-//! there, and shares what the constant holds with every other place that reads
-//! it. A program holds a constant once, however many read it. The topic of a
-//! `connector`, of a `.from()` and of a `.to()` says so too. Another parameter
-//! holds the value alone.
+//! An [`Expr::Constant`] takes the place of the name, or of the path from it to an
+//! entry, `LIMITS.high`: it says what is written there, and shares what the
+//! constant holds with every other place that reads it. A program holds a constant
+//! once, however many read it. The topic of a `connector`, of a `.from()` and of a
+//! `.to()` says so too. Another parameter holds the value alone.
 //!
 //! The name is left alone where something closer binds it: a sequence alias, a
 //! lambda parameter, a block's own `let`, the parameters of a function and the
@@ -45,7 +45,7 @@ use varpulis_core::validate::names::{of_the_events, of_the_steps};
 use varpulis_core::validate::put_by_place;
 
 use crate::error::{ParseError, ParseResult};
-use crate::optimize::{fold, named, values_read};
+use crate::optimize::{fold, fold_path, is_of_a_constant, named, values_read};
 
 /// Puts each top-level constant wherever the program reads it.
 ///
@@ -81,7 +81,7 @@ struct TooLarge;
 /// The error for the statement at `position` where they do.
 fn too_large(position: usize) -> ParseError {
     let message = format!(
-        "The constants of the program, copied in each other and in its texts, hold more than \
+        "The constants of the program, read in each other and in its texts, hold more than \
          {MOST_VALUES} values"
     );
     ParseError::InvalidToken { position, message }
@@ -196,19 +196,20 @@ impl Constants {
         floats: &Floats,
     ) -> Result<Option<Arc<Constant>>, TooLarge> {
         self.put(declared, &Bound::new());
-        let left = self.room.checked_sub(values_read(declared));
-        self.room = left.ok_or(TooLarge)?;
-        // The name of another alone: it holds what that one does.
+        // The name of another alone, or the path to an entry: it holds what that one
+        // does, once more.
         if let (Expr::Constant(other), None) = (&*declared, of_floats) {
             return Ok(Some(Arc::clone(other)));
         }
+        let left = self.room.checked_sub(values_read(declared));
+        self.room = left.ok_or(TooLarge)?;
         let is_literal =
             std::ptr::eq(declared.literal(), declared) && constant::size(declared).is_some();
-        let mut literal = constant::literal(declared, &mut self.room);
+        let mut literal = constant::work_out(declared, &mut self.room);
         // `const LEVELS: [float] = 1..4` holds floats: its range is a list.
         if of_floats.is_some() && literal.as_deref().is_ok_and(constant::has_a_range) {
             let list = constant::value(declared, &mut self.room);
-            literal = list.map(|list| Cow::Owned(constant::written(&list)));
+            literal = list.map(|list| Cow::Owned(constant::literal_of(&list)));
         }
         let mut literal = match literal {
             Ok(literal) => literal.into_owned(),
@@ -243,8 +244,8 @@ impl Constants {
         Some(Expr::Constant(Arc::clone(constant)))
     }
 
-    /// Puts each constant that `e` reads in the place of its name, but for those
-    /// of `bound`.
+    /// Puts each constant that `e` reads in the place of its name, or of the path
+    /// from it to an entry, but for those of `bound`.
     fn put(&self, e: &mut Expr, bound: &Bound) {
         match e {
             Expr::Ident(name) => {
@@ -253,10 +254,15 @@ impl Constants {
                 }
             }
             Expr::Call { func, args } => {
-                // The function position names a function, not a value: `lower(x)`
-                // stays a call even if the program also has a constant `lower`.
-                if !matches!(**func, Expr::Ident(_)) {
-                    self.put(func, bound);
+                match &mut **func {
+                    // The function position names a function, not a value: `lower(x)`
+                    // stays a call even if the program also has a constant `lower`.
+                    Expr::Ident(_) => {}
+                    // A method, and no entry of that name.
+                    Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => {
+                        self.put(expr, bound);
+                    }
+                    func => self.put(func, bound),
                 }
                 for Arg::Positional(arg) | Arg::Named(_, arg) in args {
                     self.put(arg, bound);
@@ -277,7 +283,12 @@ impl Constants {
                 }
                 self.put(result, &inner);
             }
-            e => e.each_child_mut(&mut |child| self.put(child, bound)),
+            e => {
+                e.each_child_mut(&mut |child| self.put(child, bound));
+                if is_of_a_constant(e) {
+                    fold_path(e);
+                }
+            }
         }
     }
 
@@ -376,10 +387,11 @@ impl Constants {
         let mut put = String::new();
         let mut from = 0;
         for (open, name) in named_in(text) {
-            let read = read_by(name, |first| {
+            let mut read = read_by(name, |first| {
                 let constant = self.of(first, bound);
                 constant.unwrap_or_else(|| Expr::Ident(first.to_string()))
             });
+            fold(&mut read);
             match constant::text(&read, &mut self.room) {
                 Ok(value) if named_in(&value).next().is_none() => {
                     put.push_str(&text[from..open]);
@@ -485,7 +497,7 @@ impl Parameter<'_> {
             e,
             Expr::Member { .. } | Expr::OptionalMember { .. } | Expr::Index { .. }
         );
-        let literal = match constant::literal(&read, &mut { MOST_VALUES }) {
+        let literal = match constant::work_out(&read, &mut { MOST_VALUES }) {
             Ok(literal) => literal.into_owned(),
             Err(NoLiteral::WithoutValue(_)) if !is_a_path => return read,
             Err(_) => return e,
@@ -551,7 +563,7 @@ impl Parameter<'_> {
                     let op = BinOp::Add;
                     let sum = Expr::Binary { op, left, right };
                     let value =
-                        constant::value(&sum, &mut 0).map(|value| constant::written(&value));
+                        constant::value(&sum, &mut 0).map(|value| constant::literal_of(&value));
                     let value = value.ok().map(|value| named(sum.clone(), value));
                     let value = value.and_then(|value| self.without_expression(&value));
                     all = vec![value.ok_or(sum)?];

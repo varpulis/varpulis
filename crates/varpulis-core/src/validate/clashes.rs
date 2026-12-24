@@ -32,7 +32,7 @@ use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
 
 /// What gives an event something under the name of a constant.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Giver<'p> {
     /// Every event has it, or every match: what that is.
     Every(&'static str),
@@ -104,7 +104,7 @@ fn is_itself(op: &str, e: &Expr, held: &Expr) -> bool {
         },
         e => e,
     };
-    e.literal() == held
+    constant::is_same(e, held)
 }
 
 /// Whether one of `fields` is `name`, and not the constant of that name itself.
@@ -117,10 +117,13 @@ fn is_another(fields: &[NamedArg], name: &str, held: &Expr) -> bool {
 /// one or an operation on some.
 fn each_constant(e: &Expr, f: &mut dyn FnMut(&str)) {
     match e {
-        Expr::Constant(constant) => match constant.written() {
-            Expr::Ident(name) => f(name),
-            written => each_constant(written, f),
-        },
+        // What is written there names constants alone. That of a text with names in
+        // braces keeps the constant whose text it is.
+        Expr::Constant(constant) => {
+            let written = constant.written();
+            constant::names(written).into_iter().for_each(&mut *f);
+            each_constant(written, f);
+        }
         e => e.each_child(&mut |child| each_constant(child, f)),
     }
 }
@@ -134,6 +137,9 @@ type Emit<'p> = (Option<&'p str>, &'p [NamedArg]);
 #[derive(Default)]
 pub(super) struct Clashes<'p> {
     by_type: HashMap<&'p str, Vec<Emit<'p>>>,
+    /// The events that the `.emit as T()` of a stream, which names no field, gives as
+    /// they are, by that type.
+    whole: HashMap<&'p str, Vec<(&'p str, Rc<Shape<'p>>)>>,
     functions: BTreeMap<&'p str, Body<'p>>,
     /// The names of the fields that the events of the program declare.
     declared: HashSet<&'p str>,
@@ -148,7 +154,7 @@ pub(super) struct Clashes<'p> {
 type Fields<'p> = HashMap<*const Shape<'p>, (Rc<Shape<'p>>, bool)>;
 
 impl<'p> Clashes<'p> {
-    pub(super) fn of(v: &Validator, program: &'p Program) -> Self {
+    pub(super) fn of(v: &Validator, program: &'p Program, shapes: &Shapes<'p>) -> Self {
         let mut clashes = Self::default();
         if v.constants.is_empty() {
             return clashes;
@@ -164,14 +170,25 @@ impl<'p> Clashes<'p> {
                     let names = fields.iter().map(|field| field.name.as_str());
                     clashes.declared.extend(names);
                 }
-                Stmt::StreamDecl { name, ops, .. } => {
-                    for op in ops {
-                        if let StreamOp::Emit {
+                Stmt::StreamDecl {
+                    name, source, ops, ..
+                } => {
+                    let mut gets = None;
+                    for (i, op) in ops.iter().enumerate() {
+                        let StreamOp::Emit {
                             output_type: Some(event_type),
                             fields,
                             ..
                         } = op
-                        {
+                        else {
+                            continue;
+                        };
+                        if fields.is_empty() {
+                            let gets = gets
+                                .get_or_insert_with(|| shapes.stream(v, name, source, ops).gets);
+                            let of_the_type = clashes.whole.entry(event_type).or_default();
+                            of_the_type.push((name, Rc::clone(&gets[i])));
+                        } else {
                             let of_the_type = clashes.by_type.entry(event_type).or_default();
                             of_the_type.push((Some(name), fields));
                         }
@@ -198,8 +215,10 @@ impl<'p> Clashes<'p> {
             f(giver, None);
         }
         let mut seen = HashSet::new();
-        let mut todo = vec![event];
-        while let Some(one) = todo.pop() {
+        // The events to look at, each with the `.emit as T()` that gives it whole.
+        let mut todo = vec![(event, None)];
+        while let Some((one, given_as)) = todo.pop() {
+            let mut f = |giver: Giver<'p>, kept| f(given_as.unwrap_or(giver), kept);
             // An `event` of the program has the name of the stream too: it comes
             // from outside with the field that is declared, and the constant is
             // read.
@@ -208,14 +227,15 @@ impl<'p> Clashes<'p> {
             if is_declared || !seen.insert(std::ptr::from_ref(one)) {
                 continue;
             }
-            if std::ptr::eq(one, event) && one.is_of_a_join() && one.under(name).is_some() {
+            let is_read = std::ptr::eq(one, event) || given_as.is_some();
+            if is_read && one.is_of_a_join() && one.under(name).is_some() {
                 f(Giver::Source, None);
             }
             if names_a_step(&one.matched, name) {
                 f(Giver::Step, None);
             }
             for given in one.origins().iter().filter(|given| given.gives(name)) {
-                Self::each_item(given, name, held, f);
+                Self::each_item(given, name, held, &mut f);
             }
             for emitted in one.emitted.iter() {
                 match *emitted {
@@ -227,12 +247,16 @@ impl<'p> Clashes<'p> {
                             let giver = stream.map(|stream| Giver::EmitAs(event_type, stream));
                             f(giver.unwrap_or(Giver::Function), None);
                         }
+                        let whole = self.whole.get(event_type).into_iter().flatten();
+                        todo.extend(whole.map(|(stream, event)| {
+                            (&**event, Some(Giver::EmitAs(event_type, stream)))
+                        }));
                     }
                     Emitted::By(e) if self.is_emitted(e, name, held) => f(Giver::Function, None),
                     Emitted::By(_) => {}
                 }
             }
-            todo.extend(one.made_of());
+            todo.extend(one.made_of().map(|event| (event, given_as)));
         }
     }
 
@@ -516,7 +540,7 @@ pub fn put_by_place(program: &mut Program) {
     v.declared = Rc::new(Declared::of(program));
     checks::pass1_declarations(&mut v, program);
     let shapes = Shapes::of(program, &v);
-    let clashes = Clashes::of(&v, program);
+    let clashes = Clashes::of(&v, program, &shapes);
     let mut constants = Vec::new();
     for (place, stmt) in program.statements.iter().enumerate() {
         let Stmt::StreamDecl {

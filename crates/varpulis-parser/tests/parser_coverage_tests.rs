@@ -4365,5 +4365,5 @@ fn a_constant_is_read_in_a_join_on_and_the_join_refused() {
             _ => None,
         })
         .expect("the join's .on()");
-    assert!(on.contains("literal: Int(1)"), "{on}");
+    assert!(on.contains("Int(1)") && !on.contains("\"K\""), "{on}");
 }

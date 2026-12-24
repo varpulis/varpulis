@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::constant::{self, Constant};
+use crate::constant::Constant;
 use crate::span::{Span, Spanned};
 use crate::types::Type;
 
@@ -1229,27 +1229,24 @@ pub enum Expr {
         result: Box<Self>,
     },
 
-    /// A constant of the program, where its name stands: what is written
-    /// there, and the literal it stands for, which all that reads the constant
-    /// shares. The serialized form is that of the literal.
+    /// A constant of the program, where its name stands, or the path from it to
+    /// an entry: what is written there, and the literal it stands for, which all
+    /// that reads the constant shares. The serialized form is that of the literal.
     #[serde(untagged, skip_deserializing)]
     Constant(Arc<Constant>),
 }
 
 impl Expr {
     /// The literal that the expression is, whichever way the program writes it:
-    /// the expression itself, what the constant it names holds, or the entry
-    /// of a constant that it is the path to (`SITES.eu`). The expression itself
-    /// too where it is no literal.
+    /// the expression itself, or what a constant holds, by its name or by the
+    /// path to an entry (`SITES.eu`). The expression itself too where it is no
+    /// literal.
     ///
     /// A rule on literals asks it of an expression before it looks at its form,
     /// and of each item of a list: `[LIMIT, 5]` holds a constant and a number.
     pub fn literal(&self) -> &Self {
         match self {
             Self::Constant(constant) => constant.literal(),
-            Self::Member { .. } | Self::OptionalMember { .. } | Self::Index { .. } => {
-                constant::entry(self).map_or(self, Self::literal)
-            }
             other => other,
         }
     }

@@ -73,10 +73,10 @@ enum Why {
     Without(String, &'static str),
 }
 
-/// The literal that `e` stands for ([`constant::literal`]).
+/// The literal that `e` stands for ([`constant::work_out`]).
 fn literal(e: &Expr) -> Result<Cow<'_, Expr>, NoLiteral<'_>> {
     let mut room = MOST_VALUES;
-    constant::literal(e, &mut room)
+    constant::work_out(e, &mut room)
 }
 
 /// Takes in the constant `name`, which the program declares at `span`.
@@ -197,7 +197,7 @@ pub(super) fn no_entry(v: &mut Validator, e: &Expr, span: Span) {
             "an index is a place in the list, from 0, or from the end below 0".to_string(),
         ),
         (Ok(value), _) => (
-            format!("{whole} is {}", quoted(&constant::written(&value))),
+            format!("{whole} is {}", quoted(&constant::literal_of(&value))),
             "a map has a value for its keys, a list and a text for a place in them".to_string(),
         ),
         (Err(_), _) => return,
@@ -506,7 +506,8 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
 
 /// W018 on the constant `name`, once and at its declaration, where the program
 /// reads it at `span` on `event`, whose type declares a field of that name, or
-/// that of a source of the join whose match it is: the constant is read.
+/// that of a source of the join whose match it is, or which holds under that name
+/// the field of a step, `t_amount`: the constant is read.
 pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &str, span: Span) {
     let Some(&Constant { span: declared, .. }) = v.constants.get(name) else {
         return;
@@ -519,26 +520,26 @@ pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &st
         Some(side) => Some(&*side.event),
         None => events.find(|event| declares(event)),
     };
-    let Some(of) = of else { return };
-    if v.diagnostics.iter().any(said) {
+    let step = event.held_of_a_step(name);
+    if of.is_none() && step.is_none() || v.diagnostics.iter().any(said) {
         return;
     }
-    let of = of.fields.only_type();
-    let of = of.map_or_else(|| "the event".to_string(), |ty| format!("`event {ty}`"));
-    let message = format!(
-        "`{name}` is a constant and a field of {of}: a stream that reads `{name}` reads the \
-         constant"
-    );
-    let hint = match side {
-        Some(side) => format!(
-            "rename one of them; `{}.{name}` gives the field",
-            side.source
-        ),
-        None => format!(
-            "rename one of them; `.select({name})` gives the field, and so does `e.{name}` where \
-             `e` is the alias of the event"
+    let is = match (of.map(|of| of.fields.only_type()), step) {
+        (Some(Some(ty)), _) => format!("a field of `event {ty}`"),
+        (None, Some((alias, field))) => format!("the field `{field}` of the step `{alias}`"),
+        _ => "a field of the event".to_string(),
+    };
+    let message =
+        format!("`{name}` is a constant and {is}: a stream that reads `{name}` reads the constant");
+    let given = match (side, of, step) {
+        (Some(side), ..) => format!("`{}.{name}` gives the field", side.source),
+        (_, None, Some((alias, field))) => format!("`{alias}.{field}` gives the field"),
+        _ => format!(
+            "`.select({name})` gives the field, and so does `e.{name}` where `e` is the alias of \
+             the event"
         ),
     };
+    let hint = format!("rename one of them; {given}");
     v.diagnostics.push(Diagnostic {
         severity: Severity::Warning,
         span: declared,

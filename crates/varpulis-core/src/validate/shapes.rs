@@ -729,6 +729,16 @@ impl<'p> Shape<'p> {
         })
     }
 
+    /// The step that a field `name` of the match is of, `a_x`, and that field, `x`,
+    /// where the event of the step is known to have it: `a_timestamp` too.
+    pub(super) fn held_of_a_step<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {
+        let matches = std::iter::once(self).chain(self.events_behind());
+        let mut held = matches.flat_map(|event| event.of_its_steps(name));
+        let (_, field) =
+            held.find(|(event, field)| event.is_given(field) || every_event_has(field))?;
+        Some((&name[..name.len() - field.len() - 1], field))
+    }
+
     /// The event of a step of which `name` is a field, `a_x`, and that field,
     /// `x`, where the event has the names it was given: of a match, or of one
     /// that this may be. Of several, one that the program's functions emit: it

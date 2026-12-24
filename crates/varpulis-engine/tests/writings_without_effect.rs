@@ -1608,14 +1608,20 @@ fn a_statement_whose_value_nothing_reads_is_refused() {
         "xs[0]",
         "len(xs) > 2",
         "twice(v)",
+        // A list that a constant holds, as one written there.
+        "HELD",
+        "HELD[0]",
+        "DEEP.k",
     ] {
-        let twice = "fn twice(v: float) -> float:\n    return v * 2\n";
-        let program = format!("{}{twice}", IN_A_BODY.replace('@', written));
+        let others = "fn twice(v: float) -> float:\n    return v * 2\n\
+                      const HELD = [[1, 2], [3]]\nconst DEEP = {k: [1, 2]}\n";
+        let alone = |line: &str| format!("{}{others}", IN_A_BODY.replace('@', line));
+        let program = alone(written);
         let says = format!("`{written}` {nothing_reads}");
         let hint = "hint: name it, `let y = ...`, and read the name, or take the line out";
         check_refused(&program, "3:5", DOES_NOTHING, &[&says, hint]);
         once(&program);
-        let named = program.replace(written, &format!("t := coalesce({written}, 1)"));
+        let named = alone(&format!("t := coalesce({written}, 1)"));
         assert!(Program::compile(&named).is_ok(), "{}", refused(&named));
     }
     // The last statement of a loop is not that of the call, nor is one of an
@@ -1645,6 +1651,7 @@ fn a_statement_that_something_reads_loads() {
             json!([1, 2, 3, 7]),
         ),
         ("\"gives v\"\n    v", json!(5.0)),
+        ("NOTE\n    MOST.one\n    TWO + 1\n    v", json!(5.0)),
         ("pass\n    return v", json!(5.0)),
         (
             "var out = []\n    for a in xs:\n        out := push(out, a)\n    return out",
@@ -1652,7 +1659,10 @@ fn a_statement_that_something_reads_loads() {
         ),
     ];
     for (body, gives) in bodies {
-        let program = format!("fn f(v: float, xs: [int]) -> any:\n    {body}\n{call}");
+        let program = format!(
+            "const NOTE = \"gives v\"\nconst TWO = 2\nconst MOST = {{one: 9}}\n\
+             fn f(v: float, xs: [int]) -> any:\n    {body}\n{call}"
+        );
         check_gives(&program, gives);
     }
     // Through another function, in an argument, in a lambda.
@@ -2173,6 +2183,28 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "5:5",
         "what the `.aggregate()` before gives",
     ),
+    // An event given on as it is, under another type.
+    (
+        "event A:\n    k: str\n    v: float\nevent Note:\n    k: str\nstream T = A\n    \
+         .select(total: v, k: k)\n    .emit as Note()\nstream S = Note\n    .emit(x: total)\n",
+        "11:5",
+        "a field that the `.emit as Note(...)` of `T` gives",
+    ),
+    (
+        "event A:\n    k: str\n    v: float\nevent Note:\n    k: str\nevent Last:\n    k: str\n\
+         stream T = A\n    .emit(total: v, k: k)\nstream U = T\n    .emit as Note()\n\
+         stream W = Note\n    .emit as Last()\nstream S = Last\n    .where(total > 50)\n    \
+         .emit(x: 1)\n",
+        "16:5",
+        "a field that the `.emit as Last(...)` of `W` gives",
+    ),
+    (
+        "event A:\n    k: str\n    v: float\nevent C:\n    k: str\nevent Note:\n    k: str\n\
+         stream T = A\n    .emit(total: v, k: k)\nstream U = join(T, C)\n    .on(T.k == C.k)\n    \
+         .window(1m)\n    .emit as Note()\nstream S = Note\n    .emit(x: total)\n",
+        "16:5",
+        "a field that the `.emit as Note(...)` of `U` gives",
+    ),
 ];
 
 /// A result with the name of a constant: what the name says below is not
@@ -2237,6 +2269,11 @@ fn a_constant_does_not_take_the_name_of_what_every_event_has() {
             of_a_match,
             "what every match holds under that name",
         ),
+        (
+            "match_rate",
+            of_a_match,
+            "what every match holds under that name",
+        ),
     ] {
         for reader in [
             ".where(@ == 1)",
@@ -2275,6 +2312,23 @@ fn a_constant_does_not_take_the_name_of_what_every_event_has() {
         );
         check_gives(&program, &json!(1));
     }
+    // Where no match is read, no event has that name. One given on whole has it.
+    let read = "stream S = A\n    .emit(x: match_count)\n";
+    check_gives(&format!("const match_count = 1\n{read}"), &json!(1));
+    let whole = format!(
+        "const match_count = 1\nevent A:\n    k: str\nevent Note:\n    k: str\n\
+         stream M = A as a -> A as b\n    .within(1m)\n    .emit as Note()\n{}",
+        read.replace("= A", "= Note")
+    );
+    check_refused(
+        &whole,
+        "10:5",
+        ONE_NAME,
+        &[
+            "`match_count` says two things here: a constant, and a field that the \
+           `.emit as Note(...)` of `M` gives",
+        ],
+    );
 }
 
 /// A `.select()` names by its place a field that an event of the program declares,
@@ -2381,6 +2435,12 @@ fn a_constant_is_read_where_no_result_has_its_name() {
              .where(v > lim)\n    .emit(x: v)\n",
             json!(5.0),
         ),
+        (
+            "const one = 1\nconst lims = {a: [one, [2, 3]], b: 0..one}\nstream T = A\n    \
+             .emit(v: v, lims: {a: [1, [2, 3]], b: 0..1})\nstream S = T\n    \
+             .where(v > lims.a[0])\n    .emit(x: v)\n",
+            json!(5.0),
+        ),
         // So it is through an `.aggregate()`, whose window has it alone.
         (
             "const site = \"rome\"\nstream S = A\n    .window(1)\n    \
@@ -2416,6 +2476,14 @@ fn a_constant_is_read_where_no_result_has_its_name() {
             "const v = 1\nevent A:\n    v: float\nevent T:\n    v: float\nstream T = A\n    \
              .emit(v: 7)\nstream S = T\n    .where(v < 5)\n    .emit(x: 1)\n",
             json!(1),
+        ),
+        // An event given on as it is has the constant itself.
+        (
+            "const total = 100\nevent A:\n    k: str\nevent Other:\n    total: int\n\
+             event Note:\n    k: str\nevent Last:\n    k: str\nstream T = A\n    \
+             .select(total: total, k: k)\n    .emit as Note()\nstream U = Note\n    \
+             .emit as Last()\nstream S = Last\n    .emit(x: total)\n",
+            json!(100),
         ),
         // A computed `let` takes the place of no name: the result is read.
         (
@@ -2611,6 +2679,20 @@ fn a_map_gives_a_key_once() {
     for (program, place) in [
         (format!("{declared}{read}"), "1:1"),
         (format!("{read}{declared}"), "4:1"),
+    ] {
+        check_refused(&program, place, "E049", &["a map gives its key `a` twice"]);
+        once(&program);
+    }
+    // So is one that it holds deeper, and one that is written beside a constant.
+    let read = EMIT.replace('@', "MAP");
+    let beside = EMIT.replace('@', "[{a: 1, a: 2}, MAP][0]");
+    for (program, place) in [
+        (format!("const MAP = {{b: {{a: 1, a: 2}}}}\n{read}"), "1:1"),
+        (
+            format!("const MAP = {{b: [1, {{a: 1, a: 2}}]}}\n{read}"),
+            "1:1",
+        ),
+        (format!("{beside}const MAP = {{b: 1}}\n"), "2:5"),
     ] {
         check_refused(&program, place, "E049", &["a map gives its key `a` twice"]);
         once(&program);

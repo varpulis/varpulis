@@ -1934,9 +1934,9 @@ fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
 /// holds as it stands.
 fn held_in_an_expression(v: &Validator, e: &Expr, all: &mut Vec<Held>) {
     match e {
-        Expr::Null => all.push(cannot_hold("null")),
-        Expr::Timestamp(_) => all.push(cannot_hold("a timestamp")),
-        Expr::Range { .. } => all.push(cannot_hold("a range")),
+        Expr::Null | Expr::Timestamp(_) | Expr::Range { .. } => {
+            all.extend(taken_by_none(e).map(cannot_hold));
+        }
         Expr::Array(_) | Expr::Map(_) | Expr::Binary { op: BinOp::Add, .. } => {
             e.each_child(&mut |e| held_in_an_expression(v, e, all));
         }
@@ -1986,6 +1986,18 @@ fn cannot_hold(what: &str) -> Held {
     Held::Nothing(format!("a parameter cannot hold {what}"))
 }
 
+/// What no parameter takes, which the literal `e` is or holds.
+fn taken_by_none(e: &Expr) -> Option<&'static str> {
+    match e.literal() {
+        Expr::Null => Some("null"),
+        Expr::Timestamp(_) => Some("a timestamp"),
+        Expr::Range { .. } => Some("a range"),
+        Expr::Array(items) => items.iter().find_map(taken_by_none),
+        Expr::Map(entries) => entries.iter().find_map(|(_, value)| taken_by_none(value)),
+        _ => None,
+    }
+}
+
 /// What is to be said of `names`, a name or a path that the parser has left where
 /// no event is read: a parameter holds what a constant does in the place of its
 /// name, and an entry in the place of the path to it. `None` for a path that
@@ -2023,10 +2035,23 @@ pub(super) fn of_a_constant(v: &Validator, part: &TopicPart) -> Option<String> {
 fn no_value_of(v: &Validator, name: &str, under: &[Box<str>]) -> Option<String> {
     let constant = v.constants.get(name)?;
     if !under.is_empty() {
+        let held = under.iter().try_fold(constant.held.literal(), |of, key| {
+            let key = match of.literal() {
+                Expr::Array(_) => Value::Int(key.parse().ok()?),
+                _ => Value::str(key),
+            };
+            constant::at(of, &key)
+        });
         let under = under.join(".");
-        return Some(format!(
-            "the constant `{name}` has no value under `{under}`"
-        ));
+        let held = held.filter(|held| !matches!(held.literal(), Expr::Null));
+        return Some(match held.and_then(taken_by_none) {
+            Some(what) => {
+                format!(
+                    "the constant `{name}` holds {what} under `{under}`, which no parameter takes"
+                )
+            }
+            None => format!("the constant `{name}` has no value under `{under}`"),
+        });
     }
     let is_none = || format!("the constant `{name}` is not a literal a parameter can hold");
     let held = ConfigValue::of_literal(constant.held.literal());

@@ -921,8 +921,8 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
         }
     }
 
-    // Fold, put the program's constants where streams read them, fold again
-    // (a substituted constant can make an expression constant).
+    // Fold, put each constant where the program names it, fold again: an operation
+    // on constants alone is one more literal.
     let program = crate::optimize::fold_program(Program { statements });
     // Spans are already in the caller's source: no map to go through.
     let program = crate::constants::propagate(program).map_err(|e| {

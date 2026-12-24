@@ -72,7 +72,7 @@ pub(super) fn check_program<'p>(
     emitting: &Emitting<'_>,
 ) {
     let called = called::of_functions(v, program, shapes);
-    let mut clashes = Clashes::of(v, program);
+    let mut clashes = Clashes::of(v, program, shapes);
     for stmt in &program.statements {
         statement(v, shapes, &mut clashes, emitting, &called, stmt);
     }
@@ -727,9 +727,15 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
             }
             part(v, result, left_out, within.binding(&bound), span);
         }
-        // What a constant holds is checked at its declaration.
-        Expr::Constant(_)
-        | Expr::Null
+        // What a constant holds is checked at its declaration, which writes out the
+        // lists and the maps in it.
+        Expr::Constant(constant) => {
+            let literal = constant.literal();
+            if std::ptr::eq(constant.written(), literal) {
+                part(v, literal, left_out, within, span);
+            }
+        }
+        Expr::Null
         | Expr::Bool(_)
         | Expr::Int(_)
         | Expr::Float(_)

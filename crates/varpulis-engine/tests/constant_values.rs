@@ -381,18 +381,28 @@ fn a_constant_reads_another_wherever_it_is_declared() {
     );
 }
 
-/// A chain of constants, each reading the next one, is gone through once.
+/// A chain of constants, each reading the next one, or an entry of it, is gone
+/// through once.
 #[test]
 fn a_long_chain_of_constants_ends() {
-    let mut program = String::from("stream S = A\n    .emit(x: c0)\n");
-    for i in 0..5_000 {
-        program.push_str(&format!("const c{i} = c{} + 1\n", i + 1));
+    for (next, last, read, gives) in [
+        ("@ + 1", "0", "c0", json!(5_000)),
+        ("[@[0]]", "[7]", "c0[0]", json!(7)),
+        ("[[@[0][0], 1]]", "[[7]]", "c0[0][0]", json!(7)),
+        ("{a: @.a, b: 1}", "{a: [7]}", "c0.a[0]", json!(7)),
+        ("{a: [@?.a[-1]]}", "{a: [7]}", "c0[\"a\"][0]", json!(7)),
+    ] {
+        let mut program = format!("stream S = A\n    .emit(x: {read})\n");
+        for i in 0..5_000 {
+            let next = next.replace('@', &format!("c{}", i + 1));
+            program.push_str(&format!("const c{i} = {next}\n"));
+        }
+        check_gives(&format!("{program}const c5000 = {last}\n"), &gives);
+        // The last one reads the first.
+        let error = refused(&format!("{program}const c5000 = c0\n"));
+        assert_eq!(error.matches("error[").count(), 1, "{error}");
+        assert!(error.contains("error[E055]"), "{error}");
     }
-    check_gives(&format!("{program}const c5000 = 0\n"), &json!(5_000));
-    // The last one reads the first.
-    let error = refused(&format!("{program}const c5000 = c0\n"));
-    assert_eq!(error.matches("error[").count(), 1, "{error}");
-    assert!(error.contains("error[E055]"), "{error}");
 }
 
 /// A constant that is computed is refused where it is declared, once, and what
@@ -888,6 +898,12 @@ const PLACES: &[(&str, &str, &str)] = &[
         "sort([2, 1])",
         "fn f() -> int:\n    var n = 0\n    for i in @:\n        n := n + i\n    return n\n\
          stream S = A\n    .emit(x: f())\n",
+    ),
+    // A line that says what the function is for, and computes nothing.
+    (
+        "\"a\"",
+        "lower(\"A\")",
+        "fn f(v: float) -> float:\n    @\n    return v\nstream S = A\n    .emit(x: f(v))\n",
     ),
     ("5", "max(1, 5)", "stream S = A\n    .alert(message: \"over {@}\")\n    .emit(x: v)\n"),
     ("5", "max(1, 5)", "let y = @ + 1\nstream S = A\n    .emit(x: y)\n"),

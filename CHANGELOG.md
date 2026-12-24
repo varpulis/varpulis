@@ -10,31 +10,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (breaking): a constant is held once, and names no result
 
 - Every place that reads a top-level `let` or `const`, in a stream, a pattern, a
-  function or another constant, reads the one value that the program holds. A
-  hundred streams that look a host up in a list of 10,000 hold that list once,
-  and no evaluation builds it: `in`, `len()`, an index or a `for` over it takes
-  no step for its elements but those that it looks at. An entry, `LIMITS.high`,
-  is found once, when the program loads.
+  function or another constant, reads the one value that the program holds, and
+  every place that reads an entry of it, `SITES.eu`, the one in it. A hundred
+  streams that look a host up in a list of 10,000 hold that list once, and no
+  evaluation builds it: `in`, `len()`, an index or a `for` over it takes no step
+  for its elements but those that it looks at. A range in a constant, `8..18`, is
+  made where it is read, as one written there is, and an entry beside it is read
+  without it. The path to an entry is followed once, when the program loads; a key
+  that the event gives, `HOURS[country]`, is looked for on each event.
 - The name of a constant is refused (E018) wherever the event that is read holds
   a result of that name, and the message says what gives it. So it is after an
   `.emit()`, an `.aggregate()` or a `.select()`, by place too (`.select(total)`),
   in the stream, in one that it reads, in a source of its `join()` and in the
   match of an `all Trade as t`; for a step of the pattern or of the matches that
   are read; and for a field that a function emits or that an `.emit as T(...)`
-  gives, where no `event` declares it. Rename one of them. An alias says which of
-  the two is read: `Sums.total` is the result.
+  gives, the event before it where it names no field, where no `event` declares it.
+  Rename one of them. An alias says which of the two is read: `Sums.total` is the
+  result.
 - `varpulis check` warns (W018) about a constant that has the name of a field which
   the `event` of a source declares, where a stream reads it on the match of a
   `join()`, as on the event itself: the constant is read, and `Sale.limit` is the
-  field.
-- A constant named `timestamp`, `event_type`, `match_duration_ms` or
-  `match_count` is refused at its declaration (E018), once a stream reads that
-  name: every event, or every match, has something under it.
+  field. So it does on the match of a pattern, which holds the field `amount` of its
+  step `t` as `t_amount`, and its time as `t_timestamp`: the constant `t_amount` is
+  read, and `t.amount` is the field.
+- A constant named `timestamp` or `event_type`, or as a field that every match has
+  (`match_count`, `match_duration_ms`), is refused at its declaration (E018), once a
+  stream reads that name where the event, or the match, has it.
 - Where constants alone decide a condition, what it leaves out is not judged:
   the other side of an `and` or of an `or` (`LIMIT == "none" or n > LIMIT`), the
-  branch of an `if` that it does not take, and a stream whose `.where()` it makes
-  false. All the rest is judged as if the program wrote the value of the constant
-  in the place of its name, and a message quotes the name.
+  branch of an `if` that it does not take, the body of a `while` that it never
+  enters (`while DEBUG:`), and a stream whose `.where()` it makes false. All the
+  rest is judged as if the program wrote the value of the constant in the place of
+  its name, and a message quotes the name.
 - A constant nests lists and maps 64 deep at most, as any value does. One deeper
   is refused at its declaration.
 - `Expr` of `varpulis-core` has a variant `Constant`, which holds what the program

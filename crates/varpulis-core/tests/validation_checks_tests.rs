@@ -1739,6 +1739,7 @@ const NOPE = null
 const AT = @2026-12-01T09:00:00Z
 const HOLES = [1, null]
 const PORTS = 1..1024
+const HOURS = {\"day\": 8..18, \"all\": [8..18, 0], \"from\": @2026-12-01T09:00:00Z}
 const SITE = upper(\"eu\")
 var last = \"eu\"
 const JOINED = \"in.\" + \"eu\"
@@ -1824,6 +1825,9 @@ qos | ["a", T.n + 2] | `qos`: a parameter is worked out when the program loads: 
 qos | SITES["xx"] | `qos`: the constant `SITES` has no value under `xx`
 qos | SITES.in["xx"] | `qos`: the constant `SITES` has no value under `in.xx`
 qos | PAIR[9] | `qos`: the constant `PAIR` has no value under `9`
+qos | HOURS["day"] | `qos`: the constant `HOURS` holds a range under `day`, which no parameter takes
+qos | HOURS.all[0] | `qos`: the constant `HOURS` holds a range under `all.0`, which no parameter takes
+qos | HOURS.from | `qos`: the constant `HOURS` holds a timestamp under `from`, which no parameter takes
 qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
 qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
 qos | null | `qos`: a parameter cannot hold null
@@ -5017,6 +5021,27 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
         "1:1 W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
                 reads the constant; rename one of them; `E.limit` gives the field";
     assert!(joined.iter().any(|d| d == says), "{joined:?}");
+    // The match of a pattern holds the field of each step, under the name of the step.
+    let steps = |field: &str, first: &str, reader: &str| {
+        told(&format!(
+            "const e_{field} = 5\n{events}stream M = {first} as e -> F as f\n    .within(1m)\n\
+             {reader}.where(e_{field} > 3)\n    .emit(x: 1)\n"
+        ))
+    };
+    for reader in ["    ", "stream S = M\n    "] {
+        // Every event has its time and its type.
+        for (field, first) in [("limit", "E"), ("timestamp", "G"), ("event_type", "G")] {
+            let says = format!(
+                "1:1 W018 `e_{field}` is a constant and the field `{field}` of the step `e`: a \
+                 stream that reads `e_{field}` reads the constant; rename one of them; \
+                 `e.{field}` gives the field"
+            );
+            let told = steps(field, first, reader);
+            assert!(told.contains(&says), "{told:?}");
+        }
+        let told = steps("limit", "G", reader);
+        assert!(!told.iter().any(|d| d.contains(" W018 ")), "{told:?}");
+    }
     // Nothing reads the constant where the event has the field.
     for stream in [
         "",

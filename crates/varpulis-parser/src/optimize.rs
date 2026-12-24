@@ -4,6 +4,7 @@
 //! runtime computation. Applied after parsing, before the AST reaches
 //! the runtime engine.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use varpulis_core::ast::*;
@@ -104,10 +105,35 @@ pub(crate) fn fold(expr: &mut Expr) {
     let literal = match &*expr {
         Expr::Binary { op, left, right } => fold_binary(*op, left.literal(), right.literal()),
         Expr::Unary { op, expr } => fold_unary(*op, expr.literal()),
-        path => entry(path),
+        _ => return fold_path(expr),
     };
     if let Some(literal) = literal {
         *expr = named(std::mem::replace(expr, Expr::Null), literal);
+    }
+}
+
+/// Puts the entry that the path `e` gives in the place of the path: what the
+/// constant holds there, for `LIMITS.high`, or what is written there, for
+/// `[80, 443][0]`. A path that gives none stays.
+pub(crate) fn fold_path(e: &mut Expr) {
+    let Some(entry) = constant::entry(e).map(Cow::into_owned) else {
+        return;
+    };
+    let path = std::mem::replace(e, Expr::Null);
+    *e = if is_of_a_constant(&path) || matches!(entry, Expr::Constant(_)) {
+        named(path, entry)
+    } else {
+        entry
+    };
+}
+
+/// Whether `e` is a path from a constant.
+pub(crate) fn is_of_a_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Index { expr, .. } => matches!(**expr, Expr::Constant(_)),
+        _ => false,
     }
 }
 
@@ -126,37 +152,29 @@ pub(crate) fn values_read(e: &Expr) -> usize {
 
 /// `literal`, which the expression `written` stands for: with what is written,
 /// where that names a constant.
-pub(crate) fn named(written: Expr, literal: Expr) -> Expr {
+pub(crate) fn named(mut written: Expr, literal: Expr) -> Expr {
     if values_read(&written) == 0 {
         return literal;
     }
     match Constant::new(literal) {
-        Some(constant) => Expr::Constant(Arc::new(constant.written_as(written))),
+        Some(constant) => {
+            by_name(&mut written);
+            Expr::Constant(Arc::new(constant.written_as(written)))
+        }
         None => written,
     }
 }
 
-/// The entry that the path `e` reads in a literal, `LIMITS.high` in the map that
-/// `LIMITS` is. `None` where the literal has none there, or a null, which is
-/// no value: the checker refuses it (E062) where nothing answers for it. `None`
-/// too for a list or a map that a constant holds: the path reads it there.
-fn entry(e: &Expr) -> Option<Expr> {
-    let (Expr::Member { expr: of, .. }
-    | Expr::OptionalMember { expr: of, .. }
-    | Expr::Index { expr: of, .. }) = e
-    else {
-        return None;
-    };
-    if let Expr::Str(_) = of.literal() {
-        // A character of a text.
-        return Some(constant::written(&constant::value(e, &mut 0).ok()?));
+/// Puts what the program writes for each constant that `e` names in its place: what
+/// is kept for a message holds no value.
+fn by_name(e: &mut Expr) {
+    match std::mem::replace(e, Expr::Null) {
+        Expr::Constant(constant) => *e = Arc::unwrap_or_clone(constant).into_written(),
+        other => {
+            *e = other;
+            e.each_child_mut(&mut by_name);
+        }
     }
-    let entry = constant::entry(e)?;
-    let is_whole = matches!(
-        entry.literal(),
-        Expr::Array(_) | Expr::Map(_) | Expr::Range { .. }
-    );
-    (!is_whole || values_read(of) == 0).then(|| entry.clone())
 }
 
 /// The longest text, in bytes, that two written side by side make. A longer one
@@ -194,7 +212,7 @@ fn fold_binary(op: BinOp, left: &Expr, right: &Expr) -> Option<Expr> {
         _ => return None,
     };
     // `2 ** -1` is 0.5.
-    arith::binary(op, &left, &right).map(|value| constant::written(&value))
+    arith::binary(op, &left, &right).map(|value| constant::literal_of(&value))
 }
 
 /// What a unary operation on a literal gives.

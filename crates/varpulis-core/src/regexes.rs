@@ -449,12 +449,7 @@ impl<'p> Literals<'p> {
         let mut written = Self::default();
         let mut constants = HashSet::new();
         program.each_expr(&mut |e, span| match e {
-            // Those of a constant, once for all that read it.
-            Expr::Constant(constant) => {
-                if constants.insert(std::ptr::from_ref(constant.literal())) {
-                    written.add(constant.literal());
-                }
-            }
+            Expr::Constant(_) => written.add(e, &mut constants),
             Expr::Call { func, args } => {
                 let pattern = match (func.as_ref(), args.as_slice()) {
                     (Expr::Ident(name), [_, pattern]) if name == REGEX_MATCH && !own => pattern,
@@ -475,10 +470,15 @@ impl<'p> Literals<'p> {
         written
     }
 
-    /// Adds the texts of the literal `e`, at any depth.
-    fn add(&mut self, e: &'p Expr) {
-        self.add_text(e.literal());
-        e.literal().each_child(&mut |child| self.add(child));
+    /// Adds the texts of the literal `e`, at any depth: those of a constant once,
+    /// for all that read it or hold it.
+    fn add(&mut self, e: &'p Expr, constants: &mut HashSet<*const Expr>) {
+        let literal = e.literal();
+        if !std::ptr::eq(literal, e) && !constants.insert(literal) {
+            return;
+        }
+        self.add_text(literal);
+        literal.each_child(&mut |child| self.add(child, constants));
     }
 
     /// Adds the text that `e` writes itself.

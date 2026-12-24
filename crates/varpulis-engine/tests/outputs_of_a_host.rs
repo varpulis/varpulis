@@ -593,6 +593,22 @@ B@1000 host=h2 n=1
   S@1000 > Bus:from.h1 b_n=1
   S@1000 > Log:h2 b_n=1
 
+# the same names, after a constant and beside an entry of one
+const FROM = "from."
+const BETWEEN = {hosts: ".to."}
+
+stream M = A as a
+    -> B as b
+    .within(10s)
+
+stream S = M as m
+    .to(Bus, topic: FROM + m.a.host + BETWEEN.hosts + m.b.host)
+--
+shows: b_n
+A@0 host=h1
+B@1000 host=h2 n=1
+  S@1000 > Bus:from.h1.to.h2 b_n=1
+
 # the entries of a constant
 const SITES = {"eu": "par", "us": "nyc", "shard": 3}
 

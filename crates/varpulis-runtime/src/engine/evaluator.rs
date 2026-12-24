@@ -3566,6 +3566,10 @@ fn eval_inner(
             if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
                 return steps::map(taken?, MAX_VALUE_DEPTH - 1);
             }
+            if is_made_by_entry(container) {
+                let key = eval_ref(index, event, ctx, functions, bindings)?;
+                return entry_alone(container, &key, event, ctx, functions, bindings);
+            }
             let container_val = eval_ref(container, event, ctx, functions, bindings)?;
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
@@ -3910,10 +3914,39 @@ fn member_of(
     } else if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
         pay_steps(1)?;
         return read(taken?, member).map(Cow::into_owned);
+    } else if is_made_by_entry(object) {
+        return entry_alone(object, &Value::str(member), event, ctx, functions, bindings);
     } else {
         return entry(&eval_inner(object, event, ctx, functions, bindings)?);
     };
     event.member(name, member).map(Cow::into_owned)
+}
+
+/// Whether `of` is a list or a map of the program that holds a range: it is made
+/// each time it is read, and an entry of it alone, by [`entry_alone`].
+fn is_made_by_entry(of: &Expr) -> bool {
+    match of {
+        Expr::Constant(constant) => {
+            constant.value().is_none() && !matches!(constant.literal(), Expr::Range { .. })
+        }
+        _ => false,
+    }
+}
+
+/// `of[key]`, where `of` [`is_made_by_entry`]. A step for each key of a map.
+fn entry_alone(
+    of: &Expr,
+    key: &Value,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    if let Expr::Map(entries) = of.literal() {
+        pay_steps(entries.len() as u64)?;
+    }
+    let entry = varpulis_core::constant::at(of, key)?;
+    eval_inner(entry, event, ctx, functions, bindings)
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A

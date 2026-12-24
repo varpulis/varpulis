@@ -113,9 +113,11 @@ all for the compile of a pattern that an event brings,
 `(?i)^[^\s,]+\s[\W_NAME]+$`. A line searched for each of 200 patterns that
 a program writes took 163 197. Without a regular expression, the most was
 57 855 steps and 520 136 bytes: an `.emit()` of 4 441 fields, each of which
-looks a value up in a range. The program holds a constant, and no evaluation
-builds it: to look a value up in one of 10 000 strings takes a step for each
-that `in` compares with it, and no byte. A recursive Fibonacci took 1 681 steps,
+looks a value up in a range. The program holds a constant, and each list and map
+in it, and no evaluation builds one without a range: to look a value up in one of
+10 000 strings takes a step for each that `in` compares with it, and no byte. A
+range in a constant is made where it is read, and an entry beside it is read
+without it. A recursive Fibonacci took 1 681 steps,
 and a loop that computes a fractal tile 1 571. The examples took at most 76
 steps and 2 056 bytes, and the documented programs at most 4 742 steps, a
 pattern searched in a command line, and 2 864 bytes. A rule may take more on

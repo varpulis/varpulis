@@ -386,7 +386,7 @@ impl<'p> Body<'p> {
         let mut called = Vec::new();
         results::calls(e, &mut called);
         let computes = !matches!(
-            e,
+            e.literal(),
             Expr::Null
                 | Expr::Bool(_)
                 | Expr::Int(_)

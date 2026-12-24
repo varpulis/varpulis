@@ -9,6 +9,7 @@ use varpulis_core::ast::{
 };
 use varpulis_core::constant::Constant;
 use varpulis_core::span::Spanned;
+use varpulis_core::validate::args::render;
 use varpulis_parser::parse;
 
 /// The statements of `source`, with the name of each constant.
@@ -373,7 +374,7 @@ fn all_that_reads_a_constant_shares_what_it_holds() {
             other => other.each_expr(stmt.span, &mut |e, _| constants(e, &mut all)),
         }
     }
-    for (name, places) in [("SITES", 5), ("KNOWN", 2), ("LIMIT", 2), ("ALL", 1)] {
+    for (name, places) in [("SITES", 4), ("KNOWN", 2), ("LIMIT", 1), ("ALL", 1)] {
         let is_named = |e: &Expr| matches!(e, Expr::Ident(written) if written == name);
         let named: Vec<_> = all.iter().filter(|c| is_named(c.written())).collect();
         assert_eq!(named.len(), places, "{name}");
@@ -393,18 +394,112 @@ fn all_that_reads_a_constant_shares_what_it_holds() {
     assert!(std::ptr::eq(of("SITES"), of("KNOWN")));
 }
 
-/// The serialized tree has what a constant holds, as that of a program that writes
-/// it in the place of the name.
+/// The path to an entry of a constant is what the constant holds there, itself,
+/// however long the path is and however many constants hold one another on the way:
+/// there is nothing left to walk, for the checker, on an event or at the next
+/// constant. A message has the path as the program writes it.
+#[test]
+fn a_path_to_an_entry_is_the_entry_that_the_constant_holds() {
+    let is_the_list = |declared: &str, read: &str| {
+        let looks_up = |list: &str| format!("stream S = A\n    .where(v in {list})\n");
+        let source = format!(
+            "const L = [1, 2, 3]\n{declared}{}{}",
+            looks_up("L"),
+            looks_up(read)
+        );
+        let mut lists = Vec::new();
+        for stmt in named(&source) {
+            if let Stmt::StreamDecl { ops, .. } = stmt.node {
+                match ops.into_iter().next() {
+                    Some(StreamOp::Where(Expr::Binary { right, .. })) => lists.push(*right),
+                    other => panic!("{other:?}\n{source}"),
+                }
+            }
+        }
+        for (list, read) in lists.iter().zip(["L", read]) {
+            assert!(matches!(list, Expr::Constant(_)), "{list:?}\n{source}");
+            assert_eq!(render(list), read);
+            let held = lists[0].literal();
+            assert!(std::ptr::eq(list.literal(), held), "{read}\n{source}");
+        }
+    };
+    for depth in [3, 6, 9] {
+        let nested = (0..depth).fold("L".to_string(), |read, _| format!("[{read}, {read}][0]"));
+        is_the_list("", &nested);
+    }
+    // Each constant holds the entry of the one before it, or that one whole.
+    for (first, next, read) in [
+        ("[L]", "[C@[0]]", "C30[0]"),
+        ("{a: L}", "{a: C@.a, b: 1}", "C30.a"),
+        ("{a: L}", "{a: C@?.a}", "C30[\"a\"]"),
+        ("[[L]]", "[[C@[0][-1]], 1]", "C30[0][0]"),
+        ("{a: L}", "{a: C@}", &format!("C30{}", ".a".repeat(31))),
+    ] {
+        let mut declared = format!("const C0 = {first}\n");
+        for i in 0..30 {
+            let next = next.replace('@', &i.to_string());
+            declared.push_str(&format!("const C{} = {next}\n", i + 1));
+        }
+        is_the_list(&declared, read);
+    }
+}
+
+/// A message quotes an operation, or a path, by the names of the constants it
+/// reads. What each part of it gives is not kept.
+#[test]
+fn an_operation_keeps_no_text_of_its_parts() {
+    fn texts(e: &Expr, all: &mut Vec<Arc<str>>) {
+        match e {
+            Expr::Str(text) => all.push(Arc::clone(text)),
+            Expr::Constant(constant) => {
+                texts(constant.literal(), all);
+                if !std::ptr::eq(constant.written(), constant.literal()) {
+                    texts(constant.written(), all);
+                }
+            }
+            e => e.each_child(&mut |child| texts(child, all)),
+        }
+    }
+    let joined = " + \"a\"".repeat(200);
+    for read in ["T", "H.t", "[T + \"a\", \"b\"][0]"] {
+        let source = format!(
+            "const T = \"{}\"\nconst H = {{t: T}}\nstream S = A\n    .where(k == {read}{joined})\n",
+            "x".repeat(60_000)
+        );
+        let mut held = Vec::new();
+        for stmt in named(&source) {
+            if let Stmt::StreamDecl { ops, .. } = &stmt.node {
+                let read = ops.iter().flat_map(StreamOp::expressions);
+                read.for_each(|e| texts(e, &mut held));
+            }
+            let mut declared = |e, _| texts(e, &mut held);
+            stmt.node.each_expr(stmt.span, &mut declared);
+        }
+        held.sort_by_key(|text| text.as_ptr());
+        held.dedup_by_key(|text| text.as_ptr());
+        let bytes: usize = held.iter().map(|text| text.len()).sum();
+        assert!(bytes < 2 * source.len(), "{read}: {bytes} bytes");
+    }
+}
+
+/// The serialized tree, and the printed one, have what a constant holds, once, as
+/// that of a program that writes it in the place of the name.
 #[test]
 fn a_constant_is_serialized_as_what_it_holds() {
     let declared =
         "connector K = console()\nconst LIMIT = 12345\nconst TOP = \"t\"\nconst LIST = [12]\n\
-                    const ENTRY = {a: 1}\n";
+                    const ENTRY = {a: 1}\nconst SITES = {eu: [7, [8, 9]], us: {b: 6}}\n";
     let named = "stream S = E as e\n    .where(v > LIMIT * 2 or v in LIST)\n    \
                  .emit(x: [LIMIT, k], y: ENTRY)\n    .to(K, topic: TOP + k)\n    .to(K, topic: TOP)\n\
+                 stream R = E\n    .where(v in SITES.eu[1] or v in SITES[\"eu\"])\n    \
+                 .emit(x: SITES.us, y: [SITES.us.b])\n\
                  fn f(k: int) -> any:\n    return if k == LIMIT then LIST else TOP\n";
     // As long as the names, for the places in the tree.
     let values = [
+        ("SITES.eu[1]", "[8, 9]     "),
+        ("SITES[\"eu\"]", "[7, [8, 9]]"),
+        ("SITES.us.b", "6         "),
+        ("SITES.us", "{b: 6}  "),
         ("LIMIT", "12345"),
         ("TOP", "\"t\""),
         ("LIST", "[12]"),
@@ -415,11 +510,20 @@ fn a_constant_is_serialized_as_what_it_holds() {
         .fold(named.to_string(), |program, (name, value)| {
             program.replace(name, value)
         });
-    let json = |streams: &str| {
+    let statements = |streams: &str| {
         let program = parse(&format!("{declared}{streams}")).unwrap_or_else(|e| panic!("{e}"));
-        serde_json::to_value(program.statements).unwrap()
+        program.statements
     };
-    assert_eq!(json(named), json(&written));
+    let (named, written) = (statements(named), statements(&written));
+    let json = |statements| serde_json::to_value(statements).unwrap();
+    // Printed, it has the name of the node around it, and in a topic of an
+    // expression.
+    let printed = |statements| {
+        let text = format!("{statements:?}").replace("Constant(", "");
+        text.replace("Expr(", "").replace(')', "")
+    };
+    assert_eq!(printed(&named), printed(&written));
+    assert_eq!(json(named), json(written));
 }
 
 /// The parameters of a `connector`, of a `.from()` and of a `.to()` hold a
@@ -505,7 +609,7 @@ fn message(written: &str) -> String {
         "const LIMIT = 5\nconst LIMITS = {{high: 7.5, by_site: {{eu: \"low\"}}}}\n\
          const WAIT = 90s\nconst NOTE = \"see {{v}}\"\nconst NOTES = [\"a\", NOTE]\n\
          const NONE = null\nconst SITES = [\"eu\", \"us\"]\nconst AT = @2026-12-01\n\
-         let SITE = upper(\"eu\")\nvar last = 3\n\
+         const NEAR = {{all: 1..5000000, n: 7}}\nlet SITE = upper(\"eu\")\nvar last = 3\n\
          stream S = A as a\n    .alert(message: {written})\n"
     );
     let Some(Stmt::StreamDecl { ops, .. }) = statements(&source).pop().map(|stmt| stmt.node) else {
@@ -532,6 +636,7 @@ fn the_text_of_an_alert_has_the_value_of_a_constant() {
         ("{LIMIT}{LIMIT} {v}, {a.v}: {LIMIT}.", "55 {v}, {a.v}: 5."),
         ("{LIMITS.high} {LIMITS.by_site.eu}", "7.5 \\\"low\\\""),
         ("{WAIT} {NONE} {AT}", "90s null @2026-12-01T00:00:00Z"),
+        ("{NEAR.n}", "7"),
         ("{SITES}", "[\\\"eu\\\", \\\"us\\\"]"),
         ("{LIMITS}", "{high: 7.5, by_site: {eu: \\\"low\\\"}}"),
         ("{{LIMIT}} é{LIMIT}é", "{5} é5é"),
