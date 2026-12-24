@@ -10,8 +10,9 @@
 //! alone. Two equal hashes prove nothing: the run reads the event.
 //!
 //! Leaving a run alone stands for reading it, so it is done only where a
-//! read leaves the run as it is, counts nothing and spends nothing of the
-//! event's budget:
+//! read leaves the run as it is, counts nothing, and spends nothing of the
+//! event's budget but the steps of a comparison of two long texts, which the
+//! event then keeps:
 //!
 //! - the keys hashed are those the condition reads before any other part
 //!   that reads an earlier event, each a field compared with the same field
@@ -256,7 +257,7 @@ impl Fingerprints {
     fn of_two_groups(&self, nfa: &Nfa, run: &Run, event: &Event) -> bool {
         keyed_at(&self.trends, run.current_state).is_some_and(|keyed| {
             run.fingerprint == keyed.fingerprint_of(nfa, run)
-                && !of_the_group(&nfa.states[keyed.trend], run, event)
+                && !of_the_group(&nfa.states[keyed.trend], run, event, None)
         })
     }
 }

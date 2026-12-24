@@ -917,7 +917,7 @@ impl Engine {
                             .filter_map(|arg| {
                                 let source = match &arg.value {
                                     varpulis_core::ast::Expr::Str(s) => {
-                                        EmitSource::Literal(varpulis_core::Value::str(s.as_str()))
+                                        EmitSource::Literal(s.clone().into())
                                     }
                                     varpulis_core::ast::Expr::Int(n) => {
                                         EmitSource::Literal(varpulis_core::Value::Int(*n))
@@ -953,12 +953,12 @@ impl Engine {
                         match arg.name.as_str() {
                             "level" => {
                                 if let varpulis_core::ast::Expr::Str(s) = &arg.value {
-                                    level = s.clone();
+                                    level = s.to_string();
                                 }
                             }
                             "message" => {
                                 if let varpulis_core::ast::Expr::Str(s) = &arg.value {
-                                    message = Some(s.clone());
+                                    message = Some(s.to_string());
                                 }
                             }
                             "data" => data = Some(arg.value.clone()),
@@ -978,7 +978,7 @@ impl Engine {
                         if let ("message", varpulis_core::ast::Expr::Str(s)) =
                             (arg.name.as_str(), &arg.value)
                         {
-                            message_template = Some(s.clone());
+                            message_template = Some(s.to_string());
                         }
                     }
                     runtime_ops.push(RuntimeOp::Alert(AlertConfig { message_template }));

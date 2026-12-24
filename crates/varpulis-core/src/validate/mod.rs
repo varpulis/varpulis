@@ -487,7 +487,7 @@ mod tests {
                 source: StreamSource::Ident("X".to_string()),
                 ops: vec![StreamOp::Log(vec![crate::ast::NamedArg {
                     name: "lvl".to_string(),
-                    value: Expr::Str("info".to_string()),
+                    value: Expr::Str("info".into()),
                 }])],
                 op_spans: vec![],
             },
@@ -566,7 +566,7 @@ mod tests {
                         match_all: false,
                         monotonic: None,
                     }),
-                    StreamOp::Within(Expr::Str("bad".to_string())),
+                    StreamOp::Within(Expr::Str("bad".into())),
                 ],
                 op_spans: vec![],
             },

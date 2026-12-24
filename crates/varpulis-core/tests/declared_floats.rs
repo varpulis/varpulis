@@ -5,9 +5,9 @@
 use serde_json::{json, Value as Json};
 use varpulis_core::ast::{Program, Stmt};
 use varpulis_core::decode::EventDecoder;
-use varpulis_core::floats::Floats;
+use varpulis_core::floats::{Asks, Floats};
 use varpulis_core::span::Spanned;
-use varpulis_core::{Event, Type};
+use varpulis_core::{Event, Type, Value};
 
 fn parse(program: &str) -> Program {
     varpulis_parser::parse(program).unwrap_or_else(|e| panic!("{program}\n{e}"))
@@ -445,18 +445,95 @@ fn a_value_is_paid_for_by_what_it_holds() {
         let (params, ..) = function(&program);
         let mut floats = floats(&program);
         let value = event(&json!({ "x": value })).get("x").unwrap().clone();
-        let paid = floats.hold(&mut value.clone(), &params[0].1);
+        let paid = steps_of(&floats, &value, &params[0].1);
         assert_eq!(paid, steps + written, "{program}");
         // As a call reads it.
         let mut named = params;
         floats.name_function(&mut named, &mut None, &mut []);
         assert_eq!(named[0].1 == Type::Any, ty == "[int]", "{program}");
-        let paid = floats.hold(&mut value.clone(), &named[0].1);
+        let paid = steps_of(&floats, &value, &named[0].1);
         assert_eq!(paid, steps, "{program}");
     }
-    let mut unknown = event(&json!({"x": 1})).get("x").unwrap().clone();
     let ty = Type::Named("Unknown".to_string());
-    assert_eq!(floats(&types).hold(&mut unknown, &ty), 0);
+    assert_eq!(steps_of(&floats(&types), &Value::Int(1), &ty), 0);
+}
+
+/// The steps that an evaluation pays to hold `value` to `ty`.
+fn steps_of(floats: &Floats, value: &Value, ty: &Type) -> u64 {
+    let mut values = 0;
+    let mut ask = |asks| {
+        if let Asks::Values(n) = asks {
+            values += n;
+        }
+        Some(())
+    };
+    floats.hold(&mut value.clone(), ty, &mut ask).unwrap();
+    values / 4
+}
+
+/// What something else holds too is copied for the first value that changes,
+/// at each level that leads to one, once it is asked. It stays shared where
+/// no value changes, and what else holds it keeps what it had.
+#[test]
+fn a_shared_value_is_copied_where_it_changes() {
+    let types = "type Leg:\n    price: float\n    sizes: [int]\n";
+    let leg = |price: Json| json!({"sizes": [1], "price": price});
+    let long = "9".repeat(20);
+    for (ty, value, copies) in [
+        ("[float]", json!([1.5, 2.5]), vec![]),
+        ("[float]", json!(["a", null, true, [1]]), vec![]),
+        ("[float]", json!([1.5, 2, 3]), vec![Asks::List(3)]),
+        ("[float]", json!([1.5, long]), vec![Asks::List(2)]),
+        ("(int, float)", json!([1, 2.5]), vec![]),
+        ("(int, float)", json!([1, 2, 3]), vec![Asks::List(3)]),
+        ("{str: float}", json!({"a": 1.5, "b": "c"}), vec![]),
+        (
+            "{str: float}",
+            json!({"a": 1.5, "b": 1}),
+            vec![Asks::Map(2)],
+        ),
+        ("[[float]]", json!([[1.5], [2.5]]), vec![]),
+        (
+            "[[float]]",
+            json!([[1.5], [2, 3], [4.5], [5]]),
+            vec![Asks::List(2), Asks::List(4), Asks::List(1)],
+        ),
+        ("Leg", leg(json!(1.5)), vec![]),
+        ("Leg", leg(json!(1)), vec![Asks::Map(2)]),
+        (
+            "[Leg]",
+            json!([leg(json!(1.5)), leg(json!(2))]),
+            vec![Asks::Map(2), Asks::List(2)],
+        ),
+    ] {
+        let program = format!("{types}fn f(x: {ty}):\n    return x\n");
+        let (floats, (params, ..)) = (floats(&program), function(&program));
+        let before = event(&json!({ "x": value })).get("x").unwrap().clone();
+        let mut alone = event(&json!({ "x": value })).get("x").unwrap().clone();
+        let mut asked = Vec::new();
+        let mut hold = |value: &mut Value, most: usize| {
+            asked.clear();
+            let held = floats.hold(value, &params[0].1, &mut |asks| {
+                if !matches!(asks, Asks::Values(_)) {
+                    asked.push(asks);
+                }
+                (asked.len() <= most).then_some(())
+            });
+            (held, format!("{asked:?}"))
+        };
+        // Held by nothing else, it changes in place.
+        assert_eq!(hold(&mut alone, 0), (Some(()), "[]".into()), "{program}");
+        let mut shared = before.clone();
+        let held = hold(&mut shared, copies.len());
+        assert_eq!(held, (Some(()), format!("{copies:?}")), "{program}");
+        assert_eq!(shared, alone, "{program}");
+        let json = |value: &Value| serde_json::to_value(value).unwrap();
+        assert_eq!(json(&before), value, "{program}");
+        if !copies.is_empty() {
+            assert_eq!(hold(&mut before.clone(), copies.len() - 1).0, None);
+            assert_eq!(json(&before), value, "{program}");
+        }
+    }
 }
 
 /// The types of a function are read as it loads, not by its calls: each is

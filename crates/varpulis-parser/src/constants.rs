@@ -944,7 +944,7 @@ impl Parameter<'_> {
             Expr::Bool(b) => ConfigValue::Bool(b),
             Expr::Int(n) => ConfigValue::Int(n),
             Expr::Float(f) => ConfigValue::Float(f),
-            Expr::Str(s) => ConfigValue::Str(s),
+            Expr::Str(s) => ConfigValue::Str(s.to_string()),
             Expr::Duration(ns) => ConfigValue::Duration(ns),
             // A field named `null`, between backticks, is no null.
             Expr::Ident(name) if name != "null" => ConfigValue::Ident(name),
@@ -1311,7 +1311,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
                     |arg: NamedArg| match crate::optimize::fold_expr(arg.value) {
                         Expr::Str(text) if arg.name == MESSAGE => NamedArg {
                             name: arg.name,
-                            value: Expr::Str(in_text(text, sub, bound)),
+                            value: Expr::Str(in_text(&text, sub, bound).into()),
                         },
                         value => NamedArg {
                             name: arg.name,
@@ -1377,11 +1377,11 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
 /// names in braces, `{LIMIT}` or `{LIMITS.high}`, in the place of the name, as
 /// the engine writes the value of a field there. A name stays where the text
 /// that would take its place has one in braces, which the engine would read.
-fn in_text(text: String, sub: &Substitution, bound: &Bound<'_>) -> String {
+fn in_text(text: &str, sub: &Substitution, bound: &Bound<'_>) -> String {
     let mut written = String::new();
     let mut from = 0;
     let mut room = sub.room.get();
-    for (open, name) in named_in(&text) {
+    for (open, name) in named_in(text) {
         let read = read_by(name, |first| {
             expr(Expr::Ident(first.to_string()), sub, bound, 1)
         });

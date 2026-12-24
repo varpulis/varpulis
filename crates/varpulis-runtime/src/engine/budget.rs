@@ -24,10 +24,22 @@
 //!   emitted event at the size it takes once emitted, each allocation a
 //!   list, a map or a text grows into, the scratch space of `unique`,
 //!   `sort`, the functions that read a list's numbers and the aggregates
-//!   over a Kleene closure's events. The evaluator copies a value when it
-//!   reads one it keeps, and pays for the copy. What it allocates for its
-//!   own work on a node, whose size follows the program and not its input,
-//!   is freed when the node ends and paid for by the node's steps.
+//!   over a Kleene closure's events. A string, a list and a map are shared:
+//!   one that is read and kept, put in a list, passed or returned is none
+//!   built. A function that changes one in place (`push`, `set`, `sort`)
+//!   builds its own first when something else holds it: the slots or the
+//!   entries, whose values are shared. A text made of pieces is written in a
+//!   buffer of the thread, then takes the allocation it paid for: the
+//!   buffer is no longer than the text, and a thread keeps 64 KiB of it.
+//!   What the evaluator allocates for its own work on a node, whose size
+//!   follows the program and not its input, is freed when the node ends and
+//!   paid for by the node's steps.
+//!
+//! A list or a map that an evaluation gives to a top-level variable, or to an
+//! aggregate as its argument, is in no event that the input event pays for:
+//! it takes at most the evaluation's bytes, written out in full, and at least
+//! a step for each element in it and for each 256 bytes of its strings and of
+//! its names.
 //!
 //! The lists and maps an evaluation builds nest at most
 //! [`MAX_VALUE_DEPTH`] levels. An evaluation that runs out of either budget,
@@ -46,17 +58,26 @@
 //! - **steps**: the steps each evaluation takes come off the input event's;
 //! - **bytes**: an event emitted while the input event is handled (by an
 //!   `emit` statement, an `.emit()` or a `.select()`) is held until the input
-//!   event is done, in the lists between the stages and in the output. Its
-//!   whole size comes off the input event's bytes: the event, its table of
-//!   fields and their names, and its fields' values at the bytes a copy of
-//!   them is paid. So does each copy of an event that the engine makes and
-//!   holds until the input event is done: an event a stream passes on under
+//!   event is done, in the lists between the stages and in the output. It
+//!   comes off the input event's bytes at its size written out in full: the
+//!   event and its table of fields, and the names and the values in it as if
+//!   it shared none of them, for each goes whole into every output and every
+//!   snapshot that has it. A name counts at its length wherever it is written:
+//!   that of a field, and that of an entry of a map at any depth. Each copy of
+//!   an event that the engine makes and holds until the input event is done
+//!   comes off them too, at the same size: an event a stream passes on under
 //!   its own name, the output's copy of an event that something else still
 //!   holds, the copy a `.score()` adds its fields to, the copy of a late
 //!   event a side output takes. Every event emitted counts once until the
 //!   input event is done, even if a later operator drops it; the events of
 //!   an evaluation that is cut are not emitted and do not count. What an
-//!   evaluation builds and frees along the way is bounded by its own bytes.
+//!   evaluation builds and frees along the way is bounded by its own bytes,
+//!   and so are the events that it emits, all together, at that same size.
+//!
+//! To compare two values, or to hash one, is to walk through a list, a map or
+//! a long text. A walk that the engine makes outside an expression, for a
+//! sequence's step, for a key or for `count_distinct`, is an evaluation of its
+//! own (`evaluator/walks.rs`), and takes the steps that it takes in one.
 //!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
@@ -88,26 +109,29 @@ use std::cell::Cell;
 /// `.emit()` or of a `.select()` on one event, the call of a `.process()`
 /// function, a sequence step's condition, a top-level variable's initial
 /// value, an alert's message, the line `.print()` writes for one event, the
-/// text `.log()` writes, or the topic a `.to()` computes for one event; the
-/// calls it makes share its budget. A step is
-/// a unit of work bounded by a constant: a node of an expression, a
-/// statement run, a condition of an `if` or of an `elif`, a loop pass, a
-/// user-function call, an element a built-in function or the nesting check
-/// works through, 256 bytes read, hashed, compared or copied, or a byte that
-/// `regex_match` searches. The bytes are what each value it builds
-/// allocates, paid before the value is allocated. An evaluation
-/// that goes past either is cut: it has no value, and it counts in
+/// text `.log()` writes, the topic a `.to()` computes for one event, or a
+/// walk through a list, a map or a long text that the engine makes for a key,
+/// for `count_distinct` or for a comparison of a step. The calls it makes share
+/// its budget. A step is a unit of work bounded by a constant: a node of an
+/// expression, a statement run, a condition of an `if` or of an `elif`, a loop
+/// pass, a user-function call, an element a built-in function or the nesting
+/// check works through, 256 bytes read, hashed, compared or copied, or a byte
+/// that `regex_match` searches. The bytes are what each value it builds
+/// allocates, paid before the value is allocated; what it gives, the events it
+/// emits all together or a value it keeps in a variable, takes no more than
+/// them either, written out in full. An evaluation that goes past any of these
+/// is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// An input event's budget bounds the steps of all the evaluations it
 /// causes, and the bytes of the events they emit, their values included,
-/// which are held until it is done.
+/// written out in full, which are held until it is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
 /// tests, examples and documentation take on the inputs the tests give them:
 /// one million steps where the most any of them takes is 247 911, for a
 /// pattern that an event brings, and 64 MiB where the most any of them builds
-/// is about 470 KB.
+/// is about 520 KB.
 /// An engine evaluates under its own budget
 /// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)), and
 /// handles each input event under its own
@@ -264,6 +288,8 @@ impl Meter {
 #[derive(Clone, Copy)]
 struct Start {
     steps: u64,
+    /// The bytes that the input event had left.
+    input_bytes: u64,
     steps_by_input: bool,
     bytes_by_input: bool,
     /// Which evaluation of the thread it is.
@@ -284,6 +310,7 @@ thread_local! {
     static START: Cell<Start> = const {
         Cell::new(Start {
             steps: EvalBudget::DEFAULT.steps,
+            input_bytes: u64::MAX,
             steps_by_input: false,
             bytes_by_input: false,
             number: 0,
@@ -473,6 +500,7 @@ pub(super) fn refill() {
     let input = INPUT.with(Cell::get);
     let start = Start {
         steps: budget.steps.min(input.steps),
+        input_bytes: input.bytes,
         steps_by_input: input.steps < budget.steps,
         bytes_by_input: input.bytes < budget.bytes,
         number: evaluation() + 1,
@@ -558,11 +586,11 @@ pub(super) fn take_kept(n: u64) -> bool {
     true
 }
 
-/// Take `n` bytes from the input event's alone, for the values of an event
-/// the evaluation emits, which it paid for as it built them; or none and
-/// `false` when fewer are left. The evaluation then has no more bytes than
-/// the input event has left, so that one check still does for both in
-/// [`take_kept`].
+/// Take `n` bytes from the input event's alone, for the names and the values
+/// of an event the evaluation emits, which it paid for as it built them, or
+/// shares; or none and `false` when fewer are left. The evaluation then has
+/// no more bytes than the input event has left, so that one check still does
+/// for both in [`take_kept`].
 #[inline]
 pub(super) fn take_held(n: u64) -> bool {
     let left = INPUT.with(|i| {
@@ -594,6 +622,16 @@ pub(super) fn take_held(n: u64) -> bool {
 #[inline]
 pub(crate) fn input_bytes() -> u64 {
     INPUT.with(|i| i.get().bytes)
+}
+
+/// The bytes that the events of the evaluation under way may still take,
+/// written out in full: what the input event has left, or what those it
+/// emitted already leave of an evaluation's bytes, when that is less.
+#[inline]
+pub(super) fn bytes_to_emit() -> u64 {
+    let left = input_bytes();
+    let emitted = START.with(Cell::get).input_bytes.saturating_sub(left);
+    left.min(limit().bytes.saturating_sub(emitted))
 }
 
 /// Give back to the input event `n` bytes taken for events which are not
@@ -744,7 +782,7 @@ fn why(reason: Cut) -> String {
             limit().steps
         ),
         Cut::Bytes => format!(
-            "the values it built took more than its {} bytes",
+            "the values it built, or what it gives written out in full, took more than its {} bytes",
             limit().bytes
         ),
         Cut::Nesting => format!("a list or map in it nested deeper than {MAX_VALUE_DEPTH} levels"),
@@ -757,6 +795,11 @@ fn why(reason: Cut) -> String {
             )
         }
     }
+}
+
+/// Whether the latest outermost evaluation on this thread was cut.
+pub(super) fn was_cut() -> bool {
+    REASON.with(Cell::get).is_some()
 }
 
 /// Why the latest outermost evaluation on this thread was cut, in words,

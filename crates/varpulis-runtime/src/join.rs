@@ -14,7 +14,9 @@ use varpulis_core::event_time::{self, EventTime};
 use varpulis_core::parts::Part;
 use varpulis_core::{time_range, PartitionKey, Value};
 
+use crate::engine::evaluator::walks::key_of;
 use crate::event::{Event, SharedEvent};
+use crate::field_names::Prefix;
 
 /// Each key's events of a source. Two events share a key when `==` calls
 /// their key values equal ([`PartitionKey`]).
@@ -24,10 +26,9 @@ type KeyedEventBuffer = FxHashMap<PartitionKey, KeyEvents>;
 /// lowest time the key holds: the time [`KeyEvents::filed`] keeps.
 type ExpiryIndex = BTreeSet<(DateTime<Utc>, PartitionKey)>;
 
-/// A source's name, and its second one when it has one: the event type its
-/// stream reads, which `.on()` also takes for it
-/// ([`varpulis_core::validate::join::second_names`]).
-type Names = (Arc<str>, Option<Arc<str>>);
+/// A name of a source, and what a result puts before the names of its fields:
+/// `Order.`.
+type Name = (Arc<str>, Prefix);
 
 /// What the join looks for when an event comes, set as it is made: an event
 /// costs an inner join nothing for the outer ones.
@@ -62,11 +63,8 @@ fn place_of(event: &SharedEvent) -> (DateTime<Utc>, usize) {
     (event.timestamp, Arc::as_ptr(event).addr())
 }
 
-/// The names of a source's field `field` in a result, `Order.id`: one for
-/// each name of the source.
-fn under<'a>((name, second): &'a Names, field: &'a str) -> impl Iterator<Item = Arc<str>> + 'a {
-    let names = std::iter::once(name).chain(second);
-    names.map(move |name| [&**name, ".", field].concat().into())
+fn source_name(name: &str) -> Name {
+    (name.into(), Prefix::new(format!("{name}.")))
 }
 
 /// One key's events of a source, in the order the join took them.
@@ -268,9 +266,14 @@ pub struct JoinBuffer {
     /// restore dropped as their field gave no key, nor the text a snapshot
     /// filed them under.
     without_key: u64,
-    /// Per source, in the order of `sources`: the names a result gives its
-    /// fields under.
-    names: Vec<Names>,
+    /// Those among them whose key was cut
+    /// ([`LossCounters::calls_cut`](crate::LossCounters::calls_cut)).
+    keys_cut: u64,
+    /// Per source, in the order of `sources`, the names a result gives its
+    /// fields under: its own, and its second one when it has one, the event
+    /// type its stream reads, which `.on()` also takes for it
+    /// ([`varpulis_core::validate::join::second_names`]).
+    names: Vec<(Name, Option<Name>)>,
     /// Per source, in the order of `sources`, the names the other sources'
     /// events give fields under ([`Self::with_carried_names`]).
     carried_by_others: Vec<Vec<String>>,
@@ -309,7 +312,7 @@ impl JoinBuffer {
         };
         let bounds = vec![time_range::FIRST; sources.len()];
         let clocks = vec![None; sources.len()];
-        let names = sources.iter().map(|name| (name.as_str().into(), None));
+        let names = sources.iter().map(|name| (source_name(name), None));
         let names = names.collect();
 
         Self {
@@ -328,6 +331,7 @@ impl JoinBuffer {
             unmatched,
             waited: 0,
             without_key: 0,
+            keys_cut: 0,
             names,
             carried_by_others: Vec::new(),
             clocks,
@@ -349,8 +353,8 @@ impl JoinBuffer {
     /// `source -> name`, `Payments -> Payment` for
     /// `stream Payments = Payment.where(...)`.
     pub fn with_second_names(mut self, second_names: FxHashMap<String, String>) -> Self {
-        for (name, second) in &mut self.names {
-            *second = second_names.get(&**name).map(|name| name.as_str().into());
+        for ((name, _), second) in &mut self.names {
+            *second = second_names.get(&**name).map(|name| source_name(name));
         }
         self
     }
@@ -448,12 +452,13 @@ impl JoinBuffer {
 
         // Without its key, the event joins nothing: `.on()` has no value
         // for it.
-        let Some(key_value) = PartitionKey::read(&event, join_key_field) else {
+        let Some(key_value) = key_of(&event, join_key_field) else {
             debug!(
                 "Event missing join key field '{}', skipping",
                 join_key_field
             );
             self.without_key += 1;
+            self.keys_cut += u64::from(event.read(join_key_field).is_some());
             return None;
         };
 
@@ -824,16 +829,20 @@ impl JoinBuffer {
         let mut result = Event::with_capacity_at("JoinedEvent", fields, at.unwrap_or_default());
         let mut parts = Vec::with_capacity(events.len());
 
-        for (s, (names, event)) in self.names.iter().zip(events).enumerate() {
+        for (s, ((name, second), event)) in self.names.iter().zip(events).enumerate() {
+            let second = second.as_ref();
             match event {
                 Some(event) => {
-                    for (field, value) in &event.data {
+                    let mut own = name.1.names(event);
+                    let mut other = second.map(|(_, prefix)| prefix.names(event));
+                    for (at, (field, value)) in event.data.iter().enumerate() {
                         // A field `timestamp` is shadowed by the event's time.
                         if event_time::is_reserved(field) || &**field == "timestamp" {
                             continue;
                         }
-                        for name in under(names, field) {
-                            result.data.insert(name, value.clone());
+                        result.data.insert(own(at, field), value.clone());
+                        if let Some(other) = &mut other {
+                            result.data.insert(other(at, field), value.clone());
                         }
                         if self.gives_bare(s, field, value) {
                             let bare = result.data.entry(Arc::clone(field));
@@ -843,14 +852,14 @@ impl JoinBuffer {
                 }
                 None => {
                     if let Some(key_field) = self.join_keys.get(&self.sources[s]) {
-                        for name in under(names, key_field) {
-                            result.data.insert(name, Value::Null);
+                        for (_, prefix) in std::iter::once(name).chain(second) {
+                            result.data.insert(prefix.name(key_field), Value::Null);
                         }
                     }
                 }
             }
-            let (name, second) = names.clone();
-            parts.push(Part::source(name, second, event.cloned()));
+            let second = second.map(|(name, _)| Arc::clone(name));
+            parts.push(Part::source(Arc::clone(&name.0), second, event.cloned()));
         }
 
         if given().any(|event| event.time_unreadable()) {
@@ -886,7 +895,7 @@ impl JoinBuffer {
     fn is_source(&self, name: &str) -> bool {
         self.names
             .iter()
-            .any(|(own, second)| **own == *name || second.as_deref() == Some(name))
+            .any(|(own, second)| *own.0 == *name || second.as_ref().is_some_and(|s| *s.0 == *name))
     }
 
     /// Set each source's bound under the clocks as they stand, and let go
@@ -993,6 +1002,11 @@ impl JoinBuffer {
     /// snapshot filed them under.
     pub const fn events_without_key(&self) -> u64 {
         self.without_key
+    }
+
+    /// Those of [`Self::events_without_key`] whose key was cut.
+    pub(crate) const fn keys_cut(&self) -> u64 {
+        self.keys_cut
     }
 
     /// Get statistics about the buffer state (for debugging)

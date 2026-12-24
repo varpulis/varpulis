@@ -156,6 +156,38 @@ pub trait ExprEvaluator: Send + Sync {
         false
     }
 
+    /// Whether the expression this evaluator has just read, which had no
+    /// value, was cut: reading it takes more than there is left to spend.
+    /// Whether the condition it is in holds is then not known, and neither
+    /// is its `not`. The default, `false`, is an evaluator that cuts
+    /// nothing.
+    fn was_cut(&self) -> bool {
+        false
+    }
+
+    /// `left op right`, which the engine compares itself, when it walks
+    /// through two lists, two maps, or two texts of more than 256 bytes. An
+    /// evaluator that bounds what a condition may spend pays for the walk,
+    /// up to the first difference, and gives `None` when it cuts it, as an
+    /// expression that is cut has no value. `counted` is `false` for a
+    /// reading that counts nothing ([`ExprEvaluator::eval_uncounted`]).
+    ///
+    /// The default makes the comparison.
+    fn compare(&self, left: &Value, right: &Value, op: CompareOp, counted: bool) -> Option<bool> {
+        let _ = counted;
+        Some(predicate::compare_values(left, right, op))
+    }
+
+    /// Whether `key`, that of an event's partition, may be walked through to
+    /// be hashed and compared with the others: a list, a map, or a text of
+    /// more than 256 bytes. `false` when an evaluator that bounds what is
+    /// spent cuts the walk: the event then has no key. The default is
+    /// `true`.
+    fn hashes(&self, key: &Value) -> bool {
+        let _ = key;
+        true
+    }
+
     /// Whether this evaluator reads expressions the way the predicate index
     /// assumes: a bare name is a field of the event (missing: no value), and
     /// `alias.f` a field of the captured event (missing: no value);

@@ -14,6 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, PartitionKey};
 
+use crate::engine::evaluator::walks::key_of;
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowCheckpoint};
 
@@ -1029,7 +1030,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// late, or carries no key: it is dropped and counted in
     /// [`Self::late_events`] or [`Self::events_without_key`].
     pub fn add_shared(&mut self, event: SharedEvent) -> bool {
-        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
+        let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return false;
         };
