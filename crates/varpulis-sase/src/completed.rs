@@ -169,9 +169,10 @@ impl Completed {
         let mut later = Vec::with_capacity(listed.len() - 1);
         for event in listed[1..].iter().rev() {
             let stack = &mut all.ready.stack;
-            let at = stack
-                .iter()
-                .rposition(|entry| Arc::ptr_eq(&entry.event, event));
+            let is_it = |entry: &StackEntry| {
+                entry.alias.as_deref() == alias && Arc::ptr_eq(&entry.event, event)
+            };
+            let at = stack.iter().rposition(is_it);
             later.extend(at.map(|at| (at, stack.remove(at))));
         }
         all.left += later.len();
@@ -194,13 +195,10 @@ impl Completed {
         all.left = subsets.min(most.max(1));
         all.ready.enumeration_truncated = subsets > all.left;
         all.ready.unlisted = 0;
-        let stack = std::mem::take(&mut all.ready.stack).into_iter();
-        let placed = stack.map(|entry| {
-            let place = closures.place_of(&entry.event);
-            (entry, place)
-        });
+        let stack = std::mem::take(&mut all.ready.stack);
+        let places = closures.places(&stack);
         let walk = Walk {
-            stack: placed.collect(),
+            stack: stack.into_iter().zip(places).collect(),
             subset,
             closures: *closures,
         };
@@ -374,6 +372,44 @@ mod tests {
             let of_subsets = if last == [3, 3] { [3; 3] } else { [2, 1, 2] };
             assert_eq!(subsets.iter().map(read).collect::<Vec<_>>(), of_subsets);
         }
+    }
+
+    /// The same event may be fed twice, as one `Arc`: a step after the closure
+    /// keeps the event it took in every match, and each place of the closure's
+    /// list has its own.
+    #[test]
+    fn an_event_taken_twice_is_at_two_places() {
+        // `a -> all b -> c`: b takes event 2 twice, and c takes it too.
+        let run = || {
+            let mut run = run_of(&[("a", 0), ("*b", 1), ("*b", 2)]);
+            let again = Arc::clone(&run.stack[2].event);
+            let closures = run.kleene_capture.as_mut().unwrap();
+            closures.extend(Arc::clone(&again), Some("b".into()));
+            run.push(Arc::clone(&again), Some("b".into()));
+            run.push(again, Some("c".into()));
+            run
+        };
+        let shown = |run: Completed| -> Vec<String> {
+            let entry =
+                |e: &StackEntry| format!("{}{}", e.alias.as_deref().unwrap(), i_of(&e.event));
+            let entries = |m: MatchResult| m.stack.iter().map(entry).collect::<Vec<_>>().join(" ");
+            given(run).into_iter().map(|(_, m)| entries(m)).collect()
+        };
+        let each = shown(Completed::each(&mut run(), Some("b")));
+        assert_eq!(each, ["a0 b1 c2", "a0 b1 b2 c2", "a0 b1 b2 b2 c2"]);
+        let subsets = shown(Completed::subsets(&mut run(), 10));
+        assert_eq!(
+            subsets,
+            [
+                "a0 b2 c2",
+                "a0 b2 c2",
+                "a0 b2 b2 c2",
+                "a0 b1 c2",
+                "a0 b1 b2 c2",
+                "a0 b1 b2 c2",
+                "a0 b1 b2 b2 c2",
+            ]
+        );
     }
 
     /// With two closures, `a -> all b -> all c`, a match takes a non-empty

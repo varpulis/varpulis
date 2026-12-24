@@ -158,13 +158,20 @@ impl KleeneCapture {
         }
     }
 
-    /// Where `event` is, when a closure lists it: the closure, and the place
-    /// in its list. The stack of a run and its closures hold the same `Arc`.
-    pub(crate) fn place_of(&self, event: &SharedEvent) -> Option<(usize, u32)> {
-        self.closures.iter().enumerate().find_map(|(at, closure)| {
-            let place = closure.events.iter().position(|e| Arc::ptr_eq(e, event))?;
-            Some((at, place as u32))
-        })
+    /// Where a closure lists the event of each entry of `stack`, that of the
+    /// run: the closure, and the place in its list. The stack has the events of
+    /// a closure under its alias, the same `Arc`s, in the order of its list.
+    pub(crate) fn places(&self, stack: &[StackEntry]) -> Vec<Option<(usize, u32)>> {
+        let mut next = vec![0; self.closures.len()];
+        let place = |entry: &StackEntry| {
+            let at = self.position(entry.alias.as_deref())?;
+            let listed = self.closures[at].events.get(next[at])?;
+            Arc::ptr_eq(listed, &entry.event).then(|| {
+                next[at] += 1;
+                (at, next[at] as u32 - 1)
+            })
+        };
+        stack.iter().map(place).collect()
     }
 }
 
@@ -239,6 +246,7 @@ mod tests {
     use varpulis_core::Event;
 
     use super::*;
+    use crate::clock::Timestamp;
 
     fn events(n: usize) -> Vec<SharedEvent> {
         (0..n).map(|_| Arc::new(Event::new("E"))).collect()
@@ -250,14 +258,20 @@ mod tests {
     fn a_closure_lists_and_counts_its_own_events() {
         for (most, listed) in [(0, 1), (1, 1), (3, 3), (9, 7)] {
             let mut capture = KleeneCapture::new();
+            let (mut stack, mut places) = (Vec::new(), Vec::new());
             for (at, alias) in ["b", "c"].into_iter().enumerate() {
-                for (i, event) in events(7).iter().enumerate() {
-                    let is_listed = capture.take(event, Some(alias), most);
+                for (i, event) in events(7).into_iter().enumerate() {
+                    let is_listed = capture.take(&event, Some(alias), most);
                     assert_eq!(is_listed, i < listed, "event {i}, at most {most}");
-                    let place = is_listed.then_some((at, i as u32));
-                    assert_eq!(capture.place_of(event), place);
+                    places.push(is_listed.then_some((at, i as u32)));
+                    stack.push(StackEntry {
+                        event,
+                        alias: Some(alias.into()),
+                        timestamp: Timestamp::now(),
+                    });
                 }
             }
+            assert_eq!(capture.places(&stack), places);
             let past = 7 - listed as u32;
             let closures = capture.by_closure();
             let closures: Vec<_> = closures
