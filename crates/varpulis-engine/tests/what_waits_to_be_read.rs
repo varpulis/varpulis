@@ -118,7 +118,7 @@ stream Seen = Login where v == 3 as l
         10 Login v=1
         30 Login v=2
         20 Login v=3";
-    assert_eq!(given(program, events, &["Seen"]), ["Seen@70- n=2 v=3"]);
+    assert_eq!(given(program, events, &["Seen"]), ["Seen@70- v=3 n=2"]);
 }
 
 /// At one instant, each event that a window passes on goes through the streams
@@ -302,7 +302,7 @@ stream Raised = Fault
         5 Alarm v=4
         10 Login v=5
         30 Alarm v=6";
-    assert_eq!(given(&alarms(raised), events, &["Hit"]), ["Hit@30 a=6 l=5"]);
+    assert_eq!(given(&alarms(raised), events, &["Hit"]), ["Hit@30 l=5 a=6"]);
 }
 
 /// A step fed through a count window goes by the latest time among the events
@@ -323,7 +323,7 @@ stream Raised = Fault
     for latest in ["100 Alarm v=1", "99 Fault v=1\n100 Fault v=1"] {
         assert_eq!(
             given(&alarms(raised), &format!("{latest}{events}"), &["Hit"]),
-            ["Hit@105 a=5 l=3"],
+            ["Hit@105 l=3 a=5"],
             "{latest}"
         );
     }
