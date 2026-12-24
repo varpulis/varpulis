@@ -1387,7 +1387,10 @@ cardinality, or many orders waiting under the same key), that partition files
 them in its own predicate index once it holds 8 runs, and lets them go under
 4, as the non-partitioned runs do: an event then visits the runs it can
 advance, and those for which one of the step's comparisons with an earlier
-event has no value, not every run of its partition. A partition of a run or
+event has no value, not every run of its partition. It finds them by a field
+written alone, `order_id == a.order_id`: written `Refund.order_id == a.order_id`,
+the comparison is read by
+[each run](../language/syntax.md#conditions-without-a-value). A partition of a run or
 two never builds one. A snapshot records which indexes were on, and a restore
 puts them back. In event time, a program restored from a snapshot this
 version writes gives what the program that never stopped gives, under any

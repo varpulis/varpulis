@@ -530,8 +530,9 @@ stops at the first part that does not hold:
    of an earlier event (`id == a.id`);
 3. its other comparisons of that kind (`price > a.limit`,
    `price > a.limit * 1.5`, `price > a.limit * -1.5`, `tag != a.tag`);
-4. the rest: each other part, an `or` or a `not` that reads an earlier
-   event among them.
+4. the rest: each other part, among them an `or` or a `not` that reads an
+   earlier event, and a comparison with one that reads the field of the
+   event after a name (`Order.id == a.id`, `m.user == a.user`).
 
 An earlier event is one that a step before this one took: `a.id` names
 the alias `a` of such a step. A step that binds the same alias again
@@ -563,6 +564,10 @@ out, what a step's condition counts is the same with 7 runs waiting as
 with 8. The parts read once per event spend from the input event's budget
 before any run. A run the engine does not visit spends nothing, so what a
 budget cuts can differ with the number of runs waiting.
+
+Those comparisons are the ones of 2 and 3: where many runs wait for the same
+type, write the key as `id == a.id`. An event finds its runs by it, whereas
+`Order.id == a.id` is read by each run that passed the comparisons before it.
 
 In event time, a program restored from a snapshot gives what the program
 that never stopped gives: the same results, in the same order, and the same

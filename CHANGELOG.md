@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of another, and so does a field that the event declares.
 - `Transfer.event_type` compared with a type that the event judged never has is warned
   of (W065), as `event_type` is.
+- Where many runs wait, write the key by the field alone, `user_id == l.user_id`: an
+  event finds its runs by it, and `Transfer.user_id == l.user_id` is read by each run.
 - The `where` of a step on the matches of a join reads the event of a source by the
   name of that source, `J where Payment.id == 1 as m`, also before a step on `Payment`.
 
