@@ -26,18 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them as a `.where()` does, and so do a `.having()`, a function and a constant. The
   comparison is exact, past 2^53 too.
 - `+` and `-` give a number of milliseconds for a duration and a number, `2s - 5000` being
-  -3000, and a date for a date and a duration or a number. Two dates subtracted are a
-  number of milliseconds.
+  -3000, and a date for a date and a duration or a number. A date taken from a date or
+  from a number leaves a number of milliseconds.
 - A text writes a duration as VPL does, `"5s"`, and a date as VPL does after its `@`,
-  `"2026-01-01"` or `"2026-01-01T08:30:00Z"`, or with a fraction of a second. One that
-  writes neither has no value beside a duration or a date, with `==` and `!=` too: a
-  `.where()` drops its event, and counts it in `filters_without_value`.
+  `"2026-01-01"` or `"2026-01-01T08:30:00Z"`, or as RFC 3339 allows, with a fraction of
+  a second or a space in place of the `T`. One that writes neither has no value beside a
+  duration or a date, with `==` and `!=` too: a `.where()` drops its event, and counts
+  it in `filters_without_value`.
 - A field declared `duration` or `timestamp`, and one of a struct, is read so by the
   operator beside it, whichever of its names is written, `a.at` or the `a_at` of a
   match: with `at: timestamp`, `a.at < b.at` compares two dates, where the event has
-  two texts, and `.increasing(at)` takes the events in the order of their dates. The
-  field keeps what came. `Expr` and `MonotonicOp` of `varpulis-core` have a variant
-  `OfTimes`, which the checker writes for such an operation.
+  two texts, and `.increasing(at)` takes the events in the order of their dates. To the
+  operator a text there is the duration or the date that it writes, and nothing else:
+  `at + ring` past the year 2262 has no value, and neither has `ring < at`. One that
+  writes neither is a text. The field keeps what came. `Expr` and `MonotonicOp` of
+  `varpulis-core` have a variant `OfTimes`, which the checker writes for such an
+  operation.
 - Refused at load (E062), with what to write: a number and a duration or a date both
   written out, added or subtracted (`5 + 2s`), a duration or a date beside a boolean, a
   list, a map or a text written out that writes neither (`5s > "soon"`), and a time
@@ -122,7 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them, or a field that has one value in all of them. The key of `partition by` has
   one, and so has a field that an `==` holds equal to a constant, to a value of an
   earlier step or to itself in the event before, in the closure's own `where` or in the
-  filter of the stream that it names. A `.not()` that fits whatever the closure takes
+  filter of the stream that it names. One that an `==` holds to one time, which `2000`
+  and `"2s"` both write, has one for a comparison that reads it alone, where its type
+  declares it `duration` or `timestamp`. A `.not()` that fits whatever the closure takes
   ends the run too. In a closure that ends the pattern, which gives a match as each of
   its events comes, a `.not()` that reads the event ends the run only then.
 - An event past the twenty that a closure lists waits for nothing. Where what comes

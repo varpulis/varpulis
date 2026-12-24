@@ -57,21 +57,9 @@ impl Found {
         self.write_trends(program);
     }
 
-    /// The keys of a join are values, and are compared as such: its `.on()` keeps
-    /// its operations.
-    fn write_operations(&mut self, program: &mut Program) {
+    fn write_operations(&self, program: &mut Program) {
         if self.operations.is_empty() {
             return;
-        }
-        for stmt in &program.statements {
-            let Stmt::StreamDecl { ops, .. } = &stmt.node else {
-                continue;
-            };
-            for op in ops {
-                if let StreamOp::On(condition) = op {
-                    self.forget(condition);
-                }
-            }
         }
         let mut written = 0;
         program.each_expr_mut(&mut |e| {
@@ -131,12 +119,5 @@ impl Found {
         }
         let kept = self.trends.len();
         debug_assert_eq!(written, kept, "one kept is one of the program");
-    }
-
-    fn forget(&mut self, e: &Expr) {
-        if let Some(left) = left_of(e) {
-            self.operations.remove(&place(left));
-        }
-        e.each_child(&mut |child| self.forget(child));
     }
 }

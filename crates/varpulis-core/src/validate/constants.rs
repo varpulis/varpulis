@@ -22,7 +22,7 @@ use super::args::{self, render};
 use super::kinds::quoted;
 use super::shapes::Shape;
 use super::suggest::did_you_mean;
-use super::{given, values, Diagnostic, RelatedSpan, Severity, Validator};
+use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Expr, Program, Stmt};
 use crate::constant::{self, cut_division, NoLiteral, MOST_VALUES};
 use crate::span::Span;
@@ -216,9 +216,7 @@ fn without_a_value(part: &Expr) -> Why {
         Expr::Slice { .. } => "a slice takes a list or a text, and integers",
         _ => "write an operation that has a value on these operands",
     };
-    let why = values::of_two_kinds(part).map(|why| format!(": {why}"));
-    let why = why.unwrap_or_default();
-    Why::Without(format!("{} has no value{why}", quoted(part)), hint)
+    Why::Without(format!("{} has no value", quoted(part)), hint)
 }
 
 /// The most constants that a message goes through, from one to the one it

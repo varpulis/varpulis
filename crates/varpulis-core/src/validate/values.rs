@@ -37,7 +37,7 @@ use crate::ast::{
     StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
-use crate::{arith, beside, constant, Value};
+use crate::{arith, beside, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
@@ -387,16 +387,6 @@ fn number(e: &Expr) -> Option<Value> {
         } => arith::binary(*op, &number(left)?, &number(right)?),
         _ => None,
     }
-}
-
-/// Why `e`, an operation on two literals of two kinds (`5 + 2s`), is refused.
-pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
-    let Expr::Binary { op, left, right } = e else {
-        return None;
-    };
-    let value = |side: &Expr| constant::value(side, &mut 0).ok();
-    let (left, right) = (value(left)?, value(right)?);
-    beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
 }
 
 /// Why `left op right`, two literals, has no value.

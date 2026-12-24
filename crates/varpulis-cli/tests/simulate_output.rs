@@ -140,6 +140,28 @@ stream Seen = Reading
     assert_eq!(dir.simulate(program, events), said);
 }
 
+/// A `.print()` with no argument writes a duration and a date that the event holds, in a
+/// list too, as the milliseconds that they are in a result.
+#[test]
+fn a_print_of_an_event_writes_its_times_in_milliseconds() {
+    let program = "stream Timed = Tick\n    \
+         .select(ring: 1500us, at: @2026-01-01, both: [5s, @1970-01-01T00:00:02Z])\n    \
+         .print()\n    .emit(both: both)\n";
+    let said = Dir::new("print-times").simulate(program, "@0s Tick { n: 1 }\n");
+    let print = said.stderr.lines().find(|l| l.starts_with("[PRINT] "));
+    let numbers: Vec<&str> = print
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|number| !number.is_empty())
+        .collect();
+    assert_eq!(
+        numbers,
+        ["1.5", "1767225600000", "5000", "2000"],
+        "{said:?}"
+    );
+    assert_eq!(said.results()[0]["both"], json!([5000, 2000]));
+}
+
 /// A stream below a join writes a match as its fields: `.print()` and
 /// `.log()` of the whole event leave out the times of the sources' events,
 /// which the match carries for what reads `Order.timestamp`.

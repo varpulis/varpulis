@@ -302,7 +302,7 @@ below 0.0: `min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 | Function | Description |
 |----------|-------------|
 | `type_of(x)` | Type name as string |
-| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is, a duration as `5s` and a date as `@2026-01-01T00:00:00Z` |
+| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is, a duration as `5s` and a date as `2026-01-01T00:00:00Z`, with an `@` before it inside a list or a map |
 | `is_null(x)` / `is_int(x)` / `is_float(x)` | Type checks |
 | `is_string(x)` / `is_bool(x)` / `is_array(x)` / `is_map(x)` | Type checks |
 

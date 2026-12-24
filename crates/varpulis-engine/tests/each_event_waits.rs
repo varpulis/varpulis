@@ -918,6 +918,31 @@ fn a_condition_is_judged_alike_in_every_form_and_order() {
     }
 }
 
+/// Under `.subsets()` a field that an `==` holds to one time is one in all the subsets for a
+/// comparison that reads the time. One that reads what each event wrote takes that of the last,
+/// and `check` says so (W039).
+#[test]
+fn a_subset_whose_events_write_one_time() {
+    let program =
+        "stream S = Go as g -> all Step where wait == 5s as s -> Done where wait == s.wait as d
+            .within(1h) .subsets() .emit(n: count(s))";
+    let declared = "event Step:\n    wait: duration\nevent Done:\n    wait: duration\n\
+                    event Go:\n    n: int\n";
+    let lines = "@1s Go { n: 1 }; @2s Step { wait: 5000 }; @3s Step { wait: \"5s\" }; \
+         @4s Done { wait: 5000 }";
+    for (declared, subsets, warned) in [(declared, 3, false), ("", 0, true)] {
+        let vpl = format!("{declared}{program}");
+        assert_eq!(given(&vpl, lines).len(), subsets, "{vpl}");
+        let warnings = compile(&vpl).warnings().join("\n");
+        let says = "reads `s.wait` as the last event of the closure `s` writes it";
+        assert_eq!(
+            warnings.contains("W039") && warnings.contains(says),
+            warned,
+            "{warnings}"
+        );
+    }
+}
+
 /// Under `.subsets()` a match has any of the events of a closure: what follows the
 /// closure and reads its event is refused, and each writing that the hint names loads.
 /// So are two closures under one alias.
@@ -1128,6 +1153,14 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         );
         assert_eq!(open_runs(vpl, lines), [1, 2, 3, 4, 4, 5, 4, 2], "{vpl}");
     }
+    // Two trends that begin at one date are one, in whatever way each writes it.
+    let of_a_day =
+        "event Open:\n    day: timestamp\nevent Trade:\n    day: timestamp\n    n: int\n\
+         stream S = Open as o -> all Trade where day == o.day and n > t.n as t
+            .within(1h).longest().emit(n: count(t))";
+    let opened = "@1s Open { day: \"2026-01-01\" }; @2s Open { day: \"2026-01-01T00:00:00Z\" }; \
+         @3s Trade { day: 1767225600000, n: 1 }; @4s Trade { day: \"2026-01-01\", n: 2 }";
+    assert_eq!(open_runs(of_a_day, opened), [1, 1, 1, 1]);
     // An absence that says one thing of all the events ends the run, the closure with it,
     // in whatever form it is written. One that does not is each event's own.
     let lines = "@1s Login { user: \"a\" }; @2s Fail { user: \"a\" }; @3s Ok { user: \"a\" }; \
@@ -1293,16 +1326,16 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
 #[test]
 fn a_closure_goes_on_past_the_events_that_it_lists() {
     let taken: Vec<String> = (1..=25)
-        .map(|k| format!("@{}s B {{ k: {k} }}", k + 1))
+        .map(|k| format!("@{}s B {{ k: {k}, u: 7 }}", k + 1))
         .collect();
-    let taken = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let taken = format!("@1s A {{ k: 0, u: 7 }}; {}", taken.join("; "));
     let both = "pattern Both = A as a -> all B as b -> (C where k == b.k as c and D as d) within 1h
         stream S = Both.not(M where k == b.k).emit(k: b.k, c: c.k)";
     let lines = format!("{taken}; @30s C {{ k: 20 }}; @31s C {{ k: 25 }}; @32s D {{ k: 0 }}");
     let of_each: Vec<String> = (1..=20).map(|k| format!("c=25 k={k} @32")).collect();
     assert_eq!(given(both, &lines), of_each);
     // Past them an event waits for nothing: the program counts it where each is asked.
-    let lines = format!("{taken}; @30s C {{ k: 25 }}; @31s C {{ k: 3 }}");
+    let lines = format!("{taken}; @30s C {{ k: 25, u: 7 }}; @31s C {{ k: 3, u: 7 }}");
     let one = |own: &str, step: &str, ops: &str| {
         format!(
             "stream S = A as a -> all B {own} as b -> C {step} as c
@@ -1316,6 +1349,9 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
         (one("", "", ".not(M where k == b.k)"), 20, 0, 5),
         (one("", "", ""), 20, 0, 0),
         (one("", "where k == a.k + 25", ""), 20, 0, 0),
+        // A field that an `==` holds to one value is asked once.
+        (one("where u == a.u", "where u == b.u", ""), 20, 0, 0),
+        (one("", "where u == b.u", ""), 20, 0, 5),
         (one("", by_k, ".longest()"), 1, 0, 0),
     ] {
         let mut program = compile(&vpl);

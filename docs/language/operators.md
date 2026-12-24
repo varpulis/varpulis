@@ -701,17 +701,19 @@ fraction of a millisecond too: `1.5 == 1500us` holds.
 | a duration and a number, in either order | a number of milliseconds: `x + 2s`, `2s - x` |
 | a date, and a duration or a number after it | a date: `at + 5m`, `at - 1000` |
 | a duration or a number, `+` a date | a date: `5m + at` |
-| a date `-` a date | a number of milliseconds |
+| a date or a number, `-` a date | a number of milliseconds |
 | two durations | a duration, with no value below zero |
 
-A number of milliseconds is an integer where it is whole, and a float
-otherwise. It can be below zero: `2s - x` is -3000 for an `x` of 5000. A date
+A number of milliseconds is an integer where it is whole, unless one side is a
+float, and a float otherwise: for an `x` of 5, `x + 2s` is 2005, and for 5.0 it is
+2005.0. It can be below zero: `2s - x` is -3000 for an `x` of 5000. A date
 stays between the years 1677 and 2262, and past them the operation has no value.
 
 A text writes a duration as VPL does, an integer and a unit, `"5s"` or
 `"1500ms"`, and a date as VPL does after its `@`, `"2026-01-01"` or
-`"2026-01-01T08:30:00+02:00"`, or with a fraction of a second: a day is its
-midnight, and a time without a `Z` or an offset is UTC. One that writes neither
+`"2026-01-01T08:30:00+02:00"`, or as RFC 3339 allows, with a fraction of a second
+or with a space in place of the `T`: a day is its midnight, and a time without a
+`Z` or an offset is UTC. One that writes neither
 has no value beside a duration or a date, with `==` and `!=` too, and a `.where()`
 drops its event and counts it in `filters_without_value`. Two texts are compared
 as texts, whatever they write.

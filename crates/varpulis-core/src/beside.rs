@@ -344,7 +344,8 @@ fn milliseconds(ns: i128) -> Option<Value> {
     }
 }
 
-/// `ns` nanoseconds in milliseconds, as the nearest float: `1239us` is 1.239.
+/// `ns` nanoseconds in milliseconds, as a float: `1239us` is 1.239. It is the nearest one, up
+/// to 2^53 milliseconds. Past them it may be the one beside: what is whole is rounded first.
 fn as_float(ns: i128) -> f64 {
     // Rounded once, by the division, when a float holds the nanoseconds.
     if ns.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS {
