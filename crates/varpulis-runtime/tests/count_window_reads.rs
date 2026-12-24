@@ -11,7 +11,7 @@
 //! grace, from a snapshot and after a rollback.
 
 use std::collections::BTreeMap;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -131,7 +131,7 @@ fn run(src: &str, input: &[Event], path: Path) -> (Vec<Event>, LossCounters) {
     }
     if matches!(path, Path::Idle) {
         engine
-            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .tick_sync_at(Utc::now() + StdDuration::from_hours(1))
             .unwrap();
         out.extend(engine.take_collected_outputs());
     }

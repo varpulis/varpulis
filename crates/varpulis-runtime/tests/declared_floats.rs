@@ -4,9 +4,8 @@
 //! `varpulis-engine/tests/declared_floats.rs` holds what a `Program` gives.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-use chrono::{DateTime, Duration};
+use chrono::{DateTime, Duration, Utc};
 use varpulis_core::{Event, Type, Value};
 use varpulis_runtime::udf::{Accumulator, AggregateUDF, Signature, TypeConstraint};
 use varpulis_runtime::Engine;
@@ -75,7 +74,7 @@ fn every_way_in_holds_it() {
         |engine| engine.flush_watermark_sync().unwrap(),
         |engine| engine.flush_final_watermark_sync().unwrap(),
         |engine| engine.flush_end_of_input_sync().unwrap(),
-        |engine| engine.tick_sync_at(Instant::now()).unwrap(),
+        |engine| engine.tick_sync_at(Utc::now()).unwrap(),
     ];
     for (i, close) in closes.into_iter().enumerate() {
         let mut engine = engine(half);

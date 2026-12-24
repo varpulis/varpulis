@@ -30,7 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
@@ -422,7 +422,7 @@ fn timers_keep_their_schedule_across_batches_restores_and_shifts() {
 }
 
 /// A program fed one event stamped now, then left alone.
-fn quiet(vpl: &str, grace: Option<u64>) -> (Program, i64, Instant) {
+fn quiet(vpl: &str, grace: Option<u64>) -> (Program, i64, DateTime<Utc>) {
     let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
     program.set_idle_grace(grace.map(Duration::from_secs));
     let now = Utc::now().timestamp_millis();
@@ -430,7 +430,7 @@ fn quiet(vpl: &str, grace: Option<u64>) -> (Program, i64, Instant) {
         .feed_json("A", format!("{{\"ts\":{now},\"id\":1}}").as_bytes())
         .unwrap();
     assert!(out.is_empty(), "{out:?}");
-    (program, now, Instant::now())
+    (program, now, Utc::now())
 }
 
 fn times(emits: &[Emit]) -> Vec<i64> {
