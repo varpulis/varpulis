@@ -121,7 +121,7 @@ struct Arith {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CapturedRef {
     pub(crate) alias: String,
-    field: String,
+    pub(crate) field: String,
     arith: Option<Arith>,
 }
 
@@ -154,7 +154,12 @@ impl CapturedRef {
 
     /// [`CapturedRef::value`] where `event` is the one under the alias.
     pub(crate) fn of<'e>(&self, event: &'e Event) -> Option<Cow<'e, Value>> {
-        let base = event.get(&self.field)?;
+        self.from(event.get(&self.field)?)
+    }
+
+    /// The value, `base` being that of the field.
+    #[inline]
+    pub(crate) fn from<'e>(&self, base: &'e Value) -> Option<Cow<'e, Value>> {
         match &self.arith {
             None => Some(Cow::Borrowed(base)),
             Some(arith) => {
@@ -164,6 +169,28 @@ impl CapturedRef {
                     (base, &arith.literal)
                 };
                 apply_arith(arith.op, left, right).map(Cow::Owned)
+            }
+        }
+    }
+
+    /// The field in `event`, one of several of a type. Their fields come most often in one
+    /// order, under names that they share: `last` is where the event before has it, and
+    /// its name there.
+    #[inline]
+    pub(crate) fn field_of_the_next<'e>(
+        &self,
+        event: &'e Event,
+        last: &mut (usize, &'e str),
+    ) -> Option<&'e Value> {
+        let (place, same) = *last;
+        match event.data.get_index(place) {
+            Some((name, value)) if std::ptr::eq(&**name, same) || **name == *self.field => {
+                Some(value)
+            }
+            _ => {
+                let (place, name, value) = event.data.get_full(self.field.as_str())?;
+                *last = (place, name);
+                Some(value)
             }
         }
     }

@@ -95,13 +95,17 @@ struct Compared {
 }
 
 impl Compared {
-    /// Whether it holds between `own`, the field of the event at hand, and the
-    /// `earlier` event. `None` when the condition has to be read to know: a value is
-    /// missing, which it counts, or the two take a walk, which it pays for.
+    /// Whether it holds between `own`, the field of the event at hand, and `base`, that
+    /// of the earlier event. `None` when the condition has to be read to know: a value
+    /// is missing, which it counts, or the two take a walk, which it pays for.
     #[inline]
-    fn holds(&self, own: Option<&Value>, earlier: Option<&SharedEvent>) -> Option<bool> {
-        let with = self.with.of(earlier?)?;
-        compare_at_once(own?, &with, self.op)
+    fn holds(&self, own: Option<&Value>, base: Option<&Value>) -> Option<bool> {
+        compare_at_once(own?, &*self.with.from(base?)?, self.op)
+    }
+
+    /// The field of the earlier event, which `run` holds under its alias.
+    fn base<'r>(&self, run: &'r Run) -> Option<&'r Value> {
+        run.captured.get(&self.with.alias)?.get(&self.with.field)
     }
 }
 
@@ -144,8 +148,7 @@ impl Look {
     /// no and count nothing.
     pub(crate) fn may_fit(&self, waited: &Waited, run: &Run, event: &Event) -> bool {
         for one in &self.once {
-            let earlier = run.captured.get(&one.with.alias);
-            match one.holds(event.get(&one.field), earlier) {
+            match one.holds(event.get(&one.field), one.base(run)) {
                 Some(true) => {}
                 Some(false) => return false,
                 None => return true,
@@ -154,27 +157,29 @@ impl Look {
         if self.each.is_empty() {
             return true;
         }
-        let mut own = [None; Self::MOST];
-        for (own, one) in own.iter_mut().zip(&self.each) {
+        // The field of the event at hand, and where that of the last one asked was.
+        let mut own = [(None, (0, "")); Self::MOST];
+        for ((own, _), one) in own.iter_mut().zip(&self.each) {
             *own = event.get(&one.field);
         }
-        let may_fit = |of_the_closure: &SharedEvent| {
-            for (one, own) in self.each.iter().zip(own) {
-                let earlier = if one.of_the_closure {
-                    Some(of_the_closure)
+        let Some(taken) = run.kleene_capture.as_deref() else {
+            return false;
+        };
+        taken.one_waiting(&waited.alias, |of_the_closure| {
+            for (one, (own, last)) in self.each.iter().zip(&mut own) {
+                let base = if one.of_the_closure {
+                    one.with.field_of_the_next(of_the_closure, last)
                 } else {
-                    run.captured.get(&one.with.alias)
+                    one.base(run)
                 };
-                match one.holds(own, earlier) {
+                match one.holds(*own, base) {
                     Some(true) => {}
                     Some(false) => return false,
                     None => return true,
                 }
             }
             true
-        };
-        let taken = run.kleene_capture.as_deref();
-        taken.is_some_and(|taken| taken.one_waiting(&waited.alias, may_fit))
+        })
     }
 }
 

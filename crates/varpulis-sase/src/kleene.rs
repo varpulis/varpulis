@@ -198,10 +198,10 @@ impl KleeneCapture {
     }
 
     /// Whether `holds` says yes of an event of the closure `alias` that waits.
-    pub(crate) fn one_waiting(
-        &self,
+    pub(crate) fn one_waiting<'r>(
+        &'r self,
         alias: &str,
-        mut holds: impl FnMut(&SharedEvent) -> bool,
+        mut holds: impl FnMut(&'r SharedEvent) -> bool,
     ) -> bool {
         let closure = self.named(alias);
         closure.is_some_and(|closure| closure.waiting().any(|(_, event)| holds(event)))
