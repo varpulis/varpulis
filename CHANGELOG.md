@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the alias of a step is its event
+
+- The alias of a step, read alone, is the event that the step took, as a map of
+  its fields, its `timestamp` and its `event_type`: what `last(o)` gives. A
+  function of the program takes it, `is_valid(o)`, an `.emit()` gives it,
+  `.emit(order: o)`, `o["amount"]` and `keys(o)` read it, and `o == p` compares
+  two. It is null where the step took no event, on one side of an `or`: `p is
+  null` holds there.
+- So is the name of a source on the match of a join, `Payment is null` in a
+  `left_join`; so are the type and the alias of the event that a stream reads,
+  and in the condition of a step those of the event it judges. `m.Order` is the
+  event of `Order` in the match that `m` is, and `m.Order.amount` a field of it:
+  by the name of the stream that makes the match, by an alias, and by that of a
+  step which took it.
+- A field of the event at hand comes first, where its type declares it or an
+  operator gives it. An event that nothing declares may have a field of any
+  name: compared, computed with, tested for null, read by a key or given under
+  its own name, the name is that field
+  ([The names an event holds](docs/language/syntax.md#the-names-an-event-holds)).
+  Where the type is declared without it, `o is null` and `.emit(x: o)` are about
+  the event, and load with no warning.
+- The alias of a closure is several events, and is refused alone (E055):
+  `last(b)`, `collect(b)` and `count(b)` read them. So is the alias of a `NOT`,
+  and in the condition of a step that of a later one.
+
 ### Changed (breaking): a string, a list and a map are shared
 
 - To keep a value that is already there, a string, a list or a map, counts one
@@ -1428,22 +1453,13 @@ at load, with the line, the construct as written and what is accepted.
 - A name that no match of a join gives (E055), in the join, in the streams
   below that read its matches as they are and in the functions they call:
   `Paymnt.amount`, where no source is `Paymnt`; `Payment.amount`, where two
-  sources read `Payment`; a field that a source does not give, in the `.on()`
-  too; and `m.Payment.amount` in a step that takes the matches as `m`: write
-  ``m.`Payment.amount` ``. An event from outside may carry an object `Paymnt`
-  or `Payment`: where a source is one, the first two load, and are warned
-  about (W055) where they look like a mistake. `varpulis check` warns about a
+  sources read `Payment`; and a field that a source does not give, in the
+  `.on()` too. An event from outside may carry an object `Paymnt` or `Payment`:
+  where a source is one, the first two load, and are warned about (W055) where
+  they look like a mistake. `varpulis check` warns about a
   field that a source is not declared with (W034) in the operators of the join
   and in those of a stream below it, and about a bare name in the `.where()` of
   a join (W035) only where every source is declared.
-- An alias read alone, or the name of an event's type, of a stream or of a
-  source of a join (E055): `is_valid(o)`, `a == b`, `p is null`,
-  `.emit(order: o)`, `Payment is null`. It stands for the event, which is no
-  value: give a function the fields it reads, compare a field of each, after a
-  sequence read the event whole as `first(p)`, and on a join test the key of
-  the source, `Payment.id is null`. An event from outside may carry a field
-  with the name of its alias: declare it where it is given or passed to a
-  function.
 - A `var` read in a stream, where the event holds no field of that name (E055):
   a stream reads none, since its value can change. Declare it `let limit = 5`.
   On an event from outside that is not declared with the field, it is warned

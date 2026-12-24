@@ -449,6 +449,9 @@ pub(super) struct Under<'a, 'p> {
     /// The sources that read the name, two or more, where nothing answers to
     /// it: each gives its fields under its own name alone.
     pub(super) either: Vec<&'a Side<'p>>,
+    /// Two of the matches that one match joins have the name: each is asked in
+    /// turn for a field, and the name is no one event.
+    pub(super) two: bool,
 }
 
 /// An event that a match gives fields of, under the name of its source or of
@@ -470,6 +473,11 @@ impl Under<'_, '_> {
     /// whose matches are joined.
     pub(super) fn takes_several(&self) -> bool {
         self.events.first().is_some_and(|found| found.several)
+    }
+
+    /// Whether the name is one event, and not several, nor that of one of two.
+    pub(super) fn is_one(&self) -> bool {
+        self.either.is_empty() && !self.two && !self.takes_several()
     }
 
     /// The name, or the first of the sources it could be, and a field of it:
@@ -1048,12 +1056,17 @@ impl<'p> Shape<'p> {
     /// `None` where it gives no field under that name.
     pub(super) fn under(&self, name: &str) -> Option<Under<'_, 'p>> {
         let mut under = Under::default();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         // A match, then the match that each source gave it, as the engine looks
-        // for the name.
-        let mut todo = vec![self];
-        while let Some(event) = todo.pop() {
-            if !seen.insert(std::ptr::from_ref(event)) {
+        // for the name: with each, which of the matches that a `merge()` may
+        // give it is of, and those of them that have the name.
+        let mut todo = vec![(self, 0)];
+        let mut have = BTreeSet::new();
+        while let Some((event, one)) = todo.pop() {
+            if let Some(before) = seen.insert(std::ptr::from_ref(event), one) {
+                // A match that is joined twice.
+                let is_a_match = !event.matched.is_empty() || event.is_of_a_join();
+                under.two |= before == one && is_a_match;
                 continue;
             }
             // The steps of the match read are read by their aliases.
@@ -1069,12 +1082,19 @@ impl<'p> Shape<'p> {
                 of_a_step: true,
                 several: step.closure,
             }));
+            under.two |= !steps.is_empty() && !have.insert(one);
             if of_one_match && !steps.is_empty() {
                 continue;
             }
-            for sides in event.joins.iter() {
+            for (at, sides) in event.joins.iter().enumerate() {
+                let one = if std::ptr::eq(event, self) {
+                    at + 1
+                } else {
+                    one
+                };
                 let found = named(sides, name);
                 if let [side] = *found {
+                    under.two |= !have.insert(one);
                     under.events.push(Found {
                         event: &side.event,
                         key: side.key.as_deref(),
@@ -1086,7 +1106,7 @@ impl<'p> Shape<'p> {
                 if !found.is_empty() {
                     under.either = found;
                 }
-                todo.extend(sides.iter().rev().map(|side| &*side.event));
+                todo.extend(sides.iter().rev().map(|side| (&*side.event, one)));
             }
         }
         if !under.events.is_empty() {

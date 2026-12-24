@@ -13,20 +13,13 @@
 use std::collections::HashMap;
 
 use crate::ast::{Expr, Program, SelectItem, Stmt, StreamOp};
+use crate::event_time::is_reserved;
 
 /// The names of a program that are no field of the event at hand.
 #[derive(Default)]
 pub(super) struct Alone {
     read: HashMap<usize, Read>,
-    /// Those in the braces of a text, by the place of the text: where each
-    /// ends.
-    texts: HashMap<usize, Vec<usize>>,
 }
-
-/// What follows a name in the braces of a text where the name is an event:
-/// `{o}` is loaded as `{o\0}`.
-#[doc(hidden)]
-pub const IN_A_TEXT: char = '\0';
 
 /// What such a name is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,8 +31,6 @@ pub(super) enum Read {
     /// In the body of a function, the event for some of the events that it is
     /// called for, and a field of the others.
     NamedOrField,
-    /// The event at hand, before a dot: `J.Order` is `Order`.
-    Nothing,
 }
 
 /// The place of a name of the program: its text is nowhere else.
@@ -53,25 +44,6 @@ impl Alone {
         self.read.insert(place(name), read);
     }
 
-    /// Whether `name` is kept as an event.
-    pub(super) fn is_kept(&self, name: &str) -> bool {
-        self.of(name).is_some()
-    }
-
-    /// What was kept of `name`, which is forgotten.
-    pub(super) fn take(&mut self, name: &str) -> Option<Read> {
-        self.read.remove(&place(name))
-    }
-
-    /// Keep that the name that ends at `end` in the braces of `text` is an
-    /// event.
-    pub(super) fn keep_in(&mut self, text: &str, end: usize) {
-        let ends = self.texts.entry(place(text)).or_default();
-        if !ends.contains(&end) {
-            ends.push(end);
-        }
-    }
-
     fn of(&self, name: &str) -> Option<Read> {
         self.read.get(&place(name)).copied()
     }
@@ -79,51 +51,46 @@ impl Alone {
     /// Write the events that `program`, the one the names were read in, reads
     /// by a name alone.
     pub(super) fn write(&self, program: &mut Program) {
-        if self.read.is_empty() && self.texts.is_empty() {
+        if self.read.is_empty() {
             return;
         }
         program.each_expr_mut(&mut |e| self.write_one(e));
-        for stmt in &mut program.statements {
-            let Stmt::StreamDecl { ops, .. } = &mut stmt.node else {
+        let streams = program.statements.iter_mut();
+        let ops = streams.filter_map(|stmt| match &mut stmt.node {
+            Stmt::StreamDecl { ops, .. } => Some(ops),
+            _ => None,
+        });
+        // `.select(o)` names its field by its place, and holds no expression.
+        for op in ops.flatten() {
+            let StreamOp::Select(items) = op else {
                 continue;
             };
-            for op in ops {
-                let StreamOp::Select(items) = op else {
+            for item in items {
+                let SelectItem::Field(name) = item else {
                     continue;
                 };
-                for item in items {
-                    let SelectItem::Field(name) = item else {
-                        continue;
-                    };
-                    if self.of(name).is_some() {
-                        let given = name.clone();
-                        let mut e = Expr::Ident(std::mem::take(name));
-                        self.write_one(&mut e);
-                        *item = SelectItem::Alias(given, e);
-                    }
+                if self.of(name).is_some() {
+                    let given = name.clone();
+                    let mut e = Expr::Ident(std::mem::take(name));
+                    self.write_one(&mut e);
+                    *item = SelectItem::Alias(given, e);
                 }
             }
         }
     }
 
+    /// Write `e`, of which what it holds is written.
     fn write_one(&self, e: &mut Expr) {
-        if let Expr::Str(text) = e {
-            if let Some(ends) = self.texts.get(&place(text)) {
-                let mut written = text.to_string();
-                let mut ends = ends.clone();
-                ends.sort_unstable();
-                for end in ends.into_iter().rev() {
-                    written.insert(end, IN_A_TEXT);
+        // `o["x"]` is the field `x` of the event.
+        if let Expr::Index { expr, index } = e {
+            if let (true, Expr::Str(key)) = (is_an_event(expr), &**index) {
+                if !is_reserved(key) {
+                    let member = key.to_string();
+                    let expr = std::mem::replace(expr, Box::new(Expr::Null));
+                    *e = Expr::Member { expr, member };
                 }
-                *text = written.into();
             }
             return;
-        }
-        // `J.Order`, where `J` is the match itself.
-        if let Expr::Member { expr, member } | Expr::OptionalMember { expr, member } = e {
-            if matches!(&**expr, Expr::Ident(of) if self.of(of) == Some(Read::Nothing)) {
-                *e = Expr::Ident(std::mem::take(member));
-            }
         }
         let (Expr::Ident(name)
         | Expr::Member { member: name, .. }
@@ -131,19 +98,23 @@ impl Alone {
         else {
             return;
         };
-        let (Some(read @ (Read::Named | Read::AtHand | Read::NamedOrField)), member) =
-            (self.of(name), String::new())
-        else {
+        let Some(read) = self.of(name) else {
             return;
         };
-        let expr = Box::new(match read {
+        let named = match read {
             Read::AtHand => Expr::Ident(String::new()),
-            _ => std::mem::replace(e, Expr::Null),
-        });
+            Read::Named | Read::NamedOrField => std::mem::replace(e, Expr::Null),
+        };
+        let (expr, member) = (Box::new(named), String::new());
         *e = if read == Read::NamedOrField {
             Expr::OptionalMember { expr, member }
         } else {
             Expr::Member { expr, member }
         };
     }
+}
+
+/// Whether `e` is an event, read by its name alone, as the engine loads it.
+fn is_an_event(e: &Expr) -> bool {
+    matches!(e, Expr::Member { member, .. } if member.is_empty())
 }

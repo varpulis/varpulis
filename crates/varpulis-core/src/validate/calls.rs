@@ -130,6 +130,8 @@ pub(super) enum Use<'a> {
     Read,
     /// It is given as it is, under this name in `.emit(k: v)`, or shown.
     Given(Option<&'a str>),
+    /// It is a name in the text of an alert, or a topic, which write fields.
+    Field,
 }
 
 /// [`Reads`], borrowed.
@@ -677,7 +679,7 @@ impl<'a, 'p> At<'a, 'p> {
         if self.a_number(v, e) {
             return Kinds::NUMBER;
         }
-        if self.called.is_none() && super::given::is_an_event(v, e, self) {
+        if self.called.is_none() && super::given::event_alone(v, e, self).is_some() {
             return Kinds::MAP;
         }
         // `a.LEN` can be how many events the step took, whatever its event

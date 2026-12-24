@@ -1245,7 +1245,7 @@ pub(super) fn aggregate(
     span: Span,
 ) {
     let of_numbers = builtins::is_aggregate_function(name)
-        && !matches!(name, "count" | "count_distinct" | "first" | "last")
+        && !builtins::is_of_any_value(name)
         && !v.host.knows_aggregate(name);
     let kinds = of(v, value, within);
     if !of_numbers || !within.judged() || kinds.meets(Kinds::NUMBER) || kinds.is_never() {

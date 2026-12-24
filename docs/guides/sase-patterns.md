@@ -797,7 +797,9 @@ stream Delivered = Paid
 - **Aliases**: only the alternative that matched binds its aliases. Give the
   alternatives the same alias, as `p` above, to read whichever came. A later
   step that reads an alias only some alternatives bind is flagged (W037): after
-  the others it has no value and the comparison fails.
+  the others it has no value and the comparison fails. In the stream that reads
+  the pattern, the alias of an alternative that did not match is null: were the
+  transfer above `as t`, `t is null` would say that the card paid.
 - **Every alternative is followed at once.** When an event starts an
   alternative that needs more events, the run forks: a copy goes on in that
   alternative and the run stays open to the others. In

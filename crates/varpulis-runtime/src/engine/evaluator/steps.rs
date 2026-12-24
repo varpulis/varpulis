@@ -50,45 +50,48 @@ fn step<'e>(
     event.step(name)
 }
 
-/// The event that a name alone is, `o` written `o.` at the load
-/// ([`Event::named`]): in this order, the event at hand by the alias of the
-/// stream's source, the one a run holds under an alias of the pattern, and
-/// what the event at hand has under the name. By the alias `s` of the source,
-/// `s.b` is `b` of the event at hand. `or_a_field`: what the program binds,
-/// or a field the event at hand has, comes first.
-pub(super) fn whole(
-    named: &Expr,
-    or_a_field: bool,
-    event: &Event,
-    ctx: &SequenceContext,
-    bindings: &FxHashMap<String, Value>,
-) -> Option<Value> {
+/// The event that `named`, a name alone, is ([`alone`]), as a map ([`map`]).
+pub(super) fn whole(named: &Expr, event: &Event, ctx: &SequenceContext) -> Option<Value> {
     pay_steps(1)?;
-    if let Expr::Ident(name) = named {
-        pay_walk(name.len())?;
-        if or_a_field {
-            let field = || super::read(event, name).map(Cow::into_owned);
-            if let Some(value) = bindings.get(name).cloned().or_else(field) {
-                return Some(value);
-            }
-        }
-        return alone(name, event, ctx);
-    }
-    let name = super::read_by_the_alias(named, ctx, bindings)?;
-    pay_walk(name.len())?;
-    map(event.named(name)?, MAX_VALUE_DEPTH - 1)
+    map(alone(named, event, ctx)?, MAX_VALUE_DEPTH - 1)
 }
 
-/// The event that `name` is, by itself ([`whole`]).
-pub(super) fn alone(name: &str, event: &Event, ctx: &SequenceContext) -> Option<Value> {
-    let taken = if ctx.names_the_event(name) {
-        Some(event)
-    } else if ctx.is_alias(name) {
-        ctx.get(name)
-    } else {
-        ctx.get(name).or_else(|| event.named(name))
-    };
-    map(taken?, MAX_VALUE_DEPTH - 1)
+/// The name in `e`, where `e` is the event of a name alone: `o` in `o.`, as the
+/// load writes it.
+pub(super) fn is_alone(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Member { expr, member } if member.is_empty() => Some(expr),
+        _ => None,
+    }
+}
+
+/// The event that `named`, a name alone, is: in this order, the event at hand by
+/// the alias of the stream's source, the one a run holds under an alias of the
+/// pattern, and what the event at hand has under the name ([`Event::named`]).
+/// `m.b` is what the match that `m` is has under the name `b`.
+pub(super) fn alone<'e>(
+    named: &Expr,
+    event: &'e Event,
+    ctx: &'e SequenceContext,
+) -> Option<&'e Event> {
+    match named {
+        Expr::Ident(name) => {
+            pay_walk(name.len())?;
+            if ctx.names_the_event(name) {
+                return Some(event);
+            }
+            let held = ctx.get(name);
+            if held.is_some() || ctx.is_alias(name) {
+                return held;
+            }
+            event.named(name)
+        }
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            pay_walk(member.len())?;
+            alone(expr, event, ctx)?.named(member)
+        }
+        _ => None,
+    }
 }
 
 /// The event that `expr` names whole: `first(b)`, `last(b)` or `b[i]`.

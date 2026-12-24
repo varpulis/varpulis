@@ -137,10 +137,15 @@ a bare name is; `count(b)` and `first(b)` are of the first that has a step `b`.
 In one name, `` `b.x` `` is the field of a source `b` and never that of a step,
 which the match gives as `b_x`.
 
+The name of a source alone is [its event](../language/syntax.md#the-names-an-event-holds),
+a map of its fields: `is_valid(Payment)`, `.emit(payment: Payment)`. It is null
+where the match has none.
+
 A step of a sequence below reads the bare fields of a match, `m.amount` in
-`Matches as m -> Refund as r`, and those of a source in one name between
-backquotes, ``m.`Payment.amount` ``. An `.emit()` of the join gives the fields
-it needs names of their own.
+`Matches as m -> Refund as r`, the event of a source, `m.Payment`, and its
+fields, `m.Payment.amount`, or in one name between backquotes
+``m.`Payment.amount` ``. An `.emit()` of the join gives the fields it needs names
+of their own.
 
 ### Names a Match Does Not Hold
 
@@ -153,7 +158,6 @@ matches as they are, and in the functions they call.
 | `Paymnt.amount` | no source has that name | `Payment.amount` |
 | `Payment.amount` where two sources read `Payment`, in a stream below the join | each source's fields are under its own name | `Refunds.amount` or `Charges.amount` |
 | `Order.timestamp` after `.select(id: Order.id)` | the `.select()` gives `id` and nothing else | `.select(id: Order.id, at: Order.timestamp)`, then `at` |
-| `m.Payment.amount` in a step, `Matches as m` | the match gives the field under one name | ``m.`Payment.amount` `` |
 
 A source that is a stream with a `.select()`, an `.aggregate()` or an
 `.emit()` gives the names of that operator and no other: `Paid.region` is

@@ -473,7 +473,9 @@ These functions read the events a step took, a closure (`all`) or not, in every 
 
 `first(t)`, `last(t)`, `t[0]` and each item of `collect(t)` are maps of the
 fields of an event, with its time under `timestamp` and its type under
-`event_type` ([The type of an event](syntax.md#the-type-of-an-event)).
+`event_type` ([The type of an event](syntax.md#the-type-of-an-event)). The alias
+of a step that is no closure is that map alone: `is_valid(t)` is given what
+`last(t)` gives ([The names an event holds](syntax.md#the-names-an-event-holds)).
 
 The numeric ones read the numbers of the field, as a window's aggregates
 do: an event without the field, or with it `null`, is passed over, and one

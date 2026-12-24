@@ -919,12 +919,14 @@ its `event_type`: what `last(o)` gives. `o["amount"]`, `get(o, "amount")` and
 event, one side of an `or`, is null: `p is null` holds. So are named the event
 of a source on the match of a join, `Payment is null` in a `left_join`, the
 event a stream reads, by its type or its alias, and in the condition of a step
-the event it judges. `J.Payment` is the event of the source `Payment` on a match
-of the stream `J`.
+the event it judges. `m.o` is the event of the step or of the source `o` in the
+match that `m` is: of the stream `m`, of one read `as m`, or of a step `m` that
+took it. `m.o.amount` is a field of it.
 
 The alias of a closure, `all Order as o`, is several events, and is refused
 alone (E055): `last(o)` is the last of them, `collect(o)` their list and
-`count(o)` how many.
+`count(o)` how many. So is that of a `NOT`, which takes none, and in the
+condition of a step the alias of a later one.
 
 A field of the event at hand comes first: one that its type declares, one that
 an operator gave, and the key of the pattern. An event that nothing declares may
@@ -934,7 +936,22 @@ function, or as a value under another name, it is the event. In
 `Login as user -> Action where user is null as a`, with no declaration of
 `Action`, `user` is the field of the action, and `varpulis check` says that it
 could be the step (W055). Give the step another alias, or write `last(user)`, to
-read the event. Before a dot, `user.id`, the alias comes first.
+read the event.
+
+Before a dot the alias comes first. `user.id` is the first of these that there
+is, in every expression:
+
+1. the entry `id` of what the program binds to `user`: a parameter of the
+   function or of the lambda, or a variable of the function;
+2. the field `id` of the event of the step `user`, of the source `user` of a
+   join, or of the event that a stream reads `as user`;
+3. the field of the event whose one name is `user.id`;
+4. on an event of the type `user`, its field `id`;
+5. the entry `id` of the map in the field `user` of the event.
+
+The first two decide: where the event of the step `user` has no field `id`,
+`user.id` has no value, and no other field is read in its place. A field
+`user_id` is none of these, and is read as `user_id`.
 
 The body of a function reads the fields of the event it is called for, beside
 its parameters. A name that no match of a join it is called for holds is
@@ -1151,10 +1168,9 @@ stream ValidOrders = OrderEvent as o
     .emit(id: o.id, total: calculate_total(o.price, o.quantity))
 ```
 
-A function takes the fields it reads, each a parameter, or a whole event:
-`is_valid_order(o)` gives it [the event `o`](#the-names-an-event-holds), of which
-it reads `o.price`. It is called by its name, with as many arguments as it has
-parameters:
+A function takes the fields it reads, each a parameter, or a whole event, by its
+alias: `is_large(o)` in [the names an event holds](#the-names-an-event-holds). It
+is called by its name, with as many arguments as it has parameters:
 `calculate_total(price, 3)`. An argument may carry the name of the parameter
 at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
 in order. A built-in function is a method too, `name.upper()` for

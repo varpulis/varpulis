@@ -127,20 +127,64 @@ Locked { user: "bob", by: "root" }
 Blocked { user: "bob", by: "root" }
 losses: values_left_out 2
 
-statement: an event of a sequence read whole, where a step may take none
+example: stream Settled = Order as o
+says: The names an event holds: "A name alone is a field of the event at hand,
+  when it has one; else the alias of a step is the event that the step took";
+  "The event is a map of its fields, with its `timestamp`, in milliseconds, and
+  its `event_type`". `is_large(o)` holds of the first order alone.
+events:
+@1s Order { id: 1, amount: 1200.0 }
+@2s Order { id: 2, amount: 900.0 }
+@3s Payment { order_id: 1, paid: 1150.0 }
+@4s Payment { order_id: 2, paid: 900.0 }
+expect:
+{"event_type": "Settled", "order": {"id": 1, "amount": 1200.0, "timestamp": 1000, "event_type": "Order"}, "paid": 1150.0}
+losses: none
+
+statement: the alias of a step that took no event
 program:
 pattern Contact = Call as p or Mail as m within 1m
 
 stream Contacts = Contact
-    .emit(by_mail: first(p) is null)
-says: The names an event holds: "after a sequence read an event whole as
-  `first(p)`: `first(p) is null` holds when the step `p` took none".
+    .emit(by_mail: p is null)
+says: The names an event holds: "An alias that took no event, one side of an
+  `or`, is null: `p is null` holds".
 events:
 @0s Call { id: 1 }
 @1s Mail { id: 2 }
 expect:
 Contacts { by_mail: false }
 Contacts { by_mail: true }
+
+statement: the order in which a name with a dot is read
+program:
+fn id_of(user: any) -> any:
+    return user.id
+
+stream OfTheStep = Login as user
+    .emit(id: user.id, bound: id_of({"id": 0}))
+
+stream OfTheType = user
+    .emit(id: user.id)
+
+stream OfTheField = Logout
+    .emit(id: user.id)
+says: The names an event holds: "Before a dot the alias comes first. `user.id`
+  is the first of these that there is, in every expression": what the program
+  binds, the field `id` of the event read `as user`, the field whose one name is
+  `user.id`, the field `id` of an event of the type `user`, the entry `id` of the
+  map in the field `user`. "A field `user_id` is none of these".
+events:
+@0s {"event_type": "Login", "id": 1, "user.id": 2, "user": {"id": 3}, "user_id": 4}
+@1s {"event_type": "user", "id": 1, "user.id": 2, "user": {"id": 3}, "user_id": 4}
+@2s {"event_type": "user", "id": 1, "user": {"id": 3}, "user_id": 4}
+@3s {"event_type": "Logout", "id": 1, "user": {"id": 3}, "user_id": 4}
+expect:
+OfTheStep { id: 1, bound: 0 }
+OfTheType { id: 2 }
+OfTheType { id: 1 }
+OfTheField { id: 3 }
+losses: none
 
 statement: a declared field with the name of its event's alias
 program:
@@ -149,8 +193,8 @@ event Sale:
 
 stream Sales = Sale as amount
     .emit(total: amount)
-says: The names an event holds: "An event from outside may carry a field with
-  the name of its alias: declare it to read it so".
+says: The names an event holds: "A field of the event at hand comes first: one
+  that its type declares".
 events:
 @0s Sale { amount: 2.5 }
 expect:

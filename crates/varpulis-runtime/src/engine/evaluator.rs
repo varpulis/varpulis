@@ -30,7 +30,6 @@ use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
 use varpulis_core::event::every_event_has;
-use varpulis_core::validate::alone::IN_A_TEXT;
 use varpulis_core::floats::{Asks, Floats};
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
@@ -1958,22 +1957,6 @@ fn template_pieces<'t, 'e>(
         if paid {
             pay_steps(1u64.saturating_add((name.len() / WALK) as u64))?;
         }
-        // An event by its name alone, as the load writes it.
-        if let Some(named) = name.strip_suffix(IN_A_TEXT) {
-            let of_the_source = named.split_once('.');
-            let of_the_source = of_the_source.filter(|(first, _)| ctx.names_the_event(first));
-            let alone = of_the_source.map_or(named, |(_, name)| name);
-            match steps::alone(alone, event, ctx) {
-                Some(whole) => each(Piece::Read(Cow::Owned(whole)))?,
-                None if is_cut() => return None,
-                None => {
-                    each(Piece::Text(&template[open..end - 1]))?;
-                    each(Piece::Text("}"))?;
-                }
-            }
-            at = end + 1;
-            continue;
-        }
         let mut names = name.split('.').peekable();
         if name.contains('.') {
             names.next_if(|first| ctx.names_the_event(first));
@@ -3655,9 +3638,8 @@ fn eval_inner(
             }
         }
 
-        Expr::Member { expr, member } if member.is_empty() => {
-            steps::whole(expr, false, event, ctx, bindings)
-        }
+        // An event, by its name alone, as the load writes it.
+        Expr::Member { expr, member } if member.is_empty() => steps::whole(expr, event, ctx),
         Expr::Member {
             expr: object,
             member,
@@ -3817,8 +3799,13 @@ fn eval_inner(
         Expr::Timestamp(ns) => Some(Value::Timestamp(*ns)),
         // `a?.b` is `a.b`: member access here already answers nothing, rather
         // than failing, when `a` is missing or null.
+        // The same, where the event at hand may have the name as a field.
         Expr::OptionalMember { expr, member } if member.is_empty() => {
-            steps::whole(expr, true, event, ctx, bindings)
+            let field = eval_inner(expr, event, ctx, functions, bindings);
+            if field.is_some() || is_cut() {
+                return field;
+            }
+            steps::whole(expr, event, ctx)
         }
         Expr::OptionalMember {
             expr: object,
@@ -3853,8 +3840,8 @@ fn eval_inner(
 }
 
 /// The name of the event at hand that `expr` reads by the alias of its
-/// source: `b` for `s.b`. `None` for anything else, and when the program
-/// binds `s`.
+/// source: `b` for `s.b`. `None` for anything else, for the event itself,
+/// `s.` as the load writes `s` alone, and when the program binds `s`.
 fn read_by_the_alias<'e>(
     expr: &'e Expr,
     ctx: &SequenceContext,
@@ -3865,6 +3852,7 @@ fn read_by_the_alias<'e>(
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
             matches!(&**expr, Expr::Ident(name) if name == alias && !bindings.contains_key(alias))
                 .then_some(member.as_str())
+                .filter(|member| !member.is_empty())
         }
         _ => None,
     }
@@ -3880,7 +3868,8 @@ fn read_by_the_alias<'e>(
 /// has a `member` or not.
 ///
 /// `s.b.x`, by the alias `s` of the source, is `b.x` of the event at hand.
-/// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`.
+/// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`, and
+/// `m.b.x`, where `m.b` is an event, the event it names ([`steps::alone`]).
 /// Any other object is evaluated, and an entry of its map is read. A step,
 /// and one for each 256 bytes of the names looked up.
 fn member_of(
@@ -3910,6 +3899,8 @@ fn member_of(
     } else if let Some(name) = read_by_the_alias(object, ctx, bindings) {
         pay_walk(name.len())?;
         name
+    } else if let Some(named) = steps::is_alone(object) {
+        return read(steps::alone(named, event, ctx)?, member).map(Cow::into_owned);
     } else if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
         pay_steps(1)?;
         return read(taken?, member).map(Cow::into_owned);

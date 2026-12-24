@@ -263,6 +263,25 @@ pub static OVER_A_STEP: &[&str] = &[
     "ema",
 ];
 
+/// Whether the aggregate `name` of a window goes over values of any kind, as
+/// `last(x)` does, and not over numbers.
+pub(super) fn is_of_any_value(name: &str) -> bool {
+    matches!(name, "count" | "count_distinct" | "first" | "last")
+}
+
+/// Whether `name`, a function of the engine, reads a map that it is given as
+/// its argument `at`, from 0, as `len(x)` does and `upper(x)` does not.
+pub(super) fn takes_a_map(name: &str, at: usize) -> bool {
+    match name {
+        "len" | "keys" | "values" | "get" | "to_string" | "type_of" | "is_int" | "is_float"
+        | "is_string" | "is_bool" | "is_array" | "is_map" => at == 0,
+        "contains" | "coalesce" => true,
+        "set" => at != 1,
+        "push" => at == 1,
+        _ => false,
+    }
+}
+
 /// How `name` is called, when it is a function the engine knows.
 pub fn signature(name: &str) -> Option<&'static Signature> {
     SIGNATURES.iter().find(|s| s.name == name)
