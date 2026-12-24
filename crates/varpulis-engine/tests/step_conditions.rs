@@ -745,22 +745,22 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
         "pattern P = A as a -> (* where i == a.i and (%) as @ or A where i < 0 as o) within 1h\n\
          stream S = P\n    .emit(i: @.i)\n",
     ];
-    let kept = |program: &str, events: &[(&str, String)]| -> Vec<usize> {
-        let out = run(&mut compile(program), "S", events);
+    let compile =
+        |program: &str| Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+    let kept = |loaded: &mut Program, events: &[(&str, String)]| -> Vec<usize> {
+        let out = run(loaded, "S", events);
         let mut kept: Vec<_> = out.iter().map(|emit| emit["i"].as_u64().unwrap()).collect();
         kept.sort_unstable();
         kept.into_iter()
             .map(|i| usize::try_from(i).unwrap())
             .collect()
     };
-    let codes = |program: &str| -> Vec<String> {
-        let said =
-            Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+    let codes = |loaded: &Program| -> Vec<String> {
         let code = |text: &String| text.split(['[', ']']).nth(1).map(str::to_string);
         // Left out: what a closure lists (W003), a stream above that nothing else reads
         // (W004), and a field that the type is declared without (W034, and W035 for a
         // bare name), which is said of an operator and not of the `where` of a step.
-        let mut codes: Vec<_> = said.iter().filter_map(code).collect();
+        let mut codes: Vec<_> = loaded.warnings().iter().filter_map(code).collect();
         codes.retain(|code| !["W003", "W004", "W034", "W035"].contains(&code.as_str()));
         codes.sort_unstable();
         codes.dedup();
@@ -815,7 +815,9 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
                 let read = if name == "B" { "B" } else { "T" };
                 let alone =
                     format!("{head}stream S = {read}\n    .where({written})\n    .emit(i: i)\n");
-                assert_eq!(kept(&alone, &in_turn), *meant, "{alone}");
+                let mut loaded = compile(&alone);
+                assert_eq!(kept(&mut loaded, &in_turn), *meant, "{alone}");
+                let said = codes(&loaded);
                 for place in places {
                     // Nor does it read an event by the alias of a step.
                     let of_the_last = step == name && place.contains("all *");
@@ -833,9 +835,11 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
                     } else {
                         meant
                     };
-                    assert_eq!(kept(&program, &in_turn), meant, "{program}");
-                    assert_eq!(kept(&program, &at_once), meant, "at once\n{program}");
-                    assert_eq!(codes(&program), codes(&alone), "{program}");
+                    let mut loaded = compile(&program);
+                    assert_eq!(codes(&loaded), said, "{program}");
+                    assert_eq!(kept(&mut loaded, &in_turn), meant, "{program}");
+                    let at_once = kept(&mut compile(&program), &at_once);
+                    assert_eq!(at_once, meant, "at once\n{program}");
                 }
             }
         }

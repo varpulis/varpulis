@@ -1270,6 +1270,12 @@ fn a_name_of_two_events_is_refused_with_how_to_write_each() {
             "n: [[2,7],[2,8],[3,8]]; f.n: [[1,7],[2,7],[3,8],[3,8]]",
         ),
         (
+            "Login as f -> Out as o -> Login as s .not(Login where @ == 2) => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[2,3]]; f.n: [[1,3]]",
+        ),
+        (
             "Out as o -> Login where n == 2 as f .not(Login where @ == 1) => [o.n, f.n]",
             "Login.n",
             "write `n` for the event judged; a `.not()` reads no event of the step that ends the \
@@ -1400,6 +1406,12 @@ fn a_name_of_the_event_judged_alone_is_that_event() {
             "Login.n",
             "n",
             "[2,3,2,3]",
+        ),
+        (
+            "pattern Login where @ == 1 as Login or Login where n == 3 as Login => Login.n",
+            "Login.n",
+            "n",
+            "[1,3,3]",
         ),
         (
             "pattern (Login where n == 1 as f and Login where @ == 2 as s) -> Out as o => [f.n, s.n]",
@@ -1584,6 +1596,15 @@ fn a_field_that_the_event_declares_comes_before_a_stream_of_its_name() {
                 check(&types, &row, if n == passes { &[] } else { &[8] });
             }
         }
+    }
+    // A type may declare a field of its own name, by which each step on it reads its event.
+    let types = "event Out:\n    n: int\nevent Login:\n    n: int\n    x: int\n    Login: any\n\n";
+    for row in [
+        "Login where n == 1 as f -> Login where Login.x == 2 as s => s.n",
+        "Out as o -> all Login where Login.x == 2 as s -> Out as p => s.n",
+        "Login as f -> Out as s .not(Login where Login.x == 2) => f.n",
+    ] {
+        check(types, row, &[2]);
     }
 }
 

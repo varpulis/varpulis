@@ -1134,6 +1134,10 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
                 by_type("Paid.user != o.user", "o.user != Sent.user"),
                 &without,
             ),
+            (
+                by_type("user == l.user", "o.user == Paid.user").replace("Sent", "Paid"),
+                &equal,
+            ),
             (last.replace("user == o.user", "user != o.user"), &without),
             (last.replace("user == o.user", "at > o.at"), &without),
             (last.replace("user == o.user", "at > o.at + 5"), &without),

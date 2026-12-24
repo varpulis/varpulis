@@ -924,6 +924,7 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         "Fail where user in [\"a\"]",
         "Fail where not (user != l.user)",
         "Fail where n > 0 or user == l.user",
+        "Fail where l.user == \"a\"",
         "Some where Fail.user in [\"a\"]",
         "Some where n > 0 or Fail.user == l.user",
     ] {
