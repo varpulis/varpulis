@@ -1400,11 +1400,46 @@ impl SessionWindow {
     }
 }
 
+/// What the last input event that put events in a count window did there.
+#[derive(Debug, Default)]
+struct PutLast {
+    /// The number of the input event.
+    by: u64,
+    /// How many events it put.
+    events: usize,
+    /// The window has given it its events.
+    given: bool,
+}
+
+impl PutLast {
+    /// The input event `by` puts one more.
+    fn put(&mut self, by: u64) {
+        if self.by != by {
+            *self = Self {
+                by,
+                ..Self::default()
+            };
+        }
+        self.events += 1;
+    }
+}
+
+/// What a count window gives on the event that fills it.
+#[derive(Debug)]
+pub(crate) struct Filled {
+    pub events: Vec<SharedEvent>,
+    /// How many of them came with an input event before the one that fills it.
+    pub of_others: usize,
+    /// How many of these that one had not been given yet.
+    pub anew: usize,
+}
+
 /// A count-based window that emits after collecting N events.
 #[derive(Debug)]
 pub struct CountWindow {
     count: usize,
     events: Vec<SharedEvent>,
+    last: PutLast,
 }
 
 impl CountWindow {
@@ -1412,7 +1447,22 @@ impl CountWindow {
         Self {
             count,
             events: Vec::with_capacity(count),
+            last: PutLast::default(),
         }
+    }
+
+    /// Add an event that the input event `by` puts in the window, and what the
+    /// window gives when it is full.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
+        self.last.put(by);
+        let events = self.add_shared(event)?;
+        let own = std::mem::take(&mut self.last.events);
+        let of_others = events.len().saturating_sub(own);
+        Some(Filled {
+            events,
+            of_others,
+            anew: of_others,
+        })
     }
 
     /// Add a shared event, returning completed window if count reached.
@@ -1490,6 +1540,7 @@ pub struct SlidingCountWindow {
     slide_size: usize,
     events: VecDeque<SharedEvent>,
     events_since_emit: usize,
+    last: PutLast,
 }
 
 impl SlidingCountWindow {
@@ -1499,7 +1550,23 @@ impl SlidingCountWindow {
             slide_size,
             events: VecDeque::with_capacity(window_size),
             events_since_emit: 0,
+            last: PutLast::default(),
         }
+    }
+
+    /// Add an event that the input event `by` puts in the window, and what the
+    /// window gives each time it slides.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
+        self.last.put(by);
+        let events = self.add_shared(event)?;
+        let of_others = events.len().saturating_sub(self.last.events);
+        // As the window slides, those of others only leave it.
+        let again = std::mem::replace(&mut self.last.given, true);
+        Some(Filled {
+            events,
+            of_others,
+            anew: if again { 0 } else { of_others },
+        })
     }
 
     /// Add a shared event, returning window contents if slide interval reached.
@@ -2020,6 +2087,52 @@ mod tests {
         let closed: usize = keyed.close_through(last).iter().map(|(_, e)| e.len()).sum();
         assert_eq!(closed, 2);
         assert!(keyed.close_through(last).is_empty());
+    }
+
+    /// A count window says how many of the events that it gives came with other
+    /// input events than the one that fills it, and how many of these it gives
+    /// that one for the first time.
+    #[test]
+    fn a_count_window_tells_the_events_of_the_input_event_that_fills_it() {
+        /// How many events of others a window gives, and how many of them anew.
+        type Others = (usize, usize);
+        /// Those of each window that events put `by` these input events fill.
+        fn of_others(
+            by: &[u64],
+            mut put: impl FnMut(SharedEvent, u64) -> Option<Filled>,
+        ) -> Vec<Others> {
+            let events = by.iter().map(|&by| (Arc::new(Event::new("A")), by));
+            let filled = events.filter_map(|(event, by)| put(event, by));
+            filled
+                .map(|filled| (filled.of_others, filled.anew))
+                .collect()
+        }
+        let tumbling: [(&[u64], &[usize]); 5] = [
+            (&[1, 2, 3, 4, 5, 6], &[2, 2]),
+            (&[1, 1, 1, 1, 1, 1], &[0, 0]),
+            (&[1, 1, 2, 2, 3, 3], &[2, 1]),
+            (&[1, 1, 1, 1, 2, 3], &[0, 2]),
+            (&[1, 2, 1, 3, 3], &[2]),
+        ];
+        for (by, wanted) in tumbling {
+            let mut window = CountWindow::new(3);
+            // Each window has events of its own.
+            let wanted: Vec<_> = wanted.iter().map(|&others| (others, others)).collect();
+            assert_eq!(of_others(by, |event, by| window.put(event, by)), wanted);
+        }
+        let sliding: [(&[u64], &[Others]); 4] = [
+            (&[1, 2, 3, 4, 5], &[(2, 2), (2, 2), (2, 2)]),
+            (&[1, 1, 1, 1, 1], &[(0, 0), (0, 0), (0, 0)]),
+            (
+                &[1, 1, 2, 2, 2, 2, 3],
+                &[(2, 2), (1, 0), (0, 0), (0, 0), (2, 2)],
+            ),
+            (&[1, 2, 2, 1], &[(1, 1), (2, 2)]),
+        ];
+        for (by, wanted) in sliding {
+            let mut window = SlidingCountWindow::new(3, 1);
+            assert_eq!(of_others(by, |event, by| window.put(event, by)), wanted);
+        }
     }
 
     #[test]

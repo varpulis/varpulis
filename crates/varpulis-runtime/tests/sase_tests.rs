@@ -960,6 +960,23 @@ fn test_extended_stats() {
     assert!(stats.utilization < 0.1);
 }
 
+/// A run that gives several matches as it completes counts each of them.
+#[test]
+fn every_match_of_a_run_counts_as_completed() {
+    let pattern = PatternBuilder::seq(vec![
+        PatternBuilder::event("A"),
+        PatternBuilder::one_or_more(PatternBuilder::event("B")),
+        PatternBuilder::event("C"),
+    ]);
+    let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Subsets);
+    for event_type in ["A", "B", "B", "B"] {
+        assert!(engine.process(&make_event(event_type, vec![])).is_empty());
+    }
+    // One for each subset of the three.
+    assert_eq!(engine.process(&make_event("C", vec![])).len(), 7);
+    assert_eq!(engine.extended_stats().total_runs_completed, 7);
+}
+
 // =========================================================================
 // IDX-01: Event Type Indexing Tests
 // =========================================================================
@@ -1306,114 +1323,30 @@ fn test_late_event_stats() {
 }
 
 // =========================================================================
-// ZDD-KLEENE: Tests for ZDD-based Kleene optimization
+// What a closure takes waits in one run
 // =========================================================================
 
+/// `Start -> all Tick -> End`: the ticks wait in the run that `Start` opened,
+/// however many come, and `End` completes it with all of them.
 #[test]
-fn test_zdd_kleene_single_run() {
-    // Verify that ZDD Kleene uses a single run instead of O(2^n) runs
-    // Pattern: SEQ(Start, Tick+, End)
+fn the_events_of_a_closure_wait_in_one_run() {
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("Start"),
         PatternBuilder::one_or_more(PatternBuilder::event("Tick")),
         PatternBuilder::event("End"),
     ]);
-
     let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
 
-    // Start the sequence
     engine.process(&make_event("Start", vec![]));
-    assert_eq!(
-        engine.stats().active_runs,
-        1,
-        "Should have 1 run after Start"
-    );
-
-    // Add multiple Kleene events - with ZDD, should still be 1 run
-    for i in 0..10 {
-        engine.process(&make_event("Tick", vec![("n", Value::Int(i))]));
-        // With ZDD optimization, we should have at most 1 run
-        // (not 2^n runs as in the old branching approach)
-        assert!(
-            engine.stats().active_runs <= 2,
-            "ZDD should prevent run explosion: got {} runs at tick {}",
-            engine.stats().active_runs,
-            i
-        );
+    assert_eq!(engine.stats().active_runs, 1, "after Start");
+    for n in 0..20 {
+        engine.process(&make_event("Tick", vec![("n", Value::Int(n))]));
+        assert_eq!(engine.stats().active_runs, 1, "after tick {n}");
     }
 
-    // Complete the pattern
-    let results = engine.process(&make_event("End", vec![]));
-
-    // Should produce multiple match results (2^10 - 1 = 1023 for Kleene+)
-    // Each combination of Tick events is a valid match
-    assert!(
-        !results.is_empty(),
-        "Should produce matches for Kleene+ combinations"
-    );
-}
-
-#[test]
-fn test_zdd_kleene_memory_efficiency() {
-    // Verify ZDD uses polynomial nodes instead of exponential combinations
-    // Pattern: SEQ(A, B+, C)
-    let pattern = PatternBuilder::seq(vec![
-        PatternBuilder::event("A"),
-        PatternBuilder::one_or_more(PatternBuilder::event_as("B", "b")),
-        PatternBuilder::event("C"),
-    ]);
-
-    let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
-
-    engine.process(&make_event("A", vec![]));
-
-    // Add 20 B events - would be 2^20 = 1M combinations with naive approach
-    for i in 0..20 {
-        engine.process(&make_event("B", vec![("idx", Value::Int(i))]));
-    }
-
-    // Should still have a small number of runs thanks to ZDD
-    let stats = engine.stats();
-    assert!(
-        stats.active_runs < 100,
-        "ZDD should keep runs bounded: got {} runs",
-        stats.active_runs
-    );
-
-    // Complete and verify we get results
-    let results = engine.process(&make_event("C", vec![]));
-    assert!(!results.is_empty(), "Should produce Kleene combinations");
-}
-
-#[test]
-fn test_kleene_capture_struct() {
-    // Direct test of KleeneCapture functionality
-    let mut kc = KleeneCapture::new();
-    assert_eq!(kc.combination_count(), 1, "Should start with {{∅}}");
-    assert!(kc.is_empty(), "Should be empty initially");
-
-    // Add first event
-    let e1 = Arc::new(Event::new("E1"));
-    kc.extend(Arc::clone(&e1), Some("e1".to_string()));
-    assert_eq!(kc.combination_count(), 2, "Should have {{∅, {{e1}}}}");
-    assert_eq!(kc.event_count(), 1);
-
-    // Add second event
-    let e2 = Arc::new(Event::new("E2"));
-    kc.extend(Arc::clone(&e2), Some("e2".to_string()));
-    assert_eq!(
-        kc.combination_count(),
-        4,
-        "Should have {{∅, {{e1}}, {{e2}}, {{e1,e2}}}}"
-    );
-    assert_eq!(kc.event_count(), 2);
-
-    // ZDD should use polynomial nodes
-    assert!(kc.node_count() < 10, "ZDD should be compact");
-
-    // Verify iteration produces correct combinations
-    let combinations: Vec<_> = kc.iter_combinations().collect();
-    assert_eq!(combinations.len(), 4);
+    let matches = engine.process(&make_event("End", vec![]));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].stack.len(), 22, "Start, twenty ticks and End");
 }
 
 // =========================================================================
@@ -2014,7 +1947,7 @@ fn test_kleene_plus_exact_count() {
 }
 
 #[test]
-fn test_zdd_kleene_single_run_captures_all() {
+fn a_closure_of_ten_events_gives_them_all() {
     // Tightened: verify the stack contains all 10 Tick events
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("Start"),
@@ -2182,13 +2115,10 @@ fn test_consistent_predicate_no_postponing() {
 }
 
 #[test]
-fn test_postponed_predicate_monotonic() {
-    // SEQ(A, B+ WHERE b.val >= b.val, C) — self-referencing predicate
-    // The predicate references the Kleene alias itself → Inconsistent → postponed
-    // Events: B(5), B(3), B(4), B(6)
-    // Self-referencing CompareRef predicates are now eagerly evaluated:
-    // captured["b"] is updated to the last accepted Kleene event, so each
-    // new event is compared against the previous accepted event (sliding window).
+fn test_kleene_self_reference_monotonic() {
+    // SEQ(A, B+ WHERE b.val >= b.val, C) — self-referencing predicate:
+    // captured["b"] is the last event the closure took, so each new event is
+    // compared with it.
     // Events [5, 3, 4, 6]: 5 enters, 3 < 5 rejected, 4 < 5 rejected, 6 >= 5 accepted.
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("A"),
@@ -2225,7 +2155,7 @@ fn test_postponed_predicate_monotonic() {
 }
 
 #[test]
-fn test_postponed_fewer_valid_combinations() {
+fn test_kleene_self_reference_strictly_increasing() {
     // SEQ(A, B+ WHERE b.val > b.val, C) — strict greater-than self-reference.
     // With eager evaluation (sliding window): 10 enters, 5 < 10 rejected,
     // 3 < 10 rejected. Only single-element [10] remains.
@@ -2296,9 +2226,9 @@ fn test_kleene_accumulation_cap() {
 }
 
 #[test]
-fn test_kleene_deferred_predicate_enumeration_cap() {
-    // With a deferred predicate and MAX_KLEENE_EVENTS events,
-    // enumeration should not produce more than MAX_ENUMERATION_RESULTS.
+fn test_kleene_self_reference_enumeration_cap() {
+    // With a self-referencing predicate and MAX_KLEENE_EVENTS events, no more
+    // than MAX_ENUMERATION_RESULTS matches come.
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("A"),
         PatternBuilder::one_or_more(SasePattern::Event {
@@ -2317,9 +2247,7 @@ fn test_kleene_deferred_predicate_enumeration_cap() {
     let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
     engine.process(&make_event("A", vec![]));
 
-    // 20 monotonically increasing events → most combinations pass the
-    // deferred predicate (val >= prev.val), producing potentially
-    // many results. The cap should limit output.
+    // 20 increasing events, each taken by the closure (val >= prev.val).
     for i in 0..20 {
         engine.process(&make_event("B", vec![("val", Value::Int(i))]));
     }

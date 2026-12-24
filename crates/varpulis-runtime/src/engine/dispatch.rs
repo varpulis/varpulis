@@ -22,6 +22,7 @@ pub(crate) use turns::Turns;
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
+use super::evaluator::matches;
 use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
 use super::types::{
@@ -30,7 +31,7 @@ use super::types::{
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
 use crate::join::JoinBuffer;
-use crate::sase::StepClocks;
+use crate::sase::{Matches, StepClocks};
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
 
@@ -90,7 +91,23 @@ type Rank = (DateTime<Utc>, (usize, u64), Passed);
 /// output takes of it comes off that input event's bytes.
 type Emitted = (Outgoing, InputId, Rank);
 
-/// How the streams below take what a close gives ([`Engine::run_closed`]).
+/// What a close took from its stream.
+#[derive(Clone, Copy)]
+struct Closed {
+    /// The operator it took it from: the pattern, or a time window. `None` for
+    /// an outer join, whose events run through all of them.
+    op: Option<usize>,
+    /// Where the window that closed ends, which gives the last instant an
+    /// `.aggregate()` dates its result at; `None` for anything else.
+    ended: Option<WindowEnd>,
+    /// The time of the first event it took: the deadline of the waits, when
+    /// the pattern gave them.
+    first: Option<DateTime<Utc>>,
+    /// The input event it counts as, whose meter is in force.
+    input: InputId,
+}
+
+/// How the streams below take what a close gives ([`Engine::give_closed`]).
 enum Below<'a> {
     /// At once, before the next close: a pass (`pass`). What the stream and
     /// they emit goes on this list.
@@ -458,9 +475,8 @@ const CLOSES_AT_ONCE: usize = 64;
 /// What time has completed in a stream ([`Engine::collect_absences`]).
 #[derive(Debug)]
 enum Completed {
-    /// The matches of its pattern, and the index of the op after the
-    /// pattern's, which runs on them.
-    Matches(usize, Vec<SharedEvent>),
+    /// The matches of its pattern, and the index of the pattern's op.
+    Matches(usize, Matches),
     /// The events that its outer join gives alone, each with its source. They
     /// can be many: the result of each is made as its close begins.
     Alone(Vec<(usize, SharedEvent)>),
@@ -659,18 +675,6 @@ impl WindowCloser {
     pub(super) fn steady(&self) -> bool {
         !self.absences && self.held_by.is_empty()
     }
-}
-
-/// The matches of one deadline at a time, of `matches` in time order: each
-/// a close, and an input event. What it gives runs through the streams below
-/// before the next.
-fn by_deadline(mut matches: Vec<SharedEvent>) -> impl Iterator<Item = Vec<SharedEvent>> {
-    std::iter::from_fn(move || {
-        let deadline = matches.first()?.timestamp;
-        let later = matches.partition_point(|m| m.timestamp <= deadline);
-        let later = matches.split_off(later);
-        Some(std::mem::replace(&mut matches, later))
-    })
 }
 
 /// The event time a stream's windows close at, and the time its absences
@@ -2401,8 +2405,9 @@ impl Engine {
 
     /// The rest of a close of the stream of `closer` ([`Self::close_stream`])
     /// once its pattern has completed what is due, `collected`
-    /// ([`Self::collect_absences`]): the matches, then its windows by `wm`,
-    /// each an input event of `inputs`.
+    /// ([`Self::collect_absences`]): the matches of each deadline, then its
+    /// windows by `wm`, each an input event of `inputs`. What one gives runs
+    /// through the streams below before the next.
     fn close_collected(
         &mut self,
         closer: &WindowCloser,
@@ -2413,12 +2418,11 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         self.pass_closes += u64::from(collected.is_some());
         match collected {
-            Some(Completed::Matches(start_idx, matches)) => {
-                let start = (start_idx, pipeline::SkipFlags::none());
-                for matches in by_deadline(matches) {
+            Some(Completed::Matches(sequence_idx, mut due)) => {
+                while let Some(matches) = due.of_next_deadline() {
                     let input = inputs.add();
                     let _input = inputs.lend(input);
-                    self.run_closed(closer, matches, start, None, input, below)?;
+                    self.run_completed(closer, matches, sequence_idx, wm, input, below)?;
                 }
             }
             Some(Completed::Alone(events)) => {
@@ -2460,7 +2464,8 @@ impl Engine {
 
     /// The close of each of `events`, which the outer join of `closer` gives
     /// alone, in time order: an input event of its own, as the window of one
-    /// key is, and as one that its event brings its steps to.
+    /// key is, and as one that its event brings its steps to. It pays for the
+    /// result as for those of a pair ([`matches::hold_joined`]).
     #[inline(never)]
     fn close_alone(
         &mut self,
@@ -2470,18 +2475,22 @@ impl Engine {
         below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
         for (source, event) in events {
-            let Some(stream) = self.streams.get(&closer.stream) else {
+            let Some(stream) = self.streams.get_mut(&closer.stream) else {
                 break;
             };
             let Some(join) = &stream.join_buffer else {
                 break;
             };
-            let mut alone = join.alone(source, &event);
+            let alone = join.alone(source, &event);
             drop(event);
-            alone.event_type = Arc::clone(&stream.name_arc);
-            let alone = vec![pipeline::made(alone)];
             let input = inputs.add_window(1);
             let _input = inputs.lend(input);
+            let Some(mut alone) = matches::hold_joined(alone) else {
+                stream.calls_cut += 1;
+                continue;
+            };
+            alone.event_type = Arc::clone(&stream.name_arc);
+            let alone = vec![pipeline::made(alone)];
             // The pipeline of a join starts with what the join gives.
             let start = (0, pipeline::SkipFlags::for_join());
             self.run_closed(closer, alone, start, None, input, below)?;
@@ -2574,12 +2583,42 @@ impl Engine {
         Some((behind_its_pattern(stream, given, wm), given))
     }
 
+    /// Run `matches`, which the pattern of the stream of `closer`, its operator
+    /// at `idx`, completed at one deadline, through the rest of the stream, one
+    /// after the other, and give what they give to the streams `below`, under
+    /// the meter in force of their input event, `input`. `wm`: the time that
+    /// completed them, for matches that carry no deadline.
+    fn run_completed(
+        &mut self,
+        closer: &WindowCloser,
+        matches: Matches,
+        idx: usize,
+        wm: DateTime<Utc>,
+        input: InputId,
+        below: &mut Below<'_>,
+    ) -> Result<(), super::error::EngineError> {
+        let Some(stream) = self.streams.get_mut(&closer.stream) else {
+            return Ok(());
+        };
+        let deadline = matches.first().and_then(|next| next.completed_at);
+        let closed = Closed {
+            op: Some(idx),
+            ended: None,
+            first: Some(deadline.unwrap_or(wm)),
+            input,
+        };
+        let unread = !output_routed(&self.router, stream);
+        let result =
+            pipeline::run_matches(stream, idx, matches, (wm, false), &self.functions, unread)?;
+        self.give_closed(closer, closed, result, below)
+    }
+
     /// Run `events`, what a close took from the stream of `closer`, through
     /// the rest of its pipeline, from the op at `start_idx` on but for those of
     /// `skip_flags`, and give what they give to the streams `below`, under the
     /// meter in force of their input event, `input`. `ended`: where the time
     /// window that closed ends, which gives the last instant an `.aggregate()`
-    /// dates its result at; `None` for matches.
+    /// dates its result at; `None` for an event that an outer join gives alone.
     fn run_closed(
         &mut self,
         closer: &WindowCloser,
@@ -2592,10 +2631,13 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(&closer.stream) else {
             return Ok(());
         };
-        let routed = output_routed(&self.router, stream);
         let dated = date_aggregates(stream, start_idx, ended);
-        // The deadline of the waits, when a pattern gave them.
-        let first = events.first().map(|event| event.timestamp);
+        let closed = Closed {
+            op: start_idx.checked_sub(1),
+            ended,
+            first: events.first().map(|event| event.timestamp),
+            input,
+        };
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -2603,20 +2645,39 @@ impl Engine {
             skip_flags,
             &self.functions,
             false,
-            None,
         );
         if let Some(from) = dated {
             undate_aggregates(stream, from);
         }
-        let result = result?;
+        self.give_closed(closer, closed, result?, below)
+    }
+
+    /// Give `result`, what the stream of `closer` made of what it `closed`, to
+    /// the streams `below`.
+    fn give_closed(
+        &mut self,
+        closer: &WindowCloser,
+        closed: Closed,
+        result: StreamProcessResult,
+        below: &mut Below<'_>,
+    ) -> Result<(), super::error::EngineError> {
+        let Some(stream) = self.streams.get(&closer.stream) else {
+            return Ok(());
+        };
+        let Closed {
+            op,
+            ended,
+            first,
+            input,
+        } = closed;
+        let routed = output_routed(&self.router, stream);
         if self.trace_collector.is_enabled() {
-            let closed = start_idx.checked_sub(1);
             let times = StepTimes {
                 from: first.filter(|_| !below.on_the_clock()),
                 ..step_times!(self)
             };
             let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, closed, Some(&times));
+            Self::record_trace_for_result(trace, stream, &result, op, Some(&times));
         }
         let emitted_batch = match below {
             Below::AtOnce(emitted_batch) => emitted_batch,
@@ -2651,12 +2712,12 @@ impl Engine {
         Ok(())
     }
 
-    /// What event time `wm` has completed in a stream's pattern: each run
-    /// whose negated step saw no forbidden event before its deadline, and
-    /// each closure that ends the pattern whose `within` has passed (under
-    /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
-    /// in the order of the times they carry. Of an outer join, what it gives
-    /// alone by then.
+    /// What event time `wm` has completed in a stream's pattern, in the order
+    /// of the deadlines, and the index of the pattern's op: each run whose
+    /// negated step saw no forbidden event before its deadline, and each
+    /// closure that ends the pattern whose `within` has passed (under
+    /// `.longest()` or `.subsets()`). Of an outer join, what it gives alone by
+    /// then. `None` when there is nothing.
     fn collect_absences(
         stream: &mut StreamDefinition,
         (wm, absences_at): CloseTimes,
@@ -2677,7 +2738,12 @@ impl Engine {
         let completed = sase.complete_through(at);
         stream.values_left_out += evaluator::values_left_out() - before;
         stream.statements_without_value += evaluator::statements_without_value() - statements;
-        Self::match_events(stream, &completed, at)
+        if completed.is_empty() {
+            return None;
+        }
+        let is_pattern = |op: &RuntimeOp| matches!(op, RuntimeOp::Sequence(_));
+        let idx = stream.operations.iter().position(is_pattern)?;
+        Some(Completed::Matches(idx, completed))
     }
 
     /// The events that the outer join of `stream` gives alone by its close
@@ -2697,34 +2763,6 @@ impl Engine {
         };
         let alone = join.take_unmatched(&passed);
         (!alone.is_empty()).then_some(Completed::Alone(alone))
-    }
-
-    /// The events the pattern of `stream` emits for the matches time
-    /// `completed` by `wm`, in the order of the times they carry, and the
-    /// index of the op after the pattern's. `None` when there are none.
-    fn match_events(
-        stream: &mut StreamDefinition,
-        completed: &[crate::sase::MatchResult],
-        wm: DateTime<Utc>,
-    ) -> Option<Completed> {
-        if completed.is_empty() {
-            return None;
-        }
-        let (sequence_idx, seq_cfg) =
-            stream
-                .operations
-                .iter()
-                .enumerate()
-                .find_map(|(idx, op)| match op {
-                    RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
-                    _ => None,
-                })?;
-        let matches: Vec<SharedEvent> = completed
-            .iter()
-            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
-            .collect();
-        debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
-        Some(Completed::Matches(sequence_idx + 1, matches))
     }
 
     /// Take from a stream's first time window the earliest of what event
@@ -2936,17 +2974,25 @@ impl Engine {
         }
 
         // A join holds the event for its window, and its pipeline runs on the
-        // result the event gives, if any: `JoinBuffer` is the join's window.
+        // result the event gives, if any: `JoinBuffer` is the join's window. A
+        // match that the input event cannot pay for whole is not offered to it,
+        // and a result that it cannot pay for goes no further: each is a cut.
         if matches!(stream.source, RuntimeSource::Join(_)) {
             let source = stream
                 .event_type_to_source
                 .get(&*event.event_type)
                 .map_or(&*event.event_type, String::as_str);
-            let joined = stream
-                .join_buffer
-                .as_mut()
-                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
+            let Some(buffer) = stream.join_buffer.as_mut() else {
+                return Ok(StreamProcessResult::default());
+            };
+            let read = |event| buffer.add_shared(source, event);
+            let joined = match matches::offer(Arc::clone(&event), read) {
+                Some(None) => return Ok(StreamProcessResult::default()),
+                Some(Some(joined)) => matches::hold_joined(joined),
+                None => None,
+            };
             let Some(mut joined) = joined else {
+                stream.calls_cut += 1;
                 return Ok(StreamProcessResult::default());
             };
             // Its type inside the stream too, as any result's.
@@ -2958,10 +3004,12 @@ impl Engine {
                 pipeline::SkipFlags::for_join(),
                 functions,
                 unread,
-                times,
             );
         }
 
+        if let Some(RuntimeOp::Sequence(_)) = stream.operations.first() {
+            return pipeline::run_pattern(stream, event, functions, unread, times);
+        }
         pipeline::execute_pipeline_sync(
             stream,
             vec![event],
@@ -2969,7 +3017,6 @@ impl Engine {
             pipeline::SkipFlags::none(),
             functions,
             unread,
-            times,
         )
     }
 
@@ -3001,7 +3048,7 @@ impl Engine {
             match op {
                 RuntimeOp::WhereExpr(_) | RuntimeOp::WhereClosure(_) | RuntimeOp::Having(_) => {
                     // For filter-type ops, report whether events survived
-                    let passed = !result.output_events.is_empty();
+                    let passed = result.results() > 0;
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -3010,7 +3057,7 @@ impl Engine {
                     });
                 }
                 RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_) => {
-                    let passed = !result.output_events.is_empty();
+                    let passed = result.results() > 0;
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -3021,7 +3068,7 @@ impl Engine {
                 RuntimeOp::Window(_)
                 | RuntimeOp::PartitionedWindow(_)
                 | RuntimeOp::PartitionedSlidingCountWindow(_) => {
-                    let passed = closed == Some(idx) || !result.output_events.is_empty();
+                    let passed = closed == Some(idx) || result.results() > 0;
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -3040,7 +3087,7 @@ impl Engine {
         // Record SASE pattern state
         if let Some(ref sase) = stream.sase_engine {
             let clock_of = |step| times?.of(stream_name, step);
-            let completed = result.output_events.len();
+            let completed = result.results();
             trace.record(TraceEntry::PatternState {
                 stream_name: stream_name.to_string(),
                 active_runs: sase.open_run_count(&StepClocks::new(&clock_of)),

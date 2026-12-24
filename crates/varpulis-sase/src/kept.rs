@@ -179,6 +179,7 @@ pub(crate) enum PastEnd {
 /// What an event finds of the runs past their end that its pattern has left
 /// where they were ([`crate::SaseEngine::follow_step_clocks`]): those it would
 /// find here.
+#[derive(Clone, Copy)]
 pub(crate) struct Left<'a> {
     event: &'a Event,
     past: PastEnd,
@@ -189,6 +190,7 @@ pub(crate) struct Left<'a> {
 
 impl<'a> Left<'a> {
     /// `None` when there is none, `past`.
+    #[inline]
     pub(crate) fn to(
         event: &'a Event,
         past: Option<PastEnd>,

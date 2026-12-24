@@ -2484,8 +2484,9 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     }
 }
 
-/// The copy of a match that a `.to()` takes is paid for the fields it holds:
-/// not for the events of the closure, which the `.emit()` after it reads.
+/// A match that goes out is paid for the fields it holds, and so is the copy
+/// that a second `.to()` takes: not for the events of the closure, which the
+/// `.emit()` after them reads.
 #[test]
 fn a_copy_is_paid_for_the_fields_it_holds() {
     let long = |ty: &str, n: i64| {
@@ -2501,9 +2502,10 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
         "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
     );
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds three of the texts, one for each alias. With the
-    // closure's ten events it would hold twelve.
-    for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
+    // The match has three of the texts, one for each alias, and its copy too.
+    // With the closure's ten events it would have twelve. Where the bytes hold
+    // neither, each `.to()` gives nothing.
+    for (bytes, given, cut) in [(80_000, 3, 0), (60_000, 2, 1), (20_000, 1, 2)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();
         let mut all = Vec::new();

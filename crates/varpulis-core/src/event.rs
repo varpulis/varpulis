@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
-use crate::parts::Part;
+use crate::parts::Made;
 pub use crate::value::FxIndexMap;
 use crate::Value;
 
@@ -55,7 +55,7 @@ pub struct Event {
     /// The steps of the match this event is ([`crate::parts`]), `None` for
     /// any other event. No format writes them: a snapshot of the engine does.
     #[serde(skip)]
-    pub(crate) parts: Option<Arc<Vec<Part>>>,
+    pub(crate) parts: Option<Arc<Made>>,
 }
 
 impl Event {

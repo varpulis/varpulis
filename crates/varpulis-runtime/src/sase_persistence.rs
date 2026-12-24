@@ -321,9 +321,10 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         .collect();
 
     // What its closures took: how many past those they list, and the events
-    // of a closure whose stack names none. Those of the others are on the
-    // stack, where `SaseEngine::resume_after_restore` finds them: read here
-    // too, each would be built twice.
+    // of a closure whose stack has others under its alias, those of a step
+    // beside it, or none. Those of the others are on the stack, where
+    // `SaseEngine::resume_after_restore` finds them: read here too, each would
+    // be built twice.
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
         let mut taken = KleeneCapture::new();
         let mut events = events.as_slice();
@@ -331,8 +332,9 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
             let (listed, rest) = events.split_at(closure.listed.min(events.len()));
             events = rest;
             let alias = closure.alias.as_deref();
-            let on_the_stack = stack.iter().any(|entry| entry.alias.as_deref() == alias);
-            let listed = if on_the_stack { &[] } else { listed };
+            let named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
+            let alone = named.count() == listed.len();
+            let listed = if alone { &[] } else { listed };
             let listed = listed.iter();
             let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
             taken.put_back(alias, listed, closure.truncated);

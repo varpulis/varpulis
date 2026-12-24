@@ -1592,14 +1592,33 @@ even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's
 absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
+
+The matches that an event completes are made one at a time: each goes through
+the operators after its pattern before the next one is made. A match, or the
+result of a join, takes a step for each of its fields and for each event that it
+is made of. It takes its bytes, as the result of an `.aggregate()` does, for as
+long as something holds it: they come back once a `.where()` has dropped it,
+once an `.emit()` has made its event, or once the streams that read it have done
+so. A name that the matches of the event give to a field, `a_x`, is paid for
+once, by the first that has it, and does not come back. Where a match stays past
+the event, in the pattern, the join or the window of a stream below, it takes
+the size of all its names and its values too, written out in full, and where it
+goes out as it is, by a `.to()`, it takes all of that until the input event is
+done. A match that finds too few bytes left is not given, and counts in
+`calls_cut`; the one after it may fit. Once the event has no steps left, so does
+each match that it still completes. The pattern itself goes on as after any
+other match: what it gives of the next events does not change.
+
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the
-aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
-matcher of that `.pattern()` is one evaluation that reads them all, and has as
-many more of its own. An evaluation starts with the lesser of its own budget
-and what its input event has left. An event that waits until the results due
-before it have come is read under what its input event has left, in whichever
-call that is.
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. It
+has 2 KiB more for each too, for the results: `.window(1h)` then
+`.partition_by(ip)` gives one for each address. Those that it put in the window
+itself, as the matches that it completes, bring neither. The matcher of that
+`.pattern()` is one evaluation that reads them all, and has as many steps more
+of its own. An evaluation starts with the lesser of its own budget and what its
+input event has left. An event that waits until the results due before it have
+come is read under what its input event has left, in whichever call that is.
 
 The engine compares and hashes values outside an expression too: two fields
 that a sequence's step compares, the key of a `.partition_by()` and of a join's
@@ -1617,8 +1636,8 @@ drop their event, the `.emit()` emits nothing, a `.to()` gives the host
 nothing for that event, an alert's message is not
 logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
-`calls_cut`. A copy past the bytes its input event has left is not made:
-the event goes no further, and it counts in `calls_cut` too. The engine
+`calls_cut`. A match or a copy past the bytes its input event has left is not
+made: it goes no further, and it counts in `calls_cut` too. The engine
 logs why, at most every ten seconds per thread. A top-level variable whose
 initial value is cut refuses the program at load. An embedding host sets both budgets per
 program (`CompileOptions::eval_budget`, `CompileOptions::event_budget`,
@@ -1724,6 +1743,10 @@ engine receives them through `tracing`, under the target
 Both write an event on one line, whatever text it holds: a line break or
 another control character is written as its escape, `\n` or `\u{1b}`. So
 does the message of an `.alert()`.
+
+When one event completes several matches of a pattern, they go down the stream
+one at a time: a `.print()` and the `.log()` after it write their two lines for
+the first match, then for the second.
 
 ---
 

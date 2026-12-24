@@ -8,19 +8,23 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use tracing::warn;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
 use varpulis_core::Value;
 
+use super::budget::{self, Cut};
 use super::dispatch::StepTimes;
+use super::evaluator::matches;
 use super::output::OutgoingEvents;
 use super::types::*;
 use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
-use crate::sase::StepClocks;
+use crate::sase::{MatchResult, Matches, StepClocks};
 use crate::sequence::SequenceContext;
+use crate::window::Filled;
 
 /// PERF: Static empty variables map for read-only operations (avoids allocation per call)
 static EMPTY_VARS: std::sync::LazyLock<FxHashMap<String, Value>> =
@@ -91,10 +95,10 @@ pub(super) fn made(mut event: Event) -> SharedEvent {
 
 /// `event` passed on under the name of the stream, `name`: itself when the
 /// stream made it ([`made`]), as it has that name; taken out of its `Arc`
-/// when nothing else holds it, and copied otherwise, the copy held until its
-/// input event is done (see [`evaluator::hold_event`]). `None` past the bytes
-/// that input event has left: the event goes no further, and counts in
-/// `calls_cut`.
+/// when nothing else holds it, with what it pays when it is a match, and
+/// copied otherwise, the copy held until its input event is done (see
+/// [`evaluator::hold_event`]). `None` past the bytes that input event has left:
+/// the event goes no further, and counts in `calls_cut`.
 fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
     if Arc::ptr_eq(&event.event_type, name) {
         return Some(event);
@@ -111,7 +115,7 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
 /// done (see [`evaluator::hold_event`]): `None`, counted in `calls_cut`, past
 /// the bytes that input event has left.
 pub(super) fn copied(event: &Event) -> Option<Event> {
-    evaluator::hold_event(event).then(|| event.clone())
+    evaluator::hold_event(event).then(|| event.copy())
 }
 
 /// A copy of `event` with the fields of `added`, as a `.score()` passes it
@@ -122,7 +126,7 @@ fn copied_with(event: &Event, added: Vec<(Arc<str>, Value)>) -> Option<Event> {
     if !evaluator::hold_fields(&event.event_type, event.data.iter().chain(fields)) {
         return None;
     }
-    let mut copy = event.clone();
+    let mut copy = event.copy();
     for (name, value) in added {
         copy.data.insert(name, value);
     }
@@ -173,14 +177,18 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
 /// event it took, `a_timestamp` and `a_event_type`, then the pattern's key.
 /// Beside them it is made of the events themselves
 /// ([`varpulis_core::parts`]), which the expressions read. It shares their
-/// values with them.
+/// values with them, and its names with the matches of its input event.
+///
+/// Its input event pays for it first, and has the bytes back when nothing
+/// holds it any more ([`matches::hold_match`]), but for those of the names that
+/// it is the first to have ([`matches::keep_name`]). `Err` when it has too
+/// little left, and why: there is no match then.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
-    seq_cfg: &SequenceMatchConfig,
-    match_result: &crate::sase::MatchResult,
-    timestamp: chrono::DateTime<chrono::Utc>,
-    time_unreadable: bool,
-) -> SharedEvent {
+    seq_cfg: &mut SequenceMatchConfig,
+    match_result: &MatchResult,
+    (timestamp, time_unreadable): (DateTime<Utc>, bool),
+) -> Result<SharedEvent, Cut> {
     let stack = &match_result.stack;
     let (timestamp, time_unreadable) = match match_result.completed_at {
         Some(deadline) => (deadline, false),
@@ -196,6 +204,8 @@ pub(super) fn sequence_match_event(
     let timestamp = events()
         .map(|event| event.timestamp)
         .fold(timestamp, std::cmp::max);
+    // The matches of one deadline are one input event (`of_next_deadline`).
+    debug_assert!(match_result.completed_at.is_none_or(|at| at == timestamp));
 
     // What each step took, in their order. A step without a name, a closure
     // among them, is no part of the match that a program reads.
@@ -220,6 +230,7 @@ pub(super) fn sequence_match_event(
     // step: the last event's, its time and its type.
     let of_the_steps = parts.iter().filter_map(Part::last);
     let room = of_the_steps.map(|last| last.data.len() + 2).sum::<usize>() + 5;
+    let held = matches::hold_match(room, stack.len(), &parts)?;
     let mut seq_event = Event::with_capacity_at(Arc::clone(stream_name), room, timestamp);
     if time_unreadable || events().any(|event| event.time_unreadable()) {
         varpulis_core::event_time::stamp(
@@ -227,8 +238,9 @@ pub(super) fn sequence_match_event(
             varpulis_core::event_time::EventTime::Unreadable,
         );
     }
+    let names = &seq_cfg.names;
     let fields = &mut seq_event.data;
-    fields.insert("stream".into(), Value::from(Arc::clone(stream_name)));
+    fields.insert(Arc::clone(&names.stream), Arc::clone(stream_name).into());
 
     // The duration is that of the events, not of the wall clock: none when
     // either end, the first event the run took or the last, has no usable
@@ -247,40 +259,42 @@ pub(super) fn sequence_match_event(
         span.map_or(0, |(last, first)| (last - first).num_milliseconds())
     });
     if let Some(ms) = duration_ms {
-        fields.insert("match_duration_ms".into(), Value::Int(ms));
+        fields.insert(Arc::clone(&names.duration), Value::Int(ms));
     }
     // Every event of the match, those that its closures took past their lists
     // among them.
     let count = stack.len() as i64 + i64::from(match_result.unlisted);
-    fields.insert("match_count".into(), Value::Int(count));
+    fields.insert(Arc::clone(&names.count), Value::Int(count));
 
     // A closure took more events than it lists: the match says how many
     // more, and `count(alias)` is then visibly a floor.
     if match_result.kleene_truncated > 0 {
         fields.insert(
-            "_kleene_truncated".into(),
+            Arc::clone(&names.kleene_truncated),
             Value::Int(i64::from(match_result.kleene_truncated)),
         );
     }
     // The enumeration stopped at its result cap with combinations still
     // unexplored: these matches are the first of an unknown number.
     if match_result.enumeration_truncated {
-        fields.insert("_enumeration_truncated".into(), Value::Bool(true));
+        fields.insert(Arc::clone(&names.enumeration_truncated), Value::Bool(true));
     }
     // Events per second, none without a duration.
     if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
         let rate = count as f64 / (ms as f64 / 1000.0);
-        fields.insert("match_rate".into(), Value::Float(rate));
+        fields.insert(Arc::clone(&names.rate), Value::Float(rate));
     }
 
-    for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
+    let input = budget::number();
+    for (part, step) in parts.iter().zip(&mut seq_cfg.steps) {
         let Some(last) = part.last() else {
             continue;
         };
-        let mut name = step.fields.names(last);
+        let mut name_of = step.fields.of(last, input, matches::keep_name);
         for (at, (field, value)) in last.data.iter().enumerate() {
+            let name = name_of(at, field).ok_or(Cut::Bytes)?;
             if !varpulis_core::event_time::is_reserved(field) {
-                fields.insert(name(at, field), value.clone());
+                fields.insert(name, value.clone());
             }
         }
         // As `a.timestamp` and `a.event_type` read: the event's time, not a
@@ -302,24 +316,29 @@ pub(super) fn sequence_match_event(
             fields.insert(Arc::clone(key), value.into_owned());
         }
     }
-    made(seq_event.made_of(parts))
+    Ok(made(seq_event.made_of(parts).paying(held)))
 }
 
-/// What `make` makes of each event. An event it makes nothing of goes no
-/// further.
+/// Put what `make` makes of each event in its place, and let go of the event:
+/// what it paid while it was held pays for the next one. An event it makes
+/// nothing of goes no further.
 fn made_of(
-    events: &[SharedEvent],
-    make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
-) -> Vec<SharedEvent> {
-    let mut made = Vec::with_capacity(events.len());
-    made.extend(events.iter().filter_map(make));
-    made
+    events: &mut Vec<SharedEvent>,
+    mut make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
+) {
+    events.retain_mut(|event| match make(event) {
+        Some(made) => {
+            *event = made;
+            true
+        }
+        None => false,
+    });
 }
 
 /// What an `.aggregate()` knows of the events that reach it, beside them.
 struct Gathered {
     /// The time of the event that filled the count window that gave them.
-    filled_at: Option<chrono::DateTime<chrono::Utc>>,
+    filled_at: Option<DateTime<Utc>>,
     /// The cuts for the input event's budget before the first of them was
     /// read ([`evaluator::ran_out`]).
     ran_out: u64,
@@ -334,14 +353,15 @@ impl Gathered {
         }
     }
 
-    /// The `events` events a count window gives on the event that filled it,
-    /// which was at `at`.
-    fn fill(&mut self, at: chrono::DateTime<chrono::Utc>, events: usize) {
+    /// The events a count window gives on the event that filled it, which was
+    /// at `at`.
+    fn fill(&mut self, at: DateTime<Utc>, filled: Filled) -> Vec<SharedEvent> {
         *self = Self {
             filled_at: Some(at),
             ..Self::new()
         };
-        super::budget::fill_window(events);
+        budget::fill_window(filled.of_others, filled.anew);
+        filled.events
     }
 
     /// Whether every event was read: none was dropped since, by an operator
@@ -358,14 +378,12 @@ fn execute_op_sync(
     op: &mut RuntimeOp,
     stream_name: &Arc<str>,
     context: &SequenceContext,
-    sase_engine: &mut Option<crate::sase::SaseEngine>,
     hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
     shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
     current_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     gathered: &mut Gathered,
-    times: Option<&StepTimes<'_>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
@@ -415,16 +433,14 @@ fn execute_op_sync(
                     }
                     WindowType::Count(w) => {
                         let at = event.timestamp;
-                        if let Some(completed) = w.add_shared(event) {
-                            gathered.fill(at, completed.len());
-                            window_results.extend(completed);
+                        if let Some(filled) = w.put(event, budget::number()) {
+                            window_results.extend(gathered.fill(at, filled));
                         }
                     }
                     WindowType::SlidingCount(w) => {
                         let at = event.timestamp;
-                        if let Some(window_events) = w.add_shared(event) {
-                            gathered.fill(at, window_events.len());
-                            window_results.extend(window_events);
+                        if let Some(filled) = w.put(event, budget::number()) {
+                            window_results.extend(gathered.fill(at, filled));
                         }
                     }
                 }
@@ -436,9 +452,8 @@ fn execute_op_sync(
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 let at = event.timestamp;
-                if let Some(completed) = state.add(event) {
-                    gathered.fill(at, completed.len());
-                    window_results.extend(completed);
+                if let Some(filled) = state.put(event, budget::number()) {
+                    window_results.extend(gathered.fill(at, filled));
                 }
             }
             *current_events = window_results;
@@ -448,9 +463,8 @@ fn execute_op_sync(
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 let at = event.timestamp;
-                if let Some(completed) = state.add(event) {
-                    gathered.fill(at, completed.len());
-                    window_results.extend(completed);
+                if let Some(filled) = state.put(event, budget::number()) {
+                    window_results.extend(gathered.fill(at, filled));
                 }
             }
             *current_events = window_results;
@@ -483,7 +497,12 @@ fn execute_op_sync(
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            *current_events = vec![made(agg_event)];
+            // It pays for its bytes: past what its input event has left, it goes
+            // no further.
+            *current_events = matches::hold_aggregated(agg_event)
+                .map(made)
+                .into_iter()
+                .collect();
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
@@ -504,7 +523,7 @@ fn execute_op_sync(
             let key_field = state.key_field.clone();
             *current_events = results
                 .into_iter()
-                .map(|(key, result)| {
+                .filter_map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
@@ -520,13 +539,13 @@ fn execute_op_sync(
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }
-                    made(agg_event)
+                    matches::hold_aggregated(agg_event).map(made)
                 })
                 .collect();
         }
 
         RuntimeOp::Select(config) => {
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     event.event_type.clone(),
                     config.fields.len(),
@@ -572,7 +591,7 @@ fn execute_op_sync(
             // done, its values included, which it shares with the event it
             // reads and with the program; past the bytes that input event has
             // left, it is not emitted, and counts in `calls_cut`.
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
                     config.fields.len(),
@@ -613,7 +632,7 @@ fn execute_op_sync(
         RuntimeOp::EmitExpr(config) => {
             // An `.emit()` of field names and literals alone compiles to
             // `RuntimeOp::Emit`, so this op always has a field to compute.
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     config
                         .event_type
@@ -679,41 +698,6 @@ fn execute_op_sync(
                         tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, data = %data, "{msg}");
                     }
                 }
-            }
-        }
-
-        RuntimeOp::Sequence(seq_cfg) => {
-            let mut sequence_results = Vec::with_capacity(8);
-
-            if let Some(ref mut sase) = sase_engine {
-                let clock_of = |step| times?.of(stream_name, step);
-                let late = times.map_or(std::time::Duration::ZERO, |times| {
-                    times.late_for(stream_name)
-                });
-                let clocks = StepClocks::new(&clock_of).late_by(late);
-                for event in current_events.iter() {
-                    // However many runs the event is offered to, a cut
-                    // counts it once, as a condition without a value does.
-                    let cuts = evaluator::calls_cut();
-                    let matches = sase.process_shared_by(Arc::clone(event), &clocks);
-                    evaluator::count_cuts_as(cuts, 1);
-                    for match_result in matches {
-                        // Stamped with the event that completed the match.
-                        sequence_results.push(sequence_match_event(
-                            stream_name,
-                            seq_cfg,
-                            &match_result,
-                            event.timestamp,
-                            event.time_unreadable(),
-                        ));
-                    }
-                }
-            }
-
-            if sequence_results.is_empty() {
-                current_events.clear();
-            } else {
-                *current_events = sequence_results;
             }
         }
 
@@ -966,8 +950,8 @@ fn execute_op_sync(
             // Events continue downstream (not consumed)
         }
 
-        // `execute_pipeline_sync` runs it.
-        RuntimeOp::To(_) => {}
+        // `run_pattern` runs the first, and `execute_pipeline_sync` the other.
+        RuntimeOp::Sequence(_) | RuntimeOp::To(_) => {}
     }
 
     Ok(())
@@ -983,8 +967,8 @@ fn execute_op_sync(
 /// ([`StreamDefinition::gives`]), where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
 ///
-/// `times`: the clocks the steps of the stream's pattern go by; `None` past
-/// the pattern.
+/// A pattern is the first operator of its stream: [`run_pattern`] offers it an
+/// event, and runs those after it on each match.
 pub(super) fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
@@ -992,7 +976,6 @@ pub(super) fn execute_pipeline_sync(
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
-    times: Option<&StepTimes<'_>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
@@ -1010,7 +993,7 @@ pub(super) fn execute_pipeline_sync(
         if current_events.len() > 1 && op.takes_one_at_a_time() {
             let mut all = StreamProcessResult {
                 given,
-                output_events: vec![],
+                ..Default::default()
             };
             for event in current_events {
                 all.take(execute_pipeline_sync(
@@ -1020,7 +1003,6 @@ pub(super) fn execute_pipeline_sync(
                     skip_flags,
                     functions,
                     unread,
-                    times,
                 )?);
             }
             return Ok(all);
@@ -1041,18 +1023,27 @@ pub(super) fn execute_pipeline_sync(
         let cuts = evaluator::calls_cut();
         let left_out = evaluator::values_left_out();
         let statements = evaluator::statements_without_value();
+        if op.keeps() {
+            // Another turn of the stream may let go of it, after a snapshot.
+            let for_good = stream.in_turns;
+            current_events.retain(|event| {
+                if for_good {
+                    matches::keep_whole(event)
+                } else {
+                    matches::hold_whole(event)
+                }
+            });
+        }
         execute_op_sync(
             op,
             &stream.name_arc,
             &stream.context,
-            &mut stream.sase_engine,
             &mut stream.hamlet_aggregator,
             &stream.shared_hamlet_ref,
             &mut current_events,
             functions,
             &mut stream.filters_without_value,
             &mut gathered,
-            times,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         stream.values_left_out += evaluator::values_left_out() - left_out;
@@ -1061,15 +1052,23 @@ pub(super) fn execute_pipeline_sync(
         if current_events.is_empty() {
             return Ok(StreamProcessResult {
                 given,
-                output_events: vec![],
+                ..Default::default()
             });
         }
     }
 
+    // No stream reads the results and they do not go out: they end here, and
+    // take no name.
+    if unread && stream.gives.is_none() {
+        return Ok(StreamProcessResult {
+            given,
+            unread: current_events.len(),
+            ..Default::default()
+        });
+    }
     // Skip rename + clone for the events an `.emit()` or a `.process()`
-    // made, which have their type, and when no one sees the type: no stream
-    // reads the results and they do not go out.
-    let output_events = if stream.keeps_types || (unread && stream.gives.is_none()) {
+    // made, which have their type.
+    let mut output_events = if stream.keeps_types {
         current_events
     } else {
         // Each copy comes off the bytes of the input event in force.
@@ -1086,11 +1085,118 @@ pub(super) fn execute_pipeline_sync(
         let (cut, lost) = (&mut stream.calls_cut, &mut stream.outputs_without_topic);
         route.give(&output_events, &mut given, cut, lost);
     }
+    // What waits for the turn of a stream below can be in a snapshot.
+    if stream.in_turns && !unread {
+        let cuts = evaluator::calls_cut();
+        output_events.retain(|event| matches::keep_whole(event));
+        stream.calls_cut += evaluator::calls_cut() - cuts;
+    }
 
     Ok(StreamProcessResult {
         given,
         output_events,
+        unread: 0,
     })
+}
+
+/// Offer `event` to the pattern of `stream`, its first operator, whose steps go
+/// by the clocks `times`, and run each match that it completes through the
+/// operators after it ([`run_matches`]). `unread`: as [`execute_pipeline_sync`]
+/// has it.
+pub(super) fn run_pattern(
+    stream: &mut StreamDefinition,
+    event: SharedEvent,
+    functions: &FxHashMap<String, UserFunction>,
+    unread: bool,
+    times: Option<&StepTimes<'_>>,
+) -> Result<StreamProcessResult, super::error::EngineError> {
+    let by = (event.timestamp, event.time_unreadable());
+    let matches = matches_by(stream, event, times);
+    run_matches(stream, 0, matches, by, functions, unread)
+}
+
+/// The matches that `event` completes in the pattern of `stream`, whose steps
+/// go by the clocks `times`. None when it is a match of a stream above that its
+/// input event cannot pay for whole ([`matches::offer`]).
+fn matches_by(
+    stream: &mut StreamDefinition,
+    event: SharedEvent,
+    times: Option<&StepTimes<'_>>,
+) -> Matches {
+    let Some(sase) = &mut stream.sase_engine else {
+        return Matches::default();
+    };
+    let cuts = evaluator::calls_cut();
+    let left_out = evaluator::values_left_out();
+    let statements = evaluator::statements_without_value();
+    let clock_of = |step| times?.of(&stream.name_arc, step);
+    let late = times.map(|times| times.late_for(&stream.name_arc));
+    let clocks = StepClocks::new(&clock_of).late_by(late.unwrap_or_default());
+    let completed = matches::offer(event, |event| sase.process_shared_by(event, &clocks));
+    // However many runs the event is offered to, a cut counts it once, as a
+    // condition without a value does.
+    evaluator::count_cuts_as(cuts, 1);
+    stream.calls_cut += evaluator::calls_cut() - cuts;
+    stream.values_left_out += evaluator::values_left_out() - left_out;
+    stream.statements_without_value += evaluator::statements_without_value() - statements;
+    completed.unwrap_or_default()
+}
+
+/// Run each of `matches`, of the pattern of `stream`, its operator at `idx`,
+/// through the operators after it: a match is made once the one before it is
+/// through, and nothing but what the stream gave of that one is still held.
+/// `by`: the time of the event that completed them, and whether that is no
+/// time it gave ([`sequence_match_event`]). `unread`: as
+/// [`execute_pipeline_sync`] has it.
+///
+/// One that the input event has too few bytes for is not made, and counts in
+/// `calls_cut`: a smaller one after it may be. Once it has too few steps, no
+/// other is looked at, and each of those left counts.
+pub(super) fn run_matches(
+    stream: &mut StreamDefinition,
+    idx: usize,
+    mut matches: Matches,
+    by: (DateTime<Utc>, bool),
+    functions: &FxHashMap<String, UserFunction>,
+    unread: bool,
+) -> Result<StreamProcessResult, super::error::EngineError> {
+    let mut all: Option<StreamProcessResult> = None;
+    let mut any = false;
+    while let Some(next) = matches.first() {
+        let RuntimeOp::Sequence(config) = &mut stream.operations[idx] else {
+            debug_assert!(false, "'{}' has no pattern at {idx}", stream.name);
+            break;
+        };
+        any = true;
+        let event = match sequence_match_event(&stream.name_arc, config, next, by) {
+            Ok(event) => event,
+            Err(reason) => {
+                let over = reason == Cut::Steps;
+                let not_made = if over { matches.len() as u64 } else { 1 };
+                evaluator::cut_for_input(not_made);
+                stream.calls_cut += not_made;
+                if over {
+                    break;
+                }
+                matches.advance();
+                continue;
+            }
+        };
+        matches.advance();
+        let after = idx + 1;
+        let none = SkipFlags::none();
+        let result = execute_pipeline_sync(stream, vec![event], after, none, functions, unread)?;
+        match &mut all {
+            Some(all) => all.take(result),
+            None => all = Some(result),
+        }
+    }
+    if let Some(RuntimeOp::Sequence(config)) = stream.operations.get_mut(idx).filter(|_| any) {
+        config.keep_few_names();
+    }
+    let mut all = all.unwrap_or_default();
+    super::output::by_route(&mut all.given);
+    Ok(all)
 }
 
 #[cfg(test)]

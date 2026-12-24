@@ -3320,7 +3320,6 @@ dependencies = [
  "tracing",
  "varpulis-core",
  "varpulis-sase",
- "varpulis-zdd",
 ]
 
 [[package]]

@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a pattern gives its matches one at a time, and each pays while it is held
+
+- The matches that an event completes, or a deadline, or the end of the input,
+  are made one at a time: each goes through the operators after its pattern
+  before the next one is made. What one event holds follows what it gives, and
+  not how many matches it has. The results are the same, in the same order, as
+  long as no budget runs out; the lines that a `.print()` and the `.log()` after
+  it write come match by match.
+- A match, and the result of a join, takes from the budget of its input event
+  ([ADR-009](docs/adr/009-evaluation-budget.md)): a step for each field and for
+  each event that it is made of, and its bytes for as long as something holds
+  it. The result of an `.aggregate()` takes its bytes, and no step. Where one
+  stays past the event, in a pattern, a join or a window below, or goes out as
+  it is, by a `.to()`, it takes the size of its names and values too, written
+  out in full. One that finds too few bytes left is not given, and counts in
+  `calls_cut`; so does each one left once the steps have run out. The pattern
+  itself goes on as after any other match.
+- A closure and a step before or after it under one alias,
+  `all A as a -> B as a`: each match has the events of both, and there is one
+  for each event, or each subset, of the closure alone.
+- The names that a stream gives to the fields of its matches, `a_x`, are made
+  once for all the matches of an input event, which pays for each once. A stream
+  keeps up to 64 KiB of them for each step, for the events to come.
+- Each event that a window gives brings 2 KiB beside its 5 000 steps to the input
+  event that closes or fills the window: `.window(1h)` then `.partition_by(ip)`
+  gives a result of a few fields for each address, however many there are. Those
+  that an input event put in a count window itself bring neither: its budget
+  bounds the matches that it completes where such a window follows the pattern
+  too.
+- Gone from `varpulis-sase`, whose `Matches` makes the matches of a run one at a
+  time: `KleeneCapture::combination_count`, `node_count`, `iter_combinations`,
+  `event_count` and `deferred_predicate`, and `State::postponed_predicate`. A
+  condition is judged as an event reaches its step. The crate has no dependency
+  on `varpulis-zdd`.
+
 ### Added: the alias of a step is its event
 
 - The alias of a step, read alone, is the event that the step took, as a map of
@@ -515,12 +550,13 @@ evaluation that takes it. A program changes this:
 - E052 leaves alone the calls of a function that the program itself declares
   under the name `regex_match`.
 
-A window or a session that gives its events brings 5 000 steps more for each:
-to the input event that closes or fills it, for the operators, the aggregate,
-the `.pattern()` and the streams that read them next, and to the matcher of
-the `.pattern()`, one evaluation that reads them all. Once an input event has
-nothing left, a field of an aggregate that would miss an event has no value,
-and counts in `values_left_out`: it is never the value of a part of its window.
+A window or a session that gives its events brings 5 000 steps more for each: to
+the input event that closes or fills it, for the operators, the aggregate, the
+`.pattern()` and the streams that read them next (but for the events that it put
+there itself), and to the matcher of the `.pattern()`, one evaluation that reads
+them all. Once an input event has nothing left, a field of an aggregate that
+would miss an event has no value, and counts in `values_left_out`: it is never
+the value of a part of its window.
 
 [ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
 gives what each part of a search and of a compile costs, and the limits.

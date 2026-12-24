@@ -120,7 +120,7 @@ fn meaning(counter: &str) -> &'static str {
         "and_events_evicted" => "events an `and` let go of while a match could take them",
         "filters_without_value" => "events dropped because a condition had no value",
         "timer_periods_skipped" => "timer periods that passed without firing",
-        "calls_cut" => "evaluations cut: calls too deep, or a budget spent",
+        "calls_cut" => "evaluations and matches cut: calls too deep, or a budget spent",
         "values_left_out" => "fields and aggregated values left out, having no value",
         "outputs_without_topic" => "outputs not given: the topic of their `.to()` had no value",
         "statements_without_value" => "statements of a function that had no value to decide on",

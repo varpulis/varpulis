@@ -790,8 +790,8 @@ struct Held<'r> {
     absences: Vec<Absence<'r>>,
     and: Option<Branches<'r>>,
     and_from: Option<(Option<i64>, Option<DateTime<Utc>>)>,
-    /// What its closures took, and whether every combination of it is kept.
-    closures: Option<(Vec<Closure<'r>>, bool)>,
+    /// What its closures took.
+    closures: Option<Vec<Closure<'r>>>,
     families: Vec<(usize, usize, &'r [usize], usize)>,
 }
 
@@ -857,7 +857,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
             let listed = |events: &[SharedEvent]| events.iter().map(|e| id(e)).collect();
             let closures = kc.by_closure();
             let closures = closures.map(|(alias, events, past)| (alias, listed(events), past));
-            (closures.collect(), kc.needs_zdd)
+            closures.collect()
         }),
         families: or_families
             .iter()
