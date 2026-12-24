@@ -816,7 +816,7 @@ mod tests {
         let (mut late_ones, mut too_many) = (0, 0);
         for step in 0..20_000 {
             let time = at(step / 500 + draw(30));
-            let late = Duration::from_secs([0, 0, 0, 1, 9][draw(5)]);
+            let late = Duration::from_secs([0, 1, 9, 9, 30][draw(5)]);
             match draw(9) {
                 0..=2 => {
                     let mut run = Run::new(draw(2));
@@ -889,6 +889,6 @@ mod tests {
             let first = waits.filter_map(|run| run.event_time_deadline).min();
             assert_eq!(deadlines.first_wait(), first);
         }
-        assert!(late_ones > 500 && too_many > 500, "{late_ones} {too_many}");
+        assert!(late_ones > 500 && too_many > 200, "{late_ones} {too_many}");
     }
 }

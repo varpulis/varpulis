@@ -2640,8 +2640,9 @@ fn a_rise_gives_its_place_to_the_next() {
     .not(D)
     .emit(n: count(t))
 ",
-        "stream Rise = (Q as a or T as a) -> all T.increasing(v) as t
-    .within(10s)
+        "pattern P = (Q as a or T as a) -> all T.increasing(v) as t within 10s
+
+stream Rise = P
     .strict()
     .emit(n: count(t))
 ",
