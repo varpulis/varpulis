@@ -1306,114 +1306,30 @@ fn test_late_event_stats() {
 }
 
 // =========================================================================
-// ZDD-KLEENE: Tests for ZDD-based Kleene optimization
+// What a closure takes waits in one run
 // =========================================================================
 
+/// `Start -> all Tick -> End`: the ticks wait in the run that `Start` opened,
+/// however many come, and `End` completes it with all of them.
 #[test]
-fn test_zdd_kleene_single_run() {
-    // Verify that ZDD Kleene uses a single run instead of O(2^n) runs
-    // Pattern: SEQ(Start, Tick+, End)
+fn the_events_of_a_closure_wait_in_one_run() {
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("Start"),
         PatternBuilder::one_or_more(PatternBuilder::event("Tick")),
         PatternBuilder::event("End"),
     ]);
-
     let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
 
-    // Start the sequence
     engine.process(&make_event("Start", vec![]));
-    assert_eq!(
-        engine.stats().active_runs,
-        1,
-        "Should have 1 run after Start"
-    );
-
-    // Add multiple Kleene events - with ZDD, should still be 1 run
-    for i in 0..10 {
-        engine.process(&make_event("Tick", vec![("n", Value::Int(i))]));
-        // With ZDD optimization, we should have at most 1 run
-        // (not 2^n runs as in the old branching approach)
-        assert!(
-            engine.stats().active_runs <= 2,
-            "ZDD should prevent run explosion: got {} runs at tick {}",
-            engine.stats().active_runs,
-            i
-        );
+    assert_eq!(engine.stats().active_runs, 1, "after Start");
+    for n in 0..20 {
+        engine.process(&make_event("Tick", vec![("n", Value::Int(n))]));
+        assert_eq!(engine.stats().active_runs, 1, "after tick {n}");
     }
 
-    // Complete the pattern
-    let results = engine.process(&make_event("End", vec![]));
-
-    // Should produce multiple match results (2^10 - 1 = 1023 for Kleene+)
-    // Each combination of Tick events is a valid match
-    assert!(
-        !results.is_empty(),
-        "Should produce matches for Kleene+ combinations"
-    );
-}
-
-#[test]
-fn test_zdd_kleene_memory_efficiency() {
-    // Verify ZDD uses polynomial nodes instead of exponential combinations
-    // Pattern: SEQ(A, B+, C)
-    let pattern = PatternBuilder::seq(vec![
-        PatternBuilder::event("A"),
-        PatternBuilder::one_or_more(PatternBuilder::event_as("B", "b")),
-        PatternBuilder::event("C"),
-    ]);
-
-    let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
-
-    engine.process(&make_event("A", vec![]));
-
-    // Add 20 B events - would be 2^20 = 1M combinations with naive approach
-    for i in 0..20 {
-        engine.process(&make_event("B", vec![("idx", Value::Int(i))]));
-    }
-
-    // Should still have a small number of runs thanks to ZDD
-    let stats = engine.stats();
-    assert!(
-        stats.active_runs < 100,
-        "ZDD should keep runs bounded: got {} runs",
-        stats.active_runs
-    );
-
-    // Complete and verify we get results
-    let results = engine.process(&make_event("C", vec![]));
-    assert!(!results.is_empty(), "Should produce Kleene combinations");
-}
-
-#[test]
-fn test_kleene_capture_struct() {
-    // Direct test of KleeneCapture functionality
-    let mut kc = KleeneCapture::new();
-    assert_eq!(kc.combination_count(), 1, "Should start with {{∅}}");
-    assert!(kc.is_empty(), "Should be empty initially");
-
-    // Add first event
-    let e1 = Arc::new(Event::new("E1"));
-    kc.extend(Arc::clone(&e1), Some("e1".to_string()));
-    assert_eq!(kc.combination_count(), 2, "Should have {{∅, {{e1}}}}");
-    assert_eq!(kc.event_count(), 1);
-
-    // Add second event
-    let e2 = Arc::new(Event::new("E2"));
-    kc.extend(Arc::clone(&e2), Some("e2".to_string()));
-    assert_eq!(
-        kc.combination_count(),
-        4,
-        "Should have {{∅, {{e1}}, {{e2}}, {{e1,e2}}}}"
-    );
-    assert_eq!(kc.event_count(), 2);
-
-    // ZDD should use polynomial nodes
-    assert!(kc.node_count() < 10, "ZDD should be compact");
-
-    // Verify iteration produces correct combinations
-    let combinations: Vec<_> = kc.iter_combinations().collect();
-    assert_eq!(combinations.len(), 4);
+    let matches = engine.process(&make_event("End", vec![]));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].stack.len(), 22, "Start, twenty ticks and End");
 }
 
 // =========================================================================
@@ -2014,7 +1930,7 @@ fn test_kleene_plus_exact_count() {
 }
 
 #[test]
-fn test_zdd_kleene_single_run_captures_all() {
+fn a_closure_of_ten_events_gives_them_all() {
     // Tightened: verify the stack contains all 10 Tick events
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("Start"),

@@ -1,15 +1,9 @@
-//! ZDD-Kleene: what the closures of a run took, compactly
+//! What the closures of a run took, and the subsets a match holds of it
 
 use std::sync::Arc;
 
-use varpulis_zdd::arena::ArenaIterator;
-use varpulis_zdd::{ZddArena, ZddHandle};
-
 use super::nfa::State;
-use super::types::{
-    EmissionMode, Predicate, SharedEvent, StackEntry, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS,
-};
-use crate::clock::Timestamp;
+use super::types::{Predicate, SharedEvent, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS};
 
 /// What the closures of a run took, each closure on its own.
 ///
@@ -17,22 +11,15 @@ use crate::clock::Timestamp;
 /// ([`MAX_KLEENE_EVENTS`] unless it is given another), and counts those it
 /// takes past them. Its first event is always in the list.
 ///
-/// `.subsets()` gives a match for each combination of the events listed,
-/// 2^n - 1 of them for n events. A Zero-suppressed Decision Diagram holds
-/// the combinations of one closure in n nodes, and they are read off it one
-/// by one as the matches are made: a run is one run, whatever its closures
-/// take.
-#[derive(Debug, Clone)]
+/// `.subsets()` gives a match for each subset of the events listed, 2^n - 1
+/// of them for n events. They are counted off one by one as the matches are
+/// made ([`Subsets`]), and a run holds none of them.
+#[derive(Debug, Clone, Default)]
 pub struct KleeneCapture {
-    /// Holds the diagram of each closure (shared table and caches).
-    arena: ZddArena,
     /// The closures that took an event, in the order they took their first.
     closures: Vec<Closure>,
     /// SIGMOD 2014: Deferred predicate for postponed evaluation during enumeration
     pub deferred_predicate: Option<Predicate>,
-    /// PERF: When true, ZDD operations are needed (inconsistent predicate).
-    /// When false, we skip expensive `product_with_optional` calls.
-    pub(crate) needs_zdd: bool,
 }
 
 /// What one closure took.
@@ -43,8 +30,6 @@ struct Closure {
     alias: Option<String>,
     /// The events it lists, in the order it took them.
     events: Vec<SharedEvent>,
-    /// Every combination of them, as places in `events`.
-    combinations: ZddHandle,
     /// How many events it took past those it lists.
     truncated: u32,
 }
@@ -52,20 +37,14 @@ struct Closure {
 impl KleeneCapture {
     /// What a run that no closure has given an event holds.
     pub fn new() -> Self {
-        Self {
-            arena: ZddArena::new(),
-            closures: Vec::new(),
-            deferred_predicate: None,
-            needs_zdd: false,
-        }
+        Self::default()
     }
 
     /// What a run holds as it enters the closure of `state`, its first,
     /// before the closure takes the event.
-    pub(crate) fn entering(state: &State, mode: EmissionMode) -> Self {
+    pub(crate) fn entering(state: &State) -> Self {
         Self {
             deferred_predicate: state.postponed_predicate.clone(),
-            needs_zdd: state.postponed_predicate.is_some() || mode == EmissionMode::Subsets,
             ..Self::new()
         }
     }
@@ -89,39 +68,28 @@ impl KleeneCapture {
                 return false;
             }
         }
-        self.list(at, Arc::clone(event), alias, self.needs_zdd);
+        self.list(at, Arc::clone(event), alias);
         true
     }
 
-    /// The closure `alias` takes `event` into its list. Each combination of
-    /// the events before it can now take it or leave it, for O(nodes of the
-    /// diagram) work rather than O(2^n).
+    /// The closure `alias` takes `event` into its list.
     pub fn extend(&mut self, event: SharedEvent, alias: Option<String>) {
         let alias = alias.as_deref();
-        self.list(self.position(alias), event, alias, true);
+        self.list(self.position(alias), event, alias);
     }
 
     /// Put `event` at the end of the list of the closure at `at`, or of
     /// `alias`, which takes its first.
-    fn list(&mut self, at: Option<usize>, event: SharedEvent, alias: Option<&str>, combine: bool) {
+    fn list(&mut self, at: Option<usize>, event: SharedEvent, alias: Option<&str>) {
         let at = at.unwrap_or_else(|| {
             self.closures.push(Closure {
                 alias: alias.map(str::to_string),
                 events: Vec::new(),
-                combinations: self.arena.base(), // {∅}
                 truncated: 0,
             });
             self.closures.len() - 1
         });
-        let closure = &mut self.closures[at];
-        if combine {
-            // S × {∅, {place}} = S ∪ {s ∪ {place} | s ∈ S}
-            let place = closure.events.len() as u32;
-            closure.combinations = self
-                .arena
-                .product_with_optional(closure.combinations, place);
-        }
-        closure.events.push(event);
+        self.closures[at].events.push(event);
     }
 
     /// The place of the closure `alias` among those that took an event. The
@@ -164,14 +132,6 @@ impl KleeneCapture {
         self.closures.iter().flat_map(|closure| &closure.events)
     }
 
-    /// Number of valid combinations (computed in O(|nodes|), not O(2^n)),
-    /// those that leave a closure out included.
-    pub fn combination_count(&mut self) -> usize {
-        self.closures.iter().fold(1, |product: usize, closure| {
-            product.saturating_mul(self.arena.count(closure.combinations))
-        })
-    }
-
     /// Number of events the closures list.
     pub fn event_count(&self) -> usize {
         self.closures
@@ -180,58 +140,30 @@ impl KleeneCapture {
             .sum()
     }
 
-    /// Number of ZDD nodes (for metrics)
-    pub fn node_count(&self) -> usize {
-        self.arena.node_count()
-    }
-
-    /// Whether no closure took an event (only {∅}).
+    /// Whether no closure took an event.
     pub fn is_empty(&self) -> bool {
         self.closures.is_empty()
     }
 
-    /// Every combination of the events listed, those that leave a closure
-    /// out included, as the entries of a run's stack.
-    pub fn iter_combinations(&self) -> impl Iterator<Item = Vec<StackEntry>> + '_ {
-        self.walk(false).map(move |places| {
-            self.taken(&places)
-                .map(|(closure, event)| StackEntry {
-                    event: Arc::clone(event),
-                    alias: closure.map(Arc::from),
-                    timestamp: Timestamp::now(),
-                })
-                .collect()
-        })
-    }
-
-    /// The combinations a match can hold: one event or more of each closure
-    /// that took one. `A -> all B -> all C` has the product of the subsets
-    /// of the B's and of those of the C's.
-    pub(crate) fn matches(&self) -> impl Iterator<Item = Combination> + '_ {
-        let none = self.is_empty();
-        self.walk(true).filter(move |_| !none)
-    }
-
-    fn walk(&self, of_each: bool) -> Combinations<'_> {
-        Combinations {
-            capture: self,
-            of_each,
-            at: Vec::new(),
-            begun: false,
+    /// The subsets of the events listed that a match can hold, at the first.
+    pub(crate) fn subsets(&self) -> Subsets {
+        let listed = |closure: &Closure| (closure.events.len() as u32, 1);
+        Subsets {
+            of: self.closures.iter().map(listed).collect(),
         }
     }
 
-    /// The events of `combination`, in the order the closures took them,
-    /// each with the alias of its closure.
+    /// The events of `subset`, in the order the closures took them, each with
+    /// the alias of its closure.
     pub(crate) fn taken<'c>(
         &'c self,
-        combination: &'c Combination,
+        subset: &'c Subsets,
     ) -> impl Iterator<Item = (Option<&'c str>, &'c SharedEvent)> {
-        let closures = self.closures.iter().zip(combination);
-        closures.flat_map(|(closure, places)| {
-            let event = |place: &u32| &closure.events[*place as usize];
-            let taken = move |place| (closure.alias.as_deref(), event(place));
-            places.iter().map(taken)
+        let closures = self.closures.iter().enumerate();
+        closures.flat_map(move |(at, closure)| {
+            let places = 0..closure.events.len() as u32;
+            let taken = places.filter(move |place| subset.takes(at, *place));
+            taken.map(|place| (closure.alias.as_deref(), &closure.events[place as usize]))
         })
     }
 
@@ -250,63 +182,51 @@ impl KleeneCapture {
     }
 }
 
-impl Default for KleeneCapture {
-    fn default() -> Self {
-        Self::new()
+/// A subset of what the closures of a run list that takes one event or more
+/// of each, and the way to the next: `A -> all B -> all C` has the product of
+/// the subsets of the B's and of those of the C's.
+///
+/// A number says which events of a closure the subset takes, the last it lists
+/// in the lowest bit. Counted up from 1, that of the last closure first, the
+/// numbers give every subset once. The events before the last 64 of a list
+/// have no bit: 2^64 subsets come before the first that takes one.
+#[derive(Debug, Clone)]
+pub(crate) struct Subsets {
+    /// For each closure, how many events it lists, and its number.
+    of: Vec<(u32, u64)>,
+}
+
+impl Subsets {
+    /// How many there are, from the first, or the most a number can say.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        let of_one = |listed| 1usize.checked_shl(listed).map_or(usize::MAX, |n| n - 1);
+        self.of.iter().fold(1, |product: usize, (listed, _)| {
+            product.saturating_mul(of_one(*listed))
+        })
     }
-}
 
-/// For each closure, in the order of [`KleeneCapture`], the places in its
-/// list of the events a combination takes, in ascending order.
-pub(crate) type Combination = Vec<Vec<u32>>;
-
-/// The combinations of the events of several closures, read off their
-/// diagrams one at a time: the last closure's change first.
-struct Combinations<'c> {
-    capture: &'c KleeneCapture,
-    /// Whether a combination takes an event or more of each closure.
-    of_each: bool,
-    /// For each closure, the places it is at and the walk that goes on from
-    /// them.
-    at: Vec<(Vec<u32>, ArenaIterator<'c>)>,
-    begun: bool,
-}
-
-impl<'c> Combinations<'c> {
-    /// The places `walk` goes to next.
-    fn next_of(walk: &mut ArenaIterator<'c>, of_each: bool) -> Option<Vec<u32>> {
-        walk.find(|places| !(of_each && places.is_empty()))
+    /// Whether this one takes the event at `place` in the list of the closure
+    /// at `closure`.
+    pub(crate) fn takes(&self, closure: usize, place: u32) -> bool {
+        let (listed, number) = self.of[closure];
+        number
+            .checked_shr(listed - 1 - place)
+            .is_some_and(|from| from & 1 == 1)
     }
-}
 
-impl Iterator for Combinations<'_> {
-    type Item = Combination;
-
-    fn next(&mut self) -> Option<Combination> {
-        let of_each = self.of_each;
-        // The last closure that has places left goes on to them, and those
-        // after it start again.
-        let from = if self.begun {
-            let moved = self.at.iter_mut().rposition(|(places, walk)| {
-                let next = Self::next_of(walk, of_each);
-                let moves = next.is_some();
-                if let Some(next) = next {
-                    *places = next;
-                }
-                moves
-            });
-            moved? + 1
-        } else {
-            self.begun = true;
-            0
-        };
-        self.at.truncate(from);
-        for closure in &self.capture.closures[from..] {
-            let mut walk = self.capture.arena.iter(closure.combinations);
-            let first = Self::next_of(&mut walk, of_each)?;
-            self.at.push((first, walk));
+    /// Go on to the next: the last closure that has another goes on to it, and
+    /// those after it start again. `false` when there is none.
+    pub(crate) fn advance(&mut self) -> bool {
+        for (listed, number) in self.of.iter_mut().rev() {
+            let next = number.checked_add(1);
+            let next = next.filter(|next| next.checked_shr(*listed).is_none_or(|past| past == 0));
+            *number = next.unwrap_or(1);
+            if next.is_some() {
+                return true;
+            }
         }
-        Some(self.at.iter().map(|(places, _)| places.clone()).collect())
+        false
     }
 }
 
@@ -367,20 +287,82 @@ mod tests {
         }
     }
 
-    /// The combinations of two closures are the product of theirs, counted
-    /// and walked alike.
-    #[test]
-    fn the_combinations_of_two_closures_are_a_product() {
+    /// A run whose closures list as many events as `listed` says.
+    fn listing(listed: &[usize]) -> KleeneCapture {
         let mut capture = KleeneCapture::new();
-        for (alias, n) in [("b", 3), ("c", 2)] {
-            for event in events(n) {
-                capture.extend(event, Some(alias.into()));
+        for (at, n) in listed.iter().enumerate() {
+            for event in events(*n) {
+                capture.extend(event, Some(format!("k{at}")));
             }
         }
-        assert_eq!(capture.combination_count(), 8 * 4);
-        assert_eq!(capture.iter_combinations().count(), 8 * 4);
-        assert_eq!(capture.matches().count(), 7 * 3);
-        assert_eq!(KleeneCapture::new().matches().count(), 0);
-        assert_eq!(KleeneCapture::new().iter_combinations().count(), 1);
+        capture
+    }
+
+    /// The places each subset takes, from the first to the last or to the
+    /// `most`th.
+    fn walked(listed: &[usize], most: usize) -> Vec<Vec<Vec<u32>>> {
+        let mut subsets = listing(listed).subsets();
+        let taken = |subsets: &Subsets| {
+            let places = listed.iter().enumerate();
+            let of = |(at, n): (usize, &usize)| {
+                (0..*n as u32).filter(|p| subsets.takes(at, *p)).collect()
+            };
+            places.map(of).collect()
+        };
+        let mut walked = vec![taken(&subsets)];
+        while walked.len() < most && subsets.advance() {
+            walked.push(taken(&subsets));
+        }
+        walked
+    }
+
+    /// Every subset of the places from `from` to `listed`, each place left
+    /// before it is taken.
+    fn every(from: u32, listed: u32) -> Vec<Vec<u32>> {
+        if from == listed {
+            return vec![Vec::new()];
+        }
+        let without = every(from + 1, listed);
+        let with = without.iter().map(|places| [&[from], &places[..]].concat());
+        let with: Vec<_> = with.collect();
+        [without, with].concat()
+    }
+
+    /// The subsets of one closure come as a walk that leaves each event before
+    /// it takes it gives them, but for the one that takes nothing; those of
+    /// several closures are the product of theirs, the last one's changing
+    /// first. They are as many as they are said to be.
+    #[test]
+    fn the_subsets_of_closures_are_a_product_in_one_order() {
+        for listed in [&[1][..], &[4], &[7], &[3, 2], &[1, 5], &[5, 1], &[2, 3, 2]] {
+            let mut expected: Vec<Vec<Vec<u32>>> = vec![Vec::new()];
+            for n in listed {
+                let of_one = every(0, *n as u32).split_off(1);
+                let with = |before: &Vec<Vec<u32>>| {
+                    let of_one = of_one.iter();
+                    let with: Vec<_> = of_one.map(|of| [&before[..], &[of.clone()]].concat()).collect();
+                    with
+                };
+                expected = expected.iter().flat_map(with).collect();
+            }
+            assert_eq!(walked(listed, usize::MAX), expected, "{listed:?}");
+            assert_eq!(listing(listed).subsets().count(), expected.len());
+        }
+    }
+
+    /// A list longer than a number has bits gives the subsets of its last
+    /// events first, as a short one does, and says that it has more than can
+    /// be counted.
+    #[test]
+    fn a_long_list_gives_the_subsets_of_its_last_events_first() {
+        for listed in [20, 63, 64, 65, 200] {
+            let shift = |places: &Vec<u32>| places.iter().map(|p| p + listed as u32 - 12).collect();
+            let expected: Vec<Vec<u32>> = every(0, 12)[1..].iter().map(shift).collect();
+            let given = walked(&[listed], 4095).concat();
+            assert_eq!(given, expected, "{listed} events");
+            let count = listing(&[listed]).subsets().count();
+            assert_eq!(count == usize::MAX, listed >= 64);
+            assert_eq!(listing(&[listed, listed]).subsets().count() == usize::MAX, listed > 32);
+        }
     }
 }

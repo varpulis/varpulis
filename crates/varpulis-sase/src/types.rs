@@ -15,11 +15,9 @@ pub type SharedEvent = Arc<Event>;
 
 /// Safety cap on the events a single Kleene closure lists.
 ///
-/// A pattern with two closures lists as many of each. With n events the ZDD
-/// enumerates up to 2^n - 1 combinations: 20 events → ~1 M (safe); 30 → ~1 B
-/// (OOM risk). The events a closure takes past them are counted
-/// ([`MatchResult::kleene_truncated`]), and the last of them is the
-/// closure's last ([`MatchResult::captured`]).
+/// A pattern with two closures lists as many of each. The events a closure
+/// takes past them are counted ([`MatchResult::kleene_truncated`]), and the
+/// last of them is the closure's last ([`MatchResult::captured`]).
 ///
 /// Defined in `varpulis-core` next to the validator warning that tells rule
 /// authors about it (`W003`), so the documented cap and the enforced cap are

@@ -464,8 +464,8 @@ pub(crate) enum RunAdvanceResult {
     Complete(MatchResult),
     /// For `Each` mode: emit a result but keep the run active for more matches
     CompleteAndContinue(MatchResult),
-    /// `Subsets` mode: enumerate all subsets of the Kleene capture as separate
-    /// matches via the ZDD (or filtered by a deferred predicate).
+    /// The matches of a run whose closure gives several: one per event of it
+    /// (`Each`), one per subset of what it lists (`Subsets`).
     CompleteMulti(Vec<MatchResult>),
     /// Run finished without producing a final match. Used by `Each` mode when
     /// a terminator transitions the NFA to Accept after Kleene events were
@@ -857,7 +857,8 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
 ///
 /// Takes the resolved `EmissionMode` from the engine; this controls whether
 /// Kleene events emit `CompleteAndContinue` (Each), accumulate silently
-/// (Longest), or accumulate into the ZDD for later subset enumeration (Subsets).
+/// (Longest), or accumulate for their subsets to be enumerated at the end
+/// (Subsets).
 ///
 /// Copies forked into the alternatives of an `or`, and the `or` families
 /// the run left, go to `effects`.
@@ -1182,7 +1183,7 @@ fn leave_closure(
 /// `.subsets()`, or a deferred predicate, to enumerate at completion.
 fn take_in_closure(ctx: &Step<'_>, run: &mut Run, closure: &State) -> bool {
     run.kleene_capture
-        .get_or_insert_with(|| Box::new(KleeneCapture::entering(closure, ctx.mode)))
+        .get_or_insert_with(|| Box::new(KleeneCapture::entering(closure)))
         .take(ctx.event, closure.alias.as_deref(), ctx.limits.max_events)
 }
 

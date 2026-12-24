@@ -154,7 +154,7 @@ pub struct SaseEngine {
     /// MET-01: Whether instrumented processing is enabled
     instrumentation_enabled: bool,
     /// Maximum events in a single Kleene closure before accumulation stops.
-    /// Bounds ZDD enumeration from 2^n growth. Default: `MAX_KLEENE_EVENTS` (20).
+    /// Bounds the 2^n growth of `.subsets()`. Default: `MAX_KLEENE_EVENTS` (20).
     max_kleene_events: u32,
     /// Maximum results emitted by deferred-predicate enumeration.
     /// Default: `MAX_ENUMERATION_RESULTS` (10 000).
@@ -2629,13 +2629,11 @@ impl SaseEngine {
     }
 
     /// Give each restored run what its closures took: the events its stack
-    /// holds under their aliases, the same `Arc` as the stack, and under
-    /// `.subsets()` every combination of them. A checkpoint keeps how many
-    /// each closure took past those it lists, but for one written before
-    /// each closure counted its own, which keeps one number for the run: the
-    /// last closure to take an event has it.
+    /// holds under their aliases, the same `Arc` as the stack. A checkpoint
+    /// keeps how many each closure took past those it lists, but for one
+    /// written before each closure counted its own, which keeps one number for
+    /// the run: the last closure to take an event has it.
     fn restore_closures(&mut self) {
-        let mode = self.resolved_emission_mode();
         let closures: Vec<&State> = self
             .nfa
             .states
@@ -2657,7 +2655,7 @@ impl SaseEngine {
                     continue;
                 };
                 restored
-                    .get_or_insert_with(|| KleeneCapture::entering(closure, mode))
+                    .get_or_insert_with(|| KleeneCapture::entering(closure))
                     .take(&entry.event, entry.alias.as_deref(), u32::MAX);
             }
             let Some(mut restored) = restored else {
@@ -2808,8 +2806,8 @@ impl SaseEngine {
     }
 
     /// Set the maximum number of events accumulated in a single Kleene closure.
-    /// With `n` events the ZDD enumerates up to 2^n − 1 combinations, so this
-    /// cap bounds the exponential blowup.  Default: 20 (~1 M combinations).
+    /// `n` events have 2^n − 1 subsets, so this cap bounds the exponential
+    /// blowup of `.subsets()`.  Default: 20 (~1 M subsets).
     pub fn with_max_kleene_events(mut self, max: u32) -> Self {
         self.max_kleene_events = max;
         self
@@ -3103,7 +3101,7 @@ impl SaseEngine {
         // Initialize kleene_capture and add the first event so Subsets/Longest
         // modes can enumerate or capture later.
         run.kleene_capture
-            .get_or_insert_with(|| Box::new(KleeneCapture::entering(state, mode)))
+            .get_or_insert_with(|| Box::new(KleeneCapture::entering(state)))
             .take(event, state.alias.as_deref(), self.max_kleene_events);
 
         // For Each mode, emit immediately with current bindings, when the

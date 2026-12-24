@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::kleene::{Combination, KleeneCapture};
+use super::kleene::{KleeneCapture, Subsets};
 use super::predicate::eval_predicate;
 use super::run::Run;
 use super::types::{MatchResult, Predicate, SharedEvent};
@@ -40,9 +40,9 @@ pub(crate) fn evaluate_deferred_predicate(
     true
 }
 
-/// The matches of a run, one for each combination of the events its closures
-/// list ([`KleeneCapture::matches`]): the product of the subsets of each. A
-/// closure's deferred predicate leaves out those it refuses.
+/// The matches of a run, one for each subset of the events its closures list
+/// ([`Subsets`]): the product of the subsets of each. A closure's deferred
+/// predicate leaves out those it refuses.
 ///
 /// A subset's match reads its own events (`count(b)`, `sum(b.x)`): the
 /// closures' other events leave its stack, and every other entry stays where
@@ -65,20 +65,22 @@ pub(crate) fn enumerate_with_filter(
         .iter()
         .map(|entry| capture.place_of(&entry.event))
         .collect();
-    let mut matches = capture.matches();
+    let mut subsets = capture.subsets();
     let mut stopped_early = false;
-    while let Some(combination) = matches.next() {
-        if !holds_together(&capture, &combination, &run.captured, evaluator) {
+    let mut more = !capture.is_empty();
+    while more {
+        if !holds_together(&capture, &subsets, &run.captured, evaluator) {
+            more = subsets.advance();
             continue;
         }
         let mut captured = run.captured.clone();
-        for (closure, event) in capture.taken(&combination) {
+        for (closure, event) in capture.taken(&subsets) {
             if let Some(alias) = closure {
                 captured.insert(alias.to_string(), Arc::clone(event));
             }
         }
         let is_taken = |place: &Option<(usize, u32)>| {
-            place.is_none_or(|(closure, place)| combination[closure].contains(&place))
+            place.is_none_or(|(closure, place)| subsets.takes(closure, place))
         };
         let stack = run.stack.iter().zip(&places);
         results.push(MatchResult {
@@ -93,6 +95,7 @@ pub(crate) fn enumerate_with_filter(
             unlisted: 0,
             enumeration_truncated: false,
         });
+        more = subsets.advance();
         if results.len() >= max_results {
             // Stopping at the cap is only a truncation if something was
             // left unexplored. Hitting it on the last combination dropped
@@ -101,7 +104,7 @@ pub(crate) fn enumerate_with_filter(
             // any of those left is exactly the thing that is now unknown,
             // which is why the flag reports "we stopped looking" rather than
             // a count of what was missed.
-            stopped_early = matches.next().is_some();
+            stopped_early = more;
             break;
         }
     }
@@ -113,12 +116,12 @@ pub(crate) fn enumerate_with_filter(
     results
 }
 
-/// Whether `combination` passes the capture's deferred predicate, if it has
-/// one. It is the predicate of the closure that made the capture, the first:
-/// it judges that closure's events, one after the other.
+/// Whether `subset` passes the capture's deferred predicate, if it has one.
+/// It is the predicate of the closure that made the capture, the first: it
+/// judges that closure's events, one after the other.
 fn holds_together(
     capture: &KleeneCapture,
-    combination: &Combination,
+    subset: &Subsets,
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
@@ -127,7 +130,7 @@ fn holds_together(
     };
     let alias = capture.first_alias();
     let events: Vec<SharedEvent> = capture
-        .taken(combination)
+        .taken(subset)
         .filter(|(closure, _)| *closure == alias)
         .map(|(_, event)| Arc::clone(event))
         .collect();

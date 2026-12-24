@@ -55,7 +55,7 @@ pub struct Run {
     /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
     /// as the capture below: most runs have neither, and a run is moved whole.
     pub and_state: Option<Box<AndState>>,
-    /// ZDD-KLEENE: Compact Kleene capture using ZDD (replaces branching)
+    /// What its closures took, however many: a run is not one per subset.
     pub kleene_capture: Option<Box<KleeneCapture>>,
     /// Creation order, unique in the process. The matches one event
     /// completes are emitted in this order, whichever structure held the
