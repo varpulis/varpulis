@@ -261,8 +261,9 @@ memory once, and is walked for each run of a pattern and each event of a
 window that asks. The engine makes such walks outside an expression too:
 
 - a comparison that a sequence's step makes itself, of two fields or of a
-  field and a literal, and the one that tells whether an event is of the group
-  of a trend;
+  field and a literal, the one that tells whether an event is of the group of a
+  trend, and the one that tells whether the operands of an `and` have equal what
+  their `where`s say they have;
 - the key of a `.partition_by()` and of a join's `.on()`, which is hashed to be
   found among the others, once: a list or a map of more than 256 elements keeps
   its hash, which also gives its place where the keys come in order;

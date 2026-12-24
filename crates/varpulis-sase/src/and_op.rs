@@ -1,10 +1,35 @@
 //! AND operator state tracking (AND-01)
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, Once};
 
 use chrono::{DateTime, Utc};
+use rustc_hash::FxHashMap;
+use varpulis_core::{Event, Value};
 
-use super::types::{Predicate, SharedEvent};
+use super::nfa::{operand_aliases, operand_names};
+use super::predicate::{are_equal, note_without_value};
+use super::run_index::{compared_with, CapturedRef, Earlier};
+use super::types::{CompareOp, Predicate, SharedEvent};
+use super::ExprEvaluator;
+
+thread_local! {
+    /// Set when a run lets go, at the cap, of an event that an operand of its
+    /// AND could still take. The engine reads and clears it once per event
+    /// (`SaseEngine::total_and_events_evicted`).
+    static EVICTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A run let go of a waiting event at the cap.
+pub(crate) fn note_evicted() {
+    EVICTED.with(|c| c.set(true));
+}
+
+/// Whether a run let go of a waiting event at the cap since the last call,
+/// and clear it.
+pub(crate) fn take_evicted() -> bool {
+    EVICTED.with(|c| c.replace(false))
+}
 
 /// One event an AND branch accepts: `A where x > 1 as a`. A branch made of
 /// an `or` (`(A as e or B as e) and C`) has one option per alternative.
@@ -38,6 +63,241 @@ pub struct AndConfig {
     pub branches: Vec<AndBranch>,
     /// State to transition to after all branches complete
     pub join_state: usize,
+    /// Done once a run let go of a waiting event at the cap, which is said
+    /// once for each AND of a program and not for each of its runs.
+    pub cap_told: Arc<Once>,
+}
+
+/// A field that an `==` of an `and` compares: of the event that the operand
+/// here takes, or, under its alias, of an earlier step's.
+type Compared = (Option<usize>, CapturedRef);
+
+/// A comparison that an option makes: the alias that it reads, without which it
+/// does not hold, and, of an `==`, the two fields, its own event's first.
+type Comparison = (String, Option<[Compared; 2]>);
+
+/// What the events of a match of an `and` have equal: each `==` that its
+/// `where`s make between a field of an operand's event and one of a sibling's
+/// or of an earlier step's, and what follows from them, through any number of
+/// siblings (`c.k == b.k` and `b.k == a.k` give `c.k == a.k`). Fields that
+/// are equal have one number.
+///
+/// An `==` that not every option of an `or` operand has holds for the events
+/// of its own option: nothing follows from it for the other operands.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EqualFields {
+    /// By branch and option: those of the event it takes. `None` for an option
+    /// that no match has, as it does not bind the alias by which another
+    /// operand, whichever option that one takes, reads its event.
+    own: Vec<Vec<Option<Vec<OwnField>>>>,
+    /// Those of the events a run has taken: of an operand's, once it has
+    /// matched, and of an earlier step's.
+    taken: Vec<(Compared, usize)>,
+}
+
+/// A field of the event that an option takes, and the number of those it is
+/// equal to. `needed`: whichever options the others take, no match has an event
+/// without it.
+#[derive(Debug, Clone)]
+struct OwnField {
+    field: CapturedRef,
+    number: usize,
+    needed: bool,
+}
+
+impl EqualFields {
+    /// Those of `config`, which comes after steps that bind the aliases
+    /// `before`. `expressions` as for [`super::run_index::IndexPlan::new`].
+    pub(crate) fn new(config: &AndConfig, before: &[String], expressions: bool) -> Self {
+        let aliases = operand_aliases(&config.branches);
+        let names = operand_names(before, config);
+        // The operand that has an alias, or none: an earlier step has it. One
+        // that two of them have can name the event of either.
+        let whose = |alias: &String| {
+            let mut has = (0..aliases.len()).filter(|&idx| aliases[idx].contains(alias));
+            let operand = has.next();
+            let one = has.next().is_none() && !(operand.is_some() && before.contains(alias));
+            one.then_some(operand)
+        };
+        let compared = |idx: usize, option: &AndOption| -> Vec<Comparison> {
+            let (conditions, before) = (option.predicate.iter(), &names[idx]);
+            let all = conditions.flat_map(|c| compared_with(c, Earlier { before }, expressions));
+            let all = all.filter_map(|(field, op, with)| {
+                let operand = whose(&with.alias)?;
+                let same = operand.map_or(with.clone(), |_| with.under(""));
+                let pair = [(Some(idx), CapturedRef::own(field)), (operand, same)];
+                Some((with.alias, (op == CompareOp::Eq).then_some(pair)))
+            });
+            all.collect()
+        };
+        let branches = config.branches.iter().enumerate();
+        let mut read: Vec<Vec<Option<Vec<Comparison>>>> = branches
+            .map(|(idx, branch)| {
+                let options = branch.options.iter();
+                options.map(|o| Some(compared(idx, o))).collect()
+            })
+            .collect();
+        // The options that no match has go first: what a match has equal does
+        // not depend on them.
+        let unread = |read: &[Vec<Option<Vec<Comparison>>>]| {
+            let branches = config.branches.iter().enumerate();
+            let mut places = branches.flat_map(|(idx, branch)| {
+                let options = branch.options.iter().enumerate();
+                options.map(move |(at, option)| (idx, at, option.alias.as_deref()))
+            });
+            places.find(|&(idx, at, binds)| {
+                let mut others = aliases[idx].iter().filter(|a| binds != Some(a.as_str()));
+                read[idx][at].is_some() && others.any(|alias| is_always_read(alias, read))
+            })
+        };
+        while let Some((idx, at, _)) = unread(&read) {
+            read[idx][at] = None;
+        }
+
+        // Fields that are equal whichever options are taken, together.
+        let mut classes: Vec<Vec<Compared>> = Vec::new();
+        let of = |classes: &[Vec<Compared>], field| classes.iter().position(|c| c.contains(field));
+        let left = read.iter().flatten().flatten();
+        for field in left.flat_map(|all| equalities(all)).flatten() {
+            if of(&classes, field).is_none() {
+                classes.push(vec![field.clone()]);
+            }
+        }
+        for options in &read {
+            for pair in options.iter().flatten().flat_map(|all| equalities(all)) {
+                let has = |all: &Vec<Comparison>| equalities(all).any(|same| same == pair);
+                let numbers = pair.each_ref().map(|field| of(&classes, field));
+                if let [Some(one), Some(other)] = numbers {
+                    if one != other && options.iter().flatten().all(has) {
+                        let same = std::mem::take(&mut classes[other]);
+                        classes[one].extend(same);
+                    }
+                }
+            }
+        }
+        let numbered = |operand: Option<usize>| {
+            let classes = classes.iter().enumerate();
+            let fields = classes.flat_map(|(number, class)| class.iter().map(move |f| (f, number)));
+            fields.filter(move |((of, _), _)| *of == operand)
+        };
+
+        let own = read.iter().enumerate().map(|(idx, options)| {
+            let own = options.iter().map(|all| {
+                let fields = numbered(Some(idx)).map(|((_, field), number)| OwnField {
+                    field: field.clone(),
+                    number,
+                    needed: classes[number].len() > 1,
+                });
+                let of_its_own = equalities(all.as_ref()?).filter_map(|[(_, field), with]| {
+                    Some(OwnField {
+                        field: field.clone(),
+                        number: of(&classes, with)?,
+                        needed: true,
+                    })
+                });
+                Some(fields.chain(of_its_own).collect())
+            });
+            own.collect()
+        });
+        let steps = numbered(None).map(|(field, number)| (field.clone(), number));
+        let mut taken: Vec<(Compared, usize)> = steps.collect();
+        for (idx, aliases) in aliases.iter().enumerate() {
+            for alias in aliases.iter().filter(|alias| whose(alias).is_some()) {
+                for ((_, field), number) in numbered(Some(idx)) {
+                    let field = ((Some(idx), field.under(alias)), number);
+                    if !taken.contains(&field) {
+                        taken.push(field);
+                    }
+                }
+            }
+        }
+        Self {
+            own: own.collect(),
+            taken,
+        }
+    }
+
+    /// Whether `event`, taken by an option, can be in one match with the
+    /// events that a run has taken: `captured`, for the operands that have
+    /// `matched`. The fields that it has equal are, and none that it needs is
+    /// missing: an event left out for want of one is noted.
+    pub(crate) fn with_the_taken(
+        &self,
+        (branch, at): (usize, usize),
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+        matched: impl Fn(usize) -> bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        let Some(own) = &self.own[branch][at] else {
+            return false;
+        };
+        own.iter().all(|own| {
+            let value = own.field.of(event);
+            if own.needed && value.is_none() {
+                note_without_value();
+                return false;
+            }
+            let equal = self.taken.iter().filter(|(_, same)| *same == own.number);
+            let mut there = equal.filter(|((operand, _), _)| operand.is_none_or(&matched));
+            there.all(|((_, with), _)| {
+                let other = captured.get(&with.alias);
+                other.is_none_or(|other| {
+                    can_be_equal(value.as_deref(), with.of(other).as_deref(), evaluator)
+                })
+            })
+        })
+    }
+
+    /// Whether two events, each taken by the option beside it, can be in one
+    /// match.
+    pub(crate) fn between(
+        &self,
+        (one, (branch, at)): (&Event, (usize, usize)),
+        (other, (its, place)): (&Event, (usize, usize)),
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        let (Some(own), Some(fields)) = (&self.own[branch][at], &self.own[its][place]) else {
+            return false;
+        };
+        own.iter().all(|own| {
+            let value = own.field.of(one);
+            let mut equal = fields.iter().filter(|with| with.number == own.number);
+            equal.all(|with| {
+                can_be_equal(value.as_deref(), with.field.of(other).as_deref(), evaluator)
+            })
+        })
+    }
+}
+
+/// The `==`s among the comparisons of an option.
+fn equalities(all: &[Comparison]) -> impl Iterator<Item = &[Compared; 2]> {
+    all.iter().filter_map(|(_, equal)| equal.as_ref())
+}
+
+/// Whether an operand reads `alias` whichever option it takes, of those that a
+/// match can have.
+fn is_always_read(alias: &str, read: &[Vec<Option<Vec<Comparison>>>]) -> bool {
+    read.iter().any(|options| {
+        let mut options = options.iter().flatten().peekable();
+        let reads = |all: &Vec<Comparison>| all.iter().any(|(with, _)| with == alias);
+        options.peek().is_some() && options.all(reads)
+    })
+}
+
+/// Whether two values can be equal, or each equal to a third: an integer is
+/// compared as a float, which can be equal to two integers that differ. An
+/// equality without a value does not hold, and neither does one that is cut.
+fn can_be_equal(
+    one: Option<&Value>,
+    other: Option<&Value>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    match (one, other) {
+        (Some(Value::Int(one)), Some(other)) => Value::Float(*one as f64).vpl_eq(other),
+        (Some(one), Some(other)) => are_equal(one, other, evaluator),
+        _ => false,
+    }
 }
 
 /// An event an AND holds until the siblings its operands read have matched.
@@ -63,14 +323,19 @@ pub struct AndState {
     /// Events of a branch's type that arrived before the siblings its
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
-    /// matched. Bounded by the Kleene event cap; past it the oldest leaves
-    /// and [`AndState::waiting_dropped`] counts it.
+    /// matched, and is not taken until then. Bounded by the Kleene event cap;
+    /// past it the oldest leaves, but for the anchor.
     pub waiting: Vec<WaitingEvent>,
-    /// Events that left [`AndState::waiting`] at the cap, unjudged.
-    pub waiting_dropped: u32,
     /// The waiting event that opened this run, when an AND at the start of
-    /// the pattern opened it with one (see `offer_to_and`).
+    /// the pattern opened it with one (see `offer_to_and`). The oldest of
+    /// those that wait, for as long as it waits.
     pub anchor: Option<SharedEvent>,
+    /// How many of the events that wait were there once an event came that
+    /// the absence before the `and` forbids (`X -> NOT N -> (A and B)`), that
+    /// one included when it waits too. The absence ends with the first event
+    /// an operand takes: one of these, or it did not hold. `None` while no
+    /// forbidden event has come, and once one of these is taken.
+    pub before_forbidden: Option<usize>,
     /// The time of the latest event the run took before this `and`: its
     /// branches come in any order, but after that event (`Run::hides`).
     /// `None` for an `and` that starts the pattern.
@@ -84,8 +349,8 @@ impl AndState {
             completed: Vec::new(),
             branch_events: Vec::new(),
             waiting: Vec::new(),
-            waiting_dropped: 0,
             anchor: None,
+            before_forbidden: None,
             after: None,
         }
     }
@@ -116,6 +381,38 @@ impl AndState {
         anchor.is_some_and(|anchor| Arc::ptr_eq(anchor, event))
     }
 
+    /// The event that opened the run, while it waits.
+    pub(crate) fn waiting_anchor(&self) -> Option<&WaitingEvent> {
+        let oldest = self.waiting.first()?;
+        self.is_anchor(&oldest.event).then_some(oldest)
+    }
+
+    /// Whether no operand has taken an event: the `and` has not begun, though
+    /// it may hold some.
+    pub(crate) fn only_holds(&self) -> bool {
+        !self.completed.contains(&true)
+    }
+
+    /// An event has come that the absence before the `and` forbids, and no
+    /// operand took it: `false` when nothing waits that came by then, for the
+    /// absence to have ended with.
+    pub(crate) fn note_forbidden(&mut self) -> bool {
+        let held = self.waiting.len();
+        *self.before_forbidden.get_or_insert(held) > 0
+    }
+
+    /// The waiting event at `at` leaves, `taken` by an operand or by none.
+    pub(crate) fn leaves(&mut self, at: usize, taken: bool) -> SharedEvent {
+        if let Some(before) = self.before_forbidden.filter(|&before| at < before) {
+            self.before_forbidden = (!taken).then_some(before - 1);
+        }
+        let event = self.waiting.remove(at).event;
+        if self.is_anchor(&event) {
+            self.anchor = None;
+        }
+        event
+    }
+
     /// Mark branch `idx` as completed with the given event.
     pub fn complete_branch(&mut self, idx: usize, event: SharedEvent) {
         while self.completed.len() <= idx {
@@ -134,8 +431,8 @@ impl AndState {
             completed,
             branch_events,
             waiting: Vec::new(),
-            waiting_dropped: 0,
             anchor: None,
+            before_forbidden: None,
             after: None,
         }
     }
