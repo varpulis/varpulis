@@ -407,6 +407,14 @@ fn an_outer_join_is_put_back_with_what_it_is_to_give_alone() {
         refusal(&left, &undated),
         "it was changed since it was taken: what `J` had to join is not as it was written"
     );
+    let mut twice = let_go.clone();
+    let alone = twice["join_states"]["J"]["unmatched"].as_array_mut();
+    let alone = alone.unwrap();
+    alone.push(alone[0].clone());
+    assert_eq!(
+        refusal(&left, &twice),
+        "it was changed since it was taken: what `J` had to join is not as it was written"
+    );
     let_go["join_states"]["J"]["unmatched"][0]["source"] = json!("B");
     assert_eq!(refusal(&left, &let_go), of_side("B", "left_join"));
 }
@@ -916,6 +924,8 @@ stream S = P
         (CLOSURE, 4, "closures/0/events", json!([])),
         // That of the event of `a`.
         (CLOSURE, 4, "closures/0/events", json!([0])),
+        // The one list of v0.11.0, beside the closure's own.
+        (CLOSURE, 4, "kleene_events", json!([1])),
         (PATTERN, 1, "and_completed", json!([true, false, false])),
         (PATTERN, 1, "and_completed", json!([false, true])),
         (PATTERN, 1, "and_waits_for", json!([[[0, 0]]])),
@@ -1060,6 +1070,50 @@ stream S = P
     assert_eq!(one[0], both[1]);
     let held = &read(&restored(SEQUENCE, &cancelled))["sase_states"]["S"]["active_runs"];
     assert_eq!(held.as_array().map(Vec::len), Some(1));
+}
+
+/// Each match is of another stream than those it is made of: one that comes
+/// through more streams than there are is refused. Rules that held nothing can
+/// be gone since the snapshot was taken, a hundred at the most.
+#[test]
+fn a_match_comes_through_no_more_streams_than_there_are() {
+    const M: &str = "stream M = A as a -> B as b\n    .within(1m)\n";
+    const N: &str = "stream N = M as m -> C as c\n    .within(1m)\n";
+    let counted = |of: &str| {
+        format!("stream W = {of}\n    .window(3)\n    .aggregate(n: count())\n    .emit(n: n)\n")
+    };
+    let vpl = format!("{M}\n{}", counted("M"));
+    let whole = taken_after(&vpl, &[("A", 0, 0), ("B", 1, 1)]);
+    // The match that `W` holds, inside another, and so on.
+    let through = |streams: usize| {
+        let mut snapshot = whole.clone();
+        let events = snapshot["events"].as_array_mut().unwrap();
+        for _ in 1..streams {
+            let mut outer = events.last().unwrap().clone();
+            assert_eq!(outer["event_type"], "M");
+            outer["steps"][0]["events"] = json!([events.len() - 1]);
+            events.push(outer);
+        }
+        let last = events.len() - 1;
+        snapshot["window_states"]["W"]["events"] = json!([last]);
+        snapshot
+    };
+    let after = [("A", 2, 2), ("B", 3, 3), ("A", 4, 4), ("B", 5, 5)];
+    let given = feed_each(&mut restored(&vpl, &whole), &after);
+    assert_eq!(given.len(), 1);
+    assert_eq!(feed_each(&mut restored(&vpl, &through(102)), &after), given);
+    assert_eq!(
+        refusal(&vpl, &through(103)),
+        "a match of `M` in it comes through 103 streams, each reading the one before it, and this \
+         program has 2"
+    );
+
+    // One through two streams, where the program has neither any more.
+    let both = format!("{M}\n{N}\n{}", counted("N"));
+    let matched = taken_after(&both, &[("A", 0, 0), ("B", 1, 1), ("C", 2, 2)]);
+    let alone = &mut restored(&counted("N"), &matched);
+    let given = feed_each(alone, &[("N", 3, 3), ("N", 4, 4)]);
+    assert_eq!(given.len(), 1, "{given:?}");
 }
 
 /// What waits to be read is put back whole, in the inboxes that it was taken

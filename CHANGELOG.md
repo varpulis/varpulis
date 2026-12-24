@@ -199,7 +199,8 @@ and take as much memory after the restore as they took before the snapshot.
   that the closure did not take, is over: an earlier version can write one, which
   a restore drops, and puts back all the rest.
 - A snapshot that names an event it does not have, or that has one which nothing
-  in it holds, is refused.
+  in it holds, is refused. So is one with a match that comes through more streams,
+  each reading the one before it, than the program has and a hundred more.
 - A session window by key that a snapshot gives no clock, as one of an earlier
   version does not, or as its stream was added since, starts at the clocks of the
   types that feed it: an event that comes too late by them opens no session.

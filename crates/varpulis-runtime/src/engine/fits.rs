@@ -41,6 +41,10 @@ use crate::sase::{Held, Paths, SaseEngine, Stands};
 
 type Fits = Result<(), StoreError>;
 
+/// Of the streams that a match comes through, how many the program may not
+/// have: rules that held nothing when the snapshot was taken can be gone since.
+const STREAMS_GONE: usize = 100;
+
 fn unfit<T>(why: String) -> Result<T, StoreError> {
     Err(StoreError::Unfit(why))
 }
@@ -112,6 +116,7 @@ impl Engine {
             waiting,
         } = cp;
         counted(&[*events_processed, *output_events_emitted])?;
+        self.chains_fit(events)?;
         self.drop_runs_that_are_over(sase_states, events);
         let pattern = |name: &str, pattern: &SaseCheckpoint| {
             let Some(here) = &self.stream_of(name)?.sase_engine else {
@@ -227,6 +232,31 @@ impl Engine {
                 partitions.for_each(|runs| runs.retain(goes_on));
             }
         }
+    }
+
+    /// Refuses a match that comes through more streams than the program has, and
+    /// [`STREAMS_GONE`] more. A match is of another stream than each match it is
+    /// made of, and than those in them: the load lets no stream read itself
+    /// through others. A program lets go of a match and of those in it one call
+    /// inside another, and a snapshot changed by hand can chain any number.
+    fn chains_fit(&self, events: &[SerializableEvent]) -> Fits {
+        let here = self.streams.len();
+        // An event comes after those it is made of.
+        let mut through: Vec<usize> = Vec::with_capacity(events.len());
+        for event in events {
+            let made_of = event.steps.iter().flat_map(|step| &step.events);
+            let most = made_of.map(|place| through[*place]).max().unwrap_or(0);
+            let streams = most + usize::from(!event.steps.is_empty());
+            if streams > here + STREAMS_GONE {
+                return unfit(format!(
+                    "a match of `{}` in it comes through {streams} streams, each reading the one \
+                     before it, and this program has {here}",
+                    event.event_type
+                ));
+            }
+            through.push(streams);
+        }
+        Ok(())
     }
 
     fn stream_of(&self, name: &str) -> Result<&StreamDefinition, StoreError> {
