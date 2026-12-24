@@ -862,8 +862,8 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
             "A0 A1 B2 B3 B4 C5",
         ),
         (
-            "A as a -> (B as b -> all B as b or all B as b) -> C as c",
-            "A0 B1 B2 B3 C4",
+            "A as a -> (B as b or B as b -> B as b) -> all B as b -> C as c",
+            "A0 B1 B2 B3 B4 C5",
         ),
         (
             "all B as b -> B where v == 9 as b -> D as d",

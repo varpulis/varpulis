@@ -2568,13 +2568,13 @@ impl SaseEngine {
     /// none: they take the name the engine gives it.
     ///
     /// An event of the stack is a closure's when it is the next of the list, or
-    /// when no other step can have taken it. Where one can, a closure has the
-    /// event if the list leaves it out as v0.11.0 does: it is the first that this
-    /// closure took, right after another closure or after all of a list that is
-    /// full. A step, or a closure, can have taken an event of its type under its
-    /// alias when the run's events still lead where the run is; of several
-    /// closures, it is the first whose condition takes the event, or the first
-    /// when none does, the condition being that of another program.
+    /// when no other step can have taken it: v0.11.0 leaves out of the list the
+    /// event that brings a run from a closure into the next, and those that come
+    /// once it has twenty. A step, or a closure, can have taken an event of its
+    /// type under its alias when the run's events, each taken as it was so far,
+    /// still lead where the run is. Of several closures, it is the first whose
+    /// condition takes the event, or the first when none does, the condition
+    /// being that of another program.
     ///
     /// A stack with more than twenty-one events for each state is one that no
     /// version writes. Its events are not followed to where the run is: that
@@ -2589,13 +2589,12 @@ impl SaseEngine {
         };
         let evaluator = self.evaluator.as_deref().map(Uncounted);
         let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-        let twenty = MAX_KLEENE_EVENTS as usize;
-        let full = listed.events().count() >= twenty;
-        let followed = run.stack.len() <= self.nfa.states.len() * (twenty + 1);
-        let mut listed = listed.events().peekable();
+        let twenty_one = MAX_KLEENE_EVENTS as usize + 1;
+        let followed = run.stack.len() <= self.nfa.states.len() * twenty_one;
         let leads = |run: &Run, by_a_closure: &[bool]| {
             !followed || (self.entry_through(paths, entries, run, by_a_closure)).is_some()
         };
+        let mut listed = listed.events().peekable();
         let mut closures = KleeneCapture::new();
         // Of the events so far, those that a closure took.
         let mut by_a_closure: Vec<bool> = Vec::with_capacity(run.stack.len());
@@ -2606,17 +2605,15 @@ impl SaseEngine {
                 alias: alias.as_deref(),
                 by_a_closure: None,
             });
-            let after_a_closure = by_a_closure.last() == Some(&true);
-            by_a_closure.push(false);
-            let another_step = another_step && leads(run, &by_a_closure);
-            by_a_closure[at] = true;
             let is_next = listed.peek().is_some_and(|next| Arc::ptr_eq(next, &event));
-            let left_out = after_a_closure || (full && listed.peek().is_none());
+            by_a_closure.push(false);
+            if !is_next && another_step && leads(run, &by_a_closure) {
+                continue;
+            }
+            by_a_closure[at] = true;
             taken_by.retain(|closure| {
-                let mut taken = closures.by_closure();
-                let is_first = taken.all(|(name, ..)| name != closure.alias.as_deref());
                 run.stack[at].alias.clone_from(&closure.alias);
-                (is_next || !another_step || (left_out && is_first)) && leads(run, &by_a_closure)
+                leads(run, &by_a_closure)
             });
             let takes = |closure: &&&State| {
                 let condition = closure.predicate.as_ref();
