@@ -53,8 +53,10 @@
 //! session window whose events go on: the streams below take those events as
 //! they come. What waits is read in time order, the input events too,
 //! whatever order they came in; an event that comes behind what the stream
-//! has read is read as it comes. A stream that has nothing to wait for reads
-//! all as it comes, whatever the streams below it wait for.
+//! has read is read as it comes. A stream that has nothing to wait for gives
+//! in its turn what it gives in a pass (`pass`), whatever the streams below it
+//! wait for: it reads all that an event brings it as it comes, with no close in
+//! between.
 //!
 //! A stream has something to wait for when the order can change what it
 //! gives ([`order_matters`]), and what it reads can come out of order
@@ -1472,23 +1474,30 @@ impl Engine {
         turns.reached = None;
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
-        seat.inbox.sort(seat.waits || turns.end);
+        let by_time = seat.waits || turns.end;
+        seat.inbox.sort(by_time);
         let clock_of = |ty: &String| self.source_clocks.get(ty).copied();
         if (seat.stopped.as_ref()).is_some_and(|(ty, clock)| clock_of(ty) != *clock) {
             seat.stopped = None;
         }
         let mut waits = seat.waits && seat.stopped.is_none() && self.max_waiting > 0;
         let closer = seat.closer.map(|idx| &closers[idx]);
+        // What is read as it comes is all of one event: what is due closes
+        // before it, no further than the earliest, and nothing in between.
+        let as_it_comes = closer.is_some() && !by_time;
+        let earliest = as_it_comes.then(|| seat.inbox.items.iter().map(Given::at).min());
+        let earliest = earliest.flatten();
         let mut closed_to: Option<DateTime<Utc>> = None;
         while self.reads_next(closers, turns, horizon, &mut waits) {
             let Some(given) = turns.seats[now].inbox.take_next() else {
                 break;
             };
             if let Some(closer) = closer {
-                if closed_to.is_none_or(|last| last < given.at())
+                let at = earliest.unwrap_or(given.at());
+                if closed_to.is_none_or(|last| last < at)
                     && !(turns.end && given.event.time_unreadable())
                 {
-                    closed_to = Some(given.at());
+                    closed_to = Some(at);
                     self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
                 }
             }

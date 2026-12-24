@@ -1445,6 +1445,64 @@ fn what_stands_below_a_stream_changes_nothing_to_what_it_gives() {
     }
 }
 
+/// One order that comes behind the payments brings the stream two rows, the
+/// later first. The minute of the order ends between the two, and the clocks
+/// have passed it: the earlier row still matches the order, cancels its alert or
+/// enters its closure, whatever stands below or beside the stream.
+#[test]
+fn nothing_closes_between_two_rows_that_one_event_brings() {
+    let above = "stream ByCard = join(Order, Card)\n    .on(Order.id == Card.id)\n    \
+                 .window(10m)\n    .emit(id: Order.id, by: \"card\")\n\
+                 stream ByTransfer = join(Order, Transfer)\n    .on(Order.id == Transfer.id)\n    \
+                 .window(10m)\n    .emit(id: Order.id, by: \"transfer\")\n\
+                 stream Paid = merge(ByCard, ByTransfer)\n";
+    let joined = |sources: &str| {
+        format!(
+            "stream J = {sources}\n    .on(Order.id == Paid.id)\n    .window(1m)\n    \
+             .watermark(out_of_order: 2m)\n    .where(Order.id is not null)\n    \
+             .emit(id: Order.id, by: Paid.by)\n"
+        )
+    };
+    let absence = "pattern Unpaid = Order as o -> NOT Paid where id == o.id within 1m\n\
+                   stream J = Unpaid\n    .emit(id: o.id)\n";
+    let closure = "stream J = Order as o -> all Paid where id == o.id as p\n    .within(1m)\n    \
+                   .longest()\n    .emit(id: o.id, n: count(p))\n";
+    // A pattern goes by the slowest clock of what it waits for, the orders'
+    // among them here: another order has moved it.
+    let other_order = "@500s Order { id: 8 }\n";
+    let paid = "J @30 id=1 by=transfer";
+    let streams = [
+        (joined("left_join(Order, Paid)"), "", Some(paid)),
+        (joined("right_join(Paid, Order)"), "", Some(paid)),
+        (joined("full_join(Order, Paid)"), "", Some(paid)),
+        (absence.to_string(), other_order, None),
+        (closure.to_string(), other_order, Some("J @60 id=1 n=1")),
+    ];
+    let count = "\n    .window(1m)\n    .aggregate(c: count())\n    .emit(c: c)\n";
+    let quiet = "pattern Quiet = Card as c -> NOT Order where id == c.id within 3s\n\
+                 stream Alert = Quiet\n    .emit(id: c.id)\n";
+    let others = [
+        String::new(),
+        format!("stream Counted = J{count}"),
+        format!(
+            "{quiet}stream Next = J as a -> Alert as b\n    .within(20s)\n    .emit(b: b.id)\n"
+        ),
+        format!("{quiet}stream Both = merge(Paid, Alert)\nstream Counted = Both{count}"),
+    ];
+    for (stream, other_order, gives) in &streams {
+        let lines = format!(
+            "@150s Card {{ id: 1 }}\n@30s Transfer {{ id: 1 }}\n{other_order}\
+             @500s Card {{ id: 9 }}\n@500s Transfer {{ id: 9 }}\n@0s Order {{ id: 1 }}"
+        );
+        for others in &others {
+            let vpl = format!("{above}{stream}{others}");
+            let mut given = by_call(&mut compile(&vpl), &lines).concat();
+            given.retain(|line| line.starts_with("J ") && line.contains(" id=1"));
+            assert_eq!(given, Vec::from_iter(*gives), "{vpl}");
+        }
+    }
+}
+
 /// An event that a key lets go of past the thousand it holds comes out alone at
 /// its instant, and is counted.
 #[test]
