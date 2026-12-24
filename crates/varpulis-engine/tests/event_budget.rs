@@ -679,11 +679,15 @@ fn each_event_of_a_fed_batch_has_its_own_budget() {
 }
 
 /// The steps an input event has beside its budget for each event of a window
-/// it closes.
+/// it closes or fills, but for those that it put there itself.
 const WINDOW_EVENT: i64 = 5_000;
 
 /// The steps of the budget of an input event in the tests of windows below.
 const OWN: i64 = 1_000;
+
+/// The same for a window that an event fills, which comes out with the others:
+/// it has as many steps as if it brought its own.
+const FILLS: i64 = OWN + WINDOW_EVENT;
 
 /// `rest` on the windows of `T`, a stream with `spin`.
 fn windowed(window: &str, rest: &str) -> String {
@@ -717,36 +721,47 @@ fn given(program: &mut Program, events: &[String], batch: bool) -> Vec<serde_jso
     emits.iter().map(|e| e.to_json()).collect()
 }
 
-/// The windows of each form, as [`twenty_then_one`] closes them: how many of
-/// the twenty each holds, and whether it holds the last event too.
-const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
-    (".window(1m)", &[(20, false)]),
-    (".window(20s, sliding: 10s)", &[(20, false), (10, false)]),
-    (".window(session: 1m)", &[(20, false)]),
-    (".window(20)", &[(20, false)]),
-    (".window(20, sliding: 1)", &[(20, false), (19, true)]),
+/// The windows of each form, as [`twenty_then_one`] closes them: the steps of
+/// the budget of an input event, how many of the twenty each window holds, and
+/// whether it holds the last event too.
+const WINDOWS: [(&str, i64, &[(i64, bool)]); 11] = [
+    (".window(1m)", OWN, &[(20, false)]),
+    (
+        ".window(20s, sliding: 10s)",
+        OWN,
+        &[(20, false), (10, false)],
+    ),
+    (".window(session: 1m)", OWN, &[(20, false)]),
+    (".window(20)", FILLS, &[(20, false)]),
+    (".window(20, sliding: 1)", FILLS, &[(20, false), (19, true)]),
     (
         ".partition_by(k)\n    .window(1m)",
+        OWN,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(20s, sliding: 10s)",
+        OWN,
         &[(10, false), (10, false), (5, false), (5, false)],
     ),
     (
         ".partition_by(k)\n    .window(session: 1m)",
+        OWN,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(10)",
+        FILLS,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(10, sliding: 1)",
+        FILLS,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(8, sliding: 2)",
+        FILLS,
         &[(8, false), (8, false), (8, false), (8, false)],
     ),
 ];
@@ -758,8 +773,8 @@ const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
 #[test]
 fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
     on_stack(2, || {
-        let options = per_event(EvalBudget::new(OWN as u64, 1 << 20));
-        for (window, windows) in WINDOWS {
+        for (window, own, windows) in WINDOWS {
+            let options = per_event(EvalBudget::new(own as u64, 1 << 20));
             let source = windowed(
                 window,
                 ".aggregate(c: count(), s: sum(spin(n)))\n    .emit(c: c, s: s)",
@@ -842,18 +857,18 @@ fn whatever_reads_the_events_of_a_window_has_steps_for_each_of_them() {
                 1,
             ),
         ];
-        // The matcher's own budget has the steps too.
-        let own = EvalBudget::new(OWN as u64, 64 << 20);
+        // The matcher's own budget has the steps too, those of all the events.
+        let own = |steps: i64| EvalBudget::new(steps as u64, 64 << 20);
         for (reader, all, some) in readers
             .iter()
             .map(|(r, all, some, cut)| (r, (all, 0), (some, *cut)))
         {
-            let options = if reader.contains(".pattern") {
-                CompileOptions::new().eval_budget(own)
-            } else {
-                per_event(own)
-            };
-            for window in [".window(1m)", ".window(20)"] {
+            for (window, steps) in [(".window(1m)", OWN), (".window(20)", FILLS)] {
+                let options = if reader.contains(".pattern") {
+                    CompileOptions::new().eval_budget(own(OWN))
+                } else {
+                    per_event(own(steps))
+                };
                 let source = windowed(window, reader);
                 for (n, (wanted, cut)) in [(1650, all), (1710, some)] {
                     let mut program = compile_with(&source, &options);

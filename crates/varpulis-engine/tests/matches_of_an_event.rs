@@ -94,8 +94,8 @@ fn field(given: &[Emit], name: &str) -> Vec<i64> {
 const PAIRS: &str = "stream S = A as a\n    -> B as b\n    .within(1h)\n";
 
 /// Hundreds of matches of more than a kilobyte go through what follows their
-/// pattern within six kilobytes: each has let go of its bytes when the next one
-/// is made.
+/// pattern within eight kilobytes: each has let go of its bytes when the next
+/// one is made, or a few later where a window lists them.
 #[test]
 fn a_match_let_go_of_gives_its_bytes_back() {
     let all = "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n";
@@ -137,7 +137,7 @@ fn a_match_let_go_of_gives_its_bytes_back() {
     for (pattern, rest, events, wanted) in cases {
         let source = format!("{pattern}    {rest}\n");
         for fed in FED {
-            let (given, cuts) = given(&source, &events, bytes(6 << 10), fed);
+            let (given, cuts) = given(&source, &events, bytes(8 << 10), fed);
             assert_eq!(
                 (&*field(&given, "n"), cuts),
                 (wanted, 0),
@@ -160,7 +160,7 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
     type Had = fn(&[Emit]) -> usize;
     let one_each: Had = <[Emit]>::len;
     let counted: Had = |given| field(given, "n").iter().sum::<i64>() as usize;
-    let readers: [(&str, &[Event], Had); 6] = [
+    let readers: [(&str, &[Event], Had); 9] = [
         ("    .to(Out)\n", &events, one_each),
         ("    .emit(n: a.n, s: a.s)\n", &events, one_each),
         (
@@ -180,6 +180,22 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
         ),
         (
             "\nstream T = S\n    .where(a_k == 1)\n    .to(Out)\n",
+            &events,
+            one_each,
+        ),
+        // The result of an aggregate pays as a match does.
+        (
+            "    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n    .to(Out)\n",
+            &events,
+            one_each,
+        ),
+        (
+            "    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n\nstream T = S as s\n    -> C as c\n    .within(1h)\n    .emit(n: s.n)\n",
+            &with_c,
+            one_each,
+        ),
+        (
+            "\nstream T = S\n    .partition_by(a_k)\n    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n    .to(Out)\n",
             &events,
             one_each,
         ),
@@ -277,24 +293,41 @@ fn two_matches_alike_are_both_made_or_neither_is() {
 }
 
 /// Once an event has no steps left, no other match that it completes is made,
-/// and each of them counts.
+/// and each of them counts. A window brings none for the matches that fill it:
+/// the event that completes them is the one that put them there.
 #[test]
 fn the_matches_past_the_steps_of_an_event_are_counted() {
-    let source = format!("{PAIRS}    .to(Out)\n");
     let events = opened(500, 1);
     let steps = EvalBudget::new(1_000, EvalBudget::EVENT_DEFAULT.bytes());
-    let (alone, cuts) = given(&source, &events, steps, Fed::Alone);
-    let n = alone.len();
-    assert!((20..200).contains(&n), "{n}");
-    assert_eq!(n + cuts as usize, 500);
-    let first: Vec<i64> = (0..n as i64).collect();
-    for fed in FED {
-        let (again, same) = given(&source, &events, steps, fed);
-        assert_eq!(
-            (field(&again, "a_n"), same),
-            (first.clone(), cuts),
-            "{fed:?}"
-        );
+    // What follows the pattern, the field to read, and how many matches come
+    // before the first result.
+    for (rest, name, before) in [
+        (".to(Out)", "a_n", 0),
+        (
+            ".window(1)\n    .aggregate(n: max(a_n))\n    .to(Out)",
+            "n",
+            0,
+        ),
+        (
+            ".window(3, sliding: 1)\n    .aggregate(n: min(a_n))\n    .to(Out)",
+            "n",
+            2,
+        ),
+    ] {
+        let source = format!("{PAIRS}    {rest}\n");
+        let (alone, cuts) = given(&source, &events, steps, Fed::Alone);
+        let n = alone.len();
+        assert!((20..200).contains(&n), "{n}\n{source}");
+        assert_eq!(before + n + cuts as usize, 500, "{source}");
+        let first: Vec<i64> = (0..n as i64).collect();
+        for fed in FED {
+            let (again, same) = given(&source, &events, steps, fed);
+            assert_eq!(
+                (field(&again, name), same),
+                (first.clone(), cuts),
+                "{fed:?}\n{source}"
+            );
+        }
     }
 }
 

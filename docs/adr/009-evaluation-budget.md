@@ -199,7 +199,8 @@ or that one deadline does, are made one at a time: each goes through the
 operators after its pattern before the next one is made. What holds one soon
 lets go of it: a `.where()` refuses it, an `.emit()` makes an event of its own
 from it, the streams below have read it. So a match, of a pattern or of a join,
-does not pay as an emitted event does, until the input event is done:
+does not pay as an emitted event does, until the input event is done, and
+neither does the event that an `.aggregate()` makes for a window or for a group:
 
 - its **steps** do not come back: one for itself, one for each field that it can
   have, one for each event that it is made of. They bound how many matches one
@@ -207,8 +208,8 @@ does not pay as an emitted event does, until the input event is done:
 - its **bytes** come back when nothing holds it any more: the event and its
   table of fields, as an emitted event is paid for, and the list of the events
   that it is made of. It shares its values with these events, and its names with
-  the other matches of the input event. The result of a join has its names to
-  itself, and pays for them among its bytes;
+  the other matches of the input event. The result of a join, or of an
+  `.aggregate()`, has its names to itself, and pays for them among its bytes;
 - **a name** that the matches of an input event give to a field of the events
   that they took, `a_x` for the field `x` of `a`, is made once for all of them.
   The first that has it pays for it, its text and 176 bytes for what finds it
@@ -256,16 +257,19 @@ calls must stay short sets a lower number, or an idle grace.
 and what reads them once the window gives them was counted when none of them
 came: the operators between the window and its aggregate, the arguments of the
 aggregate, a `.pattern()`, a stream below. So when a window gives its events,
-because time or the end of the input closes it or because an event fills it,
-the input event has 5 000 steps more for each of them, whoever reads them next.
-A session gives its events as a window does. The matcher of a `.pattern()`
-after a window is one evaluation that reads them all, and its own budget has
-5 000 steps more for each too.
+because time or the end of the input closes it or because an event fills it, the
+input event has 5 000 steps more for each of them, whoever reads them next.
+Those that the input event put in the window itself bring none: it pays for what
+reads them as it does without a window, so that its steps bound its matches
+where a count window follows their pattern too. A session gives its events as a
+window does. The matcher of a `.pattern()` after a window is one evaluation that
+reads them all, and its own budget has 5 000 steps more for each.
 
 What an input event may take then follows what its windows give: 128 000 000
-steps, and 5 000 for each event of a window that it closes or fills. A count
-window that slides by one event gives all it holds at each: the events of
-`.window(1000, sliding: 1)` may cost 133 000 000 steps each.
+steps, and 5 000 for each event of a window that it closes, or that it fills and
+that came before it. A count window that slides by one event gives all it holds
+at each: the events of `.window(1000, sliding: 1)` may cost 132 995 000 steps
+each.
 
 An evaluation that reads one event of a window and goes past its own budget is
 cut and counted, and leaves that event out: of what an operator passes on, of
@@ -619,9 +623,8 @@ fields, paid for the same way.
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
   `.emit()` or a `.select()` emits, with their values, the copies of events
-  the engine holds until the input event is done, and the matches held at
-  once. The events that an aggregate makes, one for each window or group, are
-  not counted against them.
+  the engine holds until the input event is done, and the matches and the
+  results of joins and of aggregates held at once.
 - What the runs of a pattern hold while they wait is no input event's, and has
   no budget of its own: up to `max_runs` of them (10,000 unless the host sets
   another number), each with the twenty events that a closure lists, for each

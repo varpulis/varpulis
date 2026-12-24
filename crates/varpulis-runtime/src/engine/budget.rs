@@ -78,8 +78,8 @@
 //! for each event it is made of, and its bytes for as long as something holds
 //! it: they come back then ([`lend`]), since the matches of an event are made
 //! one at a time. The names that these give to their fields are made once an
-//! input event, and stay paid ([`number`]). What a match pays is in
-//! `evaluator/matches.rs`.
+//! input event, and stay paid ([`number`]). What an `.aggregate()` makes pays
+//! as the result of a join does. All of it is in `evaluator/matches.rs`.
 //!
 //! To compare two values, or to hash one, is to walk through a list, a map or
 //! a long text. A walk that the engine makes outside an expression, for a
@@ -101,11 +101,12 @@
 //! One that closes a window has [`WINDOW_EVENT`] steps more for each event
 //! the window gives, whatever reads them: what follows the window in its
 //! stream, and the streams below. For a count window it is the event that
-//! fills it, each time it fills one. The matcher of a `.pattern()` reads
-//! all of a window's events in one evaluation, which has as many steps more
-//! than its own budget ([`enter_with`]). When the input event's budget runs
-//! out before every event has been read, what an `.aggregate()` computes of
-//! those that were has no value ([`ran_out`]).
+//! fills it, each time it fills one, and those that it put there itself bring
+//! none: its matches would bring the steps that bound them. The matcher of a
+//! `.pattern()` reads all of a window's events in one evaluation, which has
+//! as many steps more than its own budget ([`enter_with`]). When the input
+//! event's budget runs out before every event has been read, what an
+//! `.aggregate()` computes of those that were has no value ([`ran_out`]).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -510,7 +511,8 @@ pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
 }
 
 /// The input event handled on this thread filled a count window, which gives
-/// its `events` events: it has the steps they add.
+/// `events` events that came with others before it: it has the steps they add.
+/// Those that it put there itself, it pays for as it does without a window.
 pub(crate) fn fill_window(events: usize) {
     INPUT.with(|i| i.set(i.get().with_window(events)));
 }

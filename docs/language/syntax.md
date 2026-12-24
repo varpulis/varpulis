@@ -1515,24 +1515,26 @@ absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
 
 The matches that an event completes are made one at a time: each goes through
 the operators after its pattern before the next one is made. A match, or the
-result of a join, takes a step for each of its fields and for each event that it
-is made of, and its bytes for as long as something holds it. They come back once
-a `.where()` has dropped it, once an `.emit()` has made its event, or once the
-streams that read it have done so. A name that the matches of the event give to
-a field, `a_x`, is paid for once, by the first that has it, and does not come
-back. Where a match stays past the event, in the pattern, the join or the window
-of a stream below, it takes the size of all its names and its values too,
-written out in full, and where it goes out as it is, by a `.to()`, it takes all
-of that until the input event is done. A match that finds too few bytes left is
-not given, and counts in `calls_cut`; the one after it may fit. Once the event
-has no steps left, so does each match that it still completes. The pattern goes
-on as after any other match: what the next events give does not change.
+result of a join or of an `.aggregate()`, takes a step for each of its fields
+and for each event that it is made of, and its bytes for as long as something
+holds it. They come back once a `.where()` has dropped it, once an `.emit()` has
+made its event, or once the streams that read it have done so. A name that the
+matches of the event give to a field, `a_x`, is paid for once, by the first that
+has it, and does not come back. Where a match stays past the event, in the
+pattern, the join or the window of a stream below, it takes the size of all its
+names and its values too, written out in full, and where it goes out as it is,
+by a `.to()`, it takes all of that until the input event is done. A match that
+finds too few bytes left is not given, and counts in `calls_cut`; the one after
+it may fit. Once the event has no steps left, so does each match that it still
+completes. The pattern goes on as after any other match: what the next events
+give does not change.
 
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the
-aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
-matcher of that `.pattern()` is one evaluation that reads them all, and has as
-many more of its own. An evaluation starts with the lesser of its own budget
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. Those
+that it put in the window itself, as the matches that it completes, bring none.
+The matcher of that `.pattern()` is one evaluation that reads them all, and has
+as many more of its own. An evaluation starts with the lesser of its own budget
 and what its input event has left. An event that waits until the results due
 before it have come is read under what its input event has left, in whichever
 call that is.

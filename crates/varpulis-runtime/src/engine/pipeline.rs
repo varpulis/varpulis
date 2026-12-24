@@ -24,6 +24,7 @@ use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
 use crate::sase::{MatchResult, Matches, StepClocks};
 use crate::sequence::SequenceContext;
+use crate::window::Filled;
 
 /// PERF: Static empty variables map for read-only operations (avoids allocation per call)
 static EMPTY_VARS: std::sync::LazyLock<FxHashMap<String, Value>> =
@@ -347,14 +348,15 @@ impl Gathered {
         }
     }
 
-    /// The `events` events a count window gives on the event that filled it,
-    /// which was at `at`.
-    fn fill(&mut self, at: DateTime<Utc>, events: usize) {
+    /// The events a count window gives on the event that filled it, which was
+    /// at `at`.
+    fn fill(&mut self, at: DateTime<Utc>, filled: Filled) -> Vec<SharedEvent> {
         *self = Self {
             filled_at: Some(at),
             ..Self::new()
         };
-        super::budget::fill_window(events);
+        budget::fill_window(filled.of_others);
+        filled.events
     }
 
     /// Whether every event was read: none was dropped since, by an operator
@@ -426,16 +428,14 @@ fn execute_op_sync(
                     }
                     WindowType::Count(w) => {
                         let at = event.timestamp;
-                        if let Some(completed) = w.add_shared(event) {
-                            gathered.fill(at, completed.len());
-                            window_results.extend(completed);
+                        if let Some(filled) = w.put(event, budget::number()) {
+                            window_results.extend(gathered.fill(at, filled));
                         }
                     }
                     WindowType::SlidingCount(w) => {
                         let at = event.timestamp;
-                        if let Some(window_events) = w.add_shared(event) {
-                            gathered.fill(at, window_events.len());
-                            window_results.extend(window_events);
+                        if let Some(filled) = w.put(event, budget::number()) {
+                            window_results.extend(gathered.fill(at, filled));
                         }
                     }
                 }
@@ -447,9 +447,8 @@ fn execute_op_sync(
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 let at = event.timestamp;
-                if let Some(completed) = state.add(event) {
-                    gathered.fill(at, completed.len());
-                    window_results.extend(completed);
+                if let Some(filled) = state.put(event, budget::number()) {
+                    window_results.extend(gathered.fill(at, filled));
                 }
             }
             *current_events = window_results;
@@ -459,9 +458,8 @@ fn execute_op_sync(
             let mut window_results = Vec::new();
             for event in current_events.drain(..) {
                 let at = event.timestamp;
-                if let Some(completed) = state.add(event) {
-                    gathered.fill(at, completed.len());
-                    window_results.extend(completed);
+                if let Some(filled) = state.put(event, budget::number()) {
+                    window_results.extend(gathered.fill(at, filled));
                 }
             }
             *current_events = window_results;
@@ -494,7 +492,12 @@ fn execute_op_sync(
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            *current_events = vec![made(agg_event)];
+            // It pays as the result of a join does: past what its input event
+            // has left, it goes no further.
+            *current_events = matches::hold_joined(agg_event)
+                .map(made)
+                .into_iter()
+                .collect();
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
@@ -515,7 +518,7 @@ fn execute_op_sync(
             let key_field = state.key_field.clone();
             *current_events = results
                 .into_iter()
-                .map(|(key, result)| {
+                .filter_map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
@@ -531,7 +534,7 @@ fn execute_op_sync(
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }
-                    made(agg_event)
+                    matches::hold_joined(agg_event).map(made)
                 })
                 .collect();
         }

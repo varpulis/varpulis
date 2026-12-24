@@ -53,11 +53,12 @@ pub(crate) fn keep_name(text: usize) -> bool {
     budget::keep(NAME.saturating_add(text as u64))
 }
 
-/// `event`, which a join has just made of the events it matches, pays as the
-/// matches of a pattern do. `None` when its input event has too little left:
-/// the result goes no further, and counts in [`super::calls_cut`].
+/// `event`, which a join has just made of the events it matches, or an
+/// `.aggregate()` of those of a window, pays as the matches of a pattern do.
+/// `None` when its input event has too little left: the result goes no further,
+/// and counts in [`super::calls_cut`].
 ///
-/// It pays for its names beside: the join may have made them for it alone.
+/// It pays for its names beside: they may have been made for it alone.
 pub(crate) fn hold_joined(event: Event) -> Option<Event> {
     let events = event.parts().len();
     let names = event.data.keys().map(|name| name.len() as u64);

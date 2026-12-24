@@ -20,7 +20,7 @@ use crate::field_names::StepNames;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
-    CountWindow, EventTimeWindow, PartitionedSessionWindow, PartitionedSlidingWindow,
+    CountWindow, EventTimeWindow, Filled, PartitionedSessionWindow, PartitionedSlidingWindow,
     PartitionedTumblingWindow, SessionWindow, SlidingCountWindow, SlidingWindow, TumblingWindow,
     WindowEnd,
 };
@@ -1041,7 +1041,8 @@ impl PartitionedWindowState {
         }
     }
 
-    pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
+    /// [`CountWindow::put`] in the window of the key of `event`.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
         let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
@@ -1052,7 +1053,7 @@ impl PartitionedWindowState {
             .entry(key)
             .or_insert_with(|| CountWindow::new(self.window_size));
 
-        window.add_shared(event)
+        window.put(event, by)
     }
 }
 
@@ -1078,7 +1079,8 @@ impl PartitionedSlidingCountWindowState {
         }
     }
 
-    pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
+    /// [`SlidingCountWindow::put`] in the window of the key of `event`.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
         let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
@@ -1089,7 +1091,7 @@ impl PartitionedSlidingCountWindowState {
             .entry(key)
             .or_insert_with(|| SlidingCountWindow::new(self.window_size, self.slide_size));
 
-        window.add_shared(event)
+        window.put(event, by)
     }
 }
 
