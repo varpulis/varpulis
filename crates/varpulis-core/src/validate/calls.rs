@@ -517,7 +517,7 @@ impl<'a, 'p> At<'a, 'p> {
                 (Expr::Ident(name), [Arg::Positional(step)])
                     if name == "collect" && !v.symbols.functions.contains_key(name) =>
                 {
-                    self.taken(step, false)
+                    self.taken(v, step, false)
                 }
                 (Expr::Member { expr, member }, _) if member == "filter" => self.events(v, expr),
                 _ => None,
@@ -552,36 +552,50 @@ impl<'a, 'p> At<'a, 'p> {
             Expr::Call { func, .. } => matches!(&**func, Expr::Ident(name) if name == "first"),
             _ => false,
         };
-        let of_a_step = self.taken(list, is_the_first);
+        let of_a_step = self.taken(v, list, is_the_first);
         of_a_step.or_else(|| self.events(v, list))
     }
 
-    /// An event of the step that `e` names, of the match read here: the first
-    /// it took, or any.
-    fn taken(self, e: &Expr, the_first: bool) -> Option<&'a Shape<'p>> {
+    /// An event of the step that `e` names, of the match read here or of one that
+    /// it holds, `m.b`: the first it took, or any.
+    fn taken(self, v: &Validator, e: &Expr, the_first: bool) -> Option<&'a Shape<'p>> {
+        let first_or_any = |of: &'a Shape<'p>, alias: &str| {
+            let step = if the_first {
+                of.first_step(alias)
+            } else {
+                of.step(alias)
+            };
+            Some(&*step?.event)
+        };
+        if let Some((alias, of, _)) = super::given::step_by_two_names(v, e, self) {
+            return first_or_any(of, alias);
+        }
         let Mode::Event(event) = self.mode else {
             return None;
         };
         let alias = match e {
             Expr::Ident(alias) => Some(&**alias).filter(|alias| !self.binds(alias))?,
-            e => self.through_the_source(e)?.0,
+            e => self.through_the_source(v, e)?.0,
         };
-        let step = if the_first {
-            event.first_step(alias)
-        } else {
-            event.step(alias)
-        };
-        Some(&*step?.event)
+        first_or_any(event, alias)
     }
 
     /// The step `b` that `e` names as `m.b`, where the matches read have the
-    /// alias `m`, and what that is. The checker cannot tell of a match that is
-    /// one of the events of a `merge()`, that a join gives, or that a function
-    /// is called for.
-    fn through_the_source<'e>(self, e: &'e Expr) -> Option<(&'e str, Names<'a, 'p>)> {
+    /// alias `m`, or `m` is a match by another name of it
+    /// ([`step_by_two_names`](super::given::step_by_two_names)), and what that
+    /// is. The checker cannot tell of a match that is one of the events of a
+    /// `merge()`, that a join gives, or that a function is called for.
+    fn through_the_source<'e>(
+        self,
+        v: &Validator,
+        e: &'e Expr,
+    ) -> Option<(&'e str, Names<'a, 'p>)> {
         let (Expr::Member { expr, member } | Expr::OptionalMember { expr, member }) = e else {
             return None;
         };
+        if let Some((step, _, taken)) = super::given::step_by_two_names(v, e, self) {
+            return Some((step, Names::Match(taken)));
+        }
         let (Expr::Ident(source), Mode::Event(event)) = (&**expr, self.mode) else {
             return None;
         };
@@ -648,7 +662,7 @@ impl<'a, 'p> At<'a, 'p> {
     fn event_of_a_step<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
         let (alias, names) = match element_of(v, e).unwrap_or(e) {
             Expr::Ident(alias) => (&**alias, self.stands_for(alias, true)),
-            e => self.through_the_source(e)?,
+            e => self.through_the_source(v, e)?,
         };
         match names {
             Names::Match(step) | Names::Step(step) => Some((alias, step)),
@@ -667,8 +681,9 @@ impl<'a, 'p> At<'a, 'p> {
             Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
                 if let Some((_, step)) = self.event_of_a_step(v, expr) {
                     // `first(b)` and `b[0]` are refused in a step (E054).
-                    let refused =
-                        !matches!(**expr, Expr::Ident(_)) && matches!(self.mode, Mode::Step(_));
+                    let of_the_pattern =
+                        element_of(v, expr).is_some_and(|step| matches!(step, Expr::Ident(_)));
+                    let refused = of_the_pattern && matches!(self.mode, Mode::Step(_));
                     return (!refused).then_some((&*step.event, member));
                 }
                 match expr.as_ref() {
@@ -691,6 +706,9 @@ impl<'a, 'p> At<'a, 'p> {
                     return self.event_of_a_step(v, expr).is_some_and(|(_, step)| {
                         step.closure && !step.event.fields.declares(member)
                     });
+                }
+                (e, "LEN") if super::given::step_by_two_names(v, e, self).is_some() => {
+                    return true;
                 }
                 // The time of the event a source of a join gave.
                 (Expr::Ident(name), "timestamp")
@@ -937,7 +955,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     fn step_named<'e>(&self, e: &'e Expr, field: bool) -> Option<(&'e str, Names<'a, 'p>)> {
         match e {
             Expr::Ident(alias) => Some((alias, self.names(alias, field))),
-            e => self.at.through_the_source(e),
+            e => self.at.through_the_source(self.v, e),
         }
     }
 
@@ -988,7 +1006,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     return Some(declared(ty));
                 }
                 // `m.b.x` is of the last event of `b`, and may be a list there.
-                self.at.through_the_source(expr).is_none().then_some(())?;
+                self.at
+                    .through_the_source(self.v, expr)
+                    .is_none()
+                    .then_some(())?;
                 let (alias, step) = self.event_of_a_step(expr)?;
                 (over && step.closure && !step.event.fields.declares_a_list(member)).then(|| {
                     format!(
@@ -1481,7 +1502,15 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             match names {
                 Names::Unknown if !is_a_step() => return,
                 Names::Match(_) | Names::Unknown => {
-                    let several = self.event().is_some_and(|e| e.takes_several(alias));
+                    let of = match of {
+                        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => expr,
+                        of => of,
+                    };
+                    let of_another = given::step_by_two_names(self.v, of, self.at);
+                    let its_match = of_another.map(|(_, its_match, _)| its_match);
+                    let several = its_match
+                        .or_else(|| self.event())
+                        .is_some_and(|event| event.takes_several(alias));
                     if name == "stddev" && !several {
                         self.refuse(
                             NOT_AGGREGATED,
@@ -1524,7 +1553,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         match of {
             // The events of the step `b`, `m.b`.
             _ if matches!(name, "count" | "first" | "last")
-                && self.at.through_the_source(of).is_some() =>
+                && self.at.through_the_source(self.v, of).is_some() =>
             {
                 return;
             }

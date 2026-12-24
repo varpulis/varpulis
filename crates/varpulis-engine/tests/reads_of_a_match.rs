@@ -892,6 +892,129 @@ fn a_match_is_read_through_the_alias_of_its_source() {
     });
 }
 
+/// `m.b` is the step `b` of the match that `m` is, by any name of a match that
+/// another event holds, or that is read: each form gives what it does over `b` on
+/// the match itself.
+#[test]
+fn a_step_is_read_by_the_name_of_its_match_and_its_own() {
+    let whole = |second: i64, v: i64, tag: &str| json!({ "k": "x", "v": v, "tag": tag, "timestamp": second * 1000, "event_type": "B" });
+    let (first, second, last) = (whole(2, 2, "s"), whole(3, 4, "t"), whole(5, 3, "s"));
+    let reads = [
+        // The step takes one event.
+        ("sum(@.a.v)", json!(7.0)),
+        ("avg(@.a.v) + min(@.a.v) + max(@.a.v)", json!(21.0)),
+        ("sum(@.a[\"v\"])", json!(7.0)),
+        ("@.a.LEN", json!(1)),
+        ("count(@.a)", json!(1)),
+        ("first(@.a).v", json!(7)),
+        // It takes several.
+        ("sum(@.b.v)", json!(9.0)),
+        ("avg(@.b.v)", json!(3.0)),
+        ("min(@.b.v)", json!(2.0)),
+        ("max(@.b.v)", json!(4.0)),
+        ("max(@.b.v, 3)", json!(3.0)),
+        ("max(@.b.timestamp) - min(@.b.timestamp)", json!(3000.0)),
+        ("sum(@.b?.v) + @.b?.v", json!(12.0)),
+        ("sum(@.b.v) / @.b.LEN", json!(3.0)),
+        ("@.b.v", json!(3)),
+        ("@.b.one is null", json!(true)),
+        ("@.b.LEN", json!(3)),
+        ("count(@.b)", json!(3)),
+        ("first(@.b)", first.clone()),
+        ("last(@.b)", last.clone()),
+        ("first(@.b).v + last(@.b).v", json!(5)),
+        ("@.b[1]", second.clone()),
+        ("@.b[1].timestamp", json!(3000)),
+        ("@.b[@.b.LEN - 1].v", json!(3)),
+        ("@.b[3] is null", json!(true)),
+        ("collect(@.b)", json!([first, second, last])),
+        ("collect(@.b.v)", json!([2, 4, 3])),
+        ("collect(@.b).map(e => e.v)", json!([2, 4, 3])),
+        ("[10].map(z => z + sum(@.b.v))", json!([19.0])),
+        ("count_distinct(@.b.tag)", json!(2)),
+        ("stddev(@.b.v)", json!(1.0)),
+        ("median(@.b.v)", json!(3.0)),
+        ("percentile(@.b.v, 0.5)", json!(3.0)),
+        ("if @.b.v > 2 then sum(@.b.v) else 0", json!(9.0)),
+    ];
+    let above = format!("{TYPES}event D:\n    k: str\n\nstream M = {MATCH}\n\n");
+    let of_m = "M as m -> D as d\n    .within(1m)";
+    let ways = [
+        ("S", format!("stream S = {MATCH}\n")),
+        ("M", format!("{above}stream S = M\n")),
+        ("m", format!("{above}stream S = {of_m}\n")),
+        ("m", format!("{above}stream S = all {of_m}\n")),
+        ("m", format!("{above}stream N = {of_m}\n\nstream S = N\n")),
+        (
+            "M",
+            format!("{above}stream S = join(M, D)\n    .on(M.k == D.k)\n    .window(1m)\n"),
+        ),
+    ];
+    let mut programs = Vec::new();
+    for (of, stream) in &ways {
+        for (read, gives) in &reads {
+            let read = read.replace('@', of);
+            let (value, held) = (json!({ "x": gives }), json!({ "x": true }));
+            programs.push((format!("{stream}    .emit(x: {read})\n"), value.clone()));
+            programs.push((
+                format!("{stream}    .select(y: {read})\n    .emit(x: y)\n"),
+                value,
+            ));
+            programs.push((
+                format!("{stream}    .where([{read}] == [{gives}])\n    .emit(x: true)\n"),
+                held,
+            ));
+        }
+    }
+    // A later step judges its event by the whole of the match before it.
+    let judged = "M as m -> D where count(m.b) == 3 and sum(m.b.v) == 9 as d\n    .within(1m)\n";
+    let held = json!({ "x": true });
+    programs.push((
+        format!("{above}stream S = {judged}    .emit(x: true)\n"),
+        held,
+    ));
+    on_threads(&programs, |(vpl, gives)| {
+        check_given(vpl, &events(), std::slice::from_ref(gives));
+    });
+}
+
+/// The event of a source of a join is one: the sum of a number of it is that
+/// number, by the name of the source and by the two names of a match that holds it.
+#[test]
+fn a_source_of_a_join_is_one_event() {
+    let reads = [
+        ("sum(@Order.v)", json!(2.0)),
+        ("avg(@Order.v)", json!(2.0)),
+        ("min(@Payments.v)", json!(5.0)),
+        ("max(@Payment.v)", json!(5.0)),
+        ("sum(@Order.xs)", json!(6.0)),
+        ("max(@Order.v, 100)", json!(100.0)),
+    ];
+    let of_j = "J as m -> D as d\n    .within(1m)";
+    let above = format!("{PAYMENTS}stream J = {JOIN}\n\n");
+    let events = [
+        event("Order", 1).with_field("v", 2i64).with_field(
+            "xs",
+            varpulis_engine::Value::array(vec![1i64.into(), 2i64.into(), 3i64.into()]),
+        ),
+        event("Payment", 2).with_field("v", 5i64),
+        event("D", 3),
+    ];
+    for (of, stream) in [
+        ("", format!("{PAYMENTS}stream S = {JOIN}\n")),
+        ("", format!("{above}stream S = J\n")),
+        ("J.", format!("{above}stream S = J\n")),
+        ("m.", format!("{above}stream S = J as m\n")),
+        ("m.", format!("{above}stream S = {of_j}\n")),
+    ] {
+        for (read, gives) in &reads {
+            let read = read.replace('@', of);
+            let vpl = format!("{stream}    .emit(x: {read})\n");
+            check_given(&vpl, &events, &[json!({ "x": gives })]);
+        }
+    }
+}
+
 /// A match that a step took is read as any event: its fields under the
 /// step's name, and as a value, the fields it goes out with, its time and its
 /// type.

@@ -157,6 +157,9 @@ fields, `m.Payment.amount`, or in one name between backquotes
 ``m.`Payment.amount` ``. An `.emit()` of the join gives the fields it needs names
 of their own.
 
+A source gives one event: `sum(Payment.amount)`, `avg()`, `min()` and `max()` of
+a number of it are that number, as they are of a step that takes one event.
+
 ### Names a Match Does Not Hold
 
 A name that no match of a join can give a value is refused when the program

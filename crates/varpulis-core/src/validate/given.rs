@@ -125,6 +125,18 @@ fn check_read(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
         alone.keep(v);
         return true;
     }
+    // `m.b`, whose events `count(m.b)`, `m.b[0]` and `m.b.LEN` read.
+    if let Some((name, ..)) = step_by_two_names(v, e, at) {
+        let is_counted = matches!(
+            at.held,
+            Some((Expr::Member { member, .. } | Expr::OptionalMember { member, .. }, _))
+                if member == "LEN"
+        );
+        if is_counted || matches!(around(v, at, name), Around::Looked) {
+            v.alone.keep(name, Read::Taken);
+            return true;
+        }
+    }
     // `m.o.x`, a field of the event `m.o`, and `o["x"]`.
     if let Some((of, member, alone)) = field_of_one(v, e, at) {
         alone.keep(v);
@@ -560,7 +572,8 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
             }
             _ => false,
         };
-        is_named && (event.has_a_step(name) || at.is_a_step_where_called(name))
+        let of_another = || step_by_two_names(v, e, at).is_some_and(|(read, ..)| read == name);
+        is_named && (event.has_a_step(name) || at.is_a_step_where_called(name)) || of_another()
     };
     // `last(m.o)` over the matches `m` is the event `m.o` of the last one.
     let is_one_of_a_match = |e: &Expr| {
@@ -974,6 +987,29 @@ fn of_a_match<'e, 'a, 'p>(
     Some((member, event, Stood::in_the_match(event, member)?))
 }
 
+/// The step `b` that `e` names as `m.b`, by what names the match that has it: a
+/// step that took it, a source of the join, the stream. The name, the match and
+/// the step. By the alias of the source, `m.b` is the `b` of the event at hand,
+/// and in the body of a function a field ([`named_where_called`]).
+pub(super) fn step_by_two_names<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'e String, &'a Shape<'p>, &'a Taken<'p>)> {
+    if at.is_in_a_body() {
+        return None;
+    }
+    let (name, of, stood) = of_a_match(v, e, at)?;
+    let is_by_the_source = matches!(
+        e,
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
+            if matches!(&**expr, Expr::Ident(m)
+                if at.event().is_some_and(|event| event.alias == Some(m)))
+    );
+    let step = stood.step.filter(|_| stood.taken && !is_by_the_source)?;
+    Some((name, of, step))
+}
+
 /// The field `x` that `e` is of an event read by its name alone, `m.o.x` or
 /// `o["x"]`: that event, as it is written, and the name of the field.
 fn field_of_one<'e: 'a, 'a, 'p>(
@@ -1013,7 +1049,18 @@ fn member_of_one<'e, 'a, 'p>(
     if is_by_the_source || is_a_field {
         return None;
     }
-    let alone = EventAlone::new(name, Around::Value, event, &stood)?;
+    // Of a closure, it is the last event that it took.
+    let read = match stood.step {
+        Some(step) if stood.taken && step.closure => Read::Taken,
+        _ => the_event_alone(name, Around::Value, event, &stood)?,
+    };
+    let event = stood.one();
+    let alone = EventAlone {
+        name,
+        read,
+        event,
+        judged: false,
+    };
     Some((of, member, alone))
 }
 

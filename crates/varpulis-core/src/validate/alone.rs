@@ -93,7 +93,8 @@ impl Alone {
         // took it. `o.LEN` is how many events it took.
         if let Expr::Index { expr, index } = e {
             if let (Some(event), Expr::Str(key)) = (an_event(expr), index.literal()) {
-                if !is_reserved(key) {
+                let by_one_name = matches!(&**event, Expr::Ident(_));
+                if !is_reserved(key) && (by_one_name || &**key != "LEN") {
                     let is_a_step = matches!(&**event, Expr::Ident(name)
                         if &**key != "LEN" && self.of(name) == Some(Read::Taken));
                     let member = key.to_string();

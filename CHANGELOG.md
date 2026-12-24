@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: a step is read by the name of its match and its own
+
+- `m.b` is the step `b` of the match that `m` is, wherever a step is read by its
+  events: `sum(m.b.v)`, `avg()`, `min()` and `max()`, `count(m.b)`, `m.b.LEN`,
+  `first(m.b).v`, `m.b[1].v`, `collect(m.b.v)`, `stddev(m.b.v)` and the others give
+  what they give over `b` on the match itself, and `m.b.v` is of the last event of a
+  closure. The match `m` is one that a step took, `Matches as m -> Refund as r`, a
+  source of a join, or that of a stream by its name, `Matches.b`, as it was already
+  by the alias of a source, `Matches as m`.
+- `sum(Payment.amount)`, `avg()`, `min()` and `max()` of a number of a source of a
+  join are that number, `sum(m.Payment.amount)` too.
+
 ### Changed (breaking): a constant is held once, and names no result
 
 - Every place that reads a top-level `let` or `const`, in a stream, a pattern, a

@@ -984,8 +984,10 @@ reads and, once it is declared, its type; in the condition of a step, the type
 of the event it judges, `Payment where is_large(Payment) as p`. `m.o` is the
 event of the step or of the source `o` in the match that `m` is: of the stream
 `m`, of one read `as m`, or of a step `m` that took it. `m.o.amount` is a field
-of it. The match `m` itself is a flat map, with `o_amount` and no `o`: give a
-function `m.o`.
+of it, and `sum(m.o.amount)` what `sum(o.amount)` is on the match itself. Of a
+closure `b` of that match, `m.b.x` is of the last event, and `count(m.b)`,
+`first(m.b).x`, `m.b[1].x` and `sum(m.b.x)` read them all. The match `m` itself
+is a flat map, with `o_amount` and no `o`: give a function `m.o`.
 
 The alias stands for the event until an operator gives other fields. After
 `.select(total: o.amount)`, `o` is refused (E055): give the event there too,
@@ -1107,9 +1109,10 @@ Inside the program a match keeps the events it is made of wherever it goes
 as it is, past an `.emit()` that names no field, a window, a `merge()` or a
 [`join()`](../reference/joins.md#a-match-as-it-is). A
 stream below reads `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as
-the pattern's own stream does. Where it names its source, `Matches as m`, a
-step may be named through it: `m.b.x` is `b.x`, and `count(m.b)` is
-`count(b)`.
+the pattern's own stream does. A step may be named through its match: `m.b.x` is
+`b.x`, and `count(m.b)` is `count(b)`. The match `m` is the source that a stream
+reads as `m`, the match that a step `m` took, or a source `m` of a join; a
+stream's own name does as well, `Matches.b.x`.
 
 A `.to()` with no `.emit()` before it gives the host the same, and a
 `.print()` or a `.log()` that names no value writes the same.
