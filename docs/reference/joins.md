@@ -137,9 +137,13 @@ a bare name is; `count(b)` and `first(b)` are of the first that has a step `b`.
 In one name, `` `b.x` `` is the field of a source `b` and never that of a step,
 which the match gives as `b_x`.
 
-The name of a source alone is [its event](../language/syntax.md#the-names-an-event-holds),
+The name of a source alone is [its event](../language/syntax.md#an-event-by-its-name),
 a map of its fields: `is_valid(Payment)`, `.emit(payment: Payment)`. It is null
-where the match has none.
+where the match has none. An object of that name in the event of another source,
+`Payment: map`, is not in its way: the match holds it under the name of its
+source alone. A field that the other source declares otherwise is: `Payment` is
+that field, and for one declared `any`, which may be either, `varpulis check`
+says so (W055).
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
 `Matches as m -> Refund as r`, the event of a source, `m.Payment`, and its
@@ -174,9 +178,10 @@ two sources read `Payment`, and a source's name read as a number or a text,
 gets none.
 
 A stream may read other events beside the matches, `merge(Matches, Alert)`. An
-`Alert` may carry an object `Payment`, so `Payment is null` is about that field
-there, with a warning (W055). Where none of the events read can hold one,
-`Payment` alone is the event of the source.
+`Alert` may carry an object `Payment`, and a stream may give a field of that
+name: `Payment is null` is about that field there, on the matches too, with a
+warning (W055), and `Payment.amount` reads the source. Where none of the events
+read can hold one, `Payment` alone is the event of the source.
 
 A key of `.partition_by()` is one name, and `region` below a join is that of
 the first source that carries it. To partition by another's, name it first:
@@ -313,6 +318,30 @@ stream Paid = left_join(Order, Payment)
   `Payment.paid is null`. `==` and `!=` with
   `null` are refused (E064): for a field the event does not carry they have no
   value, and a `.where()` drops the event.
+
+That holds too where the event of one source has an object of the other's name,
+as in log schemas that give each subject its object:
+
+```vpl
+event network:
+    host: str
+    port: int
+    process: map
+
+event process:
+    host: str
+    name: str
+
+stream Unknown = left_join(network, process)
+    .on(network.host == process.host)
+    .window(1m)
+    .where(process is null)
+    .emit(host: network.host, port: port, by: network.process.name)
+```
+
+`Unknown` gives each connection from a host of which no `process` came in the
+minute before, whatever its own object `process` holds: that is
+`network.process` on the match ([A Match as It Is](#a-match-as-it-is)).
 
 `right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped.
 

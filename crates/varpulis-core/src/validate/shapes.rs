@@ -270,8 +270,9 @@ pub(super) struct Given<'p> {
     pub(super) names: Vec<&'p str>,
     /// The same, each with what its value can be.
     holds: BTreeMap<&'p str, Kinds>,
-    /// Of those that are a field of a declared type, whether it is an object.
-    objects: BTreeMap<&'p str, bool>,
+    /// Of those that are a field of a declared type, whether it is an object:
+    /// `None` where it may be one, and may not.
+    objects: BTreeMap<&'p str, Option<bool>>,
     pub(super) by: By<'p>,
     /// The items of an operator: the name of each, and what it computes, but
     /// for a field it keeps under its name.
@@ -308,13 +309,14 @@ impl<'p> Given<'p> {
     }
 
     /// Whether the value under `name`, which it gives, is an object: `None`
-    /// where it may be one, and may not.
+    /// where its type says that it may be one, and may not. A value of which
+    /// nothing is known is what the program names so.
     fn is_an_object(&self, name: &str) -> Option<bool> {
         let kinds = self.holds.get(name).copied().unwrap_or(Kinds::ANY);
         if kinds == Kinds::MAP || !kinds.meets(Kinds::MAP) {
             return Some(kinds == Kinds::MAP);
         }
-        self.objects.get(name).copied()
+        self.objects.get(name).copied().unwrap_or(Some(false))
     }
 
     /// The event that the operator got, which it reads its items on.
@@ -2649,13 +2651,14 @@ fn objects<'p>(
     v: &Validator,
     items: &[Item<'p>],
     shape: &Rc<Shape<'p>>,
-) -> BTreeMap<&'p str, bool> {
+) -> BTreeMap<&'p str, Option<bool>> {
     let reads = Reads::Event(Rc::clone(shape));
     let at = At::of(&reads);
     let is_one = |(name, e): &Item<'p>| {
         let read = |e| at.field(v, e).or_else(|| shape.of_one_source(e));
         let (event, field) = e.map_or(Some((&**shape, *name)), read)?;
-        Some((*name, event.is_an_object(field)?))
+        let is_known = event.holds(field);
+        is_known.then(|| (*name, event.is_an_object(field)))
     };
     items.iter().filter_map(is_one).collect()
 }

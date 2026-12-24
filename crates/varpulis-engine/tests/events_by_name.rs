@@ -778,12 +778,20 @@ fn the_body_of_a_function_reads_fields_of_the_event_it_is_called_for() {
             || source.starts_with("left_join(")
             || (above.contains("join(") && !source.contains("->"));
         let said = said_of(&read);
+        // The match of a join holds no field of that name: a form is refused, or
+        // is said to read one.
         let says = if on_a_join {
-            format!("error[E055] `{name}")
+            vec![
+                format!("error[E055] `{name}"),
+                format!("warning[W055] `{name}` reads the field `Order` of the events"),
+            ]
         } else {
-            format!("warning[W055] `{name}` is a field here, and not the event `{name}`")
+            vec![format!(
+                "warning[W055] `{name}` is a field here, and not the event `{name}`"
+            )]
         };
-        assert_eq!(said.matches(&says).count(), forms.len(), "{read}\n{said}");
+        let times: usize = says.iter().map(|says| said.matches(says).count()).sum();
+        assert_eq!(times, forms.len(), "{read}\n{said}");
         if !on_a_join {
             let nothing = program(&name.replace("Order", "o").replace('o', "zz"));
             assert_eq!(results(&read, FED), results(&nothing, FED), "{read}");
@@ -802,7 +810,7 @@ fn a_body_is_given_the_event_as_a_parameter() {
     let joined = format!("stream M = {JOINED}\n");
     let merged = "stream M = Payment as order -> Refund as r\n    .within(1m)\n\
                   stream Last = Order\n    .emit(order: id)\n";
-    let not = "Order as o -> Payment as p\n    .not(Refund as n)\n    .within(1m)";
+    let not = "pattern Q = Order as o -> NOT Refund as n -> Payment as p within 1m\n";
     for (above, reads, name, give) in [
         ("", PAIR, "o", "`f(o)`"),
         (
@@ -820,7 +828,12 @@ fn a_body_is_given_the_event_as_a_parameter() {
         (&joined, below, "m.Order", "`f(m.Order)`"),
         (pattern, "Q", "Q.o", "`f(o)`"),
         (merged, "merge(M, Last)", "order", "`f(order)`"),
-        ("", not, "n", "takes no event"),
+        (
+            not,
+            "Q",
+            "n",
+            "`n` is the alias of a `NOT`, which takes no event",
+        ),
     ] {
         let program = |f: &str, call: &str| {
             format!("{f}{TYPES}{above}stream S = {reads}\n    .emit(x: {call})\n")
@@ -974,7 +987,7 @@ fn a_key_of_the_event_at_hand_is_no_other_name() {
     for (condition, x) in [
         ("b[\"a\"] == 5", 2),
         ("b[\"a\"] is null", 1),
-        ("[1].map(x => x + b[\"x\"]).contains(3)", 2),
+        ("([1].map(x => x + b[\"x\"]).contains(3))", 2),
     ] {
         let program = format!("{types}stream S = B where {condition} as b\n    .emit(x: b.x)\n");
         assert_eq!(results(&program, fed), [json!({ "x": x })], "{program}");

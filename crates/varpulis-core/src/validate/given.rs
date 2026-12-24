@@ -958,7 +958,7 @@ fn named_where_called(v: &mut Validator, e: &Expr, at: At<'_, '_>, calls: &Calle
     let give = |event| quoted(&format!("{function}({before}{event})"));
     let give: Vec<String> = there.give.iter().map(give).collect();
     let mut hint = if give.is_empty() {
-        format!("{read} is the alias of a `.not()`, which takes no event")
+        format!("{read} is the alias of a `NOT`, which takes no event: there is nothing to read")
     } else {
         let named = if there.has_no_alias {
             "end the step with `as x`, and "

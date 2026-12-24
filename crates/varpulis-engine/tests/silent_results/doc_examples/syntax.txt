@@ -128,10 +128,10 @@ Blocked { user: "bob", by: "root" }
 losses: values_left_out 2
 
 example: stream Settled = Order as o
-says: The names an event holds: "A name alone is a field of the event at hand,
-  when it has one; else the alias of a step is the event that the step took";
-  "The event is a map of its fields, with its `timestamp`, in milliseconds, and
-  its `event_type`". `is_large(o)` holds of the first order alone.
+says: An event by its name: "The alias of a step, alone, is the event that the
+  step took, as a map of its fields"; "The map has the `timestamp` of the event,
+  in milliseconds, and its `event_type`". `is_large(o)` holds of the first order
+  alone.
 events:
 @1s Order { id: 1, amount: 1200.0 }
 @2s Order { id: 2, amount: 900.0 }
@@ -147,14 +147,117 @@ pattern Contact = Call as p or Mail as m within 1m
 
 stream Contacts = Contact
     .emit(by_mail: p is null)
-says: The names an event holds: "An alias that took no event, one side of an
-  `or`, is null: `p is null` holds".
+says: An event by its name: "An alias that took no event, one side of an `or`,
+  is null: `p is null` holds".
 events:
 @0s Call { id: 1 }
 @1s Mail { id: 2 }
 expect:
 Contacts { by_mail: false }
 Contacts { by_mail: true }
+
+statement: the event of a step and the match that has it, each given to a function
+program:
+fn amount_of(given: any) -> any:
+    return given.amount
+
+fn o_amount_of(given: any) -> any:
+    return given.o_amount
+
+stream Paid = Order as o -> Payment as p
+    .within(1h)
+
+stream Read = Paid as m
+    .emit(step: amount_of(m.o), whole: o_amount_of(m), none: amount_of(m))
+says: An event by its name: "The match `m` itself is a flat map, with `o_amount`
+  and no `o`: give a function `m.o`".
+events:
+@0s Order { amount: 5.0 }
+@1s Payment { paid: 5.0 }
+expect:
+Read { step: 5.0, whole: 5.0 }
+losses: values_left_out 1
+
+statement: an event given by the operator that gives other fields
+program:
+stream Orders = Order as o
+    .select(order: o, total: o.amount * 2.0)
+    .emit(id: order.id, total: total)
+says: An event by its name: "After `.select(total: o.amount)`, `o` is refused
+  (E055): give the event there too, `.select(order: o, total: o.amount)`, and
+  read `order`".
+events:
+@0s Order { id: 1, amount: 5.0 }
+expect:
+Orders { id: 1, total: 10.0 }
+
+statement: the key of a pattern in a condition, where a step has its name
+program:
+fn is_ann(user: any) -> any:
+    return user == "ann"
+
+stream Acted = Login as user -> Action where is_ann(user) as a
+    .within(1h)
+    .partition_by(user)
+    .emit(n: a.n)
+says: An event by its name: "A field of the event at hand comes first, where its
+  type declares one of that name or an operator gives it. So does the key of a
+  pattern".
+events:
+@0s Login { user: "ann" }
+@1s Login { user: "bob" }
+@2s Action { user: "ann", n: 1 }
+@3s Action { user: "bob", n: 2 }
+expect:
+Acted { n: 1 }
+
+statement: what a name alone reads where the type is declared without the field
+program:
+event Login:
+    id: int
+
+fn is_map(given: any) -> any:
+    return type_of(given) == "map"
+
+stream Read = Login as user
+    .emit(
+        given: is_map(user),
+        login: is_map({"e": user}.e),
+        by_key: user["id"],
+        size: len(user),
+        user: user,
+        compared: user == "ann",
+        computed: user ?? "none"
+    )
+says: An event by its name, the first column of the table: the event, but where
+  it is "Compared or computed with", "the field (W034)". The event has `id`,
+  `user`, `timestamp` and `event_type`.
+events:
+@1s Login { id: 1, user: "ann" }
+expect:
+{"event_type": "Read", "given": true, "login": true, "by_key": 1, "size": 4, "user": {"id": 1, "user": "ann", "timestamp": 1000, "event_type": "Login"}, "compared": true, "computed": "ann"}
+
+statement: what a name alone reads where nothing declares the type
+program:
+fn is_map(given: any) -> any:
+    return type_of(given) == "map"
+
+stream Read = Login as user
+    .emit(
+        given: is_map(user),
+        login: is_map({"e": user}.e),
+        size: len(user),
+        user: user,
+        compared: user == "ann",
+        computed: user ?? "none"
+    )
+says: An event by its name, the second column of the table: the event where it is
+  "Given to a function of the program, or as a value under another name", and
+  else "the field".
+events:
+@1s Login { id: 1, user: "ann" }
+expect:
+{"event_type": "Read", "given": true, "login": true, "size": 3, "user": "ann", "compared": true, "computed": "ann"}
 
 statement: the order in which a name with a dot is read
 program:
@@ -169,8 +272,8 @@ stream OfTheType = user
 
 stream OfTheField = Logout
     .emit(id: user.id)
-says: The names an event holds: "Before a dot the alias comes first. `user.id`
-  is the first of these that there is, in every expression": what the program
+says: A name before a dot: "Before a dot the alias comes first. `user.id` is the
+  first of these that there is, in every expression": what the program
   binds, the field `id` of the event read `as user`, the field whose one name is
   `user.id`, the field `id` of an event of the type `user`, the entry `id` of the
   map in the field `user`. "A field `user_id` is none of these".
@@ -193,8 +296,8 @@ event Sale:
 
 stream Sales = Sale as amount
     .emit(total: amount)
-says: The names an event holds: "A field of the event at hand comes first: one
-  that its type declares".
+says: An event by its name: "A field of the event at hand comes first, where its
+  type declares one of that name".
 events:
 @0s Sale { amount: 2.5 }
 expect:

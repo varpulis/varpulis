@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator gives it. An event that nothing declares may have a field of any
   name: compared, computed with, tested for null, read by a key or by a built-in
   function, or given under its own name, the name is that field
-  ([The names an event holds](docs/language/syntax.md#the-names-an-event-holds)).
+  ([An event by its name](docs/language/syntax.md#an-event-by-its-name)).
   Where the type is declared without it, `o is null` and `.emit(x: o)` are about
   the event, and load with no warning.
 - The alias of a closure is several events, and is refused alone (E055):

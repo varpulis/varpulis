@@ -901,8 +901,24 @@ them. A name of no source, and a field that a source does not give, are refused
 as above; [what a match does not hold](../reference/joins.md#names-a-match-does-not-hold)
 says which of them load where a source comes from outside.
 
-A name alone is a field of the event at hand, when it has one; else the alias
-of a step is the event that the step took:
+Where the names cannot be told, any is accepted: after a `.score()` or a
+`.process()`, and in the events of a type that an `event` declares.
+So are those of a stream whose name an `event` declares too:
+declare it when events of that name also come from outside. Those of a type
+that a function emits (`emit Note(...)`) and no `event` declares may come
+from outside as well, so a name that no function gives it loads, and
+`varpulis check` warns about it (W055). It warns in the same way about a field
+that `event Alert` declares and that an `.emit as Alert(...)` of the program
+leaves out, where a stream reads it: give it there, or declare that it may be
+missing, `score: float?`.
+
+`true`, `false` and `null` are written so. `True`, `None` and `NULL` are names
+of fields, and refused unless an event declares one (E055).
+
+#### An event by its name
+
+The alias of a step, alone, is the event that the step took, as a map of its
+fields:
 
 ```vpl
 event Order:
@@ -922,32 +938,51 @@ stream Settled = Order as o -> Payment where order_id == o.id as p
     .emit(order: o, paid: p.paid)
 ```
 
-The event is a map of its fields, with its `timestamp`, in milliseconds, and
-its `event_type`: what `last(o)` gives. `o["amount"]`, `keys(o)` and, for a name
-that is computed, `get(o, name)` read it, and `o == p` compares the two maps. An
-alias that took no event, one side of an `or`, is null: `p is null` holds.
+The map has the `timestamp` of the event, in milliseconds, and its `event_type`:
+it is what `last(o)` gives. `o["amount"]`, `keys(o)` and, for a name that is
+computed, `get(o, name)` read it, and `o == p` compares two. An alias that took
+no event, one side of an `or`, is null: `p is null` holds.
+
+The body of a function reads the fields of the event it is called for, beside
+its parameters, and no event by its name (W055): give it the event as a
+parameter, as `is_large(o)` does.
 
 Other names are an event in the same way: on the match of a join, that of a
 source, `Payment is null` in a `left_join`; the alias of the event that a stream
 reads and, once it is declared, its type; in the condition of a step, those of
 the event it judges. `m.o` is the event of the step or of the source `o` in the
 match that `m` is: of the stream `m`, of one read `as m`, or of a step `m` that
-took it. `m.o.amount` is a field of it.
+took it. `m.o.amount` is a field of it. The match `m` itself is a flat map, with
+`o_amount` and no `o`: give a function `m.o`.
+
+The alias stands for the event until an operator gives other fields. After
+`.select(total: o.amount)`, `o` is refused (E055): give the event there too,
+`.select(order: o, total: o.amount)`, and read `order`.
 
 The alias of a closure, `all Order as o`, is several events, and is refused
 alone (E055): `last(o)` is the last of them, `collect(o)` their list and
 `count(o)` how many. So is that of a `NOT`, which takes none, and in the
 condition of a step the alias of a later one.
 
-A field of the event at hand comes first: one that its type declares, one that
-an operator gave, and the key of the pattern. An event that nothing declares may
-have a field of any name: compared, computed with, tested for null, read by a
-key or by a built-in function, `len(o)`, or given under its own name, the name is
-that field. Given to a function of the program, or as a value under another name,
-it is the event. In `Login as user -> Action where user is null as a`, with no
-declaration of `Action`, `user` is the field of the action, and `varpulis check`
-says that it could be the step (W055). Give the step another alias, or write
-`last(user)`, to read the event.
+A field of the event at hand comes first, where its type declares one of that
+name or an operator gives it. So does the key of a pattern: in a condition of a
+named pattern, that of its own `partition by`, and not of a stream that reads it.
+Else the events may still carry such a field, and what is around the name tells
+which of the two is read. For the event that a stream or a step reads `as user`:
+
+| `user` alone | Its type is declared, without `user` | Nothing declares its type |
+|---|---|---|
+| Given to a function of the program, or as a value under another name: `is_valid(user)`, `.emit(login: user)` | the event | the event |
+| Tested for null, read by a key or by a built-in function, given under its own name: `user is null`, `user["id"]`, `len(user)`, `.emit(user: user)` | the event | the field |
+| Compared or computed with: `user == "ann"`, `user ?? "none"` | the field (W034) | the field |
+
+Declare the field in the `event` when your events carry it. In
+`Login as user -> Action where user is null as a`, with no declaration of
+`Action`, `user` is the field of the action, and `varpulis check` says that it
+could be the step (W055). Give the step another alias, or write `last(user)`, to
+read the event.
+
+#### A name before a dot
 
 Before a dot the alias comes first. `user.id` is the first of these that there
 is, in every expression:
@@ -963,25 +998,9 @@ is, in every expression:
 
 The first two decide: where the event of the step `user` has no field `id`,
 `user.id` has no value, and no other field is read in its place. A field
-`user_id` is none of these, and is read as `user_id`.
-
-The body of a function reads the fields of the event it is called for, beside
-its parameters. A name that no match of a join it is called for holds is
-refused where the body reads it.
-
-Where the names cannot be told, any is accepted: after a `.score()` or a
-`.process()`, and in the events of a type that an `event` declares.
-So are those of a stream whose name an `event` declares too:
-declare it when events of that name also come from outside. Those of a type
-that a function emits (`emit Note(...)`) and no `event` declares may come
-from outside as well, so a name that no function gives it loads, and
-`varpulis check` warns about it (W055). It warns in the same way about a field
-that `event Alert` declares and that an `.emit as Alert(...)` of the program
-leaves out, where a stream reads it: give it there, or declare that it may be
-missing, `score: float?`.
-
-`true`, `false` and `null` are written so. `True`, `None` and `NULL` are names
-of fields, and refused unless an event declares one (E055).
+`user_id` is none of these, and is read as `user_id`. In the body of a function,
+a name that no match of a join it is called for holds is refused where the body
+reads it.
 
 ### Stream with Projection
 
@@ -1181,7 +1200,7 @@ stream ValidOrders = OrderEvent as o
 ```
 
 A function takes the fields it reads, each a parameter, or a whole event, by its
-alias: `is_large(o)` in [the names an event holds](#the-names-an-event-holds). It
+alias: `is_large(o)` in [An event by its name](#an-event-by-its-name). It
 is called by its name, with as many arguments as it has parameters:
 `calculate_total(price, 3)`. An argument may carry the name of the parameter
 at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
