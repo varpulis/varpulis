@@ -1979,22 +1979,30 @@ impl SaseEngine {
     /// is due at its deadline from now on, among the others
     /// ([`Self::earliest_deadline`], [`Self::complete_through`]).
     ///
+    /// So are some of those that it finds past their deadline alone, where they
+    /// are more than one run cap in all: the earliest deadlines first. Under
+    /// `partition by`, where each key has a cap of its own, no other cap holds
+    /// them, as [`Self::open_kept`] holds those that wait for a step.
+    ///
     /// A host whose clock goes through several times in one go, each a close,
     /// calls it first: a late run can be over by the last of them and due at
     /// one of the first.
     pub fn end_lateness(&mut self, clock: DateTime<Utc>) {
         let mut due = None;
-        while let Some((end, key, held)) = self.partition_deadlines.late_over_by(clock) {
-            let partition = self.partitioned_runs.get_mut(&key);
+        while let Some(those) = self.partition_deadlines.no_more_late(clock, self.max_runs) {
+            let key = those.key.as_ref();
+            let partition = key.and_then(|key| self.partitioned_runs.get_mut(key));
             let runs = partition.into_iter().flat_map(|of| of.runs.iter_mut());
             let deadlines = &mut self.partition_deadlines;
-            let first = no_longer_late(runs, held, |run| deadlines.no_longer_late(run, end, &key));
+            let found = |run: &mut Run| deadlines.no_longer_late(run, &those);
+            let first = no_longer_late(runs, those.held, found);
             due = due.into_iter().chain(first).min();
         }
-        while let Some((end, held)) = self.listed_deadlines.late_over_by(clock) {
+        while let Some(those) = self.listed_deadlines.no_more_late(clock, self.max_runs) {
             let deadlines = &mut self.listed_deadlines;
             let runs = self.runs.iter_mut();
-            let first = no_longer_late(runs, held, |run| deadlines.no_longer_late(run, end));
+            let found = |run: &mut Run| deadlines.no_longer_late(run, &those);
+            let first = no_longer_late(runs, those.held, found);
             due = due.into_iter().chain(first).min();
         }
         if due.is_some() {
@@ -4778,13 +4786,9 @@ impl SaseEngine {
             // the step it waits for (`keep_aside`).
             if run.event_time_excludes(event.timestamp) {
                 if trend
-                    && self.trends.ends_at(
-                        &self.nfa,
-                        run,
-                        &event,
-                        mode,
-                        self.evaluator.as_deref(),
-                    )
+                    && self
+                        .trends
+                        .ends_at(&self.nfa, run, &event, mode, self.evaluator.as_deref())
                 {
                     let steps = self.steps.as_ref();
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {

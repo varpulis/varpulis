@@ -2128,6 +2128,129 @@ stream Late = Unacked.emit(id: o.id)
         ]
     );
     assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+
+    // Here an `Ack` passes the deadline of the one that waits on.
+    let lines = "@0s Ack { id: 99 }
+@10s Order { id: 1 }
+@3s Order { id: 2 }
+@9s Ack { id: 99 }
+@11s Order { id: 3 }
+@30s Ack { id: 99 }
+";
+    let (alerts, losses) = given_at_most(Some(2), vpl, lines, "Late");
+    let wanted = ["11: Late id=2 @8", "30: Late id=1 @15", "30: Late id=3 @16"];
+    assert_eq!(alerts, wanted);
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+}
+
+/// With a key of its own for each order, as many waits stay past their deadline
+/// over all the keys as the maximum of open runs: the others give their match,
+/// the earliest deadline first. A run that waits for a step gives none.
+#[test]
+fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
+    let rule = |steps: &str, clause: &str| {
+        format!("pattern P = {steps} within 10s partition by id\n\nstream Late = P{clause}\n    .emit(id: o.id)\n")
+    };
+    let absence = rule("Order as o -> NOT Ack", "");
+    let (day, hour) = ("@86400s Order { id: 99 }\n", "@3600s Order { id: 99 }\n");
+    // The orders of an hour are behind one stamped a day ahead: one in four is
+    // acknowledged, and each `Ack` passes the deadlines of those before it.
+    let mut ahead = day.to_string();
+    for id in 0..16 {
+        ahead += &format!("@{}s Order {{ id: {id} }}\n", 5 * id);
+        if id % 4 == 0 {
+            ahead += &format!("@{}s Ack {{ id: {id} }}\n", 5 * id + 3);
+        }
+    }
+    ahead += "@200s Ack { id: 98 }\n";
+    let past_an_order_ahead = vec![
+        "43: Late id=1 @15",
+        "63: Late id=2 @20",
+        "63: Late id=3 @25",
+        "63: Late id=5 @35",
+        "200: Late id=6 @40",
+        "200: Late id=7 @45",
+        "200: Late id=9 @55",
+        "200: Late id=10 @60",
+        "end: Late id=11 @65",
+        "end: Late id=13 @75",
+        "end: Late id=14 @80",
+        "end: Late id=15 @85",
+    ];
+
+    // The orders of a site an hour behind another, one in two acknowledged: none
+    // of these gives an alert.
+    let mut behind = format!("{hour}@3601s Ack {{ id: 99 }}\n");
+    for id in 0..12 {
+        behind += &format!("@{}s Order {{ id: {id} }}\n", 10 * id);
+        if id % 2 == 1 {
+            behind += &format!("@{}s Ack {{ id: {id} }}\n", 10 * id + 3);
+        }
+    }
+    let of_a_site_behind = vec![
+        "73: Late id=0 @10",
+        "93: Late id=2 @30",
+        "113: Late id=4 @50",
+        "end: Late id=6 @70",
+        "end: Late id=8 @90",
+        "end: Late id=10 @110",
+    ];
+
+    // One order in two is paid.
+    let mut paid = day.to_string();
+    for id in 0..16 {
+        paid += &format!("@{}s Order {{ id: {id} }}\n", 5 * id);
+        if id % 2 == 1 {
+            paid += &format!("@{}s Pay {{ id: {id} }}\n", 5 * id + 1);
+        }
+    }
+    paid += "@200s Ack { id: 98 }\n";
+    let of_those_paid = vec![
+        "200: Late id=1 @15",
+        "200: Late id=3 @25",
+        "200: Late id=5 @35",
+        "200: Late id=7 @45",
+        "end: Late id=9 @55",
+        "end: Late id=11 @65",
+        "end: Late id=13 @75",
+        "end: Late id=15 @85",
+    ];
+
+    let mut read = format!("{hour}@3601s Reading {{ id: 99 }}\n");
+    for id in 0..6 {
+        read += &format!(
+            "@{0}0s Order {{ id: {id} }}\n@{0}1s Reading {{ id: {id} }}\n",
+            id
+        );
+    }
+    let of_a_closure = vec![
+        "50: Late id=0 @10",
+        "end: Late id=1 @20",
+        "end: Late id=2 @30",
+        "end: Late id=3 @40",
+        "end: Late id=4 @50",
+        "end: Late id=5 @60",
+    ];
+
+    let rows = [
+        (absence.clone(), ahead, past_an_order_ahead),
+        (absence, behind, of_a_site_behind),
+        (
+            rule("Order as o -> Pay as p -> NOT Ack", ""),
+            paid,
+            of_those_paid,
+        ),
+        (
+            rule("Order as o -> all Reading as r", "\n    .longest()"),
+            read,
+            of_a_closure,
+        ),
+    ];
+    for (vpl, lines, wanted) in rows {
+        let (given, losses) = given_at_most(Some(4), &vpl, &lines, "Late");
+        assert_eq!(given, wanted, "{vpl}");
+        assert_eq!(losses.runs_dropped + losses.runs_evicted, 0, "{vpl}");
+    }
 }
 
 /// A window waits for an alert that comes late, in the stream of the pattern as
@@ -2491,7 +2614,11 @@ fn a_rise_gives_its_place_to_the_next() {
             input += &format!("@{}s T {{ v: {v} }}\n", start + v);
         }
         let next = start + 20;
-        let call = if next < 340 { next.to_string() } else { "end".to_string() };
+        let call = if next < 340 {
+            next.to_string()
+        } else {
+            "end".to_string()
+        };
         rises.push(format!("{call}: Rise n=2 @{}", start + 10));
     }
     for form in forms {
