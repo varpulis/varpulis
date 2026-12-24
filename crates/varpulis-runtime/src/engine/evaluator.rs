@@ -2325,7 +2325,14 @@ fn topic_part<'e>(part: &TopicPart, event: &'e Event) -> Option<Cow<'e, Value>> 
                 pay_steps(1)?;
                 pay_walk(name.len())?;
             }
-            event.path(names.iter().map(|name| &**name))
+            let each = names.iter().map(|name| &**name);
+            match &**names {
+                // `m.o.x`, written `m.o..x` where `m.o` is an event.
+                [of, name, alone, ..] if alone.is_empty() => {
+                    event.path_in([of, name], each.skip(3))
+                }
+                _ => event.path(each),
+            }
         }
     }
 }
@@ -3660,6 +3667,8 @@ fn eval_inner(
             }
         }
 
+        // An event, by its name alone, as the load writes it.
+        Expr::Member { expr, member } if member.is_empty() => steps::whole(expr, event, ctx),
         Expr::Member {
             expr: object,
             member,
@@ -3852,8 +3861,8 @@ fn eval_inner(
 }
 
 /// The name of the event at hand that `expr` reads by the alias of its
-/// source: `b` for `s.b`. `None` for anything else, and when the program
-/// binds `s`.
+/// source: `b` for `s.b`. `None` for anything else, for the event itself,
+/// `s.` as the load writes `s` alone, and when the program binds `s`.
 fn read_by_the_alias<'e>(
     expr: &'e Expr,
     ctx: &SequenceContext,
@@ -3864,6 +3873,7 @@ fn read_by_the_alias<'e>(
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
             matches!(&**expr, Expr::Ident(name) if name == alias && !bindings.contains_key(alias))
                 .then_some(member.as_str())
+                .filter(|member| !member.is_empty())
         }
         _ => None,
     }
@@ -3879,7 +3889,8 @@ fn read_by_the_alias<'e>(
 /// has a `member` or not.
 ///
 /// `s.b.x`, by the alias `s` of the source, is `b.x` of the event at hand.
-/// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`.
+/// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`, and
+/// `m.b.x`, where `m.b` is an event, the event it names ([`steps::alone`]).
 /// Any other object is evaluated, and an entry of its map is read. A step,
 /// and one for each 256 bytes of the names looked up.
 fn member_of(
@@ -3909,6 +3920,8 @@ fn member_of(
     } else if let Some(name) = read_by_the_alias(object, ctx, bindings) {
         pay_walk(name.len())?;
         name
+    } else if let Some(named) = steps::is_alone(object) {
+        return read(steps::alone(named, event, ctx)?, member).map(Cow::into_owned);
     } else if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
         pay_steps(1)?;
         return read(taken?, member).map(Cow::into_owned);

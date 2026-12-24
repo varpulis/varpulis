@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use super::constants::MOST_ALIASES;
 use super::suggest::did_you_mean;
 use super::{Severity, Validator};
 use crate::ast::{Program, Stmt};
@@ -26,6 +27,8 @@ pub(super) struct Declared {
     events: Vec<Event>,
     /// The place of each in `events`, by its name.
     places: HashMap<String, usize>,
+    /// What each `type` stands for: `None` for one that has fields.
+    types: HashMap<String, Option<Type>>,
     /// The types that hold a `float`.
     pub(super) floats: Floats,
 }
@@ -44,6 +47,10 @@ impl Declared {
         let mut declared = Self::default();
         declared.floats.add(program);
         for stmt in &program.statements {
+            if let Stmt::TypeDecl { name, ty, .. } = &stmt.node {
+                let types = &mut declared.types;
+                types.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
             let Stmt::EventDecl {
                 name,
                 extends,
@@ -91,6 +98,47 @@ impl Declared {
     pub(super) fn field(&self, event: &str, field: &str) -> Option<&Type> {
         self.lineage(self.get(event))
             .find_map(|e| e.types.get(field))
+    }
+
+    /// The type that `ty` stands for: what `type A = B` names, and the type of
+    /// a value that may be missing.
+    pub(super) fn followed<'t>(&'t self, ty: &'t Type) -> &'t Type {
+        let mut ty = ty;
+        // `type T = T` leads to itself.
+        for _ in 0..MOST_ALIASES {
+            ty = match ty {
+                Type::Optional(inner) => inner,
+                Type::Named(name) => match self.types.get(name) {
+                    Some(Some(named)) => named,
+                    _ => return ty,
+                },
+                _ => return ty,
+            };
+        }
+        ty
+    }
+
+    /// Whether a value of type `ty` is an object. `None` where it may be one,
+    /// and may not.
+    pub(super) fn is_an_object(&self, ty: &Type) -> Option<bool> {
+        match self.followed(ty) {
+            Type::Map(..) | Type::Record(_) => Some(true),
+            // Nothing is known of a name that nothing declares, but for `map`.
+            Type::Named(name) => {
+                let has_fields = matches!(self.types.get(name), Some(None));
+                (has_fields || self.contains(name) || name == "map").then_some(true)
+            }
+            Type::Any | Type::Unknown | Type::Optional(_) | Type::Stream(_) => None,
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Str
+            | Type::Timestamp
+            | Type::Duration
+            | Type::Null
+            | Type::Array(_)
+            | Type::Tuple(_) => Some(false),
+        }
     }
 
     /// The names of the fields of `event`, its own first; none when it is

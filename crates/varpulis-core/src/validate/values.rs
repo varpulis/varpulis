@@ -248,7 +248,7 @@ fn statement<'p>(
             ..
         } => {
             let events = names::of_the_steps(pattern);
-            for (e, reads) in &shapes.pattern(pattern) {
+            for (e, reads) in &shapes.pattern(pattern, partition_by.as_ref()) {
                 if let Reads::Step(step) = reads {
                     let at = At::of(reads).decided(decided).over(&events);
                     filter(v, e, at.unheard(emitting), &step.place(), span);
@@ -699,8 +699,9 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         Expr::Block { stmts, result } => {
             // Each name is bound from its `let` on.
             let mut bound = within.names(std::iter::empty());
+            let kept = within.using(Use::Taken);
             for (name, _, value, _) in stmts {
-                expr(v, value, within.binding(&bound), span);
+                expr(v, value, kept.binding(&bound), span);
                 bound.bind(name);
             }
             expr(v, result, within.binding(&bound), span);

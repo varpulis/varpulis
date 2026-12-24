@@ -10,7 +10,6 @@ use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
-use super::constants::MOST_ALIASES;
 use super::scope::*;
 use super::shapes::{naming, Naming, Shape, Shapes, OF_A_MATCH};
 use super::suggest::did_you_mean;
@@ -992,13 +991,26 @@ fn check_stream_ops<'p>(
                     );
                 }
                 if op_idx <= of_the_source {
+                    // A key is a field: `o.k` is the field `k` of the event read as
+                    // `o`, and `o` alone the field `o`.
+                    let of_the_event = event(v);
+                    let field = match expr {
+                        Expr::Member { expr, member } => match &**expr {
+                            Expr::Ident(of) if of_the_event.is_named(of) => Some(member),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let field = field.map(|field| Expr::Ident(field.clone()));
+                    let no_alias = HashMap::new();
                     let known = Known {
                         fields: &bare_fields,
-                        aliases: &alias_to_event,
+                        aliases: if in_sequence { &alias_to_event } else { &no_alias },
                         has_enrich,
                         event: &event,
                     };
-                    check_bare_names(v, expr, &known, ".partition_by()", op_span);
+                    let key = field.as_ref().unwrap_or(expr);
+                    check_bare_names(v, key, &known, ".partition_by()", op_span);
                 }
             }
             StreamOp::Within(expr) => {
@@ -1449,7 +1461,7 @@ fn check_chain(v: &mut Validator, root: &str, event: &str, chain: &[&str], span:
     let object = || declared.field(event, root).filter(|_| root == event);
     let (ty, entries) = match declared.field(event, first) {
         Some(ty) => (ty, &chain[1..]),
-        None => match object().filter(|ty| may_hold_entries(followed(v, ty))) {
+        None => match object().filter(|ty| may_hold_entries(declared.followed(ty))) {
             Some(ty) => (ty, chain),
             None => return check_declared_field(v, event, first, span),
         },
@@ -1465,7 +1477,7 @@ fn check_chain(v: &mut Validator, root: &str, event: &str, chain: &[&str], span:
 fn undeclared_entry(v: &Validator, ty: &Type, entries: &[&str]) -> Option<(String, String)> {
     let mut ty = ty;
     for &entry in entries {
-        let Type::Named(name) = followed(v, ty) else {
+        let Type::Named(name) = v.declared.followed(ty) else {
             return None;
         };
         let fields = &v.symbols.types.get(name)?.fields;
@@ -1484,24 +1496,6 @@ fn undeclared_entry(v: &Validator, ty: &Type, entries: &[&str]) -> Option<(Strin
         ty = next;
     }
     None
-}
-
-/// The type that `ty` stands for: what `type A = B` names, and the type of a
-/// value that may be missing.
-fn followed<'t>(v: &'t Validator, ty: &'t Type) -> &'t Type {
-    let mut ty = ty;
-    // `type T = T` leads to itself.
-    for _ in 0..MOST_ALIASES {
-        ty = match ty {
-            Type::Optional(inner) => inner,
-            Type::Named(name) => match v.aliases.get(name) {
-                Some(named) => named,
-                None => return ty,
-            },
-            _ => return ty,
-        };
-    }
-    ty
 }
 
 /// Whether a value of type `ty` may have entries, which a name reads after a
@@ -1589,6 +1583,8 @@ impl Known<'_, '_> {
     /// a word that is something else, or refused as such (E055).
     fn has(&self, v: &Validator, name: &str) -> bool {
         self.aliases.contains_key(name)
+            // `Order`, the type of an event read as `o`.
+            || self.aliases.values().any(|event_type| event_type == name)
             || every_event_has(name)
             || self.fields.iter().any(|field| field == name)
             || v.symbols.variables.contains_key(name)

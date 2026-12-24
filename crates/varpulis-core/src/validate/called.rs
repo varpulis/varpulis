@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
+use super::calls::{At, Mode};
 use super::results::{calls, function_bodies};
 use super::shapes::{Reads, Shape, Shapes, StepReads};
 use super::Validator;
@@ -35,8 +36,9 @@ pub(super) struct CalledFor<'a, 'p> {
 enum Call<'p> {
     /// On this event, at this place.
     On(Rc<Shape<'p>>, Span),
-    /// In the condition of a step, which reads the steps before it too.
-    InAStep(StepReads<'p>),
+    /// In the condition of a step at this place, which reads the steps before it
+    /// too.
+    InAStep(StepReads<'p>, Span),
 }
 
 /// The aliases that the matches which a function is called for are read by.
@@ -53,10 +55,11 @@ pub(super) struct Aliases<'p> {
 /// The calls of a function.
 #[derive(Default)]
 pub(super) struct Called<'p> {
+    pub(super) function: &'p str,
     events: Events<'p>,
     pub(super) aliases: Aliases<'p>,
-    /// The conditions of steps that call it.
-    conditions: Vec<StepReads<'p>>,
+    /// The conditions of steps that call it, each with the place of a call.
+    conditions: Vec<(StepReads<'p>, Span)>,
     /// The address of each of the events and of the steps kept above, with the
     /// place of the step judged, to have each once.
     seen: BTreeSet<(*const (), usize)>,
@@ -69,6 +72,17 @@ impl<'p> Called<'p> {
         let mut events = self.events.iter();
         let of_a_join = events.any(|(event, _)| event.is_of_a_join());
         (of_a_join && self.conditions.is_empty()).then_some(&self.events)
+    }
+
+    /// The place `at`, in the body, on each event and in each condition of a step
+    /// that the function is called for, with the place of the call.
+    pub(super) fn each<'a>(&'a self, at: At<'a, 'p>) -> impl Iterator<Item = (At<'a, 'p>, Span)> {
+        let events = self.events.iter();
+        let events = events.map(|(event, call)| (Mode::Event(event), *call));
+        let steps = self.conditions.iter();
+        let steps = steps.map(|(step, call)| (Mode::Step(step), *call));
+        let each = events.chain(steps);
+        each.map(move |(mode, call)| (at.reading(mode), call))
     }
 
     /// Whether `call` is a new one.
@@ -84,12 +98,12 @@ impl<'p> Called<'p> {
                 }
                 new
             }
-            Call::InAStep(step) => {
+            Call::InAStep(step, span) => {
                 let new = self.seen.insert((Rc::as_ptr(&step.steps).cast(), step.at));
                 if new {
                     self.aliases.steps.extend(step.aliases());
                     self.aliases.events.extend(step.event.names_of_itself());
-                    self.conditions.push(step.clone());
+                    self.conditions.push((step.clone(), *span));
                 }
                 new
             }
@@ -141,7 +155,7 @@ pub(super) fn of_functions<'p>(
                         Reads::Event(event) | Reads::Item(event) => {
                             Call::On(Rc::clone(event), span)
                         }
-                        Reads::Step(step) => Call::InAStep(step.clone()),
+                        Reads::Step(step) => Call::InAStep(step.clone(), span),
                         // Refused where it is.
                         Reads::AtLoad => continue,
                     };
@@ -149,10 +163,12 @@ pub(super) fn of_functions<'p>(
                     todo.extend(functions.map(|function| (function, call.clone())));
                 }
             }
-            Stmt::PatternDecl { expr, .. } => {
-                for (condition, reads) in shapes.pattern(expr) {
+            Stmt::PatternDecl {
+                expr, partition_by, ..
+            } => {
+                for (condition, reads) in shapes.pattern(expr, partition_by.as_ref()) {
                     if let Reads::Step(step) = reads {
-                        let call = Call::InAStep(step);
+                        let call = Call::InAStep(step, stmt.span);
                         let functions = called_in(condition).into_iter();
                         todo.extend(functions.map(|function| (function, call.clone())));
                     }
@@ -166,7 +182,9 @@ pub(super) fn of_functions<'p>(
     todo.reverse();
     let mut called: BTreeMap<&'p str, Called<'p>> = BTreeMap::new();
     while let Some((function, call)) = todo.pop() {
-        if called.entry(function).or_default().add(&call) {
+        let calls = called.entry(function).or_default();
+        calls.function = function;
+        if calls.add(&call) {
             let callees = bodies[function].calls.iter();
             todo.extend(callees.map(|callee| (*callee, call.clone())));
         }

@@ -345,6 +345,21 @@ impl Event {
         }
     }
 
+    /// The event that `name` alone is, read on this one, where it is no field
+    /// of it: the last that the step of that name took, the one of that source
+    /// of the join, or this one, by its type. None where the step or the
+    /// source has no event, and for a name of nothing here.
+    ///
+    /// The program is written so at its load ([`crate::validate`]): which
+    /// names are fields is said there, once.
+    #[doc(hidden)]
+    pub fn named(&self, name: &str) -> Option<&Self> {
+        if let Some(part) = self.part(name) {
+            return part.last().map(|event| &**event);
+        }
+        (name.is_empty() || *name == *self.event_type).then_some(self)
+    }
+
     /// What the step or the source `name` of this match gives for `member`, or
     /// what the first of its sources does, in whose match a step or a source
     /// has the name.
@@ -373,10 +388,19 @@ impl Event {
         let Some(member) = names.next() else {
             return self.read(first);
         };
-        names.try_fold(self.member(first, member)?, |value, name| match value {
-            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
-            _ => None,
-        })
+        inside(self.member(first, member)?, names)
+    }
+
+    /// What `names` read in the event `of.name`: its field first, and each after
+    /// it in the map read so far.
+    #[doc(hidden)]
+    pub fn path_in<'n>(
+        &self,
+        [of, name]: [&str; 2],
+        mut names: impl Iterator<Item = &'n str>,
+    ) -> Option<Cow<'_, Value>> {
+        let event = self.named(of)?.named(name)?;
+        inside(event.read(names.next()?)?, names)
     }
 
     /// The field `name.member`.
@@ -384,6 +408,17 @@ impl Event {
     fn field_of(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         self.get(&[name, ".", member].concat()).map(Cow::Borrowed)
     }
+}
+
+/// What `names` read in `value`, each in the map that those before it read.
+fn inside<'e, 'n>(
+    value: Cow<'e, Value>,
+    mut names: impl Iterator<Item = &'n str>,
+) -> Option<Cow<'e, Value>> {
+    names.try_fold(value, |value, name| match value {
+        Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

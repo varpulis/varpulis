@@ -1435,7 +1435,9 @@ fn a_topic_reads_a_name_as_an_emit_does() {
             let no_string = with_one.is_empty()
                 && !of_the_emit.1.contains("error[E055]")
                 && of_the_topic.1.contains("`+` joins strings, and");
-            if of_the_emit != of_the_topic && !no_string {
+            // An event whole is a value to give, and no topic.
+            let is_whole = with_one.is_empty() && of_the_topic.1.contains("it stands for an event");
+            if of_the_emit != of_the_topic && !no_string && !is_whole {
                 writeln!(
                     wrong,
                     "{to}said {of_the_topic:?}\nof the emit {of_the_emit:?}, {wanted:?}\n"
@@ -1469,7 +1471,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
         assert!(values > before, "no name has a value\n{above}");
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert_eq!((values, missing, refused), (482, 1451, 584));
+    assert_eq!((values, missing, refused), (488, 1451, 578));
 }
 
 /// After an `.emit()`, the topic of a `.to()` reads the event that it made,
