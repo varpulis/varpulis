@@ -590,13 +590,9 @@ fn read_each(engine: &mut varpulis_runtime::Engine, events: &[(&str, i64)]) -> V
     engine.take_collected_outputs()
 }
 
-/// Test that a checkpoint has one place for each event, whatever holds it, a
-/// window, a run and its closure, a join, a match or an inbox, and that all of
-/// them share the event again after a restore: the engine then writes the same
-/// list, with one event for each place.
-#[test]
-fn test_what_held_an_event_shares_it_after_a_restore() {
-    const HOLD: &str = "\
+/// Streams that hold the same events: a window, one by key, two joins, a run
+/// with a closure, one in an `and`, a match in a window, and an inbox.
+const HOLD: &str = "\
 stream Window = B
     .window(1h)
     .aggregate(n: count())
@@ -634,8 +630,27 @@ stream Count = D
 stream Waits = Count as c -> B as b
     .within(1h)
     .emit(n: b.n)
+
+stream Alone = left_join(B, C)
+    .on(B.k == C.k)
+    .window(1h)
+    .emit(n: B.n)
+
+pattern InAnyOrder = (C as c and B where n > c.n as b) within 1h
+
+stream Both = InAnyOrder
+    .emit(n: b.n)
 ";
-    let first = after(HOLD, &[("D", 0), ("A", 11), ("B", 12), ("B", 13)]);
+
+/// What they read before a checkpoint, which has each of them.
+const HELD: &[(&str, i64)] = &[("D", 0), ("A", 11), ("B", 12), ("B", 13)];
+
+/// Test that a checkpoint has one place for each event, whatever holds it, and
+/// that all of them share the event again after a restore: the engine then
+/// writes the same list, with one event for each place.
+#[test]
+fn test_what_held_an_event_shares_it_after_a_restore() {
+    let first = after(HOLD, HELD);
     let cp = first.create_checkpoint();
     let types = cp.events.iter().map(|event| event.event_type.as_str());
     let mut types: Vec<_> = types.collect();
@@ -657,6 +672,46 @@ stream Waits = Count as c -> B as b
         given
     };
     assert_eq!(gives(second), gives(first));
+}
+
+/// Test that a checkpoint is refused where a part of it, whichever it is, names
+/// an event that the checkpoint does not have, with the name of its stream.
+#[test]
+fn test_a_part_that_names_an_event_that_is_not_there_is_refused() {
+    let mut engine = after(HOLD, HELD);
+    let cp = serde_json::to_value(engine.create_checkpoint()).unwrap();
+    let first_key = |of: &str| {
+        let keys = cp.pointer(of).and_then(serde_json::Value::as_object);
+        keys.unwrap().keys().next().unwrap().clone()
+    };
+    let by_key = first_key("/window_states/Keyed/partitions");
+    let joined = first_key("/join_states/Join/buffers/A");
+    let run = |of: &str, held: &str| format!("/sase_states/{of}/active_runs/0/{held}");
+    for (stream, path) in [
+        ("Window", "/window_states/Window/events/0".to_string()),
+        (
+            "Keyed",
+            format!("/window_states/Keyed/partitions/{by_key}/events/0"),
+        ),
+        ("Join", format!("/join_states/Join/buffers/A/{joined}/0/1")),
+        ("Alone", "/join_states/Alone/unmatched/0/event".to_string()),
+        ("Run", run("Run", "stack/0/event")),
+        ("Run", run("Run", "captured/a")),
+        ("Run", run("Run", "closures/0/events/0")),
+        ("Both", run("Both", "and_waiting/0")),
+        ("Waits", "/waiting/streams/Waits/items/0/event".to_string()),
+    ] {
+        let mut changed = cp.clone();
+        let place = changed
+            .pointer_mut(&path)
+            .unwrap_or_else(|| panic!("{path}\n{cp}"));
+        assert!(place.is_u64(), "{path}: {place}");
+        *place = serde_json::json!(5);
+        let changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
+        let refused = engine.restore_checkpoint(&changed).unwrap_err().to_string();
+        let says = format!("stream '{stream}' holds an event that the checkpoint does not have");
+        assert!(refused.contains(&says), "{path}: {refused}");
+    }
 }
 
 /// Test that a restore changes an event for the runs alone, where the engine
