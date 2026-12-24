@@ -1020,10 +1020,31 @@ fn a_field_declared_a_date_by_each_of_its_names() {
             "C as c\n    -> all Pair as p\n    -> C as d\n    .within(1h)",
             "first(p).a_l < p[0].b_r",
         ),
+        // By the match and its step.
+        (after_a_pair, "p.a.l < p.b.r"),
+        (after_a_pair, "p.b.r - p.a.l == 1h"),
+        (
+            "Pair as p\n    -> E where p.a.l < r and p.b.r > l as e\n    .within(1h)",
+            "e.k == 1",
+        ),
+        // In a step, by the type of its event or by the stream that it reads.
+        (
+            "C as c\n    -> E where E.l < E.r as e\n    .within(1h)",
+            "c.k == 1",
+        ),
+        (
+            "C as c\n    -> Read where Read.l < Read?.r and E.l < E[\"r\"] as e\n    .within(1h)",
+            "c.k == 1",
+        ),
+        (
+            "C as c\n    -> Pair where Pair.a.l < Pair.b_r as p\n    .within(1h)",
+            "c.k == 1",
+        ),
         // In a join.
         ("Both", "A?.l < B?.r"),
         ("Both", "Both.l < Both.r"),
         ("Both as j\n    -> C as c\n    .within(1h)", "j_l < j.B.r"),
+        ("Both as j\n    -> C as c\n    .within(1h)", "j.A.l < j.B.r"),
         (with_a_pair, "Pair.a_l < Pair?.b_r"),
         (with_a_pair, "a.l < b.r"),
         (with_a_pair, "a_l < b_r"),
@@ -1087,6 +1108,128 @@ fn a_field_declared_a_date_by_each_of_its_names() {
         assert!(read.contains(&x), "{row:?}");
     }
     assert_eq!(read.len(), are_dates.len(), "{read:?}");
+}
+
+/// In a step, `T.elapsed` is `elapsed`, on a type and on a stream that filters it, and
+/// the numbers of a match are those of its step by either name.
+#[test]
+fn a_duration_by_the_type_of_a_step_and_by_a_match() {
+    let declared = "event A:\n    at: timestamp\n    elapsed: duration\n\
+                    event T:\n    n: int\n    at: timestamp\n    elapsed: duration\n\
+                    stream F = T\n    .where(n >= 0)\n\
+                    stream M = A as a\n    -> T as b\n    .within(1h)\n";
+    let day = 1_767_225_600_000_i64;
+    let given = [
+        (Value::Int(4000), Value::Int(day)),
+        (Value::Int(6000), Value::Int(day + 1000)),
+        (Value::str("6s"), Value::str("2026-01-01T01:00:01+01:00")),
+        (Value::str("4s"), Value::str("2026-01-01")),
+        (Value::Float(5000.5), Value::Float(day as f64 + 0.5)),
+        (Value::str("soon"), Value::str("never")),
+    ];
+    let of = |ty: &str, (n, (elapsed, at)): (usize, &(Value, Value))| {
+        let event = Event::new(ty).with_field("n", n as i64);
+        let event = event.with_field("elapsed", elapsed.clone());
+        event.with_field("at", at.clone())
+    };
+    // Each `T` a second after an `A`, which no other follows within the second.
+    let each = given.iter().enumerate();
+    let events: Vec<Event> = each
+        .flat_map(|row| [of("A", (0, &given[0])), of("T", row)])
+        .collect();
+    let read = |step: &str, test: &str| {
+        let program = format!(
+            "{declared}stream S = A as a\n    -> {step} where {test} as t\n    .within(1s)\n    \
+             .emit(n: t.n)"
+        );
+        let (emits, _) = run(&program, events.clone());
+        let each = emits.iter().map(|emit| emit.to_json()["n"].clone());
+        serde_json::Value::Array(each.collect())
+    };
+    for (own, op, which) in [
+        ("elapsed", "> 5s", json!([1, 2, 4])),
+        ("elapsed", "== \"6000ms\"", json!([1, 2])),
+        ("elapsed", "- a.elapsed == 2s", json!([1, 2])),
+        ("at", "> a.at", json!([1, 2, 4])),
+        ("at", "- a.at == 1000", json!([1, 2])),
+        ("at", "in [@2026-01-01T00:00:01Z]", json!([1, 2])),
+    ] {
+        for (step, name) in [("T", ""), ("T", "T."), ("F", "F."), ("F", "T.")] {
+            let test = format!("{name}{own} {op}");
+            assert_eq!(read(step, &test), which, "a step on {step}: {test}");
+        }
+    }
+
+    let of_a_match = format!(
+        "{declared}stream S = M as m\n    -> T as t\n    .within(1h)\n    \
+         .emit(gap: m.b.at - m.a.at, by_field: m_b_at - m_a_at, \
+         sum: sum(m.b.elapsed), later: m.b.elapsed + 1s)"
+    );
+    let of_a_match = run(&of_a_match, [0, 3, 5].map(|at| events[at].clone()).to_vec()).0;
+    let of_a_match = of_a_match[0].to_json();
+    for (field, expected) in [
+        ("gap", json!(1000)),
+        ("by_field", json!(1000)),
+        ("sum", json!(6000.0)),
+        ("later", json!(7000)),
+    ] {
+        assert_eq!(of_a_match[field], expected, "{field}");
+    }
+}
+
+/// A program stopped after any event and put back from its snapshot gives what it gives
+/// when it does not stop, with a time in a run, in a window, in a key and in a field
+/// declared so.
+#[test]
+fn a_time_in_a_snapshot() {
+    let program = "event A:\n    n: int\n    at: timestamp\n    took: duration\n\
+        stream Held = A\n    .select(n: n, took: 5s, part: 1500us, day: @2026-01-01 + 1s)\n\
+        stream Run = Held as h\n    -> A where took < h.took and at >= h.day as a\n    \
+        .within(1h)\n    .emit(n: h.n, m: a.n, left: h.took - a.took, day: h.day)\n\
+        stream Each = Held as h\n    -> all A where took + 1s > h.took as b\n    \
+        -> A where at == b.at as a\n    .within(1h)\n    .each()\n    .emit(n: h.n, m: b.n, l: a.n)\n\
+        stream Window = Held\n    .window(3)\n    .aggregate(last: last(took), day: last(day))\n    \
+        .having(last == 5000 and day > @2026-01-01)\n    .emit(last: last, day: day)\n\
+        stream Key = Held\n    .partition_by(day)\n    .window(2)\n    .aggregate(n: count(), at: last(day))\n    \
+        .emit(n: n, at: at)\n";
+    let day = 1_767_225_600_000_i64;
+    let events = (0..8_i64).map(|n| {
+        let (at, took) = if n % 2 == 0 {
+            (Value::str("2026-01-01T01:00:02+01:00"), Value::str("4s"))
+        } else {
+            (Value::Int(day + 2000), Value::Int(4500))
+        };
+        let at_second = varpulis_engine::DateTime::from_timestamp(1_790_000_000 + n, 0);
+        let event = Event::new("A").with_timestamp(at_second.unwrap());
+        event
+            .with_field("n", n)
+            .with_field("at", at)
+            .with_field("took", took)
+    });
+    let events: Vec<Event> = events.collect();
+    let given = |cut: usize| {
+        let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+        let mut emits = Vec::new();
+        for (n, event) in events.iter().enumerate() {
+            if n == cut {
+                let snapshot = loaded.snapshot().unwrap();
+                loaded = Program::compile(program).unwrap();
+                loaded.restore(&snapshot).unwrap();
+            }
+            emits.extend(loaded.feed(event.clone()).unwrap());
+        }
+        emits.extend(loaded.end_of_input().unwrap());
+        let each = emits.iter().map(|emit| emit.to_json().to_string());
+        each.collect::<Vec<_>>()
+    };
+    let whole = given(events.len());
+    for stream in ["Run", "Each", "Window", "Key"] {
+        let is_of = |emit: &&String| emit.contains(&format!("\"{stream}\""));
+        assert!(whole.iter().any(|emit| is_of(&emit)), "{stream}: {whole:?}");
+    }
+    for cut in 1..events.len() {
+        assert_eq!(given(cut), whole, "after {cut} events");
+    }
 }
 
 /// So is the field of a struct, by its name or by its key. An element of a list and

@@ -93,9 +93,8 @@ struct Compared {
     with: CapturedRef,
     /// The time that each side is declared to hold.
     declared: [Option<Time>; 2],
-    /// Whether the two fields are compared as they are: none is declared so, and
-    /// nothing is computed.
-    as_they_are: bool,
+    /// Whether one of them is.
+    of_a_time: bool,
     /// Whether the earlier event is the one of the closure.
     of_the_closure: bool,
 }
@@ -108,16 +107,22 @@ impl Compared {
     #[inline(always)]
     fn holds(&self, own: Option<&Value>, base: Option<&Value>) -> Option<bool> {
         let (own, base) = (own?, base?);
+        if self.with.is_the_field() {
+            self.is_so(own, base)
+        } else {
+            self.is_so(own, &*self.with.from(base)?)
+        }
+    }
+
+    #[allow(clippy::inline_always)] // as `holds`
+    #[inline(always)]
+    fn is_so(&self, own: &Value, base: &Value) -> Option<bool> {
         // Of a field declared to hold a time, a text alone is read.
         let is_text = |value: &Value| matches!(value, Value::Str(_));
-        if self.as_they_are || (self.with.is_the_field() && !is_text(own) && !is_text(base)) {
-            return compare_at_once(own, base, self.op);
+        if self.of_a_time && (is_text(own) || is_text(base)) {
+            return compare_times_at_once((own, base), self.op, self.declared);
         }
-        let base = self.with.from(base)?;
-        if is_text(own) || is_text(&base) {
-            return compare_times_at_once((own, &base), self.op, self.declared);
-        }
-        compare_at_once(own, &base, self.op)
+        compare_at_once(own, base, self.op)
     }
 
     /// The field of the earlier event, which `run` holds under its alias.
@@ -145,7 +150,7 @@ impl Look {
             field: compared.field.to_owned(),
             op: compared.op,
             declared: compared.declared,
-            as_they_are: compared.captured.is_the_field() && compared.declared == [None, None],
+            of_a_time: compared.declared != [None, None],
             of_the_closure: compared.captured.alias == alias,
             with: compared.captured,
         });
