@@ -1721,7 +1721,9 @@ pub struct JoinCheckpoint {
     pub source_latest_ns: HashMap<String, i64>,
     /// The events of an outer join that are in no pair and still to come out
     /// alone, in the order they came. None in a snapshot written before they
-    /// waited: the version that wrote it gave each as it came.
+    /// waited: the version that wrote it gave each as it came. It stays the
+    /// last field: left out when empty, it would shift those after it in a
+    /// binary snapshot, which is positional.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched: Vec<UnmatchedCheckpoint>,
 }

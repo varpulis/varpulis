@@ -402,7 +402,7 @@ losses: values_left_out 1
 
 example: unpaid: Payment.order_id is null
 says: Outer Joins: "It comes out once the other source's clock has passed that
-  instant: o2 at the first payment stamped after 1 min 10 ms, whatever its
+  instant ... o2 at the first payment stamped after 1 min 10 ms, whatever its
   order". A payment of 1 min 10 ms can still match it, one of a millisecond
   later lets it out.
 events:
@@ -620,7 +620,7 @@ stream Later = left_join(Order, Payment)
     .where(Payment.order_id is null)
     .emit(order: Order.order_id)
 says: When an Event Comes Out Alone: "The lag is one window unless `lag:` sets
-  it, so when no payment comes at all, the order comes out at the first order
+  it ... so when no payment comes at all, the order comes out at the first order
   stamped after 9:10"; "with `.watermark(out_of_order: 30s)` or
   `.allowed_lateness(30s)`, a clock has to be 30 seconds further"; "At the end
   of the input, each order left comes out".
@@ -668,9 +668,9 @@ stream Counted = left_join(Order, PerMinute)
     .window(5m)
     .emit(order: Order.order_id, n: PerMinute.n)
 says: When an Event Comes Out Alone: "With payments counted by the minute, the
-  count that a payment of 9:03:50 opens is dated 9:04:50 and comes with the
-  first payment of 9:04:50 or later: until then the order waits for it, however
-  far the orders have gone."
+  count that a payment of 9:03:50 opens is dated 9:04:49.999999999 and comes
+  with the first payment of 9:04:50 or later: until then the order waits for it,
+  however far the orders have gone."
 events:
 @0s Order { order_id: "o1" }
 @230s Payment { order_id: "o1" }
@@ -684,8 +684,8 @@ losses: values_left_out 1
 
 example: stream UnpaidOrders = left_join(Order, Payment)
 says: Orders without a payment: "A left join gives each order that no payment
-  matched, once its 5 minutes have passed"; "at the end of the input, the join
-  gives every order left". The events of the table, then a payment of another
+  matched, once its 5 minutes have passed"; "the input ends: the join gives
+  every order left". The events of the table, then a payment of another
   order at 6m and an order at 7m.
 events:
 @0ms Order { order_id: "o1", amount: 10.0 }
@@ -748,8 +748,8 @@ end
 losses: filters_without_value 1, late_events 1
 
 example: stream UnpaidOrders = Unpaid
-says: Orders without a payment: "It emits once per order left unpaid, when
-  its 5 minutes have passed"; operators.md, Absence: "It waits for the clock
+says: Orders without a payment: "An absence says it of the payments that come
+  after the order"; operators.md, Absence: "It waits for the clock
   of the type that can cancel it ... the alert comes with the first event
   that takes that type's event time past the deadline". The measured events,
   then a Payment of another order at 6m.
@@ -764,8 +764,8 @@ events:
 end
 
 example: stream UnpaidOrders = Unpaid
-says: Orders without a payment: "once per order left unpaid, when its 5
-  minutes have passed"; operators.md, Absence: "A faster type does not
+says: Orders without a payment: "The absence waits for the clock of the
+  payments, however far the orders have gone"; operators.md, Absence: "A faster type does not
   decide it"; "The end of a replayed file releases the quiet types ... to the
   latest time read of the types feeding the pattern: an absence whose
   deadline that time has passed is raised, one whose deadline is later is
@@ -1014,9 +1014,9 @@ stream Orders = left_join(Order, Paid)
     .window(5m)
     .watermark(out_of_order: 2m)
     .emit(order: Order.order_id, paid: Paid.amount)
-says: Clocks and Bounds: "Write how far one type comes behind the other in the
-  `.watermark()` of the join: with `.watermark(out_of_order: 2m)`, that transfer
-  does".
+says: Clocks and Bounds: "Write how far the payments come behind one another in
+  the `.watermark()` of the join: with `.watermark(out_of_order: 2m)`, that
+  transfer matches the order".
 events:
 @0s Order { order_id: "a1" }
 @6m Card { order_id: "b2", amount: 20.0 }
@@ -1127,8 +1127,8 @@ stream PerMinute = Paid
     .window(1m)
     .aggregate(n: count())
     .emit(n: n)
-says: How Long a Join Waits: "events out of order, with nothing below waiting
-  | `.allowed_lateness(30s)` | the join holds more events, and a match dated
+says: How Long a Join Waits: "events out of order, with nothing below an inner
+  join waiting | `.allowed_lateness(30s)` | the join holds more events, and a match dated
   in a window that has closed below counts there in `late_events`": the
   window [10s, 70s) closes when both clocks reach 75s, before the match of
   21s.
