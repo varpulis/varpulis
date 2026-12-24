@@ -800,6 +800,63 @@ fn a_body_is_given_the_event_as_a_parameter() {
     }
 }
 
+/// Once an operator has given other fields, the alias of the event that the
+/// stream reads, and its type, are no event: the operator is to give it.
+#[test]
+fn an_event_is_given_by_the_operator_that_gives_other_fields() {
+    let is_large = "fn is_large(o: any) -> bool:\n    return o.amount > 5\n";
+    let selected = |reads: &str| format!("stream S = {reads}\n    .select(id: id@)\n");
+    let counted =
+        |reads: &str| format!("stream S = {reads}\n    .window(1)\n    .aggregate(n: count()@)\n");
+    for (stream, name, given, says) in [
+        (
+            selected("Order as o"),
+            "o",
+            "o_event: o",
+            "the `.select()` before gives `id` and",
+        ),
+        (
+            selected("Order"),
+            "Order",
+            "order_event: Order",
+            "the `.select()` before gives `id` and",
+        ),
+        (
+            counted("Order as o"),
+            "o",
+            "o_event: last(o)",
+            "the `.aggregate()` before gives `n` and",
+        ),
+    ] {
+        let field = given.split(':').next().unwrap();
+        for (read, gives) in [
+            ("@", order()),
+            ("[@]", json!([order()])),
+            ("@ is null", json!(false)),
+            ("is_large(@)", json!(true)),
+            ("@[\"amount\"]", json!(7.0)),
+        ] {
+            let program = |stream: &str, name: &str| {
+                let read = read.replace('@', name);
+                format!("{is_large}{TYPES}{stream}    .emit(x: {read})\n")
+            };
+            let refused = program(&stream.replace('@', ""), name);
+            let place = format!("{}:5", refused.lines().count());
+            let write = format!("{given}`, and write `{field}`").replace("last(o)`", "last(o))`");
+            check_refused(&refused, &place, "E055", &[says, &write]);
+            let works = program(&stream.replace('@', &format!(", {given}")), field);
+            assert_eq!(fields(&x(&works.replace(TYPES, ""), FED)), gives, "{works}");
+        }
+    }
+    // What the operator gives is its fields, and an event in a stream below.
+    let stream = selected("Order as o").replace('@', "");
+    assert_eq!(x(&format!("{stream}    .emit(x: o.id)\n"), FED), json!(1));
+    let below = stream.replace("stream S", "stream T");
+    let below = format!("{below}stream S = T as t\n    .emit(x: t)\n");
+    let whole = json!({ "id": 1, "event_type": "T" });
+    assert_eq!(fields(&x(&below, FED)), whole);
+}
+
 /// One body that several events are read by: each reads its own field, or none.
 #[test]
 fn a_body_reads_the_field_of_each_event_it_is_called_for() {

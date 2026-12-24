@@ -1502,6 +1502,8 @@ fn a_topic_after_an_emit_reads_the_event_it_made() {
         ("o.nope", None),
         ("Order.id", None),
         ("S.region", None),
+        ("S", None),
+        ("o", None),
     ] {
         let above = format!("{HEAD}{TYPES}{VALUES}{above}");
         let to = format!("{above}\n    .to(Bus, topic: {name})\n");
@@ -1521,16 +1523,6 @@ fn a_topic_after_an_emit_reads_the_event_it_made() {
             let without = topics.len() - wanted.len();
             assert_eq!(lost.outputs_without_topic, without as u64, "{name}");
         }
-    }
-    // The whole event is a value to print, and no topic.
-    let above = format!("{HEAD}{TYPES}{VALUES}{above}");
-    for name in ["S", "o"] {
-        let print = format!("{above}\n    .print({name})\n");
-        assert_eq!(said(&print, ".print()"), (true, String::new()));
-        let to = format!("{above}\n    .to(Bus, topic: {name})\n");
-        let (loads, why) = said(&to, ".to()");
-        let says = format!("`{name}` has no value here: alone, it stands for an event");
-        assert!(!loads && why.contains(&says), "{why}");
     }
 }
 

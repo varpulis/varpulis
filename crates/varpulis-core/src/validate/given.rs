@@ -689,14 +689,15 @@ impl<'a, 'p> Stood<'a, 'p> {
 
 /// The event that `name`, alone, stands for where `at` says: `name` is an
 /// alias, or, where something lists the fields of the event read, the name
-/// of an event's type, of a stream or of a branch.
+/// of an event's type, of a stream or of a branch. It stands for none once an
+/// operator has given other fields ([`the_event_before`]).
 fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
     let (event, steps, judged) = match at.mode {
         Mode::Step(reads) => (&*reads.event, &reads.steps, Some(&reads.steps[reads.at])),
         Mode::Event(event) => (event, &event.matched, None),
         Mode::Item(_) | Mode::AtLoad => return None,
     };
-    if at.binds(name) || event.holds(name) {
+    if at.binds(name) || event.holds(name) || event.is_of_an_operator() {
         return None;
     }
     let whole = |event| Stood {
@@ -1201,6 +1202,7 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
             let of_two = || two.and_then(|two| without_backquotes(two, event));
             let hint = of_the_program
                 .or_else(of_two)
+                .or_else(|| the_event_before(name, event, given))
                 .unwrap_or_else(|| how_to_read(name, None, name, None, event, given));
             refuse_field(v, name, (name, event), given, hint, span);
         }
@@ -1213,6 +1215,22 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         Names::Given(_) => undeclared_of_a_step(v, name, event, span),
         Names::Open => {}
     }
+}
+
+/// What to write for `name`, the event that a stream reads, where `event` is what
+/// an operator made of it with the names `given`: the operator is to give it too.
+fn the_event_before(name: &str, event: &Shape<'_>, given: Origins<'_, '_>) -> Option<String> {
+    if !event.is_of_an_operator() || !event.is_named(name) {
+        return None;
+    }
+    let got = given.iter().find_map(|given| given.got());
+    if got.is_some_and(|got| got.is_itself(name, false)) {
+        let field = own_name(name, "event", &|name| is_taken(given, name));
+        let give = add(given, &field, &written(name));
+        return Some(and_write(given, give, &quoted(&field)));
+    }
+    let field = member_of(name, &event.a_field());
+    Some(format!("read one of its fields: {}", quoted(&field)))
 }
 
 /// W034 on `name`, one name with a dot, `l_source.ip`, which the match `event`

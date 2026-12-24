@@ -786,6 +786,15 @@ impl<'p> Shape<'p> {
         })
     }
 
+    /// Whether an operator of the stream that reads it gave it other fields: it
+    /// is no longer the event that the stream reads.
+    pub(super) fn is_of_an_operator(&self) -> bool {
+        let Names::Given(given) = &self.names else {
+            return false;
+        };
+        matches!(&***given, [given] if matches!(given.by, By::Operator(_)))
+    }
+
     /// Whether it is the match that the stream reading it makes.
     pub(super) fn is_made_here(&self) -> bool {
         let Names::Given(given) = &self.names else {
