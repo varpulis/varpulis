@@ -8,9 +8,10 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
-use super::predicate::note_without_value;
+use super::predicate::{are_equal, note_without_value};
 use super::run_index::{equalities, CapturedRef, Earlier};
 use super::types::{Predicate, SharedEvent};
+use super::ExprEvaluator;
 
 thread_local! {
     /// Set when a run lets go, at the cap, of an event that an operand of its
@@ -214,6 +215,7 @@ impl EqualFields {
         event: &Event,
         captured: &FxHashMap<String, SharedEvent>,
         matched: impl Fn(usize) -> bool,
+        evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
         let Some(own) = &self.own[branch][at] else {
             return false;
@@ -228,7 +230,9 @@ impl EqualFields {
             let mut there = equal.filter(|((operand, _), _)| operand.is_none_or(&matched));
             there.all(|((_, with), _)| {
                 let other = captured.get(&with.alias);
-                other.is_none_or(|other| can_be_equal(value.as_deref(), with.of(other).as_deref()))
+                other.is_none_or(|other| {
+                    can_be_equal(value.as_deref(), with.of(other).as_deref(), evaluator)
+                })
             })
         })
     }
@@ -239,6 +243,7 @@ impl EqualFields {
         &self,
         (one, (branch, at)): (&Event, (usize, usize)),
         (other, (its, place)): (&Event, (usize, usize)),
+        evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
         let (Some(own), Some(fields)) = (&self.own[branch][at], &self.own[its][place]) else {
             return false;
@@ -246,18 +251,24 @@ impl EqualFields {
         own.iter().all(|own| {
             let value = own.field.of(one);
             let mut equal = fields.iter().filter(|with| with.number == own.number);
-            equal.all(|with| can_be_equal(value.as_deref(), with.field.of(other).as_deref()))
+            equal.all(|with| {
+                can_be_equal(value.as_deref(), with.field.of(other).as_deref(), evaluator)
+            })
         })
     }
 }
 
 /// Whether two values can be equal, or each equal to a third: an integer is
 /// compared as a float, which can be equal to two integers that differ. An
-/// equality without a value does not hold.
-fn can_be_equal(one: Option<&Value>, other: Option<&Value>) -> bool {
+/// equality without a value does not hold, and neither does one that is cut.
+fn can_be_equal(
+    one: Option<&Value>,
+    other: Option<&Value>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
     match (one, other) {
         (Some(Value::Int(one)), Some(other)) => Value::Float(*one as f64).vpl_eq(other),
-        (Some(one), Some(other)) => one.vpl_eq(other),
+        (Some(one), Some(other)) => are_equal(one, other, evaluator),
         _ => false,
     }
 }

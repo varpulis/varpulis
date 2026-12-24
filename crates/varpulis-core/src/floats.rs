@@ -18,12 +18,13 @@
 
 use std::collections::HashMap;
 use std::iter::successors;
-use std::ops::RangeInclusive;
+use std::ops::{IndexMut, RangeInclusive};
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Expr, Program, Stmt};
+use crate::constant;
 use crate::decode::is_long_integer;
 use crate::event::Event;
 use crate::span::Spanned;
@@ -38,8 +39,19 @@ const LONG: RangeInclusive<usize> = 19..=310;
 /// counted in each event: each has a table of its own.
 pub(crate) const MOST_INHERITED: usize = 1_000_000;
 
-/// The values gone through for one step of an evaluation.
-const IN_A_STEP: u64 = 4;
+/// What [`Floats::hold`] is about to do.
+#[derive(Debug, Clone, Copy)]
+pub enum Asks {
+    /// To go through so many values.
+    Values(u64),
+    /// To copy a list of so many values.
+    List(usize),
+    /// To copy a map of so many entries.
+    Map(usize),
+}
+
+/// Whether [`Floats::hold`] does what it is about to: `None` ends it there.
+pub type Ask<'a> = &'a mut dyn FnMut(Asks) -> Option<()>;
 
 /// Where a value of a type holds a `float`.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,24 +314,30 @@ impl Floats {
     #[inline]
     pub fn hold_event(&self, event: &mut Event) {
         if let Some(fields) = self.events.get(&*event.event_type) {
-            self.hold_fields(&mut event.data, fields);
+            let mut looks = 0;
+            let next = declared(&event.data, fields, &mut looks);
+            self.walk_each(&mut event.data, next, &mut |_| Some(()));
         }
     }
 
     /// Make a float of what `value` holds where `ty`, the type it is declared
-    /// with, says `float`. Gives the steps the evaluation pays for: one for
-    /// every four values gone through, for 256 bytes of a field's name, and
-    /// for each type written in `ty`, none once it is named.
-    pub fn hold(&self, value: &mut Value, ty: &Type) -> u64 {
-        let held = self.held(ty);
-        written_in(ty) + held.map_or(0, |held| self.walk(value, &held) / IN_A_STEP)
+    /// with, says `float`. A list or a map that something else holds is
+    /// copied for the first of its values that changes, and stays shared
+    /// when none does.
+    ///
+    /// `ask` hears what the walk is about to do, and ends it with `None`. A
+    /// type written in `ty`, none once it is named, goes for four values, and
+    /// 64 bytes of a field's name for one.
+    pub fn hold(&self, value: &mut Value, ty: &Type, ask: Ask<'_>) -> Option<()> {
+        ask(Asks::Values(4 * written_in(ty)))?;
+        self.held(ty)
+            .map_or(Some(()), |held| self.walk(value, &held, ask))
     }
 
-    /// Gives how many values it goes through.
     #[inline]
-    fn walk(&self, value: &mut Value, held: &Held) -> u64 {
+    fn walk(&self, value: &mut Value, held: &Held, ask: Ask<'_>) -> Option<()> {
         if !matches!(held, Held::Float) {
-            return self.walk_in(value, held);
+            return self.walk_in(value, held, ask);
         }
         let float = match value {
             Value::Int(n) => Some(*n as f64),
@@ -329,71 +347,85 @@ impl Floats {
         if let Some(float) = float {
             *value = Value::Float(float);
         }
-        0
+        Some(())
     }
 
-    fn walk_in(&self, value: &mut Value, held: &Held) -> u64 {
+    fn walk_in(&self, value: &mut Value, held: &Held, ask: Ask<'_>) -> Option<()> {
         match (held, value) {
             (Held::List(held), Value::Array(items)) => {
-                let items = items.iter_mut();
-                items.map(|item| 1 + self.walk(item, held)).sum()
+                let len = items.len();
+                ask(Asks::Values(len as u64))?;
+                let mut places = 0..len;
+                let next = |_: &_| places.next().map(|at| (at, &**held));
+                self.walk_shared(items, next, Asks::List(len), ask)
             }
             (Held::Tuple(types), Value::Array(items)) => {
-                let items = items.iter_mut().zip(types);
-                let walk = |(item, held): (_, &Option<_>)| {
-                    1 + held.as_ref().map_or(0, |held| self.walk(item, held))
-                };
-                items.map(walk).sum()
+                let len = items.len();
+                ask(Asks::Values(len.min(types.len()) as u64))?;
+                let types = types.iter().take(len).enumerate();
+                let mut places = types.filter_map(|(at, held)| Some((at, held.as_ref()?)));
+                self.walk_shared(items, |_| places.next(), Asks::List(len), ask)
             }
             (Held::Map(held), Value::Map(entries)) => {
-                let items = entries.values_mut();
-                items.map(|item| 1 + self.walk(item, held)).sum()
+                let len = entries.len();
+                ask(Asks::Values(len as u64))?;
+                let mut places = 0..len;
+                let next = |_: &_| places.next().map(|at| (at, &**held));
+                self.walk_shared(entries, next, Asks::Map(len), ask)
             }
             (Held::Named(place), value) => match (&self.types[*place], value) {
-                (Named::Alias(held), value) => self.walk(value, held),
-                (Named::Fields(fields), Value::Map(entries)) => self.hold_fields(entries, fields),
-                _ => 0,
+                (Named::Alias(held), value) => self.walk(value, held, ask),
+                (Named::Fields(fields), Value::Map(entries)) => {
+                    let (len, mut looks) = (entries.len(), 0);
+                    let next = declared(entries, fields, &mut looks);
+                    self.walk_shared(entries, next, Asks::Map(len), ask)?;
+                    ask(Asks::Values(looks))
+                }
+                _ => Some(()),
             },
-            _ => 0,
+            _ => Some(()),
         }
     }
 
-    /// [`Self::walk`], for the fields of an event or of a struct. A look for
-    /// a name is what costs, so the fewer are made: for the names that the
-    /// type declares `float`, among the values, or for those of the values
-    /// that can change, in the type.
-    fn hold_fields(&self, values: &mut FxIndexMap<Arc<str>, Value>, fields: &Fields) -> u64 {
-        // 256 bytes of a name are a step.
-        let look = |name: &str| 1 + name.len() as u64 / (256 / IN_A_STEP);
-        // The values are counted where a few of them go with each name of the
-        // type: a look costs more than that.
-        let few = values.len() / 4 < fields.len();
-        if few && values.values().filter(|v| may_change(v)).count() < fields.len() {
-            let hold = |(name, value): (&Arc<str>, &mut Value)| {
-                if !may_change(value) {
-                    return 1;
+    /// [`Self::walk`], for the values of `items` that `next` gives the places
+    /// of. What something else holds is copied, as `copy` asks, for the first
+    /// that changes.
+    fn walk_shared<'h, I: Clone + IndexMut<usize, Output = Value>>(
+        &self,
+        items: &mut Arc<I>,
+        mut next: impl FnMut(&I) -> Option<(usize, &'h Held)>,
+        copy: Asks,
+        ask: Ask<'_>,
+    ) -> Option<()> {
+        if Arc::get_mut(items).is_none() {
+            loop {
+                let Some((at, held)) = next(items) else {
+                    return Some(());
+                };
+                let mut item = items[at].clone();
+                self.walk(&mut item, held, ask)?;
+                if !is_still(&item, &items[at]) {
+                    ask(copy)?;
+                    Arc::make_mut(items)[at] = item;
+                    break;
                 }
-                let held = fields.get(name);
-                look(name) + held.map_or(0, |held| self.walk(value, held))
-            };
-            return values.iter_mut().map(hold).sum();
+            }
         }
-        // The names often come in the order that the type has them.
-        let mut next = 0;
-        let hold = |(name, held): (&Arc<str>, &Arc<Held>)| {
-            let is_next = values.get_index(next).is_some_and(|(at, _)| at == name);
-            let place = if is_next {
-                Some(next)
-            } else {
-                values.get_index_of(name)
-            };
-            let walked = place.map_or(0, |place| {
-                next = place + 1;
-                self.walk(&mut values[place], held)
-            });
-            look(name) + walked
-        };
-        fields.iter().map(hold).sum()
+        self.walk_each(Arc::make_mut(items), next, ask)
+    }
+
+    /// [`Self::walk_shared`], for `items` that nothing else holds.
+    #[inline]
+    fn walk_each<'h, I: IndexMut<usize, Output = Value>>(
+        &self,
+        items: &mut I,
+        mut next: impl FnMut(&I) -> Option<(usize, &'h Held)>,
+        ask: Ask<'_>,
+    ) -> Option<()> {
+        while let Some((at, held)) = next(items) {
+            self.walk(&mut items[at], held, ask)?;
+        }
+        Some(())
     }
 
     /// Whether the events of type `by` hold a float wherever `event` declares
@@ -434,7 +466,7 @@ impl Floats {
     fn walk_literal(&self, literal: &mut Expr, held: &Held) {
         match (held, literal) {
             (Held::Float, literal) => {
-                if let Expr::Int(n) = *literal {
+                if let Some(n) = constant::integer(literal) {
                     *literal = Expr::Float(n as f64);
                 }
             }
@@ -466,6 +498,66 @@ impl Floats {
             },
             _ => {}
         }
+    }
+}
+
+/// The places in `values`, the fields of an event or of a struct, of those
+/// that its type declares with a `float`, each with where it holds one. A look
+/// for a name is what costs, so the fewer are made: for the names that the
+/// type declares `float`, among the values, or for those of the values that
+/// can change, in the type. `looks` counts them, and one more for each 64
+/// bytes of a name.
+fn declared<'h>(
+    values: &FxIndexMap<Arc<str>, Value>,
+    fields: &'h Fields,
+    looks: &'h mut u64,
+) -> impl FnMut(&FxIndexMap<Arc<str>, Value>) -> Option<(usize, &'h Held)> {
+    let look = |name: &str| 1 + name.len() as u64 / 64;
+    // The values are counted where a few of them go with each name of the
+    // type: a look costs more than that.
+    let few = values.len() / 4 < fields.len()
+        && values.values().filter(|v| may_change(v)).count() < fields.len();
+    let (mut places, mut names) = (0..values.len(), fields.iter());
+    // The names often come in the order that the type has them.
+    let mut next = 0;
+    move |values| loop {
+        if few {
+            let at = places.next()?;
+            let (name, value) = values.get_index(at)?;
+            if !may_change(value) {
+                *looks += 1;
+                continue;
+            }
+            *looks += look(name);
+            if let Some(held) = fields.get(name) {
+                return Some((at, held));
+            }
+        } else {
+            let (name, held) = names.next()?;
+            *looks += look(name);
+            let is_next = values.get_index(next).is_some_and(|(at, _)| at == name);
+            let place = if is_next {
+                Some(next)
+            } else {
+                values.get_index_of(name)
+            };
+            if let Some(place) = place {
+                next = place + 1;
+                return Some((place, held));
+            }
+        }
+    }
+}
+
+/// Whether `value` is what [`Floats::walk`] was given, `before`, which
+/// something else holds: a walk makes a float of a number or of a text, and
+/// changes a copy of a list or of a map.
+fn is_still(value: &Value, before: &Value) -> bool {
+    match (value, before) {
+        (Value::Array(value), Value::Array(before)) => Arc::ptr_eq(value, before),
+        (Value::Map(value), Value::Map(before)) => Arc::ptr_eq(value, before),
+        (Value::Float(_), before) => matches!(before, Value::Float(_)),
+        _ => true,
     }
 }
 

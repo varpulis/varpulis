@@ -81,7 +81,10 @@ may never happen.
   results of `.aggregate()`s and the matches of absences in time order, but
   for two things that come after their time. A window that a `.watermark()`
   keeps behind an absence above it closes right after the match or the
-  cancellation that lets it. A window whose events go on gives them at their
+  cancellation that lets it, unless events can wait in its stream, or in one
+  linked to it by what one gives and the other reads: it then closes in its
+  place in time ([What a stream reads first](#what-a-stream-reads-first)).
+  A window whose events go on gives them at their
   own times when it closes (below), and what they start or feed comes then.
   A join, a sequence or an absence below two windowed streams reads what they
   give in time order all the same, in one pass or in several (above). A
@@ -643,7 +646,8 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 - Each key has its own windows, opened by its own events; the stream's
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
-  the other kinds
+  the other kinds. A list or a map of more than 256 elements comes after the
+  shorter ones, and among its like in an order that is the same at each run
 - Each result of `.aggregate()` carries the last instant of its window,
   so the results leave in time order: the earliest last instant first,
   and by key when two windows end together. A join of them judges each at

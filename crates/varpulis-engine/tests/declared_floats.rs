@@ -309,6 +309,9 @@ const LIMIT: float = 5
 let STEPS: [float] = [1, 2.5]
 let NAMED: {str: (int, float)} = {"a": [3, 4]}
 let TEN: float = 2 * 5
+const LOW: float = -5
+let BELOW: [float] = [1, -3, -0]
+let UNDER: {str: (int, float)} = {"a": [-3, -4]}
 let WHOLE = 5
 type Leg:
     price: float
@@ -320,11 +323,11 @@ fn half():
 
 stream S = T
     .where(n / LIMIT > 1.05)
-    .emit(limit: LIMIT / 2, steps: STEPS, named: NAMED, ten: TEN / 4, whole: WHOLE / 2, half: half(), leg: LEG, of_leg: LEG.price / 2)
+    .emit(limit: LIMIT / 2, steps: STEPS, named: NAMED, ten: TEN / 4, low: LOW / 2, below: BELOW, under: UNDER, whole: WHOLE / 2, half: half(), leg: LEG, of_leg: LEG.price / 2)
 --
 T {"n": 5}
 T {"n": 6}
-  S {"limit": 2.5, "steps": [1.0, 2.5], "named": {"a": [3, 4.0]}, "ten": 2.5, "whole": 2, "half": 2.5, "leg": {"price": 5.0, "size": 5}, "of_leg": 2.5}
+  S {"limit": 2.5, "steps": [1.0, 2.5], "named": {"a": [3, 4.0]}, "ten": 2.5, "low": -2.5, "below": [1.0, -3.0, 0.0], "under": {"a": [-3, -4.0]}, "whole": 2, "half": 2.5, "leg": {"price": 5.0, "size": 5}, "of_leg": 2.5}
 
 # an event a stream makes under its type
 event T:

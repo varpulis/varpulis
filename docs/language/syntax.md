@@ -346,7 +346,8 @@ list or map nested past 64 levels; see
 [What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
 `calls_cut` the same way, once per event at each operator. Both count
 judgments: one event that several operators judge (the `.where()` of two
-streams) can count at each of them. An event
+streams) can count at each of them. An event dropped because its key was cut
+counts in both. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
 An event dropped for coming too late counts in `late_events`. Three places
@@ -534,12 +535,11 @@ at the step, however many wait, even if each hides it. A B in `"eu"`
 without `price` counts once when a run reads `price > a.limit`. The stream's
 `.where()` counts nothing at the step (see below). With many runs waiting,
 the engine looks up the runs whose comparisons an event passes, and
-visits every run for which one of them has no value: while the input
-event's budget lasts, what a step's condition counts is the same with 7
-runs waiting as with 8. The parts read once per event spend from the
-input event's budget before any run. A run the engine does not visit
-spends none of that budget, so what the budget cuts can differ with the
-number of runs waiting.
+visits every run for which one of them has no value: while no budget runs
+out, what a step's condition counts is the same with 7 runs waiting as
+with 8. The parts read once per event spend from the input event's budget
+before any run. A run the engine does not visit spends nothing, so what a
+budget cuts can differ with the number of runs waiting.
 
 In event time, a program restored from a snapshot gives what the program
 that never stopped gives: the same results, in the same order, and the same
@@ -1477,10 +1477,15 @@ budget:
   slot, a map its own allocation and an entry for each key, an emitted
   event the size it takes once emitted. A list, a map or a text that
   grows (`push`, `set`, `to_string`, `join`, the line `.print()` writes,
-  the text `.log()` writes) pays for each allocation it grows into. A name
-  it reads and keeps (`let ys = xs`, `push(xs, v)`) is copied and pays for
-  the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
-  `a == b`) is not copied. 64 MiB by default.
+  the text `.log()` writes) pays for each allocation it grows into. A string,
+  a list and a map are shared: one it reads (`len(xs)`, `xs[i]`), keeps
+  (`let ys = xs`), passes or returns costs no byte. A function that changes a
+  list or a map (`push(xs, v)`, `set`, `sort`) gives a new one when a name or
+  a field holds it: it pays its slots or its entries, and shares what is in
+  them. What it gives takes at most its bytes too, written out in full as if
+  nothing in it was shared, each name of a field or of a map at its length:
+  the events it emits, all together, and each list or map for a top-level
+  variable or for an aggregate. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
@@ -1490,8 +1495,9 @@ for each element and entry.
 Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
-until it is done, come off its bytes at their whole size, the values in
-their fields included. So do the copies of events the engine makes and
+until it is done, come off its bytes at their size written out in full, the
+names and the values in them included, whatever they share with another event
+or with the program. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds when it goes
 out (the stream's input, a window, a pattern's run, another `.to()`), the
@@ -1510,6 +1516,15 @@ many more of its own. An evaluation starts with the lesser of its own budget
 and what its input event has left. An event that waits until the results due
 before it have come is read under what its input event has left, in whichever
 call that is.
+
+The engine compares and hashes values outside an expression too: two fields
+that a sequence's step compares, the key of a `.partition_by()` and of a join's
+`.on()`, each value that `count_distinct` counts, the fields of the events that
+a `.pattern()` reads. Through a list, a map or a text of more than 256 bytes,
+this is an evaluation like the others, which takes a step for each element and
+for each 256 bytes. When it is cut, the comparison does not hold, and neither
+does its `not`; the event has no key, and is dropped as one that lacks the
+field; the count has no value.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call

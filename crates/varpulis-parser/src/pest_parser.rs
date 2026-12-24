@@ -4238,7 +4238,7 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
             .map(Expr::Int)
             .map_err(|e| ParseError::InvalidNumber(format!("'{}': {}", inner.as_str(), e))),
         Rule::float => float_literal(&inner).map(Expr::Float),
-        Rule::string => Ok(Expr::Str(string_literal_value(inner.as_str()))),
+        Rule::string => Ok(Expr::Str(string_literal_value(inner.as_str()).into())),
         Rule::duration => parse_duration(inner.as_str())
             .map(Expr::Duration)
             .map_err(|why| ParseError::Located {

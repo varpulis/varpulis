@@ -14,6 +14,7 @@
 //! in a constant and in the body of a function, which the evaluator computes.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::value::FxIndexMap;
@@ -93,6 +94,21 @@ fn is_number(e: &Expr) -> bool {
     }
 }
 
+/// The integer that the literal `e` is, if it is one: `5`, `-5`.
+pub(crate) fn integer(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(n) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match **expr {
+            Expr::Int(n) => n.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Why an expression stands for no literal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NoLiteral<'e> {
@@ -119,7 +135,7 @@ pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLit
 
 /// The value of `e` as a literal without a range: `[1, 2]` for `1..3`.
 pub fn value<'e>(e: &'e Expr, room: &mut usize) -> Result<Expr, NoLiteral<'e>> {
-    read(e, room).map(written)
+    read(e, room).map(|value| written(&value))
 }
 
 /// The value of `e` as an `.alert()` writes it in its text, where the value of
@@ -213,22 +229,20 @@ pub fn names(e: &Expr) -> Vec<&str> {
 }
 
 /// The literal that a program writes for `value`.
-fn written(value: Value) -> Expr {
+fn written(value: &Value) -> Expr {
     match value {
         Value::Null => Expr::Null,
-        Value::Bool(b) => Expr::Bool(b),
-        Value::Int(n) => Expr::Int(n),
-        Value::Float(f) => Expr::Float(f),
-        Value::Str(text) => Expr::Str(text.into()),
-        Value::Duration(ns) => Expr::Duration(ns),
-        Value::Timestamp(ns) => Expr::Timestamp(ns),
-        Value::Array(items) => Expr::Array(items.into_iter().map(written).collect()),
-        Value::Map(entries) => Expr::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), written(value)))
-                .collect(),
-        ),
+        Value::Bool(b) => Expr::Bool(*b),
+        Value::Int(n) => Expr::Int(*n),
+        Value::Float(f) => Expr::Float(*f),
+        Value::Str(text) => Expr::Str(text.clone()),
+        Value::Duration(ns) => Expr::Duration(*ns),
+        Value::Timestamp(ns) => Expr::Timestamp(*ns),
+        Value::Array(items) => Expr::Array(items.iter().map(written).collect()),
+        Value::Map(entries) => {
+            let entry = |(key, value): (&Arc<str>, _)| (key.to_string(), written(value));
+            Expr::Map(entries.iter().map(entry).collect())
+        }
     }
 }
 
@@ -249,7 +263,7 @@ impl<'e> Reading<'_, 'e> {
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Int(n) => Ok(Value::Int(*n)),
             Expr::Float(f) => Ok(Value::Float(*f)),
-            Expr::Str(text) => Ok(Value::Str(text.as_str().into())),
+            Expr::Str(text) => Ok(Value::Str(text.clone())),
             Expr::Duration(ns) => Ok(Value::Duration(*ns)),
             Expr::Timestamp(ns) => Ok(Value::Timestamp(*ns)),
             Expr::Array(items) => {
@@ -317,15 +331,11 @@ impl<'e> Reading<'_, 'e> {
                 Some(value) => Ok(value),
             },
             Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-                match self.value(expr)? {
-                    Value::Map(mut entries) => entries.swap_remove(member.as_str()),
-                    _ => None,
-                }
-                .ok_or(without)
+                self.value(expr)?.get(member).cloned().ok_or(without)
             }
             Expr::Index { expr, index } => {
                 let (of, index) = (self.value(expr)?, self.value(index)?);
-                element(of, &index).ok_or(without)
+                element(&of, &index).ok_or(without)
             }
             Expr::Slice { expr, start, end } => {
                 let of = self.value(expr)?;
@@ -334,7 +344,7 @@ impl<'e> Reading<'_, 'e> {
                     None => Ok(None),
                 };
                 let (start, end) = (bound(start)?, bound(end)?);
-                let value = slice(of, start, end).ok_or(without)?;
+                let value = slice(&of, start, end).ok_or(without)?;
                 self.counted(value)
             }
             Expr::Range { .. } => {
@@ -446,19 +456,20 @@ fn is_in(value: &Value, whole: &Value) -> Option<bool> {
 
 /// `of[index]`: an element of a list, a character of a text, the value of a
 /// key.
-fn element(of: Value, index: &Value) -> Option<Value> {
+fn element(of: &Value, index: &Value) -> Option<Value> {
     match of {
-        Value::Array(mut items) => {
-            let at = position(index, items.len())?;
-            Some(items.swap_remove(at))
-        }
-        Value::Map(mut entries) => entries.swap_remove(index.as_str()?),
-        Value::Str(text) => {
-            let character = text.chars().nth(position(index, text.chars().count())?)?;
-            Some(Value::Str(character.to_string().into()))
-        }
+        Value::Array(items) => items.get(position(index, items.len())?).cloned(),
+        Value::Map(entries) => entries.get(index.as_str()?).cloned(),
+        Value::Str(text) => character(text, index).map(Value::Str),
         _ => None,
     }
+}
+
+/// The character of `text` at `index`.
+fn character(text: &str, index: &Value) -> Option<Arc<str>> {
+    let at = position(index, text.chars().count())?;
+    let character = text.chars().nth(at)?;
+    Some((*character.encode_utf8(&mut [0; 4])).into())
 }
 
 /// The place of `index` among `len`: from the start for 0 and up, from the end
@@ -480,7 +491,7 @@ fn position(index: &Value, len: usize) -> Option<usize> {
 pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
     let (of, key) = match e {
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (expr, Value::Str(member.as_str().into()))
+            (expr, Value::str(member))
         }
         // No range is made a list for a key.
         Expr::Index { expr, index } => (expr, read(index, &mut 0).ok()?),
@@ -496,8 +507,7 @@ pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
             of_the_key.map(|(_, value)| Cow::Borrowed(value))
         }
         Expr::Str(text) if matches!(e, Expr::Index { .. }) => {
-            let character = element(Value::Str(text.as_str().into()), &key)?;
-            Some(Cow::Owned(written(character)))
+            Some(Cow::Owned(Expr::Str(character(text, &key)?)))
         }
         _ => None,
     }
@@ -505,7 +515,7 @@ pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
 
 /// `of[start:end]`: elements of a list, characters of a text. A bound below 0
 /// counts from the end, and one past either end stops there.
-fn slice(of: Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
+fn slice(of: &Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
     let bounds = |len: usize| {
         let last = i64::try_from(len).unwrap_or(i64::MAX);
         let at = |bound: i64| {
@@ -520,11 +530,9 @@ fn slice(of: Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
         (start, end.map_or(len, at).max(start))
     };
     match of {
-        Value::Array(mut items) => {
+        Value::Array(items) => {
             let (start, end) = bounds(items.len());
-            items.truncate(end);
-            items.drain(..start);
-            Some(Value::Array(items))
+            Some(Value::array(items[start..end].to_vec()))
         }
         Value::Str(text) => {
             let (start, end) = bounds(text.chars().count());
