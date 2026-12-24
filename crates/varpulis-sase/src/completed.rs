@@ -97,7 +97,8 @@ pub(crate) struct Completed {
     ready: MatchResult,
     /// How many matches it has left, the next one among them.
     left: usize,
-    then: Then,
+    /// `None` when that one is the last.
+    then: Option<Box<Then>>,
 }
 
 /// How a match becomes the one after it.
@@ -107,7 +108,7 @@ enum Then {
     /// each with its place in the stack.
     Longer(Vec<(usize, StackEntry)>),
     /// It holds the next subset of what the closures list.
-    Subset(Box<Walk>),
+    Subset(Walk),
 }
 
 /// The subsets of what the closures of a run list.
@@ -148,7 +149,7 @@ impl Completed {
                 completed_at: None,
             },
             left: 1,
-            then: Then::Longer(Vec::new()),
+            then: None,
         }
     }
 
@@ -174,7 +175,7 @@ impl Completed {
             later.extend(at.map(|at| (at, stack.remove(at))));
         }
         all.left += later.len();
-        all.then = Then::Longer(later);
+        all.then = (!later.is_empty()).then(|| Box::new(Then::Longer(later)));
         note_last(&mut all.ready, alias);
         all
     }
@@ -204,7 +205,7 @@ impl Completed {
             closures: *closures,
         };
         walk.put_in(&mut all.ready);
-        all.then = Then::Subset(Box::new(walk));
+        all.then = (all.left > 1).then(|| Box::new(Then::Subset(walk)));
         all
     }
 
@@ -230,18 +231,19 @@ impl Completed {
         if self.left == 0 {
             return false;
         }
-        match &mut self.then {
-            Then::Longer(later) => {
+        match self.then.as_deref_mut() {
+            Some(Then::Longer(later)) => {
                 if let Some((at, entry)) = later.pop() {
                     let alias = entry.alias.clone();
                     self.ready.stack.insert(at, entry);
                     note_last(&mut self.ready, alias.as_deref());
                 }
             }
-            Then::Subset(walk) => {
+            Some(Then::Subset(walk)) => {
                 walk.subset.advance();
                 walk.put_in(&mut self.ready);
             }
+            None => {}
         }
         true
     }

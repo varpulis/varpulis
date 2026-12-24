@@ -1021,12 +1021,14 @@ pub(super) fn execute_pipeline_sync(
         let statements = evaluator::statements_without_value();
         if op.holds_its_events() {
             // Another turn of the stream may let go of it, after a snapshot.
-            let hold = if stream.in_turns {
-                matches::keep_whole
-            } else {
-                matches::hold_whole
-            };
-            current_events.retain(|event| hold(event));
+            let for_good = stream.in_turns;
+            current_events.retain(|event| {
+                if for_good {
+                    matches::keep_whole(event)
+                } else {
+                    matches::hold_whole(event)
+                }
+            });
         }
         execute_op_sync(
             op,

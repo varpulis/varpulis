@@ -227,9 +227,9 @@ any other: a match that is cut changes nothing of what the next events give.
 So what one event holds follows what it gives, not how many matches it has. A
 stream that ends in an `.emit()` holds one match at a time, and the events that
 it emits. A stream that another reads gives it the matches of an event all
-together, and they wait there until each has been read: about 2,800 bytes each
-where the steps of the pattern have seven fields, so that 256 MiB hold 96,000 of
-them.
+together, and they wait there until each has been read: about 3,200 bytes each for
+a pattern of three steps whose events have seven fields, one of the steps a
+closure that lists twenty events, so that 256 MiB hold 83,000 of them.
 
 **What waits keeps the budget of its input event.** An event that a stream has
 yet to read, because something due before it can still come
@@ -285,7 +285,9 @@ The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
 next most was the 247 911 above. The most bytes came from a deadline that
 completes 10 000 matches of a pattern, one for each subset of a closure's
-events, the most that a run gives. A rule may take more on other input.
+events, the most that a run gives. What the matches take themselves (above) is
+not in these figures: a few dozen steps each, and the bytes of those held at
+once. A rule may take more on other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and
@@ -333,7 +335,8 @@ of what it had emitted, an alert whose message is cut is not sent, a text
 writing and each after it in its line, and it counts in
 `LossCounters::calls_cut`. That counter is the count of evaluations cut,
 for any of five reasons: calls nested too deep, steps spent, bytes spent,
-a value nested too deep, the input event's budget spent. The engine logs
+a value nested too deep, the input event's budget spent; and of the matches
+that their input event could not pay for (above). The engine logs
 the reason in words, at most once every ten seconds per thread, with the
 number of evaluations cut since the previous line (WebAssembly, which has
 no clock there, logs the 1st, 2nd, 4th, 8th...).
@@ -642,7 +645,8 @@ fields, paid for the same way.
 - `crates/varpulis-runtime/src/engine/budget.rs`: `EvalBudget`,
   `MAX_VALUE_DEPTH`, the meters and the log line.
 - `crates/varpulis-runtime/src/engine/evaluator.rs`: where steps and bytes
-  are paid.
+  are paid; `evaluator/matches.rs` beside it: what a match pays, and what
+  gives its bytes back.
 - `crates/varpulis-runtime/src/engine/evaluator/regex.rs`: the search of a
   regular expression, its table and what it pays;
   `crates/varpulis-core/src/regexes.rs`: what a pattern costs to compile, its
@@ -656,4 +660,6 @@ fields, paid for the same way.
   budget, across chained stages, open runs, windows closed at once, the
   copies of events, the evaluations cut, the points where an input event
   waits, a handling dropped where it waits, and the events of a batch.
+- `crates/varpulis-engine/tests/matches_of_an_event.rs`: the matches of one
+  event, given or cut, whatever reads them and however the events are fed.
 - [Syntax: What an evaluation may spend](../language/syntax.md#what-an-evaluation-may-spend)

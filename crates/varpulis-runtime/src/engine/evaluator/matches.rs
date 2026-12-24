@@ -65,6 +65,7 @@ pub(crate) fn hold_joined(event: Event) -> Option<Event> {
 /// and one for each 256 bytes of its texts. `false` when the input event has
 /// too few left, or too few bytes: the match counts in [`super::calls_cut`],
 /// and goes no further that way.
+#[inline]
 pub(crate) fn hold_whole(event: &Event) -> bool {
     let Some(held) = event.held().filter(|held| !held.is_whole()) else {
         return true;
@@ -75,6 +76,7 @@ pub(crate) fn hold_whole(event: &Event) -> bool {
 
 /// Pay for the whole of `event`, as [`hold_whole`] does, for good: it goes out
 /// of the engine, or can be in a snapshot before its input event is done.
+#[inline]
 pub(crate) fn keep_whole(event: &Event) -> bool {
     let whole = hold_whole(event);
     if let Some(held) = event.held().filter(|_| whole) {

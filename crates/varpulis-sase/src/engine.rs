@@ -532,9 +532,7 @@ fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
 /// visits the listed runs and then the woken ones, each in that order, so
 /// they need putting together.
 fn in_creation_order(completed: &mut [Completed]) {
-    if !completed.is_sorted_by_key(Completed::seq) {
-        completed.sort_by_key(Completed::seq);
-    }
+    completed.sort_by_key(Completed::seq);
 }
 
 /// The runs that completed in several partitions, `by_key`, in the order of

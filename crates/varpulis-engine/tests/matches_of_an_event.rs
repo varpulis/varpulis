@@ -155,9 +155,6 @@ fn a_match_let_go_of_gives_its_bytes_back() {
 fn an_event_gives_the_matches_that_its_bytes_hold() {
     let events = opened(100, 1000);
     let with_c = [events.clone(), vec![at(101, "C", r#""k": 1"#)]].concat();
-    // The window of the minute that the matches are in ends.
-    let ends = ["A", "B"].map(|ty| at(130, ty, r#""k": 1"#)).to_vec();
-    let past = [events.clone(), ends].concat();
     // What reads the matches, their events, and how many matches it says it
     // had, by what it gives.
     type Had = fn(&[Emit]) -> usize;
@@ -172,8 +169,8 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
             one_each,
         ),
         (
-            "\nstream T = S\n    .window(1m)\n    .aggregate(n: count())\n",
-            &past,
+            "\nstream T = S\n    .window(1h)\n    .aggregate(n: count())\n    .emit(n: n)\n",
+            &events,
             counted,
         ),
         (

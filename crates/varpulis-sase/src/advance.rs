@@ -1096,6 +1096,10 @@ enum Followed {
     Forked,
 }
 
+// Each run offered an event gives one of these back by value, through several
+// calls, whether it completes or not. Past 128 bytes, each move is a call.
+const _: () = assert!(size_of::<Followed>() <= 128);
+
 impl Followed {
     /// What `ways` did, each tried in turn until one moves the run.
     fn first_moved(ways: impl Iterator<Item = Self>) -> Self {
