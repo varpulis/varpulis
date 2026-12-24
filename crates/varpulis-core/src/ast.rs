@@ -1201,7 +1201,8 @@ pub enum Expr {
     /// the checks are done: no program writes one.
     #[doc(hidden)]
     OfTimes {
-        /// The operation, a [`Self::Binary`].
+        /// The operation: a [`Self::Binary`], or the [`Self::Call`] of a `contains`,
+        /// whose left side is the value that it looks for ([`Self::searched`]).
         operation: Box<Self>,
         /// What its left side and its right side are declared to hold, if it is a
         /// time: one of them at least is.
@@ -1322,6 +1323,30 @@ impl Expr {
         match self {
             Self::Constant(constant) => constant.literal(),
             other => other,
+        }
+    }
+
+    /// The value that `contains(list, value)` or `list.contains(value)` looks for,
+    /// and the list, or the text. `None` for any other expression.
+    #[doc(hidden)]
+    pub fn searched(&self) -> Option<(&Self, &Self)> {
+        let Self::Call { func, args } = self else {
+            return None;
+        };
+        match (func.as_ref(), args.as_slice()) {
+            (Self::Ident(name), [Arg::Positional(whole), Arg::Positional(value)])
+                if name == "contains" =>
+            {
+                Some((value, whole))
+            }
+            (
+                Self::Member {
+                    expr: whole,
+                    member,
+                },
+                [Arg::Positional(value)],
+            ) if member == "contains" => Some((value, whole)),
+            _ => None,
         }
     }
 

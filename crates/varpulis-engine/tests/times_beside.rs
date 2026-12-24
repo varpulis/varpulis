@@ -222,14 +222,14 @@ impl Declared {
             "l > r" => less(r, l),
             "l >= r" => at_most(r, l),
             // An element of a list is the value it is, whatever its field is declared.
-            "l in [r]" | "l not in [r]" => {
+            "l in [r]" | "l not in [r]" | "contains([null, r], l)" | "[r, null].contains(l)" => {
                 let is_declared = self.left;
                 let equal = if is_declared {
                     equal(l, r)
                 } else {
                     self::equal(l, r)
                 };
-                Some(equal.unwrap_or(false) == (test == "l in [r]"))
+                Some(equal.unwrap_or(false) == (test != "l not in [r]"))
             }
             _ => unreachable!("{test}"),
         }
@@ -281,7 +281,7 @@ fn at_most(row: usize, column: usize) -> Option<bool> {
     Some(less || equal(row, column) == Some(true))
 }
 
-const COMPARISONS: [(&str, Says); 9] = [
+const COMPARISONS: [(&str, Says); 10] = [
     ("l == r", equal),
     ("l != r", |l, r| Some(!equal(l, r)?)),
     ("l < r", less),
@@ -292,6 +292,9 @@ const COMPARISONS: [(&str, Says); 9] = [
     ("l in [r]", |l, r| Some(equal(l, r).unwrap_or(false))),
     ("l not in [r]", |l, r| Some(!equal(l, r).unwrap_or(false))),
     ("contains([null, r], l)", |l, r| {
+        Some(equal(l, r).unwrap_or(false))
+    }),
+    ("[r, null].contains(l)", |l, r| {
         Some(equal(l, r).unwrap_or(false))
     }),
 ];
@@ -564,10 +567,6 @@ fn a_field_declared_a_duration_or_a_date() {
     for declared in &DECLARED {
         let events = declared.events("E", "E");
         for (test, _) in COMPARISONS {
-            // `contains` compares as a function, which reads no declaration.
-            if test.starts_with("contains") {
-                continue;
-            }
             let program = format!("{events}stream S = E\n    .where({test})\n    .emit(x: 1)");
             for (l, r) in pairs() {
                 let event = || {
@@ -613,9 +612,6 @@ fn a_field_declared_a_duration_or_a_date() {
 fn a_step_on_a_field_declared_a_duration_or_a_date() {
     for declared in &DECLARED {
         for (test, _) in COMPARISONS {
-            if test.starts_with("contains") {
-                continue;
-            }
             for held in ["l", "r"] {
                 let (left, right) = if held == "l" {
                     ("a.l", "r")

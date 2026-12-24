@@ -5353,6 +5353,8 @@ fn a_checked_program_is_checked_again_as_it_is() {
                 fn late(at: timestamp) -> bool:\n    return at > @2026-01-01\n\n\
                 stream S = A as a -> A where at > a.at - took and of == a.of as b\n    .within(1h)\n    \
                 .where(b.at - a.at < 5s or b.took in [a.took, 1])\n    .emit(x: b.took + 1)\n\n\
+                stream C = A\n    .where(contains([5s, 1], took) or [\"5s\"].contains(took))\n    \
+                .emit(x: contains(\"5s\", took), y: contains(took, \"5\"), z: contains([1], of))\n\n\
                 stream T = B as a -> all A.increasing(at) as b\n    .within(1h)\n    .emit(x: b.of)\n\n\
                 pattern P = B as a -> all A.decreasing(took) as b within 1h\n\n\
                 stream J = join(A, B)\n    .on(A.at == B.at)\n    .window(1m)\n    .emit(x: A.of)\n";
@@ -5362,6 +5364,6 @@ fn a_checked_program_is_checked_again_as_it_is() {
         program
     };
     let once = load(&parse(code).unwrap());
-    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 7);
+    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 10);
     assert_eq!(load(&once), once);
 }

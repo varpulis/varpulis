@@ -564,10 +564,7 @@ fn operation(
     let of_literals = literal(left).zip(literal(right));
     let Some((l, r)) = of_literals.filter(|_| is_arithmetic(op)) else {
         kinds::operation(v, e, (left, op, right), within, span);
-        let declared = kinds::declared_times(v, (left, op, right), within);
-        if declared.iter().any(Option::is_some) {
-            v.of_times.keep(left, declared);
-        }
+        on_times(v, (left, op, right), within);
         return;
     };
     if beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none() {
@@ -578,6 +575,15 @@ fn operation(
             format!("`{}` has no value: {}", args::render(e), why(op, &l, &r)),
             WITHOUT_A_VALUE.to_string(),
         );
+    }
+}
+
+/// Keep `left op right` as an operation on times when a side is a field declared to
+/// hold one.
+fn on_times(v: &mut Validator, (left, op, right): (&Expr, BinOp, &Expr), within: At<'_, '_>) {
+    let declared = kinds::declared_times(v, (left, op, right), within);
+    if declared.iter().any(Option::is_some) {
+        v.of_times.keep(left, declared);
     }
 }
 
@@ -675,6 +681,12 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
                 (at.mode, func.as_ref(), args.first())
             {
                 kinds::aggregate(v, e, (name, value), within, span);
+            }
+            // `contains(list, at)` is `at in list`, but for a function of that name.
+            let is_own =
+                matches!(&**func, Expr::Ident(name) if v.symbols.functions.contains_key(name));
+            if let Some((value, whole)) = e.searched().filter(|_| !is_own) {
+                on_times(v, (value, BinOp::In, whole), within);
             }
             match func.as_ref() {
                 // A method, of the value before the dot.

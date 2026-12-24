@@ -229,7 +229,8 @@ the snapshot as they were saved.
 JSON has no duration and no date: they come as a number of milliseconds or as a
 text. A field declared `duration` or `timestamp` keeps what came, and an operator
 beside it [reads it](operators.md#durations-and-dates) as what it is declared. In
-`x in [a, b]` that is `x`: an element of a list is the value it is.
+`x in [a, b]` and in `contains([a, b], x)` that is `x`: an element of a list is the
+value it is.
 
 ```vpl
 event Call:

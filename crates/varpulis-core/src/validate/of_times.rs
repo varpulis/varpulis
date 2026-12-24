@@ -2,9 +2,9 @@
 //! `timestamp` or `duration`, and the trends of such a field.
 //!
 //! Such a field stays as it comes: a text goes out as that text, and a function
-//! reads it as one. An operator beside it reads what is declared
-//! ([`crate::beside`]). The checks find which operations have such a side, as
-//! only they know which event a name reads, and the program is then written so
+//! reads it as one. An operator beside it, `contains` among them, reads what is
+//! declared ([`crate::beside`]). The checks find which operations have such a side,
+//! as only they know which event a name reads, and the program is then written so
 //! ([`Expr::OfTimes`]) for the engine.
 
 use std::collections::HashMap;
@@ -19,6 +19,14 @@ pub(super) struct Found {
     operations: HashMap<usize, [Option<Time>; 2]>,
     /// The trends, by where the name of their field is.
     trends: HashMap<usize, Time>,
+}
+
+/// The left side of an operation: of a `contains`, the value that it looks for.
+fn left_of(operation: &Expr) -> Option<&Expr> {
+    match operation {
+        Expr::Binary { left, .. } => Some(left),
+        operation => operation.searched().map(|(value, _)| value),
+    }
 }
 
 /// Where `left`, the left side of an operation, is. It stays there when the
@@ -73,7 +81,7 @@ impl Found {
                     *e = std::mem::replace(&mut **operation, Expr::Null);
                 }
             }
-            let Expr::Binary { left, .. } = &*e else {
+            let Some(left) = left_of(e) else {
                 return;
             };
             if let Some(declared) = self.operations.get(&place(left)) {
@@ -126,7 +134,7 @@ impl Found {
     }
 
     fn forget(&mut self, e: &Expr) {
-        if let Expr::Binary { left, .. } = e {
+        if let Some(left) = left_of(e) {
             self.operations.remove(&place(left));
         }
         e.each_child(&mut |child| self.forget(child));

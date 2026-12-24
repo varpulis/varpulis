@@ -3670,7 +3670,7 @@ fn eval_inner(
             declared,
         } => {
             let Expr::Binary { op, left, right } = operation.as_ref() else {
-                return None;
+                return contains_a_time(operation, *declared, event, ctx, functions, bindings);
             };
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
@@ -3891,6 +3891,29 @@ fn of_times(
         }
     }
     binary(op, left, right)
+}
+
+/// `call`, a `contains` that looks for the value of a field declared to hold a time.
+/// As for any call, what the event does not carry is `null`.
+#[inline(never)]
+fn contains_a_time(
+    call: &varpulis_core::ast::Expr,
+    declared: [Option<Time>; 2],
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    let (value, whole) = call.searched()?;
+    pay_steps(3)?;
+    let read = |argument| {
+        eval_ref(argument, event, ctx, functions, bindings).unwrap_or(Cow::Owned(Value::Null))
+    };
+    let (whole, value) = (read(whole), read(value));
+    if is_cut() {
+        return None;
+    }
+    of_times(varpulis_core::ast::BinOp::In, [&value, &whole], declared)
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A
