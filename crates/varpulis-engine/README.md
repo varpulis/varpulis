@@ -58,6 +58,13 @@ also tries a rule from a script, in any language.
   an accepted form takes `t` too, and is counted in
   `times_unreadable_replaced`. `TimeHint::Override(t)` is the time whatever
   the fields hold. The hint costs no second reading.
+- **`Program::feed_json_at` / `feed_at` / `tick_at`**: for a live host, which
+  knows when each event came: when its bus stored it, say. An event is never
+  read at a time later than its arrival, whatever clock stamped it ([The time of
+  an event](../../docs/language/syntax.md#the-time-of-an-event)); one more than a
+  minute ahead counts in `losses().times_ahead`. An event with no time takes its
+  arrival. Under an idle grace, silence is counted on the arrivals (see [A live
+  host](#a-live-host)).
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
   together with `feed_batch`. It feeds nothing. The events that a program reads,
@@ -90,8 +97,9 @@ also tries a rule from a script, in any language.
   how far back the events go that the program can still need, where they come in
   order within their type, or late by no more than the `.watermark()`. A host
   whose snapshot is refused, or lost, feeds again what it kept of that length,
-  and of how much later its events can come, drops what comes out of it, and has
-  the state back.
+  and of how much later its events can come, each event with the arrival it had;
+  under an idle grace, the last event that each type gave before those too,
+  however far back. It drops what comes out of them, and has the state back.
 - **`Program::set_trace` / `take_trace`**: the streams that read each event,
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.
@@ -112,6 +120,8 @@ also tries a rule from a script, in any language.
   (`values_left_out`),
   events a `.to()` did not give because the topic it computes had no value
   on them (`outputs_without_topic`: each is an output that goes nowhere),
+  events stamped more than a minute after they came, and read when they came
+  (`times_ahead`),
   statements of a function body that decided on a value they lacked (an
   `if`, an `elif` or a `while` whose condition did not hold for want of a
   value, a `for` over a range whose bound had no value as an integer or
@@ -133,9 +143,9 @@ also tries a rule from a script, in any language.
   absence above the stream can still give it something dated before that event:
   `Burst as b -> Success as s` reads a success once the minutes that end before
   it are counted. What closes a window is the next event of the types that feed
-  it. A live host sets an idle grace, and calls `Program::tick` when it has
-  nothing to feed: without one, what waits for a type that has gone quiet waits
-  until the clock of that type moves. `waiting()` gives, for each stream, how
+  it. A live host sets an idle grace ([A live host](#a-live-host)): without one,
+  what waits for a type that has gone quiet waits until the clock of that type
+  moves. `waiting()` gives, for each stream, how
   many events wait, since what time and for which type: publish it. At most
   10,000 wait for a stream, or as many as `set_max_waiting` says; past them the
   stream reads on without waiting, and counts in `losses().events_read_early`.
@@ -188,6 +198,52 @@ also tries a rule from a script, in any language.
   rare type, make room at the cap, and a partitioned pattern keeps at most
   `max_runs` of them in all.
 
+## A live host
+
+In event time alone, nothing happens until an event says so: the window of a
+source that has gone quiet stays open, and "no payment within 30 minutes" waits
+for the next payment. A live host tells the program three things more.
+
+```rust
+program.set_idle_grace(Some(Duration::from_secs(60)));
+loop {
+    let emits = match my_bus.next_message(Duration::from_secs(1)) {
+        // When it came: the time the bus stored it.
+        Some(m) => program.feed_json_at(&m.event_type, &m.payload, TimeHint::None, m.stored)?,
+        // The bus says that nothing is left to read: the time it is.
+        None if my_bus.pending()? == 0 => program.tick_at(Utc::now())?,
+        None => continue,
+    };
+    publish(emits);
+}
+```
+
+- **An idle grace.** A type that has sent nothing for that long has its event
+  time move on with the time that goes by, less the grace. Take it longer than
+  the time an event spends on its way.
+- **The arrival of each event.** A type is silent from the arrival of its last
+  event, to that of the event at hand. What the silence has closed by then comes
+  out before the event is read. So a backlog, read at once after an outage, gives
+  what the live run would have given, and a program restored from its snapshot,
+  which keeps the arrivals, goes on with each silence where it stood. The arrivals
+  are all on one clock, that of the bus or of the host, never on the sender's: a
+  Kafka record carries its producer's time, unless its topic is set to
+  `LogAppendTime`.
+- **A tick when nothing comes**, with the time on the clock of the arrivals, once
+  every event that came before is fed: the bus says that nothing waits. None
+  while the bus is away, nor after a restart before what came meanwhile is read:
+  a type with an event left to read is silent for the program. How often changes
+  when a result comes out, and nothing else.
+
+Give every event with its arrival, in the order they came. Where the bus has
+partitions, merge them by arrival: a program that reads one to its end is told
+that the types of the others were silent meanwhile. An event that came before
+the last, or is delivered again, moves nothing back.
+
+A host that knows no arrival calls `feed_json` and `tick`: an event comes as it is
+fed, by the clock of the machine, and silence counts again from a restore. With
+no grace either, only the times of the events count: that is a replay.
+
 ## What the engine refuses
 
 The language is wider than this engine. These parse, and are refused at
@@ -202,9 +258,9 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
-`try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,
-and `A and B` (both, in either order) or `A or B` (either) combine the steps
-of a `pattern` declaration.
+`try`/`catch`. A sequence is `A -> B`. An absence is `A -> NOT B`, with
+`within 5s` on the line below, in a `pattern` declaration, where `A and B`
+(both, in either order) and `A or B` (either) combine steps too.
 
 ## What you do not get
 

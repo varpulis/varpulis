@@ -398,7 +398,7 @@ payment can come any more:
   `.allowed_lateness(30s)`, a clock has to be 30 seconds further, for the
   payments that come late.
 - On a live host with an idle grace, the clock of a type gone quiet moves on
-  with the wall clock, and the order comes out about a grace late.
+  with the time that goes by, and the order comes out about a grace late.
 - At the end of the input, each order left comes out, dated as above.
 
 What has come counts, whichever clock lets the order out. The order waits for

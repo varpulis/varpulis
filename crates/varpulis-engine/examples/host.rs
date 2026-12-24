@@ -16,7 +16,7 @@
 //! the place of the two pipes.
 
 use std::io::{BufRead, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -56,6 +56,8 @@ enum Step {
         /// The time of the payload, whatever it says.
         #[serde(rename = "override")]
         over: Option<DateTime<Utc>>,
+        /// When the bus stored it.
+        arrival: Option<DateTime<Utc>>,
     },
     /// Give it payloads at once.
     Batch {
@@ -65,8 +67,12 @@ enum Step {
     },
     /// Fire the timers due at a time.
     Fire { at: DateTime<Utc> },
-    /// Close what time has closed, so many milliseconds after the load.
-    Tick { ms: u64 },
+    /// Close what time has closed by `now`, on the clock of the arrivals, or so
+    /// many milliseconds after the load.
+    Tick {
+        now: Option<DateTime<Utc>>,
+        ms: Option<u64>,
+    },
     /// Close what is open: no event follows.
     End,
     /// Answers its state, as a text.
@@ -121,7 +127,7 @@ type Answer = Result<String, Box<dyn std::error::Error>>;
 
 /// The program loaded last, with when it was.
 #[derive(Default)]
-struct Host(Option<(Program, Instant)>);
+struct Host(Option<(Program, DateTime<Utc>)>);
 
 impl Host {
     /// Do the step of a line.
@@ -159,7 +165,7 @@ impl Host {
                 program.set_max_waiting(max);
             }
             let answer = declared(&program);
-            self.0 = Some((program, Instant::now()));
+            self.0 = Some((program, Utc::now()));
             return Ok(answer);
         }
 
@@ -171,13 +177,18 @@ impl Host {
                 event_type,
                 fallback,
                 over,
+                arrival,
             } => {
                 let hint = match (fallback, over) {
                     (_, Some(time)) => TimeHint::Override(time),
                     (Some(time), None) => TimeHint::Fallback(time),
                     (None, None) => TimeHint::None,
                 };
-                program.feed_json_with_time(&event_type, &payload.into_bytes(), hint)?
+                let payload = payload.into_bytes();
+                match arrival {
+                    Some(at) => program.feed_json_at(&event_type, &payload, hint, at)?,
+                    None => program.feed_json_with_time(&event_type, &payload, hint)?,
+                }
             }
             Step::Batch {
                 payloads,
@@ -190,7 +201,10 @@ impl Host {
                 program.feed_batch(events?)?
             }
             Step::Fire { at } => program.fire_due(at)?,
-            Step::Tick { ms } => program.tick_at(*loaded + Duration::from_millis(ms))?,
+            Step::Tick { now, ms } => {
+                let after = ms.map(|ms| *loaded + Duration::from_millis(ms));
+                program.tick_at(now.or(after).ok_or("a tick has a `now`, or an `ms`")?)?
+            }
             Step::End => program.end_of_input()?,
             Step::Snapshot => {
                 let state = String::from_utf8(program.snapshot()?)?;
@@ -426,6 +440,31 @@ stream Paid = Order as o
         ]);
         assert_eq!(counts[2]["emits"][0]["payload"]["hits"], 1);
         assert_eq!(counts[3], json!({ "emits": [] }));
+    }
+
+    /// An event given with its arrival is read no later than that, and what a
+    /// silent type holds closes as the arrivals say: after a restart too, a
+    /// grace past the end of the window.
+    #[test]
+    fn the_arrivals_say_how_long_a_type_has_been_silent() {
+        let load = json!({ "do": "load", "vpl": "stream PerMinute = Hit\n    .window(1m)\n    .aggregate(hits: count())\n    .emit(hits: hits)\n", "idle_grace": 10_000 });
+        let before = answers(&[
+            load.clone(),
+            json!({ "do": "feed", "event_type": "Hit", "payload": { "timestamp": "2026-01-02T00:00:00Z" }, "arrival": "2026-01-01T00:00:00Z" }),
+            json!({ "do": "losses" }),
+            json!({ "do": "snapshot" }),
+        ]);
+        assert_eq!(before[2], json!({ "losses": { "times_ahead": 1 } }));
+        let after = answers(&[
+            load,
+            json!({ "do": "restore", "snapshot": before[3]["snapshot"] }),
+            json!({ "do": "tick", "now": "2026-01-01T00:01:09Z" }),
+            json!({ "do": "tick", "now": "2026-01-01T00:01:10Z" }),
+            json!({ "do": "tick" }),
+        ]);
+        assert_eq!(after[2], json!({ "emits": [] }));
+        assert_eq!(after[3]["emits"][0]["payload"]["hits"], 1);
+        assert!(after[4]["error"].is_string());
     }
 
     /// What waits, and for which type; past the number that may wait, it is

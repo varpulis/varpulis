@@ -10,7 +10,7 @@
 //! time, but on the slowest of the program's event types: one type that went
 //! quiet held back every window of the others.
 
-use varpulis_engine::Program;
+use varpulis_engine::{Program, Utc};
 
 fn feed(program: &mut Program, event_type: &str, json: &str) -> Vec<serde_json::Value> {
     program
@@ -1042,7 +1042,7 @@ fn every_close_path_of_a_program_dates_a_result_at_its_last_instant() {
     program.set_idle_grace(Some(std::time::Duration::from_secs(1)));
     started(&mut program);
     let idle = program
-        .tick_at(std::time::Instant::now() + std::time::Duration::from_hours(1))
+        .tick_at(Utc::now() + std::time::Duration::from_hours(1))
         .unwrap();
     assert_eq!(close_path_results(idle), expected, "the idle clock");
 

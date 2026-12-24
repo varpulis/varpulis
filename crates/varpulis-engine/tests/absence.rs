@@ -7,9 +7,9 @@
 //! minutes") the alert never came, and when the pattern read a derived stream
 //! the events that stream filtered out never moved it either.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use varpulis_engine::Program;
+use varpulis_engine::{DateTime, Program, Utc};
 
 fn feed(program: &mut Program, event_type: &str, json: &str) -> Vec<serde_json::Value> {
     program
@@ -20,7 +20,7 @@ fn feed(program: &mut Program, event_type: &str, json: &str) -> Vec<serde_json::
         .collect()
 }
 
-fn tick_at(program: &mut Program, now: Instant) -> Vec<serde_json::Value> {
+fn tick_at(program: &mut Program, now: DateTime<Utc>) -> Vec<serde_json::Value> {
     program
         .tick_at(now)
         .unwrap()
@@ -58,7 +58,7 @@ fn an_absence_on_a_quiet_stream_fires_once_the_grace_has_passed() {
     let mut program = Program::compile(UNACKED).unwrap();
     program.set_idle_grace(Some(Duration::from_mins(1)));
     assert!(order(&mut program, "Order", "10:00:00", "o-1").is_empty());
-    let quiet_since = Instant::now();
+    let quiet_since = Utc::now();
     // Three hours of silence: still within the four.
     assert!(tick_at(&mut program, quiet_since + Duration::from_hours(3)).is_empty());
     let out = tick_at(
@@ -77,7 +77,7 @@ fn an_absence_whose_event_came_does_not_fire() {
     program.set_idle_grace(Some(Duration::from_mins(1)));
     order(&mut program, "Order", "10:00:00", "o-1");
     assert!(order(&mut program, "Ack", "10:30:00", "o-1").is_empty());
-    assert!(tick_at(&mut program, Instant::now() + Duration::from_hours(5)).is_empty());
+    assert!(tick_at(&mut program, Utc::now() + Duration::from_hours(5)).is_empty());
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn without_a_grace_the_wall_clock_completes_no_absence() {
     // Guard: a replay is judged in event time alone.
     let mut program = Program::compile(UNACKED).unwrap();
     order(&mut program, "Order", "10:00:00", "o-1");
-    assert!(tick_at(&mut program, Instant::now() + Duration::from_hours(5)).is_empty());
+    assert!(tick_at(&mut program, Utc::now() + Duration::from_hours(5)).is_empty());
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn a_restored_absence_on_a_quiet_stream_fires_once_the_grace_has_passed() {
     restored.set_idle_grace(Some(Duration::from_mins(1)));
     let out = tick_at(
         &mut restored,
-        Instant::now() + Duration::from_hours(4) + Duration::from_mins(2),
+        Utc::now() + Duration::from_hours(4) + Duration::from_mins(2),
     );
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["order"], "o-1");

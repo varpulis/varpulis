@@ -38,7 +38,9 @@ pub enum TimerClock {
     /// fires before the event is processed. A replay of the same events fires
     /// the same timers at the same places. [`crate::Program::fire_due`] still
     /// moves the clock, for a host that knows event time has advanced while
-    /// nothing arrived.
+    /// nothing arrived. Under an idle grace
+    /// ([`crate::Program::set_idle_grace`]) the type of a timer is never silent:
+    /// what waits for it comes with its next event.
     EventTime,
 }
 
@@ -202,8 +204,7 @@ impl Timers {
 /// epoch milliseconds as its `timestamp` field.
 fn timer_event(event_type: &str, at_ns: i64) -> Event {
     let at = DateTime::from_timestamp_nanos(at_ns);
-    let mut event = Event::new(event_type.to_string());
-    event.timestamp = at;
+    let mut event = Event::new_at(event_type.to_string(), at);
     event
         .data
         .insert("timestamp".into(), Value::Int(at.timestamp_millis()));

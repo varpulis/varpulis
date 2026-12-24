@@ -4,8 +4,6 @@
 //! above still has to give waits for it (`windows-aggregations.md`, "What a
 //! stream reads first").
 
-use std::time::Instant;
-
 use chrono::{DateTime, Duration, Utc};
 use varpulis_engine::{Emit, EvalBudget, Event, Program, Value};
 
@@ -539,7 +537,7 @@ fn a_host_can_have_no_event_wait() {
 fn with_an_idle_grace_what_waits_for_a_quiet_type_is_read() {
     let mut program = Program::compile(TAKEOVER).unwrap();
     program.set_idle_grace(Some(std::time::Duration::from_mins(1)));
-    let fed_at = Instant::now();
+    let fed_at = Utc::now();
     fed(&mut program, BURST);
     assert!(fed(&mut program, "64 Login ip=x").is_empty());
     let mut tick = |secs| {
@@ -1529,7 +1527,7 @@ fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<Str
         program.set_idle_grace(ticks.then_some(std::time::Duration::from_mins(1)));
         program
     };
-    let fed_at = Instant::now();
+    let fed_at = Utc::now();
     let mut program = compile();
     let mut calls = Vec::new();
     for (nth, events) in events.chunks(batch).enumerate() {
