@@ -253,10 +253,12 @@ are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
 `"2s"`. A trend, `all Call.increasing(at)`, goes by the dates too. In a program that
 declares no `Call`, those are texts, and `<` compares their characters.
 
-A function that reads a field of the event it is called for reads it so when each
-event that it is called for declares it so. A parameter, a `let`, the name that a
-`.select()` gives, and an element of a `[timestamp]` or an entry of a
-`{str: duration}` hold the value that came.
+The declaration holds for each name of the field: `a.at` and `a_at` in a match,
+`Call.at` in a join, `at` in a stream that reads one of them. In a `merge()`, the
+field is read so when each event that has it declares it so, and in a function, when
+each event that it is called for does. A parameter, a `let`, a name that a
+`.select()`, an `.aggregate()` or an `.emit()` gives, and an element of a
+`[timestamp]` or an entry of a `{str: duration}` hold the value that came.
 
 What the field gives is what came: the `ring` that is emitted is 25000 or
 `"25s"`, and `ring - 20s` is the number 5000 or the duration `5s`, which both go

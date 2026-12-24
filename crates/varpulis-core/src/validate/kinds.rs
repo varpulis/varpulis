@@ -923,7 +923,7 @@ fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
                 let ty = names.try_fold(ty, |ty, name| v.declared.field_in(ty, name));
                 ty.and_then(|ty| time_of(v, ty)) == Some(*time)
             };
-            within.declared_as(v, field, is_one).is_some()
+            within.reads_one_declared(v, field, is_one)
         });
         if time.is_some() {
             return time;

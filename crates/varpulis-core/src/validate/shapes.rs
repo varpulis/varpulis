@@ -1367,6 +1367,51 @@ impl<'p> Shape<'p> {
         types.all(|ty| ty.is_some()).then_some(first)
     }
 
+    /// Whether the field `name`, read alone or as `source.name`, is declared with a type
+    /// that `is` one looked for by each event that has it: the one read here, one that
+    /// `source` names, of a join or of a `merge()`, and one of the steps of a match, whose
+    /// field `x` it has as `a_x`.
+    pub(super) fn reads_one_declared(
+        &self,
+        source: Option<&str>,
+        name: &str,
+        is: impl Fn(&Type) -> bool + Copy,
+    ) -> bool {
+        let under = source.and_then(|source| self.under(source));
+        let found = under.iter().flat_map(|under| &under.events);
+        let events = match source {
+            None => Some(self),
+            Some(source) => self.branch(source),
+        };
+        let events = events.into_iter().chain(found.map(|found| found.event));
+        let mut todo: Vec<_> = events.map(|event| (event, name)).collect();
+        let mut seen = BTreeSet::new();
+        let mut is_declared = false;
+        while let Some((event, name)) = todo.pop() {
+            if !seen.insert((std::ptr::from_ref(event), name.len())) || event.lacks(name) {
+                continue;
+            }
+            let mut declared = event.fields.declared(name).flatten().peekable();
+            if declared.peek().is_some() {
+                if !declared.all(is) {
+                    return false;
+                }
+                is_declared = true;
+                continue;
+            }
+            let others = todo.len();
+            if event.made_of().next().is_some() {
+                todo.extend(event.made_of().map(|event| (event, name)));
+            } else if !event.holds(name) {
+                todo.extend(event.of_its_steps(name));
+            }
+            if todo.len() == others {
+                return false;
+            }
+        }
+        is_declared
+    }
+
     /// Whether the event holds the names it was given and no other. One of a
     /// type that a function emits may come from outside with more.
     pub(super) fn closed(&self) -> bool {

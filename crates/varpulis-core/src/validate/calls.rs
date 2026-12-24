@@ -750,6 +750,35 @@ impl<'a, 'p> At<'a, 'p> {
         let (event, field) = self.field(v, e)?;
         event.fields.declared_as(field, is)
     }
+
+    /// Whether the field that `e` reads is declared with a type that `is` one looked for,
+    /// under each of the names that it may have: those of [`Self::declared_as`], `Order?.x`
+    /// for a source of a join, `Big.x` for a branch of a `merge()`, and `a_x` for the field
+    /// `x` of the step `a` of a match.
+    pub(super) fn reads_one_declared(
+        self,
+        v: &Validator,
+        e: &Expr,
+        is: impl Fn(&Type) -> bool + Copy,
+    ) -> bool {
+        let under_a_source = || {
+            let (Expr::Member { expr, member } | Expr::OptionalMember { expr, member }) = e else {
+                return None;
+            };
+            let Expr::Ident(source) = expr.as_ref() else {
+                return None;
+            };
+            let event = self.event().filter(|_| !self.binds(source))?;
+            Some(event.reads_one_declared(Some(source), member, is))
+        };
+        let of_the_event = || {
+            let (event, field) = self.field(v, e)?;
+            Some(event.reads_one_declared(None, field, is))
+        };
+        self.declared_as(v, e, is).is_some()
+            || under_a_source() == Some(true)
+            || of_the_event() == Some(true)
+    }
 }
 
 /// Whether `e` has a value when one that it holds has none. A function of the

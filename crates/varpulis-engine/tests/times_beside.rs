@@ -970,6 +970,107 @@ fn a_field_declared_a_date_wherever_it_is_compared() {
     assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
+/// A field is read as it is declared by each of its names: in a match, in the stream that
+/// makes it and in one that reads it, in a join, in a `merge()`. As dates `l` is before
+/// `r`, as texts it is after.
+#[test]
+fn a_field_declared_a_date_by_each_of_its_names() {
+    let declared = "type Stay:\n    l: timestamp\n\
+        event A:\n    k: int\n    l: timestamp\n    stay: Stay\n\
+        event B:\n    k: int\n    r: timestamp\n\
+        event C:\n    k: int\n\
+        event D:\n    l: str\n    r: str\n\
+        event E:\n    k: int\n    l: timestamp\n    r: timestamp\n\
+        fn is_before() -> bool:\n    return a_l < b_r\n\
+        stream Read = E\n    .where(k > 0)\n\
+        stream Named = E\n    .select(k: k, l: l, r: r)\n\
+        stream Pair = A as a\n    -> B as b\n    .within(1h)\n\
+        stream Near = A as a\n    -> B as b\n    .within(1m)\n\
+        stream Both = join(A, B)\n    .on(A.k == B.k)\n    .window(1h)\n\
+        stream Last = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
+    let pair = "A as a\n    -> B as b\n    .within(1h)";
+    let after_a_pair = "Pair as p\n    -> C as c\n    .within(1h)";
+    let with_a_pair = "join(Pair, C)\n    .on(Pair.a_k == C.k)\n    .window(1h)";
+    let are_dates = [
+        ("Read", "Read.l < Read.r"),
+        ("Read as e", "e.l < e?.r"),
+        ("Read as e", "e[\"l\"] < e[\"r\"]"),
+        // In a match, `a_l` is `a.l`.
+        (pair, "a_l < b_r"),
+        (pair, "a_l < b.r and not (b_r <= a.l)"),
+        (pair, "b_r - a_l == 1h"),
+        (pair, "b_r in [@2026-01-01T08:00:00Z]"),
+        (pair, "a_stay.l < b_r"),
+        (pair, "is_before()"),
+        ("Pair", "a_l < b_r"),
+        ("Pair", "a_stay.l < b.r"),
+        ("Pair", "is_before()"),
+        ("Pair as p", "p.a_l < p[\"b_r\"]"),
+        (after_a_pair, "p.a_l < p.b_r"),
+        (after_a_pair, "p_a_l < p_b_r"),
+        (
+            "C as c\n    -> Pair where a_l < b_r as p\n    .within(1h)",
+            "c.k == 1",
+        ),
+        (
+            "C as c\n    -> all Pair as p\n    -> C as d\n    .within(1h)",
+            "first(p).a_l < p[0].b_r",
+        ),
+        // In a join.
+        ("Both", "A?.l < B?.r"),
+        ("Both", "Both.l < Both.r"),
+        ("Both as j\n    -> C as c\n    .within(1h)", "j_l < j.B.r"),
+        (with_a_pair, "Pair.a_l < Pair?.b_r"),
+        (with_a_pair, "a.l < b.r"),
+        (with_a_pair, "a_l < b_r"),
+        // In a `merge()`, by the events that have it.
+        ("merge(Read, E)", "Read.l < Read.r"),
+        ("merge(E, C)", "l < r"),
+        ("merge(Pair, E)", "a_l < b_r"),
+        ("merge(Pair, E)", "l < r"),
+        ("merge(Pair, Near)", "Near.a_l < b_r"),
+        ("merge(Both, Last)", "A.l < B.r"),
+        ("merge(Both, Last)", "l < r"),
+    ];
+    let are_as_they_came = [
+        ("Named", "l < r"),
+        ("merge(E, Named)", "l < r"),
+        ("merge(E, D)", "l < r"),
+        (
+            "join(Named, C)\n    .on(Named.k == C.k)\n    .window(1h)",
+            "Named.l < Named.r",
+        ),
+        // The key of a pattern has its name before a field of a step.
+        (
+            "A as a\n    -> B as b\n    .within(1h)\n    .partition_by(a_l)",
+            "a_l < \"2026-01-01T08:00:00Z\"",
+        ),
+        // One step declares it, and the last does not.
+        (
+            "A as a\n    -> B as a\n    -> D as a\n    .within(1h)",
+            "a_r > \"2026-01-01T09:00:00+02:00\"",
+        ),
+    ];
+    let rows = are_dates.iter().chain(&are_as_they_came).enumerate();
+    let streams = rows.map(|(x, (stream, test))| {
+        format!("stream S{x} = {stream}\n    .where({test})\n    .emit(x: {x})\n")
+    });
+    let program = declared.to_string() + &streams.collect::<String>();
+    let l = || Value::str("2026-01-01T09:00:00+02:00");
+    let events = ["C", "A", "B", "D", "C", "E"].map(|ty| {
+        let event = Event::new(ty).with_field("k", 1).with_field("a_l", l());
+        let stay = Value::map(std::iter::once(("l".into(), l())).collect());
+        let event = event.with_field("stay", stay).with_field("l", l());
+        event.with_field("r", Value::str("2026-01-01T08:00:00Z"))
+    });
+    let mut read = passed(&run(&program, events.to_vec()).0);
+    read.dedup();
+    for (x, row) in are_dates.iter().enumerate() {
+        assert!(read.contains(&x), "{row:?}");
+    }
+    assert_eq!(read.len(), are_dates.len(), "{read:?}");
+}
+
 /// So is the field of a struct, by its name or by its key. An element of a list and
 /// an entry of a map are the values that came.
 #[test]

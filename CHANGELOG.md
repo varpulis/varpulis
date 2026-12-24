@@ -33,10 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes neither has no value beside a duration or a date, with `==` and `!=` too: a
   `.where()` drops its event, and counts it in `filters_without_value`.
 - A field declared `duration` or `timestamp`, and one of a struct, is read so by the
-  operator beside it: with `at: timestamp`, `a.at < b.at` compares two dates, where the
-  event has two texts, and `.increasing(at)` takes the events in the order of their
-  dates. The field keeps what came. `Expr` and `MonotonicOp` of `varpulis-core` have a variant `OfTimes`, which the
-  checker writes for such an operation.
+  operator beside it, whichever of its names is written, `a.at` or the `a_at` of a
+  match: with `at: timestamp`, `a.at < b.at` compares two dates, where the event has
+  two texts, and `.increasing(at)` takes the events in the order of their dates. The
+  field keeps what came. `Expr` and `MonotonicOp` of `varpulis-core` have a variant
+  `OfTimes`, which the checker writes for such an operation.
 - Refused at load (E062), with what to write: a number and a duration or a date both
   written out, added or subtracted (`5 + 2s`), a duration or a date beside a boolean, a
   list, a map or a text written out that writes neither (`5s > "soon"`), and a time
