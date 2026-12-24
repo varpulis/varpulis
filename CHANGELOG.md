@@ -93,9 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Past 2^53, where a float no longer holds every integer, `==`, `!=`, `<`, `<=`,
   `>`, `>=` and `sort` compare the exact numbers: `9007199254740993` is greater
   than `9007199254740992.0`, and equal to no float.
-- A null is no element for `count_distinct` and `distinct_count`, over a window
-  as over a step, and the count of nothing is 0 under each of their names, for a
-  field that no event has too: `distinct_count(b.nope)` is 0.
+- For `count_distinct` and `distinct_count`, over a window as over a step, `7` and
+  `7.0` are one element, alone as in a list, and a null is none. The count of
+  nothing is 0 under each of their names, for a field that no event has too:
+  `distinct_count(b.nope)` is 0.
 - A count window by key, `.partition_by(k)` with `.window(3)`, forgets a key once
   its window has given its result and holds nothing, and a count window takes
   memory for the events it holds, whatever its size.
@@ -3311,7 +3312,7 @@ It is the same window in every build.
   them equal, as in patterns: `7` and `7.0` are one key, `7` and `"7"`
   two. An event without the key joins no window and no join, and counts in
   `filters_without_value`. Past 2^53, an int key and a float key are one
-  only as the same number (windows-aggregations.md). Results that close
+  only as the same number (operators.md). Results that close
   together come by key, numbers by value then strings, and so do a
   partitioned aggregate's results (they came in no set order).
   `varpulis_core::PartitionKey` keys patterns, windows, aggregates and

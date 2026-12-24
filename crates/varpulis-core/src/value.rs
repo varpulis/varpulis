@@ -96,8 +96,9 @@ fn float_eq(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 
-/// The same value of the same kind, for what tells `7` from `7.0`: a test, or a
-/// host. The engine compares with [`Value::vpl_eq`].
+/// The same value of the same kind: it tells `7` from `7.0`, for a test, a host,
+/// or a restore that looks for one event of a snapshot. What a program compares
+/// goes by [`Value::vpl_eq`].
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -125,9 +126,9 @@ impl Value {
     /// elements of two lists and the values of two maps, at every level. Every
     /// NaN is one value.
     ///
-    /// Rust's `==` stays strict, for tests and hosts: it tells `7` from `7.0`.
-    /// The engine compares with this one, orders with [`Self::vpl_cmp`], and
-    /// hashes with [`Hash`], which agrees with both.
+    /// Rust's `==` stays strict: it tells `7` from `7.0`. What a program
+    /// compares goes by this one, what it orders by [`Self::vpl_cmp`], and what
+    /// it groups by [`Hash`] too, which agrees with both.
     #[inline]
     #[must_use]
     pub fn vpl_eq(&self, other: &Self) -> bool {

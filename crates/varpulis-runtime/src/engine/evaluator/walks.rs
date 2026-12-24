@@ -51,8 +51,9 @@ pub(crate) fn key_of(event: &Event, field: &str) -> Option<PartitionKey> {
     PartitionKey::read_paid(event, field, hashes)
 }
 
-/// How many values that no two of are equal are among `values`, those of one
-/// field of `events` events, a null left out: how many hashes they have.
+/// How many distinct values are among `values`, those of one field of `events`
+/// events, as `==` compares them and without the nulls: how many hashes they
+/// have.
 ///
 /// From the first one that takes a walk, one evaluation hashes what is left,
 /// with the steps that the matcher of a `.pattern()` has over as many events.
