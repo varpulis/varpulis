@@ -3541,7 +3541,8 @@ impl SaseEngine {
 
         if let Some(ahead) = &mut self.ahead {
             let field = self.partition_by.as_deref();
-            ahead.meet(&event, &self.nfa, field, self.evaluator.as_deref());
+            let evaluator = self.evaluator.as_deref();
+            ahead.meet(&event, clocks, &self.nfa, field, evaluator);
         }
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
@@ -3574,7 +3575,7 @@ impl SaseEngine {
         if let Some(ahead) = &mut self.ahead {
             let evaluator = self.evaluator.as_deref();
             let may_take = |step| self.parts.may_take(step, &event, evaluator);
-            ahead.note(&event, clocks, &self.nfa, may_take);
+            ahead.note(&event, clocks, may_take);
         }
         self.hand_on(completed)
     }

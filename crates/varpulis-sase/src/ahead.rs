@@ -42,6 +42,10 @@ const MOST: usize = 10_000;
 /// A list with more room than this gives it back once it is empty.
 const ROOM: usize = 64;
 
+/// How many events a step holds before the clocks of those before it are asked
+/// again: one can move without an event that the pattern reads.
+const OFTEN: usize = 32;
+
 /// The time of an event ([`instant`]), then its place among those the pattern
 /// has held: the order in which a run reads them.
 type When = (u64, u64);
@@ -63,11 +67,17 @@ pub(crate) struct Ahead {
 struct Awaited {
     /// The state whose runs wait for the step.
     from: usize,
-    /// The state of the step.
+    /// The state of the step, and the type that it takes.
     step: usize,
-    /// The types that the step before it takes, by position in those that the
-    /// pattern asks the clock of ([`Ahead::new`]).
-    before: Box<[usize]>,
+    ty: Arc<str>,
+    /// The types that the steps before it take, each with its position in those
+    /// that the pattern asks the clock of ([`Ahead::new`]). Its own is not among
+    /// them: its clock has come to the time of an event as that is read.
+    before: Box<[(usize, Arc<str>)]>,
+    /// How far the slowest clock of these had come when it was last asked, and
+    /// how many events are held since.
+    passed: Option<u64>,
+    unasked: usize,
     /// In the order a run reads them.
     events: VecDeque<(When, SharedEvent)>,
     /// How a run finds its next one. `None` until one reads on, and again once
@@ -128,12 +138,14 @@ impl Filed {
 }
 
 impl Awaited {
-    /// Let go of the events that the slowest clock of the steps before has
-    /// `passed`.
-    #[inline]
-    fn let_go(&mut self, passed: Option<u64>) {
+    /// Let go of the events that every clock of the steps before has passed. A
+    /// type with no clock yet has passed nothing.
+    fn let_go(&mut self, clocks: &StepClocks<'_>) {
+        let clock = |(ty, _): &(usize, Arc<str>)| clocks.of(*ty).map(instant);
+        self.passed = self.before.iter().map(clock).min().flatten();
+        self.unasked = 0;
         while let Some((when, _)) = self.events.front() {
-            if Some(when.0) > passed {
+            if Some(when.0) > self.passed {
                 return;
             }
             self.let_first_go();
@@ -163,12 +175,15 @@ impl Awaited {
                 filed.places.insert((place, when));
             }
         }
-        // At the end, but for one that comes behind others of its type.
-        let at = match self.events.back() {
-            Some((last, _)) if *last > when => self.events.partition_point(|(w, _)| *w < when),
-            _ => self.events.len(),
-        };
-        self.events.insert(at, (when, Arc::clone(event)));
+        let held = (when, Arc::clone(event));
+        if self.events.back().is_none_or(|(last, _)| *last < when) {
+            self.events.push_back(held);
+        } else {
+            // It comes behind others of its type.
+            let at = self.events.partition_point(|(w, _)| *w < when);
+            self.events.insert(at, held);
+        }
+        self.unasked += 1;
     }
 
     /// Whether something is held after the time `at`.
@@ -230,19 +245,36 @@ impl Ahead {
         let [first] = nfa.states[nfa.start_state].transitions[..] else {
             return None;
         };
-        let (mut from, mut steps) = (first, Vec::new());
+        let mut from = first;
+        let mut taken: Vec<Arc<str>> = Vec::new();
+        let mut steps = Vec::new();
+        let mut states = 2;
         while let Some(step) = plain_step(nfa, from) {
-            let before = nfa.states[from].event_type.as_deref()?;
-            steps.push(Awaited {
-                from,
-                step,
-                before: Box::new([position(types, before)]),
-                events: VecDeque::new(),
-                filed: None,
-            });
+            let one = nfa.states[from].event_type.as_deref()?;
+            if !taken.iter().any(|ty| **ty == *one) {
+                taken.push(one.into());
+            }
+            let ty: Arc<str> = nfa.states[step].event_type.as_deref()?.into();
+            let others = taken.iter().filter(|other| **other != ty);
+            let before: Box<[_]> = others
+                .map(|other| (position(types, other), Arc::clone(other)))
+                .collect();
+            if !before.is_empty() {
+                steps.push(Awaited {
+                    from,
+                    step,
+                    ty,
+                    before,
+                    passed: None,
+                    unasked: 0,
+                    events: VecDeque::new(),
+                    filed: None,
+                });
+            }
             from = step;
+            states += 1;
         }
-        let whole = nfa.states[from].transitions.is_empty() && steps.len() + 2 == nfa.states.len();
+        let whole = nfa.states[from].transitions.is_empty() && states == nfa.states.len();
         (whole && !steps.is_empty()).then(|| Self {
             steps: steps.into_boxed_slice(),
             held: 0,
@@ -250,56 +282,59 @@ impl Ahead {
         })
     }
 
-    /// Let go of what no event of an earlier step can precede any more, now that
-    /// the pattern has read `event`; and hold that one for each step it can be
-    /// for (`may_take`, by state) while one still can.
-    pub(crate) fn note(
+    /// The pattern is to read `event`. Where an earlier step takes its type, let
+    /// go of what no event of an earlier step can come before any more: a run
+    /// that takes it reads on when something is held after it, which is filed
+    /// then.
+    #[inline]
+    pub(crate) fn meet(
         &mut self,
         event: &SharedEvent,
         clocks: &StepClocks<'_>,
         nfa: &Nfa,
-        may_take: impl Fn(usize) -> bool,
-    ) {
-        let is_for = |step: &Awaited| {
-            let ty = nfa.states[step.step].event_type.as_deref();
-            ty == Some(&*event.event_type)
-        };
-        let last = |step: &Awaited| !step.events.is_empty() || is_for(step);
-        let Some(last) = self.steps.iter().rposition(last) else {
-            return;
-        };
-        let at = instant(event.timestamp);
-        let mut passed = Some(u64::MAX);
-        for step in &mut self.steps[..=last] {
-            for &ty in &step.before {
-                // A type with no clock yet has passed nothing.
-                passed = passed.min(clocks.of(ty).map(instant));
-            }
-            step.let_go(passed);
-            if passed < Some(at) && is_for(step) && may_take(step.step) {
-                step.hold((at, self.held), event);
-            }
-        }
-        self.held += 1;
-    }
-
-    /// The pattern is to read `event`: a run that takes it reads on when
-    /// something is held after its time, which is filed then.
-    pub(crate) fn meet(
-        &mut self,
-        event: &SharedEvent,
-        nfa: &Nfa,
         field: Option<&str>,
         evaluator: Option<&dyn ExprEvaluator>,
     ) {
-        let at = instant(event.timestamp);
-        self.reads_on = !event.time_unreadable() && self.steps.iter().any(|s| s.goes_past(at));
-        if self.reads_on {
-            let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
-            for step in &mut self.steps {
-                if step.filed.is_none() && step.goes_past(at) {
+        self.reads_on = false;
+        for step in &mut self.steps {
+            let takes = |(_, ty): &(usize, Arc<str>)| **ty == *event.event_type;
+            if step.events.is_empty() || !step.before.iter().any(takes) {
+                continue;
+            }
+            step.let_go(clocks);
+            if step.goes_past(instant(event.timestamp)) && !event.time_unreadable() {
+                self.reads_on = true;
+                if step.filed.is_none() {
+                    let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
                     step.file(nfa, field, expressions);
                 }
+            }
+        }
+    }
+
+    /// The pattern has read `event`: hold it for each step that it can be for
+    /// (`may_take`, by state) while one of an earlier step can come before it.
+    #[inline]
+    pub(crate) fn note(
+        &mut self,
+        event: &SharedEvent,
+        clocks: &StepClocks<'_>,
+        may_take: impl Fn(usize) -> bool,
+    ) {
+        self.held += 1;
+        for step in &mut self.steps {
+            let at = instant(event.timestamp);
+            if *step.ty != *event.event_type || step.passed >= Some(at) || event.time_unreadable() {
+                continue;
+            }
+            if step.events.is_empty() || step.unasked >= OFTEN {
+                step.let_go(clocks);
+                if step.passed >= Some(at) {
+                    continue;
+                }
+            }
+            if may_take(step.step) {
+                step.hold((at, self.held), event);
             }
         }
     }
@@ -337,7 +372,7 @@ impl Offering<'_> {
         event: &SharedEvent,
         effects: &mut Effects,
     ) -> RunAdvanceResult {
-        let advanced = self.advance(run, event, &self.arrival, effects);
+        let advanced = self.advance(run, event, &self.arrival, self.parts, effects);
         match self.ahead {
             Some(ahead) if matches!(advanced, RunAdvanceResult::Continue) => {
                 self.read_on(ahead, run, effects)
@@ -351,6 +386,7 @@ impl Offering<'_> {
         run: &mut Run,
         event: &SharedEvent,
         arrival: &Arrival,
+        parts: &EventParts,
         effects: &mut Effects,
     ) -> RunAdvanceResult {
         advance_run_shared(
@@ -361,7 +397,7 @@ impl Offering<'_> {
             self.limits,
             arrival,
             self.evaluator,
-            self.parts,
+            parts,
             self.mode,
             effects,
         )
@@ -385,6 +421,7 @@ impl Offering<'_> {
             late: Duration::ZERO,
             ..self.arrival
         };
+        let mut parts = self.parts.for_held();
         while let Some(step) = ahead.steps.iter().find(|s| s.from == run.current_state) {
             let Some((when, event)) = step.next(run, self.key, after) else {
                 break;
@@ -393,8 +430,8 @@ impl Offering<'_> {
                 break;
             }
             after = *when;
-            let offer = || self.advance(run, event, &arrival, effects);
-            let advanced = self.parts.of_held(step.step, offer);
+            parts.hold(step.step);
+            let advanced = self.advance(run, event, &arrival, &parts, effects);
             if !matches!(
                 advanced,
                 RunAdvanceResult::Continue | RunAdvanceResult::NoMatch
@@ -403,5 +440,131 @@ impl Offering<'_> {
             }
         }
         goes_on
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use varpulis_core::{Event, Value};
+
+    use super::*;
+    use crate::nfa::NfaCompiler;
+    use crate::types::{CompareOp, Predicate, SasePattern};
+
+    fn step(ty: &str, of: Option<&str>) -> SasePattern {
+        let same_key = |of: &str| Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: of.into(),
+            ref_field: "k".into(),
+        };
+        SasePattern::Event {
+            event_type: ty.into(),
+            predicate: of.map(same_key),
+            alias: Some(ty.to_lowercase()),
+        }
+    }
+
+    fn sequence(steps: Vec<SasePattern>) -> Nfa {
+        NfaCompiler::new().compile(&SasePattern::Seq(steps))
+    }
+
+    fn event(ty: &str, k: i64, secs: i64) -> SharedEvent {
+        let mut event = Event::new(ty).with_field("k", Value::Int(k));
+        event.timestamp = DateTime::from_timestamp(secs, 0).unwrap();
+        Arc::new(event)
+    }
+
+    /// What the pattern holds for each of its steps, by time and key.
+    fn held(ahead: &Ahead) -> Vec<Vec<(i64, i64)>> {
+        let shown = |event: &SharedEvent| {
+            let Some(Value::Int(k)) = event.get("k") else {
+                unreachable!()
+            };
+            (event.timestamp.timestamp(), *k)
+        };
+        let of = |step: &Awaited| step.events.iter().map(|(_, event)| shown(event)).collect();
+        ahead.steps.iter().map(of).collect()
+    }
+
+    /// Read `event` with the clocks of `A` and `B`.
+    fn read(
+        ahead: &mut Ahead,
+        (nfa, field): (&Nfa, Option<&str>),
+        event: &SharedEvent,
+        clocks: [Option<i64>; 2],
+    ) {
+        let of = |ty: usize| clocks[ty].map(|secs| DateTime::from_timestamp(secs, 0).unwrap());
+        let clocks = StepClocks::new(&of);
+        ahead.meet(event, &clocks, nfa, field, None);
+        ahead.note(event, &clocks, |_| true);
+    }
+
+    /// An event stays for as long as one of an earlier step can come before
+    /// it: until the clocks of all of them have come to its time.
+    #[test]
+    fn an_event_stays_until_every_earlier_clock_has_come_to_its_time() {
+        let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
+        let mut types = Vec::new();
+        let mut ahead = Ahead::new(&nfa, &mut types).unwrap();
+        assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
+        let mut held_after = |ty, secs, clocks| {
+            read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
+            held(&ahead)
+        };
+        // Neither clock is there yet.
+        assert_eq!(held_after("C", 5, [None; 2]), [vec![], vec![(5, 0)]]);
+        let clocks = [None, Some(3)];
+        assert_eq!(held_after("B", 3, clocks), [vec![(3, 0)], vec![(5, 0)]]);
+        // An `A` at 4 can no longer come before the `B`.
+        let clocks = [Some(4), Some(3)];
+        assert_eq!(held_after("A", 4, clocks), [vec![], vec![(5, 0)]]);
+        let clocks = [Some(9), Some(3)];
+        assert_eq!(held_after("A", 9, clocks), [vec![], vec![(5, 0)]]);
+        let clocks = [Some(9), Some(5)];
+        assert_eq!(held_after("B", 5, clocks), [vec![], vec![]]);
+        // Those clocks are past it: nothing is held between two calls.
+        assert_eq!(held_after("C", 5, clocks), [vec![], vec![]]);
+    }
+
+    /// A run finds its next event by the values that its step compares, among
+    /// those held before it read on and since, in time order whatever the order
+    /// they came in, and among those of its partition alone.
+    #[test]
+    fn a_run_finds_its_next_event_by_its_values_in_time_order() {
+        for (of, field) in [(Some("a"), None), (None, Some("k")), (Some("a"), Some("k"))] {
+            let nfa = sequence(vec![step("A", None), step("B", of)]);
+            let mut ahead = Ahead::new(&nfa, &mut Vec::new()).unwrap();
+            let read = |ahead: &mut Ahead, ty, k, secs, clock| {
+                let event = event(ty, k, secs);
+                read(ahead, (&nfa, field), &event, [clock, None]);
+                event
+            };
+            for (k, secs) in [(1, 5), (2, 6), (1, 9)] {
+                read(&mut ahead, "B", k, secs, None);
+            }
+            let a = read(&mut ahead, "A", 1, 5, None);
+            assert!(ahead.reads_on);
+            read(&mut ahead, "B", 1, 7, None);
+            read(&mut ahead, "B", 2, 7, None);
+            assert_eq!(held(&ahead), [[(5, 1), (6, 2), (7, 1), (7, 2), (9, 1)]]);
+            let mut run = Run::new(ahead.steps[0].from);
+            run.push(Arc::clone(&a), Some("a".into()));
+            let key = field.and_then(|field| PartitionKey::read(&a, field));
+            let mut after = (instant(a.timestamp), u64::MAX);
+            let mut found = Vec::new();
+            while let Some((when, event)) = ahead.steps[0].next(&run, key.as_ref(), after) {
+                found.push(event.timestamp.timestamp());
+                after = *when;
+            }
+            assert_eq!(found, [7, 9], "{of:?} {field:?}");
+            // What the clock of `A` passes leaves both the list and its index.
+            read(&mut ahead, "A", 3, 7, Some(7));
+            assert_eq!(held(&ahead), [[(9, 1)]]);
+            assert_eq!(ahead.steps[0].filed.as_ref().unwrap().places.len(), 1);
+            read(&mut ahead, "A", 3, 9, Some(9));
+            assert!(!ahead.reads_on && ahead.steps[0].filed.is_none());
+        }
     }
 }
