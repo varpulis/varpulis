@@ -1106,6 +1106,20 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
         ] {
             assert!(!is_warned_about(&longest), "{longest}");
         }
+        // `geo.user` is a field of the order, in which two orders can differ. An event
+        // before the closure can stand for its events in an equality alone.
+        let equal = "`l.user` there, and `where user == l.user` in the closure".to_string();
+        let without = format!("write the step without the `{word}`, or `.longest()`");
+        for (vpl, hint) in [
+            (pattern("where user == geo.user", "o.user", word), &equal),
+            (last.replace("user == o.user", "user != o.user"), &without),
+            (last.replace("user == o.user", "at > o.at"), &without),
+            (last.replace("user == o.user", "at > o.at + 5"), &without),
+        ] {
+            let warned = compile(&vpl).warnings().join("\n");
+            assert!(warned.contains("W039"), "{vpl}{warned}");
+            assert!(warned.contains(hint.as_str()), "{hint}\n{vpl}{warned}");
+        }
     }
 }
 

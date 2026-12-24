@@ -706,6 +706,16 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
     ] {
         assert!(watched(closure, absence).is_empty(), "{closure}, {absence}");
     }
+    // A `.not()` too: the closure goes on after the `Ok` only where each is asked.
+    let done = lines.replace("@7200s Fail { user: \"z\" }", "@5s Done { n: 1 }");
+    for (closure, wanted) in [("Admin", &[][..]), ("Again", &[]), ("Fail", &["n=2 @5"])] {
+        let vpl = format!(
+            "{streams}
+            stream S = Login as l -> all {closure} as f -> Done
+                .within(1h).not(Ok where {user}) .emit(n: count(f))"
+        );
+        assert_eq!(given(&vpl, &done), wanted, "{closure}");
+    }
     // Another form asks each: the second is after the `Ok` of the first.
     for closure in [
         "Fail",
@@ -899,10 +909,10 @@ fn a_program_that_changed_goes_on_for_the_events_that_wait() {
                     }
                     Gives::Longest => {}
                     Gives::Subsets => {
-                        // Each subset by its last: those before it are in it or not.
+                        // As one counts in binary, the last event being the first digit.
                         for subset in 1..1 << waits.len() {
-                            let of: Vec<_> =
-                                (0..waits.len()).filter(|i| subset >> i & 1 == 1).collect();
+                            let digit = |i: &usize| subset >> (waits.len() - 1 - i) & 1;
+                            let of: Vec<_> = (0..waits.len()).filter(|i| digit(i) == 1).collect();
                             let p = waits[*of.last().unwrap()];
                             wanted.push(format!("n={} p={p} @{at}", of.len()));
                         }
@@ -930,6 +940,7 @@ fn an_event_taken_under_another_condition_waits_by_itself() {
          @3s Fail { user: \"a\", n: 3 }";
     let ok = |user: &str| format!("@4s Ok {{ user: \"{user}\" }}");
     let next = "@5s Fail { user: \"a\", n: 5 }";
+    let later = "@7200s Ok { user: \"z\" }; @7201s Fail { user: \"z\" }";
     let of_a_later_run = "@6s Login { user: \"a\" }; @7s Fail { user: \"a\", n: 7 }; \
          @8s Ok { user: \"a\" }; @9s Fail { user: \"a\", n: 9 }";
     for (rest, wanted) in [
@@ -944,7 +955,7 @@ fn an_event_taken_under_another_condition_waits_by_itself() {
         }
         let mut after = restarted(&before, &vpl("where user == l.user"));
         let mut given = Vec::new();
-        for event in events(&format!("{rest}; @7200s Ok {{ user: \"z\" }}")) {
+        for event in events(&format!("{rest}; {later}")) {
             given.extend(shown(&after.feed(event).unwrap()));
         }
         assert_eq!(given, wanted, "{rest}");
