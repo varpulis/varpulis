@@ -330,7 +330,7 @@ one, a trend at its own first fall, and it still knows the last event it took:
 
 | Read of `all B as b` | After more than 20 Bs |
 |---|---|
-| `b.x`, `last(b).x`, `b_x`, and `b.x` in the `where` of a step | the last B it took |
+| `b.x`, `last(b).x`, `b_x`, and `b.x` in the `where` of a step | under `.longest()`, the last B it took; under `.each()`, the B that the match is of, one of its first 20 |
 | `match_count`, `match_duration_ms`, `match_rate` | every event of the match, all its Bs among them |
 | `count(b)`, `b.LEN`, `b[i]`, `collect(b.x)`, `sum(b.x)` and the other aggregates | its first 20 Bs |
 

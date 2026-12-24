@@ -270,7 +270,7 @@ If events arrive `A, X, B` and `X` is of a type the pattern names but does not m
 
 An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds.
 
-In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does.
+In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does. A closure that ends the pattern under `.longest()` or `.subsets()` gives its matches at the `within` once the clock of every type of the pattern has passed it, since an event of any of them ends the closure.
 
 #### `.stnm()` — Skip-Till-Next-Match
 
@@ -351,6 +351,8 @@ The closure ends at the first event that the step takes for one of its events, a
 - A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
 - An `and` or an `or` right after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
+
+The matches of one event, and those of one deadline, come in the order their runs started. Of one run, the events that a step took for first come first, then the order is that of the closure.
 
 For one match, by the last event of the closure, write `.longest()`.
 
