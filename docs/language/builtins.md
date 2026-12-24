@@ -507,7 +507,8 @@ and are refused when the program loads (E053):
 | `t.map(e => e.amount)`, `sort(t)` | `collect(t).map(e => e.amount)`, `sort(collect(t.amount))` |
 | `t.amount.stddev()` | `stddev(t.amount)` |
 
-`t.x` is the field of the last event `t` took. Where that field holds a
+`t.x` is the field of the event of `t` that the match is of: its own under
+`.each()`, the last that `t` took under `.longest()`. Where that field holds a
 list, declare it (`event transfer: tags: [str]`): `count(t.tags)` is then
 its length, as `len(t.tags)` is, and `sum(t[0].sizes)` the sum of the list
 the first event holds, as `t[0].sizes.sum()` is without the declaration.
@@ -515,7 +516,9 @@ the first event holds, as `t[0].sizes.sum()` is without the declaration.
 These functions read a whole match, in an operator after the last step. The
 `where` of a step is judged on one event while the pattern still takes
 others, and so are a `.where()` before a `->` and the `where` of a
-`.not()`: they read `t.amount`, of the last event the alias took, and
+`.not()`: they read `t.amount`, of
+[each event of `t`](../guides/sase-patterns.md#each-event-waits-for-its-own) in
+turn under `.each()` and of the last one under `.longest()`, and
 `count(t)`, `t.LEN`, `t[0]`, `first(t)`, `collect(t)` or `sum(t.amount)` is
 refused there (E054). Write the condition in a `.where()` after the last
 step:

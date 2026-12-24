@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): each event of a closure waits for its own
+
+- Under `.each()`, the default, what comes after a closure and reads its event is
+  asked of each of its events. `Login as l -> all Purchase as p -> Refund where
+  order == p.order as r` gives a match for each purchase, at the first refund of its
+  order, whatever the order of the refunds, until the `within`. An absence
+  (`NOT Refund where order == p.order`) and a `.not()` are each event's own too:
+  the match of each purchase that no refund answered. In a pattern with two closures
+  it is each event of the second that waits, and the first is read by its last event.
+  For one match, by the last event of the closure, write `.longest()`.
+- A `.where()` after the pattern that reads the closure's event says which of its
+  events give a match, and is judged as in the step: `.where(r.order == p.order)`
+  gives what `Refund where order == p.order` does. An event that fails it waits for
+  nothing, so a later step takes no event for it. To filter the matches as they come,
+  write the condition after an `.emit()`, in a stream that reads this one.
+- An absence, or a `.not()`, that says the same of all the events of a closure ends
+  the run, closure included, in whatever form its condition is written: it reads none
+  of them, or a field that the closure's own `where` or `partition by` gives one value.
+- Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
+  closure is refused (E056). Write `.each()`, `.longest()`, or the condition in a
+  `.where()` after the last step.
+- Two closures under one alias are refused (E057). Give each its own.
+- `varpulis check` warns (W039) about an operand of an `and` or an `or` right after a
+  closure that reads its event: the operand reads the last one.
+- A snapshot in which events of one closure wait apart is of version 3, which an
+  earlier release refuses. One that an earlier release wrote is read, and the runs
+  in it go on by these rules.
+
 ### Changed (breaking): a constant is held once, and names no result
 
 - Every place that reads a top-level `let` or `const`, in a stream, a pattern, a

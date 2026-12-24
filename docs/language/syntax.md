@@ -1098,7 +1098,8 @@ sequence, the output is the match: the field `x` of the step `a` as `a_x`,
 the time and the type of its event as `a_timestamp` and `a_event_type`, the
 key of the pattern's `.partition_by()` under its own name, and the
 [match's own](builtins.md#sequence-pattern-built-in-variables-implemented).
-Of a closure, these are the fields of the last event it took. The output
+Of a closure, these are the fields of the event that the match is of: its own
+under `.each()`, the last one under `.longest()`. The output
 does not say how many it took, nor what the others were: name that in the
 `.emit()`, `n: count(b)` or `first: first(b).x`. After a join, the output is
 [the join's match](../reference/joins.md#a-match-as-it-is).
