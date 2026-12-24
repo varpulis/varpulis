@@ -100,9 +100,13 @@ impl<'n> Paths<'n> {
             .clone()
             .filter(|state| takes(state, held))
             .partition(|state| state.state_type == StateType::Kleene);
-        let operands = states.flat_map(|state| state.and_config.iter().flat_map(|and| &and.branches));
+        let operands =
+            states.flat_map(|state| state.and_config.iter().flat_map(|and| &and.branches));
         let mut options = operands.flat_map(|operand| &operand.options);
-        (closures, !steps.is_empty() || options.any(|option| option_takes(option, held)))
+        (
+            closures,
+            !steps.is_empty() || options.any(|option| option_takes(option, held)),
+        )
     }
 
     /// Whether an event of this type can wait in the `and` at `state` for

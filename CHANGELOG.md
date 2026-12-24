@@ -100,6 +100,32 @@ With `user: str`, `Logins` gives the field `user` of each login; without that
 line, the login itself. Compared or computed with, `user == "ann"`, it is the
 field either way, and one that is not declared is warned about (W034).
 
+### Changed (breaking): a snapshot writes each event once
+
+A snapshot has one list of events, and each is in it once, however many windows,
+partial matches, joins and matches hold it: they name it by its place. After a
+restore they share it, as they do in the program that took the snapshot. The
+snapshot of a window, a partial match and a join of the same thousand events is
+a third smaller, and so is what they hold after the restore.
+
+- **An earlier version of Varpulis does not read this snapshot.** One that holds
+  an event is of version 3. Before you go back to an earlier version, take the
+  snapshot away: each rule then starts from the events it reads next, or has its
+  state back from those you feed again, as far back as `Program::reach` says.
+- A snapshot of v0.11.0 restores, and its events are written once from there on.
+  A partial match in it has one list for all its closures: the names, the steps
+  that read their type and the closures' conditions tell which closure took each
+  event, also where a closure has no name, or has that of the step beside it.
+- A snapshot that names an event it does not have, or that has one which nothing
+  in it holds, is refused.
+- In `varpulis-runtime`, `EngineCheckpoint` has a field `events`, and what held a
+  `SerializableEvent` holds a `HeldEvent`: a place in that list, or the event, as
+  v0.11.0 wrote it. `checkpoint()` of a window, of a join, of `RunCheckpointExt`
+  and of `SaseCheckpointExt` takes the `EventList` that they share, and
+  `restore()` and `from_checkpoint()` the events of the snapshot, which
+  `shared_events()` gives. `EngineCheckpoint::validate_and_migrate` gives a place
+  to each event of a snapshot of v0.11.0, and is no longer a `const fn`.
+
 ### Changed (breaking): a snapshot is put back whole, or refused with what differs
 
 `Program::restore` compares the whole of a snapshot with the program before it
@@ -193,8 +219,6 @@ same results at the same calls.
 - At the maximum of open runs, a partial match past its deadline that waits for a
   step gives its place to a new one. Where only the lag of its events kept it
   open, its match could still come, and it counts in `runs_dropped`.
-- A snapshot is of version 3 while a partial match holds an event that came
-  behind its type: an earlier version of Varpulis would end it at its deadline.
 - `RunCheckpoint` has a field `late_ns`. In `varpulis-sase`, `Run` has a field
   `late`, and `Run::push_at` and `push_at_kleene` take an `Arrival`, when the
   event was read and how far behind its type it came. A host says the latter with
@@ -307,9 +331,6 @@ orders that no payment matched, and nothing for one that a payment matched.
 - `sequence_steps_out_of_order` counts an event out of order that a step, an
   operand or an alternative not started yet could have taken. One for which only a
   started alternative has a place is not counted.
-- A snapshot is of version 3 too while a run is in an `or` that starts an
-  alternative of another, or holds in an `and` an event that came before one that
-  the absence forbids.
 
 ### Changed (breaking): a string, a list and a map are shared
 
@@ -371,11 +392,7 @@ gives and the other reads wait for one another.
   that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
-- A snapshot taken while an event waits, or while an outer join has one still to
-  give alone, is of version 3, which an earlier version of Varpulis refuses. So
-  is one that holds a run with an event that came behind its type, or a run of the
-  two kinds named at the end of the entry on `and` and `or`. Any other is of
-  version 2, which it reads.
+- A snapshot keeps the events that wait.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
@@ -514,12 +531,11 @@ A `B` without a `size` counts once in `filters_without_value`, as it comes.
 - `.increasing()` and `.decreasing()` find the same trends with an `as` and
   without, in a stream and in a named pattern.
 - A run restored from a snapshot goes on with what each of its closures took.
-  One of v0.11.0 restores: the events of a closure are those it has under the
-  closure's name. Of the events past its list, `_kleene_truncated` and
-  `match_count` have those taken after the restore.
+  Of the events that a closure of v0.11.0 took past its list, `_kleene_truncated`
+  and `match_count` have those taken after the restore.
 - `RunCheckpoint` has a field `closures`. In `varpulis-sase`, `KleeneCapture`
-  holds a list for each closure: `by_closure()` gives them, `events()` is an
-  iterator over all of them, and `with_truncated()` takes the closure's alias.
+  holds a list for each closure: `by_closure()` gives them, and `events()` is an
+  iterator over all of them.
   `MatchResult` has a field `unlisted`, how many events of the match are not in
   its `stack`, and `NegationInfo` a field `ends_pattern`.
 

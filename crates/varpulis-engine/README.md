@@ -73,7 +73,8 @@ also tries a rule from a script, in any language.
   `.to()`: the host decides where that one goes, if anywhere.
 - **`Program::end_of_input`** — close open windows, for bounded input.
 - **`Program::snapshot` / `restore` / `reach`**: the state as bytes, and put
-  back in a program compiled from the same source. All of a snapshot is put
+  back in a program compiled from the same source, by this version of the engine
+  or a later one: an earlier one can refuse it. All of a snapshot is put
   back, or nothing: one that holds something the program has no place for, a
   match of a pattern that has other steps, an event of a window of another
   length, of a join by another key or of a stream that is not there, is refused.

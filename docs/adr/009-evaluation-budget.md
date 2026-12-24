@@ -399,9 +399,9 @@ forwards it to another. The copy is of the event and its table of fields:
 the values are shared.
 
 A string, a list or a map is freed with the last value that holds it. A
-snapshot writes each value whole wherever it is held, and a restore reads
-each as its own: what a program shares before a snapshot, it holds once for
-each holder after the restore.
+snapshot writes each event once, whatever holds it, and those that held it
+share it again after a restore. A value that two events hold is written whole
+in each, and a restore reads each as its own.
 
 ### Ranges are counted through
 

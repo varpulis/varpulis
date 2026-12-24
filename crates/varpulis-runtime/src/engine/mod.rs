@@ -1588,7 +1588,8 @@ impl Engine {
     /// nested past [`MAX_VALUE_DEPTH`] levels, with the error
     /// [`codec::serialize`](crate::codec::serialize) gives for it; one that
     /// files a partition under a key nested that deep; one that holds a match
-    /// without an event that a step of it took; and one that holds what this
+    /// without an event that a step of it took, names an event that it does not
+    /// have, or has one that nothing in it holds; and one that holds what this
     /// program has no place for, as the events of a stream, of a window, of a
     /// join or of a step that it does not have ([`StoreError::Unfit`]). The
     /// part of a stream that holds nothing is put back where it fits, and left

@@ -782,3 +782,55 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
         assert_eq!(out, matches, "{vpl}");
     }
 }
+
+/// The closures of a run of v0.11.0 have what they took, after any event, where
+/// a step beside them reads the same type and has no name either, or has the
+/// closure's: the run's list, the steps and the conditions tell which is which.
+#[test]
+fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
+    for (steps, fed) in [
+        (
+            "A as a -> all B where v < 9 -> B where v == 9 -> C as c",
+            "A0 B1 B2 B3 B9 C10",
+        ),
+        (
+            "A as a -> all B where v < 5 -> all B where v >= 5 -> C as c",
+            "A0 B1 B2 B7 B8 C9",
+        ),
+        ("all B as b -> C as b -> D as d", "B1 B2 C3 D4"),
+        ("C as b -> all B as b -> D as d", "C1 B2 B3 D4"),
+        ("all B as b -> all C as b -> D as d", "B1 B2 C3 C4 D5"),
+        (
+            "all B as b -> B where v == 9 as b -> D as d",
+            "B1 B2 B9 D10",
+        ),
+    ] {
+        let lines = fed.split(' ').map(|event| {
+            let (ty, second) = event.split_at(1);
+            format!("@{second}s {ty} {{ v: {second} }}\n")
+        });
+        let input = events(&lines.collect::<String>());
+        for mode in [".each()", ".longest()", ".subsets()"] {
+            let emit = if steps.contains(" as b") {
+                "n: match_count, of_b: count(b), last: b.v"
+            } else {
+                "n: match_count"
+            };
+            let vpl = &written(steps, "5m", &format!("{mode} .emit({emit})"))[0];
+            let feed = |program: &mut Program, events: &[Event]| -> Vec<_> {
+                let each = events.iter().map(|event| program.feed(event.clone()));
+                each.map(|results| shown(&results.unwrap())).collect()
+            };
+            let whole = feed(&mut compile(vpl), &input);
+            assert!(!whole.last().unwrap().is_empty(), "{vpl}");
+            for cut in 1..input.len() {
+                let mut before = compile(vpl);
+                feed(&mut before, &input[..cut]);
+                let mut restored = compile(vpl);
+                restored.restore(&as_v0_11_0(&before)).unwrap();
+                let rest = feed(&mut restored, &input[cut..]);
+                assert_eq!(rest, whole[cut..], "after {cut} events\n{vpl}");
+            }
+        }
+    }
+}

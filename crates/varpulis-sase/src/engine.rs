@@ -1557,8 +1557,8 @@ impl SaseEngine {
 
     /// IDX-02: the keys whose predicate index a restore puts back, for a
     /// checkpoint: those that have one, with a run that stays there. A restore
-    /// takes out those that the pattern's clock has passed, which the clock
-    /// leaves in for a while ([`Self::sweep`]).
+    /// takes out at once the runs that the pattern's clock has passed, which
+    /// the clock leaves there for a while.
     pub fn indexed_keys(&self) -> impl Iterator<Item = &PartitionKey> {
         let clock = self.steps.as_ref().zip(self.watermark);
         let stays = move |run: &Run| {
