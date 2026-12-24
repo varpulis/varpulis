@@ -226,6 +226,10 @@ fn a_pattern_is_the_programs_wherever_the_program_writes_it() {
     };
     let programs = [
         format!("const P = 'LARGE'\n{}", emit("regex_match(s, P)")),
+        format!(
+            "const P = 'LARGE'\nconst ALL = {{deep: [['b'], [P]]}}\n{}",
+            emit("ALL.deep[1].map(p => regex_match(s, p))[0]")
+        ),
         emit("regex_match(s, ['b', 'LARGE'][1])"),
         emit("['LARGE'].map(p => regex_match(s, p))[0]"),
         emit("regex_match(s, {'a': 'LARGE'}['a'])"),

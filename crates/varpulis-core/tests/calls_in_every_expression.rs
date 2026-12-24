@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use varpulis_core::ast::{Arg, BinOp, Expr, Program, Stmt, StreamOp, StreamSource, UnaryOp};
+use varpulis_core::constant::Constant;
 use varpulis_core::span::{Span, Spanned};
 use varpulis_core::validate::builtins::{signature, BUILTIN_FUNCTIONS, OVER_A_STEP, SIGNATURES};
 use varpulis_core::validate::support::check_sync_engine_support;
@@ -91,6 +92,10 @@ fn expressions() -> Vec<(Expr, usize)> {
         (Expr::Str("s".into()), 0),
         (Expr::Duration(1), 0),
         (Expr::Timestamp(1), 0),
+        (
+            Expr::Constant(Constant::new(Expr::Int(1)).expect("a literal").into()),
+            0,
+        ),
         (Expr::Array(vec![unknown(0), unknown(1)]), 2),
         (
             Expr::Map(vec![("a".into(), unknown(0)), ("b".into(), unknown(1))]),

@@ -701,7 +701,7 @@ fn lazy_range(
     functions: &FxHashMap<String, UserFunction>,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<Option<(i64, i64, bool)>> {
-    match iter {
+    match iter.literal() {
         Expr::Range {
             start,
             end,
@@ -3456,6 +3456,11 @@ fn eval_inner(
         Expr::Str(s) => Some(Value::Str(s.clone())),
         Expr::Bool(b) => Some(Value::Bool(*b)),
         Expr::Duration(ns) => Some(Value::Duration(*ns)),
+        Expr::Constant(constant) => match constant.value() {
+            Some(value) => Some(value.clone()),
+            // One that holds a range is made each time.
+            None => eval_inner(constant.literal(), event, ctx, functions, bindings),
+        },
 
         // Array literal: [1, 2, 3]. An element with no value leaves the
         // list without one: dropping it moved every element after it.
@@ -3508,6 +3513,10 @@ fn eval_inner(
             pay_steps(1)?;
             if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
                 return steps::map(taken?, MAX_VALUE_DEPTH - 1);
+            }
+            if is_made_by_entry(container) {
+                let key = eval_ref(index, event, ctx, functions, bindings)?;
+                return entry_alone(container, &key, event, ctx, functions, bindings);
             }
             let container_val = eval_ref(container, event, ctx, functions, bindings)?;
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
@@ -3690,7 +3699,7 @@ fn eval_inner(
             right,
         } => {
             pay_steps(1)?;
-            match right.as_ref() {
+            match right.literal() {
                 Expr::Null => Some(Value::Bool(matches!(
                     eval_ref(left, event, ctx, functions, bindings).as_deref(),
                     None | Some(Value::Null)
@@ -3703,7 +3712,9 @@ fn eval_inner(
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
             // `port in 1..1024` compares with the two ends: it answers as
             // the list of the range does, and builds none.
-            if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.as_ref()) {
+            if matches!(op, BinOp::In | BinOp::NotIn)
+                && matches!(right.literal(), Expr::Range { .. })
+            {
                 let ends = lazy_range(right, event, ctx, functions, bindings)??;
                 let found = varpulis_core::arith::in_range(&left_val, ends);
                 return Some(Value::Bool(found == (*op == BinOp::In)));
@@ -3857,10 +3868,39 @@ fn member_of(
     } else if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
         pay_steps(1)?;
         return read(taken?, member).map(Cow::into_owned);
+    } else if is_made_by_entry(object) {
+        return entry_alone(object, &Value::str(member), event, ctx, functions, bindings);
     } else {
         return entry(&eval_inner(object, event, ctx, functions, bindings)?);
     };
     event.member(name, member).map(Cow::into_owned)
+}
+
+/// Whether `of` is a list or a map of the program that holds a range: it is made
+/// each time it is read, and an entry of it alone, by [`entry_alone`].
+fn is_made_by_entry(of: &Expr) -> bool {
+    match of {
+        Expr::Constant(constant) => {
+            constant.value().is_none() && !matches!(constant.literal(), Expr::Range { .. })
+        }
+        _ => false,
+    }
+}
+
+/// `of[key]`, where `of` [`is_made_by_entry`]. A step for each key of a map.
+fn entry_alone(
+    of: &Expr,
+    key: &Value,
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    if let Expr::Map(entries) = of.literal() {
+        pay_steps(entries.len() as u64)?;
+    }
+    let entry = varpulis_core::constant::at(of, key)?;
+    eval_inner(entry, event, ctx, functions, bindings)
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A
@@ -4168,7 +4208,8 @@ pub(super) fn calls_only_builtins(
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => true,
         Expr::Array(items) => items.iter().all(walk),
         Expr::Map(entries) => entries.iter().all(|(_, e)| walk(e)),
         Expr::Binary { left, right, .. } => walk(left) && walk(right),

@@ -6,11 +6,15 @@ use varpulis_core::ast::{BinOp, Expr, Stmt};
 use varpulis_parser::parse;
 
 /// The value of `let v = <expr>`, as parsed.
+/// What a `let` writes, whether that is a constant or not.
 fn value(expr: &str) -> Result<Expr, String> {
     let source = format!("let v = {expr}\n");
     let program = parse(&source).map_err(|e| e.to_string())?;
     match program.statements.into_iter().next().map(|s| s.node) {
-        Some(Stmt::VarDecl { value, .. }) => Ok(value),
+        Some(Stmt::VarDecl { value, .. }) => Ok(match value {
+            Expr::Constant(constant) => constant.written().clone(),
+            value => value,
+        }),
         other => panic!("{expr}: expected a let, got {other:?}"),
     }
 }

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Arg, Expr, Program, Stmt, StreamOp};
+use crate::ast::{Expr, NamedArg, Program, Stmt, StreamOp};
 
 /// What the results of a stream carry ([`stream_results`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +61,8 @@ impl<'a> Results<'a> {
 /// What a function's body builds and calls.
 #[derive(Default)]
 pub(super) struct Body<'a> {
-    /// The types its `emit` statements name, in order.
-    emits: Vec<&'a str>,
+    /// The type and the fields of each of its `emit` statements, in order.
+    pub(super) emits: Vec<(&'a str, &'a [NamedArg])>,
     /// The functions of the program it calls by name, in order.
     pub(super) calls: Vec<&'a str>,
     /// A type it may give through some chain of calls, with the function
@@ -208,7 +208,7 @@ fn follow<'a>(
                 claimed.insert(name, stream);
             }
         }
-        for ty in &body.emits {
+        for (ty, _) in &body.emits {
             made.entry(ty).or_default().insert(name);
         }
         todo.extend(body.calls.iter().copied());
@@ -233,7 +233,7 @@ fn reached_from<'a>(
         if body.gives.is_none() || !seen.insert(name) {
             continue;
         }
-        for &ty in &body.emits {
+        for (ty, _) in &body.emits {
             types.entry(ty).or_default().insert(name);
         }
         todo.extend(body.calls.iter().copied());
@@ -282,7 +282,7 @@ fn mark_what_gives<'a>(bodies: &mut BTreeMap<&'a str, Body<'a>>) {
     }
     let mut todo: Vec<&'a str> = Vec::new();
     for (&name, body) in bodies.iter_mut() {
-        if let Some(&ty) = body.emits.first() {
+        if let Some(&(ty, _)) = body.emits.first() {
             body.gives = Some((ty, name));
             todo.push(name);
         }
@@ -307,7 +307,7 @@ fn mark_what_gives<'a>(bodies: &mut BTreeMap<&'a str, Body<'a>>) {
 fn statement<'a>(stmt: &'a Stmt, body: &mut Body<'a>) {
     match stmt {
         Stmt::Emit { event_type, fields } => {
-            body.emits.push(event_type);
+            body.emits.push((event_type, fields));
             for field in fields {
                 calls(&field.value, &mut body.calls);
             }
@@ -360,66 +360,10 @@ fn statement<'a>(stmt: &'a Stmt, body: &mut Body<'a>) {
 /// Push on `out` each name `expr` calls as a function, `f(...)`, at any
 /// depth, lambdas' bodies included.
 pub(super) fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_)
-        | Expr::Ident(_) => {}
-        Expr::Array(items) => items.iter().for_each(|e| calls(e, out)),
-        Expr::Map(entries) => entries.iter().for_each(|(_, e)| calls(e, out)),
-        Expr::Binary { left, right, .. } => {
-            calls(left, out);
-            calls(right, out);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Member { expr, .. }
-        | Expr::OptionalMember { expr, .. } => calls(expr, out),
-        Expr::Index { expr, index } => {
-            calls(expr, out);
-            calls(index, out);
-        }
-        Expr::Slice { expr, start, end } => {
-            calls(expr, out);
-            start.iter().chain(end.iter()).for_each(|e| calls(e, out));
-        }
-        Expr::Call { func, args } => {
-            match func.as_ref() {
-                Expr::Ident(name) => out.push(name),
-                other => calls(other, out),
-            }
-            for arg in args {
-                match arg {
-                    Arg::Positional(e) | Arg::Named(_, e) => calls(e, out),
-                }
-            }
-        }
-        Expr::Lambda { body, .. } => calls(body, out),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            calls(cond, out);
-            calls(then_branch, out);
-            calls(else_branch, out);
-        }
-        Expr::Coalesce { expr, default } => {
-            calls(expr, out);
-            calls(default, out);
-        }
-        Expr::Range { start, end, .. } => {
-            calls(start, out);
-            calls(end, out);
-        }
-        Expr::Block { stmts, result } => {
-            for (_, _, e, _) in stmts {
-                calls(e, out);
-            }
-            calls(result, out);
+    if let Expr::Call { func, .. } = expr {
+        if let Expr::Ident(name) = &**func {
+            out.push(name);
         }
     }
+    expr.each_child(&mut |child| calls(child, out));
 }

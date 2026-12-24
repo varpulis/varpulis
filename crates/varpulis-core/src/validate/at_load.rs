@@ -88,8 +88,8 @@ fn refuse_unless_duration(
                      `const {name} = ...`"
                 ),
             ),
-            // The parser puts the value of a constant in the place of its name,
-            // but where something closer has that name.
+            // The parser puts a constant in the place of its name, but where
+            // something closer has that name.
             Some(false) => (
                 format!("`{written}`: `{name}` is not the constant of that name there"),
                 format!("rename one of the two; `{what}` takes {accepts}"),
@@ -1457,22 +1457,14 @@ pub(super) fn second_argument(
         return;
     }
     // `95 / 100` is 0, and the quantile of 0 is the least of the values.
-    let cut = constants::cut_argument(v, name, second, span).filter(|_| name == "percentile");
-    if let Some((cut, named)) = cut {
-        let mut meant = named.clone();
-        if let (Expr::Binary { right: meant, .. }, Expr::Binary { right, .. }) = (&mut meant, &cut)
-        {
-            if let Some(by) = args::number(right) {
-                **meant = Expr::Float(by);
-            }
-        }
-        let value = args::literal(&cut).unwrap_or(cut);
+    let cut = constants::cut_in(v, second).filter(|_| name == "percentile");
+    if let Some((cut, _)) = cut {
         let message = format!(
             "`{written}`: {} is {}, since two integers divide as integers",
-            super::kinds::quoted(&named),
-            args::render(&value)
+            super::kinds::quoted(cut),
+            args::render(&args::literal(cut).unwrap_or_else(|| cut.clone()))
         );
-        let hint = format!("write {}", super::kinds::quoted(&meant));
+        let hint = format!("write {}", super::kinds::quoted(&constants::exact(cut)));
         v.emit_with_hint(Severity::Error, span, OUT_OF_RANGE, message, hint);
         return;
     }

@@ -57,16 +57,13 @@ const CHANGED_COPY: &[&str] = &[
 ];
 
 /// The checks of the body of a function: its `statements`, where the
-/// functions of `emitting` reach an `emit`, and where the constants of the
-/// program decide a condition or not ([`kinds::decided`]). `called` is where
-/// it is called.
+/// functions of `emitting` reach an `emit`. `called` is where it is called.
 pub(super) fn check(
     v: &mut Validator,
     params: &[Param],
     statements: &[Spanned<Stmt>],
     emitting: &BTreeMap<&str, &str>,
     called: Option<&Called<'_>>,
-    decided: bool,
 ) {
     let declared: Vec<_> = params.iter().map(|p| p.name.as_str()).collect();
     let mut body = Body {
@@ -76,7 +73,7 @@ pub(super) fn check(
         again: HashSet::new(),
         called,
         emitting,
-        decided,
+        left_out: false,
         in_a_loop: false,
         of_a_for: HashSet::new(),
     };
@@ -118,7 +115,9 @@ struct Body<'p> {
     again: HashSet<&'p str>,
     called: Option<&'p Called<'p>>,
     emitting: &'p BTreeMap<&'p str, &'p str>,
-    decided: bool,
+    /// The constants of the program leave out the statement read
+    /// ([`kinds::leaves_out`]).
+    left_out: bool,
     in_a_loop: bool,
     /// The variables of the `for`s read so far: each pass gives them a value.
     of_a_for: HashSet<&'p str>,
@@ -127,6 +126,7 @@ struct Body<'p> {
 impl<'p> Body<'p> {
     /// `last`: the value of the last of them is that of the call.
     fn statements(&mut self, v: &mut Validator, statements: &'p [Spanned<Stmt>], last: bool) {
+        let around = self.left_out;
         for (i, stmt) in statements.iter().enumerate() {
             let last = last && i + 1 == statements.len();
             self.statement(v, &stmt.node, stmt.span, last);
@@ -134,9 +134,54 @@ impl<'p> Body<'p> {
                 let message = format!("nothing runs after a `{word}`");
                 let hint = format!("write it before the `{word}`, or take it out");
                 does_nothing(v, message, hint, next.span);
-                return;
+                break;
+            }
+            self.left_out |= self.is_ended_by(v, &stmt.node);
+        }
+        self.left_out = around;
+    }
+
+    /// The statements of a branch, which the constants leave out when `left_out`.
+    fn branch(
+        &mut self,
+        v: &mut Validator,
+        statements: &'p [Spanned<Stmt>],
+        last: bool,
+        left_out: bool,
+    ) {
+        let around = self.left_out;
+        self.left_out |= left_out;
+        self.statements(v, statements, last);
+        self.left_out = around;
+    }
+
+    /// Whether the constants may end the run of a block at `stmt`: an `if` that
+    /// they decide, whose branch ends by a `return`.
+    fn is_ended_by(&self, v: &Validator, stmt: &Stmt) -> bool {
+        let Stmt::If {
+            cond,
+            then_branch,
+            elif_branches,
+            else_branch,
+        } = stmt
+        else {
+            return self.ends_by(stmt).is_some();
+        };
+        let ends = |body: &[Spanned<Stmt>]| {
+            let last = body.last();
+            last.is_some_and(|stmt| self.is_ended_by(v, &stmt.node))
+        };
+        let elifs = elif_branches.iter().map(|(cond, body)| (cond, body));
+        for (cond, body) in std::iter::once((cond, then_branch)).chain(elifs) {
+            if kinds::leaves_out(v, cond, false) && ends(body) {
+                return true;
+            }
+            // On an event, or always, it goes no further.
+            if !kinds::leaves_out(v, cond, true) {
+                return false;
             }
         }
+        else_branch.as_deref().is_some_and(ends)
     }
 
     /// The word by which `stmt` ends the run of its block. A `break` outside a
@@ -188,15 +233,19 @@ impl<'p> Body<'p> {
                 elif_branches,
                 else_branch,
             } => {
+                let around = self.left_out;
                 self.condition(v, cond, "the `if`", span);
-                self.statements(v, then_branch, last);
+                self.branch(v, then_branch, last, kinds::leaves_out(v, cond, true));
+                self.left_out |= kinds::leaves_out(v, cond, false);
                 for (cond, branch) in elif_branches {
                     self.condition(v, cond, "the `elif`", span);
-                    self.statements(v, branch, last);
+                    self.branch(v, branch, last, kinds::leaves_out(v, cond, true));
+                    self.left_out |= kinds::leaves_out(v, cond, false);
                 }
                 if let Some(branch) = else_branch {
                     self.statements(v, branch, last);
                 }
+                self.left_out = around;
             }
             Stmt::For { var, iter, body } => {
                 let said = v.diagnostics.len();
@@ -213,7 +262,10 @@ impl<'p> Body<'p> {
                 // Read again after each pass, which binds the names of the body.
                 self.again.extend(bound(body));
                 self.condition(v, cond, "the `while`", span);
+                let left_out = self.left_out || kinds::leaves_out(v, cond, true);
+                let around = std::mem::replace(&mut self.left_out, left_out);
                 self.repeated(v, body);
+                self.left_out = around;
             }
             Stmt::Return(None) => {}
             Stmt::Break => self.leaves_a_loop(v, "break", span),
@@ -327,7 +379,7 @@ impl<'p> Body<'p> {
             events,
             again: &self.again,
         });
-        at.called_for(called).decided(self.decided)
+        at.called_for(called).left_out_when(self.left_out)
     }
 
     /// E019 on the statement `e`, which is not the last. A name or a literal
@@ -337,7 +389,7 @@ impl<'p> Body<'p> {
         let mut called = Vec::new();
         results::calls(e, &mut called);
         let computes = !matches!(
-            e,
+            e.literal(),
             Expr::Null
                 | Expr::Bool(_)
                 | Expr::Int(_)
