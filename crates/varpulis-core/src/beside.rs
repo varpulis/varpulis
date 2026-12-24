@@ -16,7 +16,10 @@
 //! The evaluator, the constants, the steps of a pattern and the checks at load
 //! all come here, for two values that are not of one kind.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
 
 use crate::arith::{exact, finite, whole};
 use crate::ast::BinOp;
@@ -28,7 +31,7 @@ use crate::{event_time, Value};
 const MS: i128 = 1_000_000;
 
 /// A kind of time that a field is declared to hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Time {
     /// `duration`.
     Duration,
@@ -64,9 +67,49 @@ impl Time {
     }
 }
 
+/// The two sides of a comparison of which one is `declared` to hold a time and one
+/// is a text: each text as what it writes, one that is not declared as the other
+/// is. `None` where a comparison reads them as they came: neither is a text, one
+/// writes no such time, or two are in the order of their dates.
+pub fn as_declared<'v>(
+    [left, right]: [&'v Value; 2],
+    declared: [Option<Time>; 2],
+) -> Option<[Cow<'v, Value>; 2]> {
+    match (left, right) {
+        (Value::Str(a), Value::Str(b)) if as_texts(a, b) => return None,
+        (Value::Str(_), _) | (_, Value::Str(_)) => {}
+        _ => return None,
+    }
+    let time = declared[0].or(declared[1])?;
+    let read = |value: &'v Value, own: Option<Time>| match value {
+        Value::Str(_) => own.unwrap_or(time).of(value).map(Cow::Owned),
+        _ => Some(Cow::Borrowed(value)),
+    };
+    Some([read(left, declared[0])?, read(right, declared[1])?])
+}
+
+/// `left op right`, a `+` or a `-` of which a side is `declared` to hold a time and
+/// one is a text: what is declared is the time that it holds. `None` where it has
+/// the value that the two have as they came, if they have one.
+pub fn added_as_declared(
+    op: BinOp,
+    [left, right]: [&Value; 2],
+    declared: [Option<Time>; 2],
+) -> Option<Value> {
+    let is_text = |value: &Value| matches!(value, Value::Str(_));
+    if !is_text(left) && !is_text(right) {
+        return None;
+    }
+    let read = |value: &Value, declared: Option<Time>| match declared {
+        Some(time) => time.of(value),
+        None => Some(value.clone()),
+    };
+    added(op, &read(left, declared[0])?, &read(right, declared[1])?)
+}
+
 /// Whether the order of two texts is that of the dates they write, when they
 /// write two: both in UTC, with a `Z`, and as precise, or of two seconds.
-pub fn as_texts(a: &str, b: &str) -> bool {
+fn as_texts(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     // `23:59:60`, a leap second, is the midnight that follows it.
     let is_utc = |text: &[u8]| {

@@ -14,7 +14,7 @@ use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
-    are_equal, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
+    equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes_after_base, WasCut,
 };
 use super::types::{CompareOp, Predicate};
@@ -38,6 +38,9 @@ fn prev_event_has_referenced_fields(
                 && prev_event_has_referenced_fields(r, prev, alias)
         }
         Predicate::Not(inner) => prev_event_has_referenced_fields(inner, prev, alias),
+        Predicate::OfTimes { comparison, .. } => {
+            prev_event_has_referenced_fields(comparison, prev, alias)
+        }
         // Every field the expression reads from the alias; every event has
         // a time and a type.
         Predicate::Expr(expr) => {
@@ -148,7 +151,12 @@ pub(crate) fn of_the_group(
     };
     group.keys.iter().all(|key| {
         let held = holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
-        same_value(read_in_event(event, &key.path).as_deref(), held, evaluator)
+        same_value(
+            read_in_event(event, &key.path).as_deref(),
+            held,
+            key,
+            evaluator,
+        )
     })
 }
 
@@ -166,18 +174,19 @@ pub(crate) fn same_group(
     };
     group.keys.iter().all(|key| {
         let value = |run| holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
-        same_value(value(one), value(other), evaluator)
+        same_value(value(one), value(other), key, evaluator)
     })
 }
 
-/// Two values of a key: equal, or both none.
+/// Two values of `key`: equal, as its `==` compares them, or both none.
 fn same_value(
     one: Option<&Value>,
     other: Option<&Value>,
+    key: &GroupKey,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
     match (one, other) {
-        (Some(one), Some(other)) => are_equal(one, other, evaluator),
+        (Some(one), Some(other)) => equals(one, other, key.time, evaluator),
         (None, None) => true,
         _ => false,
     }
@@ -280,6 +289,7 @@ fn first_entry_verdict(
         Predicate::And(l, r) => logical(both(part(l, reading), || part(r, reading))),
         Predicate::Or(l, r) => logical(either(part(l, reading), || part(r, reading))),
         Predicate::Not(inner) => negated(part(inner, Reading::Value)),
+        Predicate::OfTimes { comparison, .. } => part(comparison, reading),
         Predicate::Expr(expr) => match expr.as_ref() {
             Expr::Binary {
                 op: BinOp::And,
@@ -364,6 +374,9 @@ fn has_no_value(
     // a value without one. An operator added later falls where those arms
     // put it.
     let (first, second, null_gives_none) = match expr {
+        Expr::OfTimes { operation, .. } => {
+            return has_no_value(operation, event, captured, alias, evaluator);
+        }
         Expr::Binary { op, left, right }
             if !matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Is) =>
         {

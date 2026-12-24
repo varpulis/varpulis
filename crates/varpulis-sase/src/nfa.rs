@@ -3,6 +3,7 @@
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use varpulis_core::beside::Time;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
@@ -103,6 +104,8 @@ pub struct GroupKey {
     pub path: Vec<String>,
     /// The alias whose event holds the group's value.
     pub alias: String,
+    /// What the field is declared to hold, if it is a time: `==` reads it so.
+    pub(crate) time: Option<Time>,
 }
 
 /// What a trend's condition says, read once at load, about the trend's
@@ -190,7 +193,15 @@ fn member_path(expr: &varpulis_core::ast::Expr) -> Option<(&str, Vec<&str>)> {
 /// path whose first name is not bound by then is read in the event.
 fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
     use varpulis_core::ast::{BinOp, Expr};
+    let of_one_time = |key: Option<GroupKey>, [own, held]: [Option<Time>; 2]| {
+        let time = own.or(held);
+        key.map(|key| GroupKey { time, ..key })
+    };
     let key = match part {
+        Predicate::OfTimes {
+            comparison,
+            declared,
+        } => return of_one_time(key_of(comparison, bound), *declared),
         Predicate::CompareRef {
             field,
             op: super::types::CompareOp::Eq,
@@ -199,8 +210,17 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
         } if field == ref_field => GroupKey {
             path: vec![field.clone()],
             alias: ref_alias.clone(),
+            time: None,
         },
         Predicate::Expr(expr) => {
+            if let Expr::OfTimes {
+                operation,
+                declared,
+            } = expr.as_ref()
+            {
+                let written = Predicate::Expr(operation.clone());
+                return of_one_time(key_of(&written, bound), *declared);
+            }
             let Expr::Binary {
                 op: BinOp::Eq,
                 left,
@@ -225,6 +245,7 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
             GroupKey {
                 path: path.iter().map(|field| (*field).to_string()).collect(),
                 alias: alias.to_string(),
+                time: None,
             }
         }
         _ => return None,
@@ -246,6 +267,7 @@ fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&[&str]))
             reads_through(right, alias, f);
         }
         Predicate::Not(inner) => reads_through(inner, alias, f),
+        Predicate::OfTimes { comparison, .. } => reads_through(comparison, alias, f),
         Predicate::Expr(expr) => paths_through(expr, alias, f),
         Predicate::Compare { .. } | Predicate::CompareRef { .. } | Predicate::LetThrough(_) => {}
     }
@@ -280,6 +302,7 @@ fn paths_through(expr: &varpulis_core::ast::Expr, alias: &str, f: &mut dyn FnMut
         | Expr::Duration(_)
         | Expr::Timestamp(_)
         | Expr::Constant(_) => {}
+        Expr::OfTimes { operation, .. } => each(operation),
         Expr::Array(items) => items.iter().for_each(each),
         Expr::Map(entries) => entries.iter().for_each(|(_, value)| each(value)),
         Expr::Binary { left, right, .. } => {
@@ -1042,8 +1065,13 @@ fn read_own_event_as(condition: &mut Predicate, alias: &str) {
             read_own_event_as(right, alias);
         }
         Predicate::Not(inner) => read_own_event_as(inner, alias),
+        Predicate::OfTimes { comparison, .. } => read_own_event_as(comparison, alias),
         Predicate::Expr(expr) => {
-            let Expr::Binary { right, .. } = expr.as_mut() else {
+            let expr = match expr.as_mut() {
+                Expr::OfTimes { operation, .. } => operation.as_mut(),
+                expr => expr,
+            };
+            let Expr::Binary { right, .. } = expr else {
                 return;
             };
             let Expr::Member { expr: own, .. } = right.as_mut() else {
@@ -1145,6 +1173,7 @@ fn predicate_mentions_alias(predicate: &Predicate, alias: &str) -> bool {
             predicate_mentions_alias(l, alias) || predicate_mentions_alias(r, alias)
         }
         Predicate::Not(inner) => predicate_mentions_alias(inner, alias),
+        Predicate::OfTimes { comparison, .. } => predicate_mentions_alias(comparison, alias),
         Predicate::Expr(expr) => expr.mentions_name(alias),
     }
 }

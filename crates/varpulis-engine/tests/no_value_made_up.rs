@@ -613,41 +613,25 @@ fn a_duration_past_the_integers_has_no_value() {
 /// zero, and a divisor of zero, have no value: left out and counted.
 #[test]
 fn a_duration_divided_by_an_integer_is_exact() {
-    let (emits, losses) = run(
-        &format!(
-            "{X}stream S = X\n    .emit(d: 1ns * k, q: (1ns * k) / 1, h: (1ns * k) / 2, \
-             below: (1ns * k) / -1, zero: (1ns * k) / z)\n"
-        ),
-        &[
-            r#"{"k": 9007199254740993, "z": 0}"#,
-            r#"{"k": 9223372036854775807, "z": 0}"#,
-        ],
-    );
-    let got: Vec<_> = emits
-        .iter()
-        .map(|fields| {
-            (
-                names(fields),
-                fields["d"].clone(),
-                fields["q"].clone(),
-                fields["h"].clone(),
-            )
-        })
-        .collect();
-    let want = [
+    let mut program = compile(&format!(
+        "{X}stream S = X\n    .emit(d: 1ns * k, q: (1ns * k) / 1, h: (1ns * k) / 2, \
+         below: (1ns * k) / -1, zero: (1ns * k) / z)\n"
+    ));
+    for (k, half) in [
         (9_007_199_254_740_993_u64, 4_503_599_627_370_497_u64),
         (9_223_372_036_854_775_807, 4_611_686_018_427_387_904),
-    ]
-    .map(|(d, h)| {
-        (
-            vec!["d", "h", "q"],
-            serde_json::json!(d),
-            serde_json::json!(d),
-            serde_json::json!(h),
-        )
-    });
-    assert_eq!(got, want);
-    assert_eq!(losses.values_left_out, 4);
+    ] {
+        let event = format!(r#"{{"k": {k}, "z": 0}}"#);
+        let emits = program.feed_json("X", event.as_bytes()).unwrap();
+        let gives = |name| emits[0].event.get(name).cloned();
+        let wanted = [Some(k), Some(k), Some(half), None, None];
+        assert_eq!(
+            ["d", "q", "h", "below", "zero"].map(gives),
+            wanted.map(|ns| ns.map(Value::Duration)),
+            "{k}"
+        );
+    }
+    assert_eq!(program.losses().values_left_out, 4);
 }
 
 // ---------------------------------------------------------------------------

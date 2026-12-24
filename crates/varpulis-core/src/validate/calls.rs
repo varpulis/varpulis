@@ -37,7 +37,7 @@ use super::called::{Aliases, Called, CalledFor};
 use super::kinds::Kinds;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
-use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
+use super::values::{is_no_integer, is_past_the_integers, NO_VALUE, WRITE_AN_INTEGER};
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::span::Span;
@@ -959,6 +959,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             | Expr::Timestamp(_)
             | Expr::Map(_)
             | Expr::Binary { .. }
+            | Expr::OfTimes { .. }
             | Expr::Unary { .. }
             | Expr::Lambda { .. } => no_list(),
             Expr::Ident(name) => {
@@ -1963,10 +1964,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
 
     /// Report a number that is read as an integer and equals none, for which
     /// there is no value on any event: `xs[2.5]`, `round(x, 0.5)`,
-    /// `n & 1.5`.
+    /// `n & 1.5`. A bound that is truncated, as a slice's, is one but past the
+    /// integers: `range(1.0e300)`.
     fn no_integer(&mut self, e: &Expr) {
         use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
         let literal = |e: &Expr| matches!(e.literal(), Expr::Int(_) | Expr::Float(_));
+        let mut is_none: fn(&Expr) -> bool = is_no_integer;
         let (read, takes): (Vec<&Expr>, _) = match e {
             Expr::Index { index, .. } => {
                 let takes = "an index is an integer, or in a map a text".to_string();
@@ -1991,15 +1994,20 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 let name = call_name(e);
                 let (first, count) = match name {
                     _ if self.v.symbols.functions.contains_key(name) => return,
+                    "range" => (0, 2),
                     "round" | "get" | "set" => (1, 1),
+                    "substring" => (1, 2),
                     _ => return,
                 };
+                if matches!(name, "range" | "substring") {
+                    is_none = is_past_the_integers;
+                }
                 let read = values_given(func, args).skip(first).take(count);
                 (read.collect(), format!("`{name}` takes an integer"))
             }
             _ => return,
         };
-        if let Some(number) = read.into_iter().find(|e| is_no_integer(e)) {
+        if let Some(number) = read.into_iter().find(|e| is_none(e)) {
             let (written, number) = (render(e), render(number));
             self.refuse(
                 NO_VALUE,

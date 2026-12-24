@@ -29,7 +29,8 @@ use varpulis_core::Value;
 use super::Engine;
 use crate::event::Event;
 
-/// A value of each kind, and none.
+/// A value of each kind, a text that writes a duration and one that writes a
+/// date, and none.
 fn values() -> Vec<Option<Value>> {
     let mut map = FxIndexMap::default();
     map.insert("a".into(), Value::Int(1));
@@ -42,6 +43,8 @@ fn values() -> Vec<Option<Value>> {
         Some(Value::Float(2.5)),
         Some(Value::Str("a".into())),
         Some(Value::Str("5".into())),
+        Some(Value::Str("5s".into())),
+        Some(Value::Str("2026-01-01T00:00:00Z".into())),
         Some(Value::array(vec![Value::Int(5), Value::Str("a".into())])),
         Some(Value::map(map)),
         Some(Value::Duration(5_000_000_000)),
@@ -285,7 +288,8 @@ fn none_against(against: Vec<String>) {
 ///
 /// Two literals are left alone whatever they give, since a constant of the
 /// program may stand for each, and so is an `or` with `true`, which decides
-/// it.
+/// it. A number and a duration or a date, both written out, are refused in a sum
+/// and in a difference, although the engine gives one.
 #[test]
 fn an_expression_is_refused_exactly_when_it_does_nothing_on_every_event() {
     let events = pairs();
@@ -324,12 +328,18 @@ fn an_expression_is_refused_exactly_when_it_does_nothing_on_every_event() {
             !(reads(left) || reads(right)) || (*op == "or" && (left == "true" || right == "true"));
         let idle_operand =
             matches!(*op, "and" | "or") && !(alone[left].a_truth() && alone[right].a_truth());
+        let (number, time) = (["5", "2.5"], ["5s", "@2026-01-01"]);
+        let written =
+            |number: &[&str], time: &[&str]| number.contains(&&**left) && time.contains(&&**right);
+        let of_two_kinds =
+            matches!(*op, "+" | "-") && (written(&number, &time) || written(&time, &number));
         let (kind, agrees) = if said.never_true || said.always_true {
             let says = (said.always_true, said.never_true);
             let agrees = (gives.is_true, gives.is_false) == says;
             ("a comparison of two kinds", agrees)
         } else if said.idle {
-            ("an operation without a value", !gives.something)
+            let agrees = !gives.something || of_two_kinds;
+            ("an operation without a value", agrees)
         } else if said.operand {
             ("an operand that is no condition", idle_operand)
         } else if said.never_holds {

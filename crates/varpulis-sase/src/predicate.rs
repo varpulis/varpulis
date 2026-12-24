@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::beside::{self, Time};
 use varpulis_core::value::LONG_TEXT;
 use varpulis_core::{Event, Value};
 
@@ -239,6 +240,28 @@ fn truth<H: Held>(
                 _ => Truth::Missing,
             }
         }
+        Predicate::OfTimes {
+            comparison,
+            declared,
+        } => {
+            let (field, op, with) = match comparison.as_ref() {
+                Predicate::Compare { field, op, value } => (field, *op, Some(value)),
+                Predicate::CompareRef {
+                    field,
+                    op,
+                    ref_alias,
+                    ref_field,
+                } => {
+                    let held = captured.under(ref_alias);
+                    (field, *op, held.and_then(|e| e.get(ref_field)))
+                }
+                _ => return Truth::Missing,
+            };
+            match event.get(field).zip(with) {
+                Some(sides) => compare_times(sides, op, *declared, evaluator),
+                None => Truth::Missing,
+            }
+        }
         Predicate::And(left, right) => match truth(left, event, captured, evaluator) {
             Truth::True => truth(right, event, captured, evaluator).decided(),
             left => left.decided(),
@@ -374,6 +397,36 @@ fn compare(
     }
 }
 
+/// [`compare`], of two values of which one is of a field declared to hold a time
+/// ([`beside::as_declared`]).
+fn compare_times(
+    (left, right): (&Value, &Value),
+    op: CompareOp,
+    declared: [Option<Time>; 2],
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Truth {
+    match beside::as_declared([left, right], declared) {
+        Some([left, right]) => compare(&left, &right, op, evaluator),
+        None => compare(left, right, op, evaluator),
+    }
+}
+
+/// Whether `left == right`, where both are of a field that is declared to hold
+/// `time`, if any.
+pub(crate) fn equals(
+    left: &Value,
+    right: &Value,
+    time: Option<Time>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let sides = (left, right);
+    let said = match time {
+        Some(_) => compare_times(sides, CompareOp::Eq, [time, time], evaluator),
+        None => compare(left, right, CompareOp::Eq, evaluator),
+    };
+    said == Truth::True
+}
+
 /// `left op right`, a walk ([`Value::is_walked`]), made by `evaluator`:
 /// `None` when it was cut.
 #[cold]
@@ -470,6 +523,7 @@ pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateCla
             }
         }
         Predicate::Not(inner) => classify_predicate(inner, alias),
+        Predicate::OfTimes { comparison, .. } => classify_predicate(comparison, alias),
         Predicate::Expr(expr) => {
             if let Some(a) = alias {
                 if expr.reads_alias(a) {
@@ -492,6 +546,7 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
             predicate_references_alias(l, alias) || predicate_references_alias(r, alias)
         }
         Predicate::Not(inner) => predicate_references_alias(inner, alias),
+        Predicate::OfTimes { comparison, .. } => predicate_references_alias(comparison, alias),
         // The test the validator makes of a step's condition (E017).
         Predicate::Expr(expr) => expr.reads_alias(alias),
         Predicate::Compare { .. } | Predicate::LetThrough(_) => false,

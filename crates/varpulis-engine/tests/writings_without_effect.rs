@@ -252,7 +252,9 @@ const KINDS: &[(&str, &str)] = &[
     ("{a: 1}", "a map"),
     ("5m", "a duration"),
     ("@2026-01-01", "a timestamp"),
-    ("v + 1", "a number"),
+    // A number beside a date is one of milliseconds, and gives a date.
+    ("v + 1", "a number or a timestamp"),
+    ("v * 2", "a number or a duration"),
     ("lower(s)", "a string"),
     ("split(s, \"b\")", "a list"),
     ("xs[1:]", "a string or a list"),
@@ -399,7 +401,8 @@ fn a_condition_is_true_or_false_wherever_it_is_written() {
             "e - 1",
             "2:5",
             &[
-                "`e - 1` is a number, neither true nor false: the `.filter()` never holds",
+                "`e - 1` is a number or a timestamp, neither true nor false: the `.filter()` \
+                 never holds",
                 "hint: write a test of it: `e - 1 > 0`",
             ],
             json!([2, 3]),
@@ -584,7 +587,7 @@ fn an_operation_takes_the_values_it_is_given() {
         ("-(v > 1)", &["where `-` takes a number"]),
         (
             "len(xs) - \"a\"",
-            &["where `-` takes two numbers or two durations"],
+            &["where `-` takes two numbers, two durations or two timestamps"],
         ),
         (
             "lower(s) * 2",
@@ -617,68 +620,46 @@ fn an_operation_takes_the_values_it_is_given() {
     }
 }
 
-/// The time of an event is a number of milliseconds, and so is a difference
-/// of two: `5s` is another kind of value, and orders with neither.
+/// Beside a duration or a date a number is one of milliseconds, as the time of an
+/// event and a difference of two are. One that the program divides into seconds,
+/// into minutes, into hours or into days is refused there.
 #[test]
-fn a_time_is_not_compared_with_a_duration() {
-    let ms = "hint: a time is a number of milliseconds: write ";
+fn a_time_is_compared_in_milliseconds() {
+    for test in [
+        "c.timestamp - a.timestamp <= 5s",
+        "match_duration_ms < 5s",
+        "c.timestamp > @1960-01-01",
+        "c.timestamp <= a.timestamp + 5s",
+        // Half of a time is a time, and so is its share of 500 events.
+        "(c.timestamp - a.timestamp) / 2 < 5s",
+        "(c.timestamp - a.timestamp) / 500 < 5s",
+        "(c.timestamp - a.timestamp) / c.v < 5s",
+    ] {
+        check_fair(&MATCH.replace('@', test), &json!(1.0));
+    }
     check(
         NO_VALUE,
         &[
             (
                 MATCH,
-                "c.timestamp - a.timestamp <= 5s",
+                "(c.timestamp - a.timestamp) / 1000 < 5s",
                 "3:5",
                 &[
-                    "`c.timestamp - a.timestamp <= 5s` has no value: `c.timestamp - a.timestamp` \
-                     is a number and `5s` is a duration, where `<=` takes two numbers, two \
-                     strings, two durations or two timestamps",
-                    ms,
-                    "`c.timestamp - a.timestamp <= 5000`",
+                    "`(c.timestamp - a.timestamp) / 1000 < 5s` reads \
+                     `(c.timestamp - a.timestamp) / 1000` as milliseconds, beside a duration, and \
+                     it is a number of seconds",
+                    "hint: compare the milliseconds: write `c.timestamp - a.timestamp < 5s`",
                 ],
                 json!(1.0),
             ),
+            // The hint is for the difference alone.
             (
-                MATCH,
-                "match_duration_ms < 5s",
-                "3:5",
-                &[ms, "`match_duration_ms < 5000`"],
+                "stream S = A as a -> C where @ > 0 as c\n    .within(1m)\n    .emit(x: c.v)\n",
+                "a.timestamp / 3600000 + 5m",
+                "1:19",
+                &["is a number of hours", "write `a.timestamp + 5m`"],
                 json!(1.0),
             ),
-            (
-                WHERE,
-                "timestamp > @2026-01-01T00:00:00Z",
-                "2:5",
-                &["milliseconds since 1970: write `timestamp > 1767225600000`"],
-                json!(5.0),
-            ),
-        ],
-    );
-    // The hint is for the sum alone.
-    let step = "stream S = A as a -> C where timestamp < a.timestamp + 5s as c\n    \
-                .within(1m)\n    .emit(x: c.v)\n";
-    check_refused(
-        step,
-        "1:19",
-        NO_VALUE,
-        &["`a.timestamp + 5s` has no value", "`a.timestamp + 5000`"],
-    );
-    once(step);
-    check_gives(&step.replace("+ 5s", "+ 5000"), &json!(1.0));
-    // An equality is true of the two on no event, or on every one.
-    check_refused(
-        &WHERE.replace('@', "timestamp == 5s"),
-        "2:5",
-        NO_VALUE,
-        &["`timestamp == 5s` is true on no event: `timestamp` is a number and `5s` is a duration"],
-    );
-    check_refused(
-        &WHERE.replace('@', "len(xs) != 5s"),
-        "2:5",
-        NO_VALUE,
-        &[
-            "`len(xs) != 5s` is true on every event",
-            "a number has no unit",
         ],
     );
 }
@@ -700,53 +681,26 @@ fn a_hint_keeps_what_was_meant() {
     for (program, written, hint, kept) in [
         (
             &*matches,
-            "c.timestamp - a.timestamp < 2s",
-            "a time is a number of milliseconds: write `c.timestamp - a.timestamp < 2000`",
-            1.0,
-        ),
-        (
-            &*matches,
-            "2s > c.timestamp - a.timestamp",
-            "write `2000 > c.timestamp - a.timestamp`",
-            1.0,
-        ),
-        (
-            &*matches,
-            "c.timestamp - a.timestamp < 1500500us",
-            "write `c.timestamp - a.timestamp < 1500.5`",
-            1.0,
-        ),
-        // The unit is that of what is written beside it.
-        (
-            &*matches,
             "(c.timestamp - a.timestamp) / 1000 < 2s",
-            "the time there is a number of seconds: write \
-             `(c.timestamp - a.timestamp) / 1000 < 2`",
+            "compare the milliseconds: write `c.timestamp - a.timestamp < 2s`",
+            1.0,
+        ),
+        (
+            &*matches,
+            "2s > (c.timestamp - a.timestamp) / 1000",
+            "compare the milliseconds: write `2s > c.timestamp - a.timestamp`",
             1.0,
         ),
         (
             &*matches,
             "round(match_duration_ms / 1000.0) < 2s",
-            "a number of seconds: write `round(match_duration_ms / 1000.0) < 2`",
+            "a number of seconds\n  hint: write `round(match_duration_ms / 1000.0) < 2`",
             1.0,
         ),
         (
             &*matches,
             "abs(c.timestamp - a.timestamp) / 60000 < 2s",
-            "compare the milliseconds: write `abs(c.timestamp - a.timestamp) < 2000`",
-            1.0,
-        ),
-        (
-            &*matches,
-            "(c.timestamp - a.timestamp) / 500 < 2s",
-            "a number of `500ms`: write `(c.timestamp - a.timestamp) / 500 < 4`",
-            1.0,
-        ),
-        // Or, where it cannot be told, that of the times alone.
-        (
-            &*matches,
-            "(c.timestamp - a.timestamp) / c.v < 2s",
-            "compare the milliseconds: write `c.timestamp - a.timestamp < 2000`",
+            "compare the milliseconds: write `abs(c.timestamp - a.timestamp) < 2s`",
             1.0,
         ),
         (
@@ -799,11 +753,11 @@ fn a_match_of_a_join_is_judged_as_any_event() {
             NO_VALUE,
             &[(
                 program,
-                "C.timestamp - A.timestamp <= 5s",
+                "(C.timestamp - A.timestamp) / 1000 <= 5s",
                 place,
                 &[
-                    "`C.timestamp - A.timestamp` is a number and `5s` is a duration",
-                    "`C.timestamp - A.timestamp <= 5000`",
+                    "is a number of seconds",
+                    "write `C.timestamp - A.timestamp <= 5s`",
                 ],
                 json!(5.0),
             )],
@@ -904,19 +858,19 @@ fn a_result_is_what_its_expression_gives() {
             &[
                 (
                     program,
-                    "last - first > 1s",
+                    "last - first > \"1\"",
                     place,
                     &[
-                        "`last - first` is a number and `1s` is a duration",
-                        "`last - first > 1000`",
+                        "`last - first` is a number and `\"1\"` is a string",
+                        "write `last - first > 1`",
                     ],
                     json!(2),
                 ),
                 (
                     program,
-                    "n < 5s",
+                    "n == [2]",
                     place,
-                    &["`n` is a number", "a number has no unit", "`n < 5000`"],
+                    &["is true on no event", "`n` is a number and `[2]` is a list"],
                     json!(2),
                 ),
             ],
@@ -930,17 +884,12 @@ fn a_result_is_what_its_expression_gives() {
     let one =
         "stream S = A\n    .window(1)\n    .aggregate(l: last(len(s)), f: first(len(s)))\n    \
                .where(@)\n    .emit(x: l)\n";
-    for written in ["l < 5s", "f < 5s"] {
-        let says = format!("`{}` is a number and `5s` is a duration", &written[..1]);
+    for written in ["l < \"5\"", "f < \"5\""] {
+        let says = format!("`{}` is a number and `\"5\"` is a string", &written[..1]);
+        let hint = format!("write `{} < 5`", &written[..1]);
         check(
             NO_VALUE,
-            &[(
-                one,
-                written,
-                "4:5",
-                &[&says, "a number has no unit"],
-                json!(3),
-            )],
+            &[(one, written, "4:5", &[&says, &hint], json!(3))],
         );
     }
     // A field declared a number, too.
@@ -949,9 +898,9 @@ fn a_result_is_what_its_expression_gives() {
         NO_VALUE,
         &[(
             &declared,
-            "v < 5s",
+            "v < \"9\"",
             "13:5",
-            &["`v` is a number and `5s` is a duration", "`v < 5000`"],
+            &["`v` is a number and `\"9\"` is a string", "`v < 9`"],
             json!(5.0),
         )],
     );

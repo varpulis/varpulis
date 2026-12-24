@@ -38,10 +38,11 @@ use super::shapes::{may_be_a_list, Shape};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{builtins, constants, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, SasePatternExpr, StreamOp, StreamSource, UnaryOp};
+use crate::beside::{self, Time};
 use crate::constant::{self, NoLiteral};
 use crate::span::Span;
 use crate::types::Type;
-use crate::{beside, Value};
+use crate::Value;
 
 /// A condition, or an operand of `and`, `or` or `not`, that is neither true
 /// nor false on any event.
@@ -101,6 +102,16 @@ impl Kinds {
     const fn is_never(self) -> bool {
         self.0 == 0
     }
+
+    /// Those that are `other` too.
+    const fn among(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Those that are not `other`.
+    const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 impl std::fmt::Display for Kinds {
@@ -154,6 +165,7 @@ pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
                 kinds => kinds,
             }
         }
+        Expr::OfTimes { operation, .. } => inner(operation),
         Expr::Unary {
             op: UnaryOp::Not, ..
         } => Kinds::TRUTH,
@@ -222,34 +234,47 @@ fn given_by(name: &str) -> Kinds {
 /// ([`crate::beside`]).
 const TIMES: Kinds = Kinds::DURATION.or(Kinds::TIME);
 
-/// [`of_operation`] on two operands with the kinds of each. A string that the
-/// program writes out is, beside a duration or a date, the one that it writes.
+/// [`of_operation`] on two operands with the kinds of each.
 fn of_operands(op: BinOp, left: (&Expr, Kinds), right: (&Expr, Kinds)) -> Kinds {
-    of_operation(op, read_beside(left, right.1), read_beside(right, left.1))
+    let given = met(left, right).map(|(left, right)| of_operation(op, left, right));
+    given[0].or(given[1])
 }
 
-/// What an operator reads of `e`, of the kinds beside it, next to a value of the
-/// kinds `other`: nothing, of a string written out that writes no time next to
-/// one.
-fn read_beside((e, kinds): (&Expr, Kinds), other: Kinds) -> Kinds {
-    match e.literal() {
-        Expr::Str(text) if !other.is_never() && other.or(TIMES) == TIMES => {
-            match beside::written(text) {
-                Some(Value::Duration(_)) => Kinds::DURATION,
-                Some(_) => Kinds::TIME,
-                None => Kinds::NEVER,
-            }
-        }
-        _ => kinds,
+/// The kinds that an operator reads of two operands together, with the kinds of
+/// each: of a string that the program writes out, the string beside another value
+/// than a duration or a date, and beside one of these the one that it writes, or
+/// nothing.
+fn met((left, on_left): (&Expr, Kinds), (right, on_right): (&Expr, Kinds)) -> [(Kinds, Kinds); 2] {
+    let written = |e: &Expr| match e.literal() {
+        Expr::Str(text) => Some(match beside::written(text) {
+            Some(Value::Duration(_)) => Kinds::DURATION,
+            Some(_) => Kinds::TIME,
+            None => Kinds::NEVER,
+        }),
+        _ => None,
+    };
+    match (written(left), written(right)) {
+        (Some(time), None) => [
+            (on_left, on_right.without(TIMES)),
+            (time, on_right.among(TIMES)),
+        ],
+        (None, Some(time)) => [
+            (on_left.without(TIMES), on_right),
+            (on_left.among(TIMES), time),
+        ],
+        _ => [(on_left, on_right), (Kinds::NEVER, Kinds::NEVER)],
     }
 }
 
-/// Whether a value of `left` can be equal to one of `right`.
-fn may_be_equal(left: Kinds, right: Kinds) -> bool {
+/// Whether a value of `left` can be equal to one of `right`, two operands with the
+/// kinds of each.
+fn may_be_equal(left: (&Expr, Kinds), right: (&Expr, Kinds)) -> bool {
     let read = Kinds::NUMBER.or(Kinds::STRING);
-    left.meets(right)
-        || (left.meets(TIMES) && right.meets(read))
-        || (left.meets(read) && right.meets(TIMES))
+    met(left, right).into_iter().any(|(left, right)| {
+        left.meets(right)
+            || (left.meets(TIMES) && right.meets(read))
+            || (left.meets(read) && right.meets(TIMES))
+    })
 }
 
 /// What `left op right` can be: nothing, for kinds the operator does not
@@ -743,13 +768,6 @@ pub(super) fn operation(
     // The values that `left` is compared with, one or those of a list. Nothing
     // is said of an empty one, which a constant holds to be filled.
     let listed = match (op, right.literal()) {
-        // Each value is compared as `==` compares it.
-        (BinOp::In | BinOp::NotIn, Expr::Array(items)) if on_left.meets(TIMES) => {
-            let kinds = items
-                .iter()
-                .map(|item| read_beside((item, of(v, item, within)), on_left));
-            Some(kinds.fold(Kinds::NEVER, Kinds::or)).filter(|_| !items.is_empty())
-        }
         (BinOp::In | BinOp::NotIn, list @ Expr::Array(items)) => {
             let place = std::ptr::from_ref(list);
             let known = v.listed.get(&place).copied();
@@ -763,12 +781,19 @@ pub(super) fn operation(
             }
             Some(kinds).filter(|kinds| !kinds.is_never())
         }
-        (BinOp::Eq | BinOp::NotEq, _) => Some(read_beside((right, on_right), on_left)),
+        (BinOp::Eq | BinOp::NotEq, _) => Some(on_right),
         _ => None,
     };
-    let fits = match listed {
-        Some(kinds) => may_be_equal(read_beside((left, on_left), kinds), kinds),
-        None => !of_operands(op, (left, on_left), (right, on_right)).is_never(),
+    let fits = match (listed, right.literal()) {
+        // A string of the list may write the duration or the date looked for.
+        (Some(kinds), Expr::Array(items))
+            if op != BinOp::Eq && op != BinOp::NotEq && kinds.meets(Kinds::STRING) =>
+        {
+            let mut items = items.iter().map(|item| (item, of(v, item, within)));
+            items.any(|item| may_be_equal((left, on_left), item))
+        }
+        (Some(kinds), _) => may_be_equal((left, on_left), (right, kinds)),
+        (None, _) => !of_operands(op, (left, on_left), (right, on_right)).is_never(),
     };
     // What never has a value is refused itself, and so is `"ann" or "bob"`.
     let refused = |e: &Expr, kinds: Kinds| match e {
@@ -781,7 +806,7 @@ pub(super) fn operation(
     if fits || refused(left, on_left) || refused(right, on_right) {
         return;
     }
-    let on_right = listed.filter(|kinds| !kinds.is_never()).unwrap_or(on_right);
+    let on_right = listed.unwrap_or(on_right);
     let known: Vec<_> = [(left, on_left), (right, on_right)]
         .iter()
         .filter(|(_, kinds)| *kinds != Kinds::ANY)
@@ -829,9 +854,39 @@ pub(super) fn operation(
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
+/// What the sides of `left op right` are declared to hold, for an operator that
+/// reads a time beside a number or a string. Nothing beside a duration or a date:
+/// the operator reads a string there whatever is declared.
+pub(super) fn declared_times(
+    v: &Validator,
+    (left, op, right): (&Expr, BinOp, &Expr),
+    within: At<'_, '_>,
+) -> [Option<Time>; 2] {
+    use BinOp::{Add, Eq, Ge, Gt, In, Le, Lt, NotEq, NotIn, Sub};
+    let declared = |e: &Expr, other: &Expr| {
+        let is_a_time = matches!(other.literal(), Expr::Duration(_) | Expr::Timestamp(_));
+        let as_one = |is: fn(&Type) -> bool| within.declared_as(v, e, is).is_some();
+        match () {
+            () if is_a_time => None,
+            () if as_one(|ty| is_a(ty, &[Type::Timestamp])) => Some(Time::Date),
+            () if as_one(|ty| is_a(ty, &[Type::Duration])) => Some(Time::Duration),
+            () => None,
+        }
+    };
+    match op {
+        Eq | NotEq | Lt | Le | Gt | Ge | Add | Sub => {
+            [declared(left, right), declared(right, left)]
+        }
+        In | NotIn if !matches!(right.literal(), Expr::Range { .. }) => {
+            [declared(left, right), None]
+        }
+        _ => [None, None],
+    }
+}
+
 /// E062 on `e`, which reads as milliseconds, beside a duration or a date, a
-/// number that is made of times and counts something else: `(b.timestamp -
-/// a.timestamp) / 1000 < 5s`, a number of seconds. Whether it is one.
+/// number of seconds, of minutes, of hours or of days that is made of times:
+/// `(b.timestamp - a.timestamp) / 1000 < 5s`. Whether it is one.
 fn reads_another_unit(
     v: &mut Validator,
     e: &Expr,
@@ -846,18 +901,26 @@ fn reads_another_unit(
     let [left, right] = sides;
     let counts = |(number, kinds): (&Expr, Kinds), (_, other): (&Expr, Kinds)| {
         let is_beside = kinds == Kinds::NUMBER && !other.is_never() && other.or(TIMES) == TIMES;
-        unit(number).filter(|unit| is_beside && *unit != MS)
+        let of = unit(number).filter(|_| is_beside)?;
+        // Half of a time, or its share of 500 events, is still a time.
+        let named = match of / MS {
+            1_000 => "seconds",
+            60_000 => "minutes",
+            3_600_000 => "hours",
+            86_400_000 => "days",
+            _ => return None,
+        };
+        Some((of, named))
     };
-    let (number, time, of) = match (counts(left, right), counts(right, left)) {
-        (Some(of), _) => (left, right, of),
-        (_, Some(of)) => (right, left, of),
+    let (is_left, (of, named)) = match (counts(left, right), counts(right, left)) {
+        (Some(unit), _) => (true, unit),
+        (_, Some(unit)) => (false, unit),
         _ => return false,
     };
-    let named = match of / MS {
-        1_000 => "seconds".to_string(),
-        60_000 => "minutes".to_string(),
-        3_600_000 => "hours".to_string(),
-        _ => quoted(&Expr::Duration(of)),
+    let (number, time) = if is_left {
+        (left, right)
+    } else {
+        (right, left)
     };
     let message = format!(
         "{} reads {} as milliseconds, beside {}, and it is a number of {named}",
@@ -865,14 +928,21 @@ fn reads_another_unit(
         quoted(number.0),
         time.1
     );
-    let hint = match number.0 {
-        Expr::Binary { left: time, .. } if unit(time) == Some(MS) => {
-            let test = if std::ptr::eq(number.0, left.0) {
-                binary(op, (**time).clone(), right.0.clone())
-            } else {
-                binary(op, left.0.clone(), (**time).clone())
-            };
-            format!("compare the milliseconds: write {}", quoted(&test))
+    let with = |number: &Expr, time: &Expr| {
+        let (left, right) = if is_left {
+            (number, time)
+        } else {
+            (time, number)
+        };
+        quoted(&binary(op, left.clone(), right.clone()))
+    };
+    let hint = match (number.0, time.0.literal()) {
+        (Expr::Binary { left: ms, .. }, _) if unit(ms) == Some(MS) => {
+            format!("compare the milliseconds: write {}", with(ms, time.0))
+        }
+        (_, Expr::Duration(ns)) if ns.is_multiple_of(of) => {
+            let count = Expr::Int(i64::try_from(ns / of).unwrap_or(i64::MAX));
+            format!("write {}", with(number.0, &count))
         }
         _ => "give a number of milliseconds".to_string(),
     };

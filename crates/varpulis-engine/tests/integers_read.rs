@@ -1,11 +1,12 @@
-//! An index, the bounds of `range`, the digits of `round`, the positions of
-//! `substring`, `get` and `set`, what a `for` counts to, and what a bit
-//! operator takes are integers, and a float that equals one is that integer:
-//! `xs[2.0]` is `xs[2]`. A float with a fraction, or past the 64-bit
-//! integers, has no value there and is counted; a number that the program
-//! writes there and that equals no integer is refused when it loads (E062)
+//! An index, the digits of `round`, the positions of `get` and `set`, what a
+//! `for` counts to, and what a bit operator takes are integers, and a float that
+//! equals one is that integer: `xs[2.0]` is `xs[2]`. A float with a fraction, or
+//! past the 64-bit integers, has no value there and is counted; a number that the
+//! program writes there and that equals no integer is refused when it loads (E062)
 //! (`docs/language/operators.md`, Where an Integer Is Read). The size of a
-//! window that counts events is read alike.
+//! window that counts events is read alike. The bounds of `range` and of
+//! `substring` are truncated, as those of a slice are, and refused past the
+//! integers.
 //!
 //! An event that extends itself, or more than 32 events one above the other,
 //! is refused too (E021, `docs/language/types.md`).
@@ -40,6 +41,11 @@ fn places() -> Vec<(&'static str, Value)> {
         ("8 >> I", json!(2)),
         ("~I", json!(-3)),
     ]
+}
+
+/// Whether `place` is a bound, of which a float is truncated.
+fn truncates(place: &str) -> bool {
+    place.contains("range") || place.contains("substring")
 }
 
 /// How a number gets there: a program that reads it, the place in it written
@@ -109,7 +115,12 @@ fn a_float_that_equals_an_integer_is_that_integer() {
             let read = place.replace('I', number);
             let program = format!("{TYPES}{}", program.replace("{}", &read));
             let read = json!({ "x": value });
-            let wanted = [read.clone(), read, json!({}), json!({})];
+            let with_a_fraction = if truncates(place) {
+                read.clone()
+            } else {
+                json!({})
+            };
+            let wanted = [read.clone(), read, with_a_fraction, json!({})];
             assert_eq!(results(&program, &events), wanted, "{program}");
             let (_, losses) = given(&program, &events[2..]);
             assert_ne!(losses.values_left_out, 0, "{program}");
@@ -161,7 +172,8 @@ fn a_number_written_there_equals_an_integer_or_is_refused() {
     let event = event("0");
     let events = [("E", event.as_str())];
     for (place, value) in places() {
-        for number in ["2", "2.0"] {
+        let with_a_fraction = truncates(place).then_some("2.5");
+        for number in ["2", "2.0"].into_iter().chain(with_a_fraction) {
             for program in written(place, number) {
                 assert_eq!(
                     results(&program, &events),
@@ -171,6 +183,9 @@ fn a_number_written_there_equals_an_integer_or_is_refused() {
             }
         }
         for number in ["2.5", "-0.5", "1.0e300"] {
+            if truncates(place) && number != "1.0e300" {
+                continue;
+            }
             for program in written(place, number) {
                 check_refused(&program, "17:5", "E062", &["has no value: "]);
                 assert_eq!(
@@ -201,11 +216,15 @@ fn the_refusal_says_the_number_and_what_reads_it() {
             "N - 1",
             "an index is an integer, or in a map a text",
         ),
-        ("range(0, 5.0 / 2)", "5.0 / 2", "`range` takes an integer"),
+        (
+            "range(0, 5.0e300 / 2)",
+            "5.0e300 / 2",
+            "`range` takes an integer",
+        ),
         ("rank.round(N)", "N", "`round` takes an integer"),
         (
-            "substring(s, 1.5, 2)",
-            "1.5",
+            "substring(s, 1.0e300, 2)",
+            "1.0e300",
             "`substring` takes an integer",
         ),
         ("get(xs, 0.5)", "0.5", "`get` takes an integer"),
@@ -271,7 +290,8 @@ fn it_is_refused_in_every_place_an_expression_has() {
 }
 
 /// A `for` over a number counts from 0 to the integer it equals. Over one
-/// that equals none it runs no pass, and is counted.
+/// that equals none it runs no pass, and is counted. A bound of `range` is
+/// truncated.
 #[test]
 fn a_loop_counts_to_an_integer() {
     let program = |to: &str| {
@@ -287,11 +307,11 @@ fn a_loop_counts_to_an_integer() {
         assert_eq!(results(&program(to), &two), [json!({"x": 2})], "{to}");
     }
     let none = [("E", r#""m": 2.5"#), ("E", r#""m": 1e300"#)];
-    for to in ["m", "range(m)", "range(0, m)"] {
+    for (to, of_the_first, without) in [("m", 0, 2), ("range(m)", 2, 1), ("range(0, m)", 2, 1)] {
         let (emits, losses) = given(&program(to), &none);
         let passes = emits.iter().map(|emit| emit.to_json()["x"].clone());
-        assert_eq!(passes.collect::<Vec<_>>(), [0, 0], "{to}");
-        assert_eq!(losses.statements_without_value, 2, "{to}");
+        assert_eq!(passes.collect::<Vec<_>>(), [of_the_first, 0], "{to}");
+        assert_eq!(losses.statements_without_value, without, "{to}");
     }
     for to in ["2.5", "N / 4", "-0.5"] {
         let says = format!(

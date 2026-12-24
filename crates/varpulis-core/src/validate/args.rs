@@ -470,6 +470,7 @@ pub fn source_text(source: &StreamSource) -> String {
 pub fn render(expr: &Expr) -> String {
     match expr {
         Expr::Constant(constant) => render(constant.written()),
+        Expr::OfTimes { operation, .. } => render(operation),
         Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
         Expr::Int(n) => n.to_string(),
         Expr::Float(f) => float_literal(*f),
@@ -642,6 +643,7 @@ const fn op_tightness(op: BinOp) -> u8 {
 fn tightness(e: &Expr) -> u8 {
     match e {
         Expr::Constant(constant) => tightness(constant.written()),
+        Expr::OfTimes { operation, .. } => tightness(operation),
         Expr::Binary { op, .. } => op_tightness(*op),
         Expr::Unary {
             op: UnaryOp::Not, ..

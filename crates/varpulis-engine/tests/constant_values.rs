@@ -340,8 +340,11 @@ fn a_range_of_any_width_is_read_by_its_two_ends() {
         ("\"5\"", false, true),
         ("[5]", false, true),
         ("{a: 5}", false, true),
-        ("5s", false, true),
-        ("@2026-12-01", false, true),
+        // A duration and a date are read as their milliseconds.
+        ("5s", true, true),
+        ("4ms", true, false),
+        ("1500us", false, true),
+        ("@2026-12-01", true, true),
     ] {
         let (program, both) = (program(x), json!([found, not_found]));
         let given = vec![json!({ "x": both, "y": both })];
@@ -1027,7 +1030,7 @@ fn a_constant_is_refused_where_its_value_is() {
         ("5", "E060", ".where(k == \"a\" or @)"),
         ("5", "E060", ".select(v, y: if @ then 1 else 0)"),
         ("0", "E062", ".where(1 / @ > v)"),
-        ("5s", "E062", ".where(len(k) > @)"),
+        ("true", "E062", ".where(len(k) > @)"),
         ("[1, 2]", "E062", ".where(@ - v > 0)"),
         ("\"5\"", "E062", ".where(len(k) == @)"),
     ] {

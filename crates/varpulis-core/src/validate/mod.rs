@@ -22,6 +22,7 @@ mod kinds;
 #[doc(hidden)]
 pub mod match_conditions;
 pub mod names;
+mod of_times;
 mod outputs;
 mod patterns;
 pub mod results;
@@ -241,6 +242,8 @@ struct Validator {
     aliases: HashMap<String, Type>,
     /// The names that are read alone, and are an event.
     alone: alone::Alone,
+    /// The operations on fields declared `timestamp` or `duration`.
+    of_times: of_times::Found,
 }
 
 impl Validator {
@@ -258,6 +261,7 @@ impl Validator {
             computed: HashMap::new(),
             aliases: HashMap::new(),
             alone: alone::Alone::default(),
+            of_times: of_times::Found::default(),
         }
     }
 
@@ -382,6 +386,7 @@ fn validate_inner(source: &str, program: &mut Program, host: &HostFunctions) -> 
     // As the engine reads it: which step judges a condition, and which does not.
     v.alone.write(program);
     match_conditions::check_program(&mut v, program);
+    v.of_times.write(program);
 
     cut_what_is_quoted(&mut v.diagnostics);
     v

@@ -14,6 +14,7 @@
 mod common;
 
 use common::{refused, warnings};
+use serde_json::json;
 use varpulis_engine::{Emit, Event, LossCounters, Program, Value};
 
 /// The kinds of value, one of each of two seconds.
@@ -104,6 +105,146 @@ fn value(kind: usize) -> Value {
 fn cell(grid: &[&str; 9], row: usize, column: usize) -> char {
     let cells = grid[row].split(' ').filter_map(|cell| cell.chars().next());
     cells.collect::<Vec<_>>()[column]
+}
+
+/// A side of an operation that is a field declared `duration` or `timestamp`, or
+/// both, and what is not as in the grids then: a row and a column, and what the
+/// operation gives, `==`, `<`, `+` and `-`. A field holds what comes: the operator
+/// reads a text in it as the grids read it beside a duration or a date, and a
+/// number beside a text as what the field is declared. One that writes no such
+/// time is a text.
+struct Declared {
+    ty: &'static str,
+    left: bool,
+    right: bool,
+    changes: &'static [(usize, usize, &'static str)],
+}
+
+const DECLARED: [Declared; 6] = [
+    Declared {
+        ty: "duration",
+        left: true,
+        right: false,
+        changes: &[
+            (0, 2, "t f D D"),
+            (1, 2, "t f D D"),
+            (2, 0, "t f N N"),
+            (2, 1, "t f N N"),
+            (2, 2, "t f D D"),
+            (0, 3, "f . T ."),
+            (1, 3, "f . T ."),
+            (2, 3, "f f T ."),
+        ],
+    },
+    Declared {
+        ty: "duration",
+        left: false,
+        right: true,
+        changes: &[
+            (0, 2, "t f N N"),
+            (1, 2, "t f N N"),
+            (2, 0, "t f D D"),
+            (2, 1, "t f D D"),
+            (2, 2, "t f D D"),
+            (3, 0, "f . T T"),
+            (3, 1, "f . T T"),
+            (3, 2, "f t T T"),
+        ],
+    },
+    Declared {
+        ty: "duration",
+        left: true,
+        right: true,
+        changes: &[
+            (0, 2, "t f D D"),
+            (1, 2, "t f D D"),
+            (2, 0, "t f D D"),
+            (2, 1, "t f D D"),
+            (2, 2, "t f D D"),
+        ],
+    },
+    Declared {
+        ty: "timestamp",
+        left: true,
+        right: false,
+        changes: &[
+            (0, 3, "t f . N"),
+            (1, 3, "t f . N"),
+            (3, 0, "t f T T"),
+            (3, 1, "t f T T"),
+            (3, 3, "t f S N"),
+            (0, 2, "f . T T"),
+            (1, 2, "f . T T"),
+            (3, 2, "f t T T"),
+        ],
+    },
+    Declared {
+        ty: "timestamp",
+        left: false,
+        right: true,
+        changes: &[
+            (0, 3, "t f T N"),
+            (1, 3, "t f T N"),
+            (3, 0, "t f . N"),
+            (3, 1, "t f . N"),
+            (3, 3, "t f S N"),
+            (2, 0, "f . T ."),
+            (2, 1, "f . T ."),
+            (2, 3, "f f T ."),
+        ],
+    },
+    Declared {
+        ty: "timestamp",
+        left: true,
+        right: true,
+        changes: &[
+            (0, 3, "t f . N"),
+            (1, 3, "t f . N"),
+            (3, 0, "t f . N"),
+            (3, 1, "t f . N"),
+            (3, 3, "t f S N"),
+        ],
+    },
+];
+
+impl Declared {
+    /// What `test` says of `l` and `r`, one of [`COMPARISONS`].
+    fn says(&self, test: &str, l: usize, r: usize) -> Option<bool> {
+        let equal = |l, r| says(self.cell(0, &EQUAL, l, r));
+        let less = |l, r| says(self.cell(1, &LESS, l, r));
+        let at_most = |l, r| Some(less(l, r)? || equal(l, r) == Some(true));
+        match test {
+            "l == r" => equal(l, r),
+            "l != r" => equal(l, r).map(|equal| !equal),
+            "l < r" => less(l, r),
+            "l <= r" => at_most(l, r),
+            // The grid of a comparison is one whichever side is declared.
+            "l > r" => less(r, l),
+            "l >= r" => at_most(r, l),
+            "l in [r]" => Some(equal(l, r).unwrap_or(false)),
+            "l not in [r]" => Some(!equal(l, r).unwrap_or(false)),
+            _ => unreachable!("{test}"),
+        }
+    }
+
+    /// What the operation at `place` of a change gives, whose grid is `grid`.
+    fn cell(&self, place: usize, grid: &[&str; 9], row: usize, column: usize) -> char {
+        let mut changes = self.changes.iter();
+        match changes.find(|(r, c, _)| (*r, *c) == (row, column)) {
+            Some((_, _, gives)) => gives.split(' ').nth(place).unwrap().chars().next().unwrap(),
+            None => cell(grid, row, column),
+        }
+    }
+
+    /// The declarations of the events `of`, which holds `l`, and `with`, `r`.
+    fn events(&self, of: &str, with: &str) -> String {
+        let ty = |is: bool| if is { self.ty } else { "any" };
+        let (l, r) = (ty(self.left), ty(self.right));
+        match of == with {
+            true => format!("event {of}:\n    l: {l}\n    r: {r}\n"),
+            false => format!("event {of}:\n    l: {l}\nevent {with}:\n    r: {r}\n"),
+        }
+    }
 }
 
 /// What a comparison says of two values.
@@ -301,8 +442,8 @@ fn a_comparison_in_a_step() {
 /// whichever comes first.
 #[test]
 fn an_and_of_steps_on_a_number_a_duration_and_a_text() {
-    let program = "stream S = (A as a and B where k == a.k as b and C where k == b.k as c)\n    \
-                   .within(1h)\n    .emit(x: 1)";
+    let program = "pattern P = A as a and B where k == a.k as b and C where k == b.k as c\n    \
+                   within 1h\n\nstream S = P\n    .emit(x: 1)";
     let texts = ["2s", "2000ms"].map(Value::str);
     for text in texts {
         let held = [("A", text), ("B", value(5)), ("C", value(0))];
@@ -359,16 +500,9 @@ fn a_sum_and_a_difference() {
             let given = |test: &str, event: Event| {
                 let program = format!("stream S = E\n    .emit(x: {test})");
                 let (emits, losses) = run(&program, vec![event]);
-                let x = emits[0].event.get("x").cloned();
+                let x = emits[0].event.get("x");
                 assert_eq!(losses.values_left_out == 0, x.is_some(), "{test}");
-                match x {
-                    None => '.',
-                    Some(Value::Int(_) | Value::Float(_)) => 'N',
-                    Some(Value::Str(_)) => 'S',
-                    Some(Value::Duration(_)) => 'D',
-                    Some(Value::Timestamp(_)) => 'T',
-                    Some(other) => panic!("{test}: {other:?}"),
-                }
+                given_kind(x)
             };
             let event = Event::new("E")
                 .with_field("l", value(l))
@@ -411,6 +545,190 @@ fn a_sum_and_a_difference() {
                 }
             }
         }
+    }
+}
+
+/// The operators beside a field declared `duration` or `timestamp`: on the fields of
+/// an event, and beside a literal.
+#[test]
+fn a_field_declared_a_duration_or_a_date() {
+    for declared in &DECLARED {
+        let events = declared.events("E", "E");
+        for (test, _) in COMPARISONS {
+            // `contains` compares as a function, which reads no declaration.
+            if test.starts_with("contains") {
+                continue;
+            }
+            let program = format!("{events}stream S = E\n    .where({test})\n    .emit(x: 1)");
+            for (l, r) in pairs() {
+                let event = || {
+                    let event = Event::new("E").with_field("l", value(l));
+                    event.with_field("r", value(r))
+                };
+                let expected = declared.says(test, l, r);
+                let (emits, losses) = run(&program, vec![event()]);
+                let given = (losses.filters_without_value == 0).then_some(!emits.is_empty());
+                assert_eq!(given, expected, "{program}\n{} {}", KINDS[l], KINDS[r]);
+                if declared.right || test.contains('[') {
+                    continue;
+                }
+                let test = written(test, "l", KINDS[r]);
+                let program = format!("{events}stream S = E\n    .where({test})\n    .emit(x: 1)");
+                if let Err(e) = Program::compile(&program) {
+                    let has_none = matches!(KINDS[r], "true" | "[2000]") || r == 4;
+                    assert!(has_none || expected.is_none(), "{program}\n{e}");
+                    continue;
+                }
+                let (emits, losses) = run(&program, vec![event()]);
+                let given = (losses.filters_without_value == 0).then_some(!emits.is_empty());
+                assert_eq!(given, expected, "{program}\n{}", KINDS[l]);
+            }
+        }
+        for (op, place, grid) in [("+", 2, &ADDED), ("-", 3, &TAKEN)] {
+            let program = format!("{events}stream S = E\n    .emit(x: l {op} r)");
+            for (l, r) in pairs() {
+                let event = Event::new("E").with_field("l", value(l));
+                let (emits, _) = run(&program, vec![event.with_field("r", value(r))]);
+                let expected = declared.cell(place, grid, l, r);
+                let given = given_kind(emits[0].event.get("x"));
+                assert_eq!(given, expected, "{program}\n{} {}", KINDS[l], KINDS[r]);
+            }
+        }
+    }
+}
+
+/// The same in a step, whether the engine files its runs or reads them one by one:
+/// texts that write one time each in its way, numbers of its milliseconds, and
+/// texts that write none.
+#[test]
+fn a_step_on_a_field_declared_a_duration_or_a_date() {
+    for declared in &DECLARED {
+        for (test, _) in COMPARISONS {
+            if test.starts_with("contains") {
+                continue;
+            }
+            for held in ["l", "r"] {
+                let (left, right) = if held == "l" {
+                    ("a.l", "r")
+                } else {
+                    ("l", "a.r")
+                };
+                let test_there = written(test, left, right);
+                let events = if held == "l" {
+                    declared.events("A", "B")
+                } else {
+                    declared.events("B", "A")
+                };
+                let program = format!(
+                    "{events}stream S = A as a\n    -> B where {test_there} as b\n    \
+                     .within(1h)\n    .emit(x: a.kind)"
+                );
+                let read = if held == "l" { "r" } else { "l" };
+                for copies in [1, 4] {
+                    for (at_hand, its_kind) in KINDS.iter().enumerate() {
+                        let kinds = (0..copies).flat_map(|_| 0..KINDS.len());
+                        let mut events: Vec<_> = kinds.map(|kind| of("A", held, kind)).collect();
+                        events.push(of("B", read, at_hand));
+                        let (emits, _) = run(&program, events);
+                        let holds = |kind: &usize| {
+                            let (l, r) = match held {
+                                "l" => (*kind, at_hand),
+                                _ => (at_hand, *kind),
+                            };
+                            declared.says(test, l, r) == Some(true)
+                        };
+                        let all = (0..KINDS.len()).flat_map(|kind| vec![kind; copies]);
+                        let expected: Vec<_> = all.filter(holds).collect();
+                        assert_eq!(
+                            passed(&emits),
+                            expected,
+                            "{program}\n{its_kind} at hand, {copies} of each"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Texts that write one date or one duration are equal beside a field declared so,
+/// and in the order of what they write, in a filter and in a step.
+#[test]
+fn texts_that_write_one_time() {
+    let dates = [
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T01:00:00+01:00",
+        "2025-12-31T23:00:00-01:00",
+    ];
+    let earlier = "2026-01-01T00:30:00+01:00";
+    let durations = ["90s", "90000ms", "90000000us"];
+    let longer = "2m";
+    for (ty, texts, other) in [
+        ("timestamp", &dates[..], earlier),
+        ("duration", &durations[..], longer),
+    ] {
+        let program = format!(
+            "event A:\n    v: {ty}\nevent B:\n    v: {ty}\n\
+             stream Same = A as a\n    -> B where v == a.v as b\n    .within(1h)\n    .emit(x: 0)\n\
+             stream Another = A as a\n    -> B where v != a.v as b\n    .within(1h)\n    .emit(x: 1)\n\
+             stream Less = A as a\n    -> B where v < a.v as b\n    .within(1h)\n    .emit(x: 2)"
+        );
+        let event = |ty: &str, text: &str| Event::new(ty).with_field("v", Value::str(text));
+        for (copies, one) in [1, 12]
+            .into_iter()
+            .flat_map(|n| texts.iter().map(move |t| (n, t)))
+        {
+            for two in texts {
+                let mut events = vec![event("A", one); copies];
+                events.push(event("B", two));
+                let given = passed(&run(&program, events).0);
+                assert_eq!(given, vec![0; copies], "{one} {two}, {copies}");
+            }
+            let mut events = vec![event("A", one); copies];
+            events.push(event("B", other));
+            // Half an hour less for the date, half a minute more for the duration.
+            let kinds: &[usize] = if ty == "timestamp" { &[1, 2] } else { &[1] };
+            let expected: Vec<_> = kinds.iter().flat_map(|kind| vec![*kind; copies]).collect();
+            assert_eq!(passed(&run(&program, events).0), expected, "{one} {other}");
+        }
+    }
+}
+
+/// The kind of a value in the grids.
+fn given_kind(value: Option<&Value>) -> char {
+    match value {
+        None => '.',
+        Some(Value::Int(_) | Value::Float(_)) => 'N',
+        Some(Value::Str(_)) => 'S',
+        Some(Value::Duration(_)) => 'D',
+        Some(Value::Timestamp(_)) => 'T',
+        Some(other) => panic!("{other:?}"),
+    }
+}
+
+/// A duration and a date leave the engine as numbers of milliseconds, at every level
+/// of a list or a map, as `timestamp` is one: an integer, or a float when there is a
+/// part of one. A text made of them is the one that a program writes.
+#[test]
+fn what_goes_out() {
+    let program = r#"stream S = E
+    .emit(d: 90s, t: @2020-01-01T00:00:00Z, part: 1500us, before: @1970-01-01T00:00:00Z - 1500us,
+        held: [90s, {"at": @1970-01-02}], text: to_string(90s), later: timestamp + 5s,
+        gap: @1970-01-02 - @1970-01-01)"#;
+    let (emits, _) = run(program, vec![Event::new("E")]);
+    let given = emits[0].to_json();
+    for (field, expected) in [
+        ("d", json!(90_000)),
+        ("t", json!(1_577_836_800_000_i64)),
+        ("part", json!(1.5)),
+        ("before", json!(-1.5)),
+        ("held", json!([90_000, {"at": 86_400_000}])),
+        ("text", json!("90s")),
+        ("later", json!(1_790_000_005_000_i64)),
+        ("gap", json!(86_400_000)),
+    ] {
+        assert_eq!(given[field], expected, "{field}");
     }
 }
 

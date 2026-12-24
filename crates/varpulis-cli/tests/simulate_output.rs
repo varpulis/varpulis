@@ -217,6 +217,28 @@ stream S = A
     assert!(!said.stderr.contains(breaks), "{:?}", said.stderr);
 }
 
+/// A duration and a date are printed as they go out, in milliseconds, and in a text
+/// that the program makes as it writes them.
+#[test]
+fn a_time_is_printed_in_milliseconds() {
+    let dir = Dir::new("times");
+    let program = r#"
+stream S = A
+    .print("printed", 90s, @1970-01-02, 1500us, [90s, {"at": @1970-01-02}], to_string(90s))
+    .log(data: 90s)
+    .emit(d: 90s, held: [@1970-01-02])
+"#;
+    let event = json!({"event_type": "A"});
+    let said = dir.simulate(program, format!("{event}\n"));
+    let result = &said.results()[0];
+    assert_eq!(result["d"], 90_000);
+    assert_eq!(result["held"], json!([86_400_000]));
+    let printed = "printed 90000 86400000 1.5 [90000, {at: 86400000}] 90s";
+    assert!(said.stderr.contains(printed), "{}", said.stderr);
+    let logged = said.stderr.lines().any(|line| line.ends_with("90000"));
+    assert!(logged, "{}", said.stderr);
+}
+
 /// The warning of an event cut to the limits of an input names its type,
 /// whatever gives it, on one line.
 #[test]

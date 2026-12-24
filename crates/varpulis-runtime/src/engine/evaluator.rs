@@ -31,6 +31,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
+use varpulis_core::beside::{self, Time};
 use varpulis_core::event::every_event_has;
 use varpulis_core::floats::{Asks, Floats};
 use varpulis_core::lists::{self, Element, Slice};
@@ -1443,9 +1444,19 @@ fn ordered(a: &Value, b: &Value, takes: impl Fn(Ordering) -> bool) -> Option<Val
 /// list, and one per 256 bytes of a text that is searched. An element beside which
 /// `==` has no value is another one.
 fn is_in(value: &Value, whole: &Value) -> Option<bool> {
+    is_in_by(value, whole, |item, value| equal(item, value, Some(false)))
+}
+
+/// [`is_in`], where `equal` compares an element.
+#[inline]
+fn is_in_by(
+    value: &Value,
+    whole: &Value,
+    equal: impl Fn(&Value, &Value) -> Option<bool>,
+) -> Option<bool> {
     let holds = |item: &Value, value: &Value| {
         pay_steps(1)?;
-        equal(item, value, Some(false))
+        equal(item, value)
     };
     lists::is_in(value, whole, holds, pay_walk)
 }
@@ -3654,6 +3665,18 @@ fn eval_inner(
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
             binary(*op, &left_val, &right_val)
         }
+        Expr::OfTimes {
+            operation,
+            declared,
+        } => {
+            let Expr::Binary { op, left, right } = operation.as_ref() else {
+                return None;
+            };
+            pay_steps(1)?;
+            let left_val = eval_ref(left, event, ctx, functions, bindings)?;
+            let right_val = eval_ref(right, event, ctx, functions, bindings)?;
+            of_times(*op, [&left_val, &right_val], *declared)
+        }
 
         // `not` of a condition that yields no value (a field the event does
         // not carry) holds, as `Predicate::Not` does in a sequence step: the
@@ -3833,6 +3856,41 @@ fn entry_alone(
     }
     let entry = varpulis_core::constant::at(of, key)?;
     eval_inner(entry, event, ctx, functions, bindings)
+}
+
+/// `left op right`, of which a side is a field declared to hold a time: a text there
+/// is read as the one that it writes ([`beside`]).
+#[inline(never)]
+fn of_times(
+    op: varpulis_core::ast::BinOp,
+    sides: [&Value; 2],
+    declared: [Option<Time>; 2],
+) -> Option<Value> {
+    use varpulis_core::ast::BinOp;
+
+    let [left, right] = sides;
+    match op {
+        BinOp::Add | BinOp::Sub => {
+            if let Some(sum) = beside::added_as_declared(op, sides, declared) {
+                return Some(sum);
+            }
+        }
+        BinOp::In | BinOp::NotIn => {
+            let found = is_in_by(left, right, |item, value| {
+                match beside::as_declared([item, value], [None, declared[0]]) {
+                    Some([item, value]) => equal(&item, &value, Some(false)),
+                    None => equal(item, value, Some(false)),
+                }
+            })?;
+            return Some(Value::Bool(found == (op == BinOp::In)));
+        }
+        _ => {
+            if let Some([left, right]) = beside::as_declared(sides, declared) {
+                return binary(op, &left, &right);
+            }
+        }
+    }
+    binary(op, left, right)
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A
@@ -4131,6 +4189,7 @@ pub(super) fn calls_only_builtins(
         | Expr::Duration(_)
         | Expr::Timestamp(_)
         | Expr::Constant(_) => true,
+        Expr::OfTimes { operation, .. } => walk(operation),
         Expr::Array(items) => items.iter().all(walk),
         Expr::Map(entries) => entries.iter().all(|(_, e)| walk(e)),
         Expr::Binary { left, right, .. } => walk(left) && walk(right),

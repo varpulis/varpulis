@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::beside::Time;
 use crate::constant::Constant;
 use crate::span::{Span, Spanned};
 use crate::types::Type;
@@ -1171,6 +1172,18 @@ pub enum Expr {
         right: Box<Self>,
     },
 
+    /// An operation of which a side is a field that the program declares
+    /// `timestamp` or `duration`. The load makes it of a [`Self::Binary`] once
+    /// the checks are done: no program writes one.
+    #[doc(hidden)]
+    OfTimes {
+        /// The operation, a [`Self::Binary`].
+        operation: Box<Self>,
+        /// What its left side and its right side are declared to hold, if it is a
+        /// time: one of them at least is.
+        declared: [Option<Time>; 2],
+    },
+
     /// Unary operation: `op expr`.
     Unary {
         /// The unary operator.
@@ -1319,6 +1332,7 @@ impl Expr {
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter().for_each(f),
             Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
+            Self::OfTimes { operation, .. } => f(operation),
             Self::Binary { left, right, .. } => {
                 f(left);
                 f(right);
@@ -1384,6 +1398,7 @@ impl Expr {
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter_mut().for_each(f),
             Self::Map(entries) => entries.iter_mut().for_each(|(_, value)| f(value)),
+            Self::OfTimes { operation, .. } => f(operation),
             Self::Binary { left, right, .. } => {
                 f(left);
                 f(right);

@@ -356,6 +356,11 @@ pub(super) fn is_no_integer(e: &Expr) -> bool {
     number(e).is_some_and(|number| number.as_exact_int().is_none())
 }
 
+/// Whether `e` is a number past the 64-bit integers.
+pub(super) fn is_past_the_integers(e: &Expr) -> bool {
+    number(e).is_some_and(|number| number.as_int().is_none())
+}
+
 /// The number that a literal, or arithmetic on some, gives.
 fn number(e: &Expr) -> Option<Value> {
     use BinOp::{Add, Div, Mod, Mul, Pow, Sub};
@@ -372,6 +377,15 @@ fn number(e: &Expr) -> Option<Value> {
         } => arith::binary(*op, &number(left)?, &number(right)?),
         _ => None,
     }
+}
+
+/// Why `e`, an operation on two literals of two kinds (`5 + 2s`), is refused.
+pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
+    let Expr::Binary { op, left, right } = e else {
+        return None;
+    };
+    let (left, right) = (literal(left)?, literal(right)?);
+    beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
 }
 
 /// Why `left op right`, two literals, has no value.
@@ -538,6 +552,10 @@ fn operation(
 ) {
     let (Some(l), Some(r)) = (literal(left), literal(right)) else {
         kinds::operation(v, e, (left, op, right), within, span);
+        let declared = kinds::declared_times(v, (left, op, right), within);
+        if declared.iter().any(Option::is_some) {
+            v.of_times.keep(left, declared);
+        }
         return;
     };
     let is_none = || beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none();
@@ -602,6 +620,7 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
             part(v, left, left_out, within, span);
             part(v, right, left_out, within, span);
         }
+        Expr::OfTimes { operation, .. } => part(v, operation, left_out, at, span),
         // `x is not 3` is `not (x is 3)`: quoted as written.
         Expr::Unary {
             op: UnaryOp::Not,

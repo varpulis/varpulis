@@ -88,6 +88,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::{FxHashMap, FxHasher};
 use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+use varpulis_core::beside::{self, Time};
 use varpulis_core::event::every_event_has;
 use varpulis_core::{Event, Value};
 
@@ -114,6 +115,8 @@ struct Arith {
     op: ArithOp,
     literal: Value,
     literal_first: bool,
+    /// What each side is declared to hold, if it is a time.
+    declared: [Option<Time>; 2],
 }
 
 /// A field of a captured event, possibly combined with a number: what a
@@ -163,21 +166,21 @@ impl CapturedRef {
                 } else {
                     (base, &arith.literal)
                 };
-                apply_arith(arith.op, left, right).map(Cow::Owned)
+                apply_arith(arith, left, right).map(Cow::Owned)
             }
         }
     }
 }
 
-/// The expression evaluator's `+`, `-`, `*` and `/` on numbers, operation
-/// for operation, so the bound the index computes is the bound the predicate
-/// compares against. A float result that is not finite has no value, as in
-/// the evaluator ([`varpulis_core::arith::finite`]): the run is not filed,
-/// and its predicate judges each event.
-fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
+/// The expression evaluator's `+`, `-`, `*` and `/`, operation for operation, so
+/// the bound the index computes is the bound the predicate compares against. A
+/// float result that is not finite has no value, as in the evaluator
+/// ([`varpulis_core::arith::finite`]): the run is not filed, and its predicate
+/// judges each event.
+fn apply_arith(arith: &Arith, left: &Value, right: &Value) -> Option<Value> {
     use varpulis_core::arith::finite;
     use Value::{Float, Int};
-    match (op, left, right) {
+    match (arith.op, left, right) {
         (ArithOp::Add, Int(a), Int(b)) => a.checked_add(*b).map(Int),
         (ArithOp::Add, Float(a), Float(b)) => finite(a + b),
         (ArithOp::Add, Int(a), Float(b)) => finite(*a as f64 + b),
@@ -194,8 +197,22 @@ fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
         (ArithOp::Div, Float(a), Float(b)) if *b != 0.0 => finite(a / b),
         (ArithOp::Div, Int(a), Float(b)) if *b != 0.0 => finite(*a as f64 / b),
         (ArithOp::Div, Float(a), Int(b)) if *b != 0 => finite(a / *b as f64),
-        _ => None,
+        _ => of_another_kind(arith, left, right),
     }
+}
+
+/// [`apply_arith`] on values that are not two numbers: a duration, a date, or a
+/// text that a field declared so holds.
+#[cold]
+fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Value> {
+    let op = match arith.op {
+        ArithOp::Add => BinOp::Add,
+        ArithOp::Sub => BinOp::Sub,
+        ArithOp::Mul => BinOp::Mul,
+        ArithOp::Div => BinOp::Div,
+    };
+    beside::added_as_declared(op, [left, right], arith.declared)
+        .or_else(|| varpulis_core::arith::binary(op, left, right))
 }
 
 /// `event.field == captured`.
@@ -203,6 +220,19 @@ fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
 struct EqTerm {
     event_field: String,
     captured: CapturedRef,
+    /// What a side of it is declared to hold, if it is a time.
+    time: Option<Time>,
+}
+
+/// `value`, of a comparison of which a side is declared to hold a `time`, as the
+/// index files it: a text as the milliseconds of the time that it writes, so that
+/// two that `==` holds equal are filed under one, and in their order. Any other
+/// value as it is.
+fn as_filed(value: Cow<'_, Value>, time: Time) -> Cow<'_, Value> {
+    match &*value {
+        Value::Str(_) => time.milliseconds_of(&value).map_or(value, Cow::Owned),
+        _ => value,
+    }
 }
 
 /// Feed `hasher` the values the equalities `eq` compare with on `run`.
@@ -210,8 +240,12 @@ struct EqTerm {
 #[inline]
 fn hash_captured(eq: &[EqTerm], run: &Run, hasher: &mut FxHasher) -> bool {
     eq.iter().all(|term| {
-        let value = term.captured.value(run);
-        value.is_some_and(|value| hash_eq_value(&value, hasher))
+        term.captured
+            .value(run)
+            .is_some_and(|value| match term.time {
+                None => hash_eq_value(&value, hasher),
+                Some(time) => hash_eq_value(&as_filed(value, time), hasher),
+            })
     })
 }
 
@@ -236,8 +270,12 @@ fn hash_read(eq: &[EqTerm], event: &Event, hasher: &mut FxHasher) -> Equal {
         let Some(value) = event.get(&term.event_field) else {
             return Equal::ToEach;
         };
-        if read == Equal::Hashed && !hash_eq_value(value, hasher) {
-            if matches!(value, Value::Duration(_) | Value::Timestamp(_)) {
+        let mut hash = || match term.time {
+            None => hash_eq_value(value, hasher),
+            Some(time) => hash_eq_value(&as_filed(Cow::Borrowed(value), time), hasher),
+        };
+        if read == Equal::Hashed && !hash() {
+            if is_time(value) {
                 return Equal::ToEach;
             }
             read = Equal::ToNone;
@@ -330,9 +368,11 @@ struct RangePlan {
 struct OtherTerm {
     event_field: String,
     /// `<`, `<=`, `>` or `>=`; else `!=`, which has a value for any two
-    /// values.
+    /// values, but for a duration or a date beside a text.
     ordering: bool,
     captured: CapturedRef,
+    /// What a side of it is declared to hold, if it is a time.
+    time: Option<Time>,
 }
 
 /// The most comparisons other than equalities a planned step may make: a
@@ -534,6 +574,10 @@ fn orders(value: &Value, text: usize, runs: usize) -> bool {
     }
 }
 
+const fn is_time(value: &Value) -> bool {
+    matches!(value, Value::Duration(_) | Value::Timestamp(_))
+}
+
 /// `f` of the position of each bit set in `bits`.
 fn for_each_bit(mut bits: u64, mut f: impl FnMut(usize)) {
     while bits != 0 {
@@ -699,9 +743,15 @@ impl RunIndex {
         let mut text_bounds = 0;
         let (mut lower, mut upper) = (None, None);
         for (at, term) in plan.others.iter().enumerate() {
-            let value = term.captured.value(run)?;
+            let mut value = term.captured.value(run)?;
             if !term.ordering {
+                if is_time(&value) {
+                    return None;
+                }
                 continue;
+            }
+            if let Some(time) = term.time {
+                value = as_filed(value, time);
             }
             match &*value {
                 Value::Int(_) | Value::Float(_) => {}
@@ -893,8 +943,13 @@ impl RunIndex {
                     return false;
                 };
                 if !term.ordering {
-                    return true;
+                    return !is_time(value);
                 }
+                let mut value = Cow::Borrowed(value);
+                if let Some(time) = term.time {
+                    value = as_filed(value, time);
+                }
+                let judged = orders(&value, filed.text[at], filed.runs);
                 if plan
                     .range
                     .as_ref()
@@ -902,7 +957,7 @@ impl RunIndex {
                 {
                     range_value = Some(value);
                 }
-                orders(value, filed.text[at], filed.runs)
+                judged
             });
             if !judged {
                 bucket.slots(&mut slots);
@@ -921,7 +976,7 @@ impl RunIndex {
                 slots.extend_from_slice(&body.plain);
                 continue;
             };
-            match range_value {
+            match range_value.as_deref() {
                 Some(Value::Str(x)) => collect_text(body, range.bounds, x, &mut slots),
                 // NaN compares false with every number.
                 Some(value) => {
@@ -1223,6 +1278,8 @@ struct Comparison<'p> {
     field: &'p str,
     op: CompareOp,
     captured: CapturedRef,
+    /// What a side of it is declared to hold, if it is a time.
+    time: Option<Time>,
 }
 
 /// Where a step reads a conjunct of its condition: see [`in_reading_order`].
@@ -1345,9 +1402,10 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     };
     let others = comparisons(other);
     comparisons(one).iter().any(|a| {
-        others
-            .iter()
-            .any(|b| a.field == b.field && a.captured == b.captured && !both_hold(a.op, b.op))
+        others.iter().any(|b| {
+            let alike = a.field == b.field && a.captured == b.captured && a.time == b.time;
+            alike && !both_hold(a.op, b.op)
+        })
     })
 }
 
@@ -1385,7 +1443,19 @@ fn flip(op: CompareOp) -> CompareOp {
 /// plan files runs by it only under an evaluator that reads it as the index
 /// does ([`IndexPlan::new`]).
 fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparison<'p>> {
+    // Two sides that are declared to hold two kinds are read as two.
+    let one_time = |declared: [Option<Time>; 2]| match declared {
+        [Some(one), Some(other)] if one != other => None,
+        [one, other] => Some(one.or(other)),
+    };
     match conjunct {
+        Predicate::OfTimes {
+            comparison: of,
+            declared,
+        } => Some(Comparison {
+            time: one_time(*declared)?,
+            ..comparison(of, step)?
+        }),
         Predicate::CompareRef {
             field,
             op,
@@ -1399,9 +1469,17 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
                 field: ref_field.clone(),
                 arith: None,
             },
+            time: None,
         }),
         Predicate::Expr(expr) => {
-            let Expr::Binary { op, left, right } = expr.as_ref() else {
+            let (expr, time) = match expr.as_ref() {
+                Expr::OfTimes {
+                    operation,
+                    declared,
+                } => (operation.as_ref(), one_time(*declared)?),
+                expr => (expr, None),
+            };
+            let Expr::Binary { op, left, right } = expr else {
                 return None;
             };
             let op = match op {
@@ -1423,11 +1501,13 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
                     field,
                     op,
                     captured: captured_term(other, step)?,
+                    time,
                 }),
                 (other, Expr::Ident(field)) if !every_event_has(field) => Some(Comparison {
                     field,
                     op: flip(op),
                     captured: captured_term(other, step)?,
+                    time,
                 }),
                 _ => None,
             }
@@ -1480,6 +1560,13 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
             arith: None,
         });
     }
+    let (expr, declared) = match expr {
+        Expr::OfTimes {
+            operation,
+            declared,
+        } => (operation.as_ref(), *declared),
+        expr => (expr, [None, None]),
+    };
     let Expr::Binary { op, left, right } = expr else {
         return None;
     };
@@ -1505,6 +1592,7 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
             op,
             literal,
             literal_first,
+            declared,
         }),
     })
 }
@@ -1570,6 +1658,7 @@ fn plan_state(
             field,
             op,
             captured,
+            time,
         }) = comparison(
             conjunct,
             Earlier {
@@ -1587,6 +1676,7 @@ fn plan_state(
                 eq.push(EqTerm {
                     event_field: field.to_string(),
                     captured,
+                    time,
                 });
                 continue;
             }
@@ -1595,6 +1685,7 @@ fn plan_state(
                     event_field: field.to_string(),
                     ordering: false,
                     captured,
+                    time,
                 });
                 continue;
             }
@@ -1606,6 +1697,7 @@ fn plan_state(
             event_field: field.to_string(),
             ordering: true,
             captured,
+            time,
         });
         let range = if let Some(i) = ranges.iter().position(|r| r.event_field == field) {
             &mut ranges[i]
@@ -1821,21 +1913,36 @@ mod tests {
         assert!(index.key_for(&run(-1.0e10)).is_none());
         assert!(index.key_for(&run(1.0)).is_some());
 
-        let float = |a: f64, b: f64| apply_arith(ArithOp::Mul, &Value::Float(a), &Value::Float(b));
+        let float = |a: f64, b: f64| given(ArithOp::Mul, Value::Float(a), Value::Float(b));
         assert_eq!(float(1.0e200, 1.0e200), None);
         assert_eq!(float(1.0e200, 2.0), Some(Value::Float(2.0e200)));
-        assert_eq!(
-            apply_arith(ArithOp::Mul, &Value::Int(10), &Value::Float(f64::MAX)),
-            None
-        );
-        assert_eq!(
-            apply_arith(
-                ArithOp::Div,
-                &Value::Float(1.0e300),
-                &Value::Float(1.0e-300)
-            ),
-            None
-        );
+        let int = given(ArithOp::Mul, Value::Int(10), Value::Float(f64::MAX));
+        assert_eq!(int, None);
+        let small = Value::Float(1.0e-300);
+        assert_eq!(given(ArithOp::Div, Value::Float(1.0e300), small), None);
+    }
+
+    /// `a.f op literal`, for a field that the program does not declare.
+    fn given(op: ArithOp, field: Value, literal: Value) -> Option<Value> {
+        let arith = Arith {
+            op,
+            literal,
+            literal_first: false,
+            declared: [None, None],
+        };
+        apply_arith(&arith, &field, &arith.literal)
+    }
+
+    /// A bound that is a sum of a duration or a date is what the evaluator adds.
+    #[test]
+    fn a_bound_after_a_time() {
+        const S: u64 = 1_000_000_000;
+        let after = |field| given(ArithOp::Add, field, Value::Int(500));
+        assert_eq!(after(Value::Duration(2 * S)), Some(Value::Int(2500)));
+        let date = |ns: u64| Value::Timestamp(ns as i64);
+        assert_eq!(after(date(2 * S)), Some(date(2 * S + S / 2)));
+        assert_eq!(after(Value::str("2s")), None);
+        assert_eq!(given(ArithOp::Mul, date(S), Value::Int(2)), None);
     }
 
     fn park(index: &mut RunIndex, run: Run) {

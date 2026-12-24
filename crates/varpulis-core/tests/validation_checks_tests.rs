@@ -2549,7 +2549,8 @@ fn an_operation_on_literals_without_value_is_refused() {
         ("1 >> -1", "shifts by 0 to 63 places"),
         ("0 ** -1", "zero to a power below zero"),
         ("1.5 & 1", "the bit operators take two integers"),
-        ("5s + 1", "a duration adds to a duration"),
+        ("5s + 1", "the number has no unit"),
+        ("5s + true", "a duration adds to a duration"),
         ("1s - 2s", "not below zero"),
         (
             "\"a\" + 1",
@@ -2577,6 +2578,7 @@ fn an_operation_on_literals_without_value_is_refused() {
         "1 + 2",
         "\"a\" + \"b\"",
         "1s + 500ms",
+        "@2026-01-01T00:00:00Z + 1s",
         "7 / 2",
         "2 ** -1",
         "-7 >> 1",
@@ -2616,9 +2618,9 @@ fn a_refusal_quotes_the_expression_as_it_reads() {
         ("10s / 0s", "`10s / 0s`", "a division by zero"),
         ("10s / 0", "`10s / 0`", "a division by zero"),
         (
-            "@2026-01-01T00:00:00Z + 1s",
-            "`@2026-01-01T00:00:00Z + 1s`",
-            "a timestamp takes no arithmetic",
+            "@2026-01-01T00:00:00Z * 2",
+            "`@2026-01-01T00:00:00Z * 2`",
+            "a duration is added to a timestamp or taken from it",
         ),
     ] {
         let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));

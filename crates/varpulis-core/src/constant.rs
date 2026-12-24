@@ -435,6 +435,7 @@ impl<'e> Reading<'_, 'e> {
                     self.counted(value)
                 }
             },
+            Expr::OfTimes { operation, .. } => self.value(operation),
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Not => match self.perhaps(expr)? {
                     Some(Value::Bool(b)) => Ok(Value::Bool(!b)),
