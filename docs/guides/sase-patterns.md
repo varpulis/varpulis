@@ -348,9 +348,10 @@ The closure ends at the first event that the step takes for one of its events, a
 
 - An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`. An event that both the absence and the closure name is asked of the absence first, for the events before it, then the closure takes it.
 - An absence, or a `.not()`, that says the same of all the events of the closure ends the run, closure included. It reads none of them, or a field that has one value in all of them, by the closure's own `where` or by `partition by`: `Login as l -> all Fail where user == l.user as f -> NOT Ok where user == f.user` gives nothing once that user has an `Ok`.
+- A `.not()` that fits whatever the closure takes ends the run too: `.not(Cancel where kind == "all" or order == p.order)`, at a `Cancel` of kind `all`, ends the purchases to come with those that wait, since it comes between their start and their end. An absence begins after the purchase: there the purchases to come go on.
 - A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
-- An `and` or an `or` right after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
+- An `and` or an `or` after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
 
 The matches of one event, and those of one deadline, come in the order their runs started. Of one run, the events that a step took for first come first, then the order is that of the closure.
 

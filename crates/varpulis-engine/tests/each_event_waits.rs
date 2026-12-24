@@ -473,6 +473,54 @@ fn what_has_two_meanings_is_refused() {
     assert_eq!(given(vpl, lines), ["n=1 @4", "n=2 @4"]);
 }
 
+/// A `.not()` is each event's own in whatever form its condition holds. One that fits
+/// whatever the closure takes ends the run, with the purchases to come: it comes
+/// between their start and their end.
+#[test]
+fn a_not_ends_a_run_when_it_fits_whatever_the_closure_takes() {
+    let shipped = |condition: &str, lines: &str| {
+        let vpl = format!(
+            "stream Paid = Login as l -> all Purchase as p -> Shipped
+                .within(1h)
+                .not(Cancel where {condition})
+                .emit(order: p.order)"
+        );
+        given(&vpl, lines)
+    };
+    let bought = "@1s Login { user: \"u\" }; @2s Purchase { order: 1, amount: 5, vip: false }; \
+         @3s Purchase { order: 2, amount: 6, vip: true }; ";
+    let vips = bought.replace("false", "true");
+    let ends = "@5s Purchase { order: 3, amount: 7, vip: true }; @6s Shipped { n: 1 }";
+    for condition in [
+        "not p.vip",
+        "p.order is null or order == p.order",
+        "order == p.order ?? order",
+        "not (amount < p.amount)",
+        "not (order != p.order)",
+    ] {
+        let of_none = format!("{vips}@4s Cancel {{ order: 9, amount: 1 }}; {ends}");
+        let orders = ["order=1 @6", "order=2 @6", "order=3 @6"];
+        assert_eq!(shipped(condition, &of_none), orders, "{condition}");
+        let of_the_first = format!("{bought}@4s Cancel {{ order: 1, amount: 5 }}; {ends}");
+        assert_eq!(
+            shipped(condition, &of_the_first),
+            orders[1..],
+            "{condition}"
+        );
+    }
+    for (condition, cancel) in [
+        ("kind == \"all\" or order == p.order", "kind: \"all\""),
+        ("not (amount < p.amount)", "order: 1"),
+    ] {
+        let lines = format!("{bought}@4s Cancel {{ {cancel} }}; {ends}");
+        assert_eq!(
+            shipped(condition, &lines),
+            Vec::<String>::new(),
+            "{condition}"
+        );
+    }
+}
+
 /// `where user == first.user` in the closure gives all its events one user: what
 /// comes after it has one answer for them all, and one run stands for them. So it
 /// is for the key that a pattern is partitioned by.

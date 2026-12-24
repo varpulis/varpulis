@@ -409,14 +409,6 @@ impl Waited {
         run.current_state == self.closure
     }
 
-    /// What `read` says of `run` with no event under the alias of the closure.
-    pub(crate) fn without<T>(&self, run: &mut Run, read: impl FnOnce(&Run) -> T) -> T {
-        let named = run.captured.remove_entry(&*self.alias);
-        let answer = read(run);
-        run.captured.extend(named);
-        answer
-    }
-
     /// Whether an event that the closure lists waits no more.
     pub(crate) fn some_are_gone(&self, run: &Run) -> bool {
         let taken = run.kleene_capture.as_deref();

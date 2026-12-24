@@ -84,6 +84,22 @@ pub(crate) fn takes_on_first_entry(
     truth != Some(false) && !cut.get()
 }
 
+/// Whether the condition `pred` holds of `event` whatever event the alias names,
+/// read in three values ([`first_entry_verdict`]): `kind == "all" or
+/// order == p.order` does of a `kind` of `all`, and `not p.vip` turns on `p`.
+pub(crate) fn holds_whatever_is_taken(
+    pred: &Predicate,
+    event: &varpulis_core::Event,
+    captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let cut = Cell::new(false);
+    let reading = Reading::Condition;
+    let (truth, _) = first_entry_verdict(pred, event, captured, alias, evaluator, reading, &cut);
+    truth == Some(true) && !cut.get()
+}
+
 /// The value `event` holds at `path`, as the evaluator reads the path
 /// written on the event's side of a condition ([`varpulis_core::Event::path`]).
 /// `None` for no value, and for `null`.

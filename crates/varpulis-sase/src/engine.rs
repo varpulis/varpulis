@@ -5853,10 +5853,10 @@ fn judge_not(
 /// (`each`), which `run` went through: it ends the wait of the events that it fits
 /// and that come before `event`, and cancels the run once nothing can come of it.
 ///
-/// A run in the closure stands for the events still to come too. For them the
-/// clause is read as for a run that the closure has given no event yet, which
-/// `event` cancels when the clause fits it whatever the closure takes
-/// (`where kind == "all" or order == p.order`).
+/// A run in the closure stands for the events still to come too, and `event` comes
+/// between their start and their end. It cancels the run when the clause fits it
+/// whatever the closure takes (`where kind == "all" or order == p.order`), which is
+/// read with the closure's alias unknown: `not p.vip` turns on each.
 ///
 /// `look`, read first, says of most runs that the clause fits none of their events.
 #[allow(clippy::too_many_arguments)]
@@ -5875,10 +5875,11 @@ fn judge_not_of_each(
     }
     if waited.is_open(run)
         && !look.is_some_and(Look::reads_the_closure)
-        && waited.without(run, |run| {
+        && rest.is_none_or(|rest| {
             let uncounted = evaluator.map(Uncounted);
             let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-            quietly(|| rest_holds(Some(rest), event, &run.captured, evaluator))
+            let (alias, captured) = (&waited.alias, &run.captured);
+            quietly(|| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
         })
     {
         judge_not(run, None, event, ordered, evaluator);
