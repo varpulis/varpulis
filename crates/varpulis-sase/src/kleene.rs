@@ -317,7 +317,10 @@ mod tests {
     /// alias too, those that say what its own say.
     #[test]
     fn a_closure_put_back_lists_events_of_the_stack() {
-        let numbered = |i: i64| Arc::new(Event::new("E").with_field("i", i));
+        // An event of the closure is another one than that of the stack, and
+        // says the same.
+        let at = Event::new("E").timestamp;
+        let numbered = |i: i64| Arc::new(Event::new_at("E", at).with_field("i", i));
         let entry = |alias: &str, i| StackEntry {
             event: numbered(i),
             alias: Some(alias.into()),
