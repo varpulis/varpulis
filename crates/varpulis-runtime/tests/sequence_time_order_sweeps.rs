@@ -525,8 +525,9 @@ fn next_match() {
     }
 }
 
-/// `code` gives the matches of time order, `a`, `b` and `c`, where each of
-/// `kinds` comes in its own order, from nothing to three windows late.
+/// The outputs of `code` that have an `a`, matches of `a`, `b` and `c`, are those
+/// of time order where each of `kinds` comes in its own order, from nothing to
+/// three windows late.
 fn each_type_in_its_own_order(
     name: &str,
     code: &str,
@@ -554,7 +555,9 @@ fn each_type_in_its_own_order(
         arriving.sort_by_key(comes);
         let matches = |events: &[In]| {
             let of = |out: &Event| ["a", "b", "c"].map(|step| events[ids(out, step)[0]].ts);
-            let mut matches: Vec<_> = run(code, events).iter().map(of).collect();
+            let mut out = run(code, events);
+            out.retain(|out| out.get("a").is_some());
+            let mut matches: Vec<_> = out.iter().map(of).collect();
             matches.sort_unstable();
             matches
         };
@@ -671,7 +674,8 @@ stream S = SA as a -> SB as b -> SC as c .within(20s) .emit(a: a.id, b: b.id, c:
             if out.get("a").is_none() {
                 return Ok(()); // an output of SA, SB or SC
             }
-            check_next(events, out, &["a", "b", "c"], false)
+            seq_check(&["a", "b", "c"])(events, out)
         },
     );
+    each_type_in_its_own_order("derived", code, ["A", "B", "C"], false, 2000);
 }

@@ -770,7 +770,7 @@ fn ahead_fits(
         steps,
     } = ahead;
     let event_at = |at: usize| Some(&events[held.get(at)?.place()]);
-    let times = (0..held.len()).map(|at| event_at(at)?.time_read());
+    let times = (0..held.len()).map(|at| event_at(at)?.time());
     let times: Option<Vec<_>> = times.collect();
     let of_a_step = |step: &StepAheadCheckpoint, ty: Option<&str>| {
         let StepAheadCheckpoint { holds, cut_ns: _ } = step;

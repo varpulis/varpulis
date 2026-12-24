@@ -1103,7 +1103,8 @@ impl Program {
     }
 
     /// The program's state as bytes: open sequences with their event-time
-    /// deadlines, windows, joins, variables and
+    /// deadlines, what a sequence has read ahead of a source that is behind,
+    /// windows, joins, variables and
     /// the watermark, where the timers stand (their clock and each one's
     /// next deadline), and the latest time read of each event type, where an
     /// event with no usable time goes. Under an idle grace, it says since when
@@ -1173,7 +1174,8 @@ impl Program {
     /// `.stnm()`, `.stam()`) or its emission mode (`.each()`, `.longest()`,
     /// `.subsets()`), a `.within()`, the period of a timer, the `.watermark()`
     /// or the `.allowed_lateness()` of a pattern or of a window, a stream
-    /// added, a rule that holds nothing, removed or changed; what has been let
+    /// added, a rule that holds nothing, or nothing but what it has read ahead,
+    /// removed or changed; what has been let
     /// in, and what a stream has given, stays as it was. What was begun goes
     /// on, until the deadline it had, under the program as it is now; a match
     /// that holds an event which a `.where()` after the pattern refuses is
@@ -1181,7 +1183,9 @@ impl Program {
     /// absence or a `.not()` let go, gives none whatever the pattern asks
     /// now. The others give theirs by its mode: a match each, one for the last
     /// of them under `.longest()`, or those of their subsets, where `count()`
-    /// has them alone. A rule that held nothing and changed starts as one that is
+    /// has them alone. Of what a sequence has read ahead of a source that is
+    /// behind, each step keeps what its condition lets through now. A rule that
+    /// had nothing else and has other steps now starts as one that is
     /// added does, and a timer that has another period starts its schedule at
     /// the time of the snapshot.
     ///

@@ -1595,7 +1595,9 @@ impl Engine {
     /// whatever it did since: from there on, an engine that ran gives the
     /// same results, and adds the same to each count, as an engine just
     /// loaded and restored. A stream the checkpoint holds nothing of starts
-    /// afresh. The checkpoint's variables replace those of the same name;
+    /// afresh. Of what a sequence has read ahead of a source that is behind,
+    /// each step keeps what it lets through now.
+    /// The checkpoint's variables replace those of the same name;
     /// the program changes none as it runs. What the host set stays: the
     /// budgets, the functions, the outputs not yet taken, the idle grace
     /// and the side outputs of late events. A pattern's counts of runs dropped
