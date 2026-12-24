@@ -838,7 +838,53 @@ impl JoinBuffer {
                 .zip(&self.clocks)
                 .filter_map(|(source, clock)| Some((source.clone(), time_range::nanos((*clock)?))))
                 .collect(),
+            shape: Some(self.written()),
         }
+    }
+
+    /// The names of its sources, in order.
+    pub(crate) fn source_names(&self) -> &[String] {
+        &self.sources
+    }
+
+    /// How far apart in time two events may be and still join.
+    pub(crate) const fn window(&self) -> Duration {
+        self.window_duration
+    }
+
+    /// How far behind the clocks an event can be and still join.
+    pub(crate) const fn reach(&self) -> Duration {
+        self.reach
+    }
+
+    /// The join as its program writes it, but for its key: its kind, its
+    /// sources, its window with its lag, and how late an event can come,
+    /// where it says one. A snapshot holds this text
+    /// ([`JoinCheckpoint::shape`](crate::persistence::JoinCheckpoint::shape)):
+    /// it stays the same from one version to the next.
+    pub(crate) fn written(&self) -> String {
+        let kind = match self.join_type {
+            JoinType::Inner => "join",
+            JoinType::Left => "left_join",
+            JoinType::Right => "right_join",
+            JoinType::Full => "full_join",
+        };
+        let duration = crate::engine::duration_text;
+        let window = self.window_duration;
+        let mut text = format!(
+            "{kind}({}).window({}",
+            self.sources.join(", "),
+            duration(window)
+        );
+        if self.lag != window {
+            text = format!("{text}, lag: {}", duration(self.lag));
+        }
+        text.push(')');
+        let late = self.reach - window;
+        if !late.is_zero() {
+            text = format!("{text} with {} of lateness", duration(late));
+        }
+        text
     }
 
     /// Restore join buffer state from a checkpoint.
@@ -1268,6 +1314,7 @@ mod tests {
             join_keys: std::iter::once(("A".to_string(), "k".to_string())).collect(),
             window_duration_ms: 3_600_000,
             source_latest_ns: HashMap::new(),
+            shape: None,
         };
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());

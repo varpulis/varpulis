@@ -10,6 +10,7 @@ pub mod compiler;
 mod dispatch;
 pub mod error;
 pub mod evaluator;
+mod fits;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
@@ -39,6 +40,7 @@ pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
 use chrono::{DateTime, Duration, Utc};
 // Re-export evaluator for use by other modules (e.g., SASE+)
 pub use evaluator::eval_filter_expr;
+pub(crate) use fits::duration_text;
 #[doc(hidden)]
 pub use output::Output;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -128,10 +130,12 @@ pub struct Engine {
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
-    /// Events the output, or a side output, did not take because the copy
-    /// they needed was past the bytes their input event had left
-    /// ([`LossCounters::calls_cut`]); the streams count their own.
-    pub(super) copies_cut: u64,
+    /// Events that go no further ([`LossCounters::calls_cut`]): those the
+    /// output, or a side output, did not take because the copy they needed
+    /// was past the bytes their input event had left, and those stopped on
+    /// their way round a circle of streams ([`Self::max_chain_depth`]). The
+    /// streams count their own.
+    pub(super) events_cut: u64,
     pub(super) output_events_emitted: u64,
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
@@ -314,7 +318,7 @@ impl Engine {
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
-            copies_cut: 0,
+            events_cut: 0,
             trace_collector: trace::TraceCollector::new(),
         }
     }
@@ -1109,7 +1113,7 @@ impl Engine {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
-            calls_cut: self.copies_cut,
+            calls_cut: self.events_cut,
             events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
             ..LossCounters::default()
         };
@@ -1462,6 +1466,10 @@ impl Engine {
                 }
             }
 
+            if let Some(window) = window_states.get_mut(name) {
+                window.shape = fits::window_written(stream);
+            }
+
             if let Some(ref sase) = stream.sase_engine {
                 sase_states.insert(name.clone(), sase.checkpoint());
             }
@@ -1485,8 +1493,8 @@ impl Engine {
             // An engine that knows nothing of what waits refuses to go on
             // without it, and reads the rest.
             version: match waiting {
-                Some(_) => crate::persistence::CHECKPOINT_VERSION,
-                None => 2,
+                Some(_) => crate::persistence::WAITING_SINCE,
+                None => crate::persistence::WAITING_SINCE - 1,
             },
             window_states,
             sase_states,
@@ -1561,11 +1569,16 @@ impl Engine {
     /// run holds a later one read after the event, it places the event
     /// elsewhere.
     ///
-    /// A checkpoint that holds a list or a map nested past
-    /// [`MAX_VALUE_DEPTH`] levels, files a partition under a key nested that
-    /// deep, or holds a match without an event that a step of it took, is
-    /// refused before anything changes. A value is refused with the error
-    /// [`codec::serialize`](crate::codec::serialize) gives for it.
+    /// A checkpoint is put back whole, or refused before anything changes.
+    /// One of a later version is refused; one that holds a list or a map
+    /// nested past [`MAX_VALUE_DEPTH`] levels, with the error
+    /// [`codec::serialize`](crate::codec::serialize) gives for it; one that
+    /// files a partition under a key nested that deep; one that holds a match
+    /// without an event that a step of it took; and one that holds what this
+    /// program has no place for, a stream, a window, a join, a step or a timer
+    /// that it does not have ([`StoreError::Unfit`]).
+    ///
+    /// [`StoreError::Unfit`]: crate::persistence::StoreError::Unfit
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -1575,6 +1588,8 @@ impl Engine {
         cp.check_partition_texts()?;
         cp.check_contents()?;
         self.read_at_the_source(&mut migrated);
+        self.check_fits(&migrated, cp.version)?;
+        // Nothing refuses from here on.
         let cp = &migrated;
 
         self.events_processed = cp.events_processed;

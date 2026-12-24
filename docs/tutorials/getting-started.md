@@ -96,7 +96,10 @@ If your bus knows when it wrote each payload,
 gives that time to a payload whose fields give none.
 `program.snapshot()` gives you the engine's state as
 bytes — open sequences with their deadlines, windows, joins — and
-`restore()` puts it back into a fresh program.
+`restore()` puts it back into a fresh program of the same source. A program
+that has no place for what it holds, because a step or the length of a window
+changed, refuses it, says what differs, and stays as it was; `program.reach()`
+then says how far back the events go that give the state back.
 
 ## Run it on a bus
 

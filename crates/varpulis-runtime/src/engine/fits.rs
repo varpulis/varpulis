@@ -1,0 +1,633 @@
+//! Whether a program has the place of all that a snapshot holds.
+//!
+//! [`Engine::restore_checkpoint`] asks before it puts anything back, and
+//! nothing refuses after it: a snapshot is put back whole, or the program is
+//! as it was.
+//!
+//! What the program has no place for is refused, with what differs: the state
+//! of a stream it does not have, a window of another length, a match whose
+//! events do not lead where it says it is. What a snapshot does not name
+//! starts afresh, and one that says less, as those of earlier versions do, is
+//! judged by what it says. A condition, a `within` or a mode that changed
+//! refuses nothing: what was begun goes on under those of the program.
+//!
+//! Each part of the snapshot is taken apart by the names of its fields: a
+//! field added to one does not compile until it says here what it needs of
+//! the program.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::Duration;
+use varpulis_core::validate::args::format_duration;
+
+use super::types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
+use super::Engine;
+use crate::join::JoinBuffer;
+use crate::persistence::{
+    ClosureCheckpoint, EngineCheckpoint, JoinCheckpoint, OrFamilyCheckpoint,
+    PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, StackEntryCheckpoint, StoreError,
+    StreamWaitingCheckpoint, TimerCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
+    WaitingTurn, WindowCheckpoint, WAITING_SINCE,
+};
+use crate::sase::{Held, Paths, SaseEngine, Stands};
+
+type Fits = Result<(), StoreError>;
+
+fn unfit<T>(why: String) -> Result<T, StoreError> {
+    Err(StoreError::Unfit(why))
+}
+
+/// By name, so that a snapshot is refused with the same words each time.
+fn in_order<V>(parts: &HashMap<String, V>) -> BTreeMap<&str, &V> {
+    let parts = parts.iter();
+    parts.map(|(name, part)| (name.as_str(), part)).collect()
+}
+
+/// `span` as VPL writes it. Snapshots hold it: the text of a length stays the
+/// same from one version to the next.
+pub(crate) fn duration_text(span: Duration) -> String {
+    let ns = span.num_nanoseconds();
+    format_duration(ns.map_or(u64::MAX, |ns| ns.unsigned_abs()))
+}
+
+impl Engine {
+    /// Refuses `cp`, which a restore is to put back whole, when it holds what
+    /// the program has no place for. `written` is the version it says it is
+    /// of.
+    pub(super) fn check_fits(&self, cp: &EngineCheckpoint, written: u32) -> Fits {
+        let EngineCheckpoint {
+            version: _,
+            window_states,
+            sase_states,
+            join_states,
+            // The host's: a program changes none.
+            variables: _,
+            events_processed,
+            output_events_emitted,
+            // Times by type: those of a type nobody reads are left out.
+            watermark_state: _,
+            source_clocks: _,
+            latest_event_time: _,
+            latest_event_time_by_type: _,
+            made_type_clocks: _,
+            // No engine reads them.
+            distinct_states: _,
+            limit_states: _,
+            source_offsets: _,
+            timers,
+            waiting,
+        } = cp;
+        counted(&[*events_processed, *output_events_emitted])?;
+        for (name, window) in in_order(window_states) {
+            window_fits(name, self.stream_of(name)?, window)?;
+        }
+        for (name, pattern) in in_order(sase_states) {
+            match &self.stream_of(name)?.sase_engine {
+                Some(here) => pattern_fits(name, here, pattern)?,
+                None => {
+                    return unfit(format!(
+                        "the snapshot holds the matches that the pattern of `{name}` had begun, \
+                         and `{name}` has no pattern in this program"
+                    ))
+                }
+            }
+        }
+        for (name, join) in in_order(join_states) {
+            match &self.stream_of(name)?.join_buffer {
+                Some(here) => join_fits(name, here, join)?,
+                None => {
+                    return unfit(format!(
+                        "the snapshot holds the events that the join `{name}` kept, and `{name}` \
+                         joins nothing in this program"
+                    ))
+                }
+            }
+        }
+        if let Some(timers) = timers {
+            self.timers_fit(timers)?;
+        }
+        match waiting {
+            Some(waiting) => self.waiting_fits(waiting),
+            None if written >= WAITING_SINCE => unfit(
+                "the snapshot says that events wait to be read, and does not hold them: it is \
+                 not whole"
+                    .to_string(),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    fn stream_of(&self, name: &str) -> Result<&StreamDefinition, StoreError> {
+        self.streams.get(name).map_or_else(
+            || {
+                unfit(format!(
+                    "the snapshot holds the state of a stream `{name}`, which this program does \
+                     not have"
+                ))
+            },
+            Ok,
+        )
+    }
+
+    fn timers_fit(&self, timers: &TimerCheckpoint) -> Fits {
+        let TimerCheckpoint {
+            clock_ns: _,
+            next_fire_ns,
+        } = timers;
+        let here = self.get_timers();
+        let unknown = in_order(next_fire_ns)
+            .into_keys()
+            .find(|name| !here.iter().any(|(_, _, timer)| timer == name));
+        match unknown {
+            Some(name) => unfit(format!(
+                "the snapshot says when the timer `{}` fires next, and this program has no such \
+                 timer",
+                name.strip_prefix("Timer_").unwrap_or(name)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// What waits is given to the streams it waits for, each item in its
+    /// turn, and nothing of it is left out.
+    fn waiting_fits(&self, waiting: &WaitingCheckpoint) -> Fits {
+        let WaitingCheckpoint {
+            events,
+            budgets,
+            streams,
+            numbers,
+            held,
+        } = waiting;
+        counted(&[*numbers])?;
+        let reads = self.turns.as_ref().map(|turns| turns.reads());
+        let reads = reads.unwrap_or_default();
+        // An input event, or a close of a stream that takes turns.
+        let starts = |start: &WaitingStart| {
+            let WaitingStart {
+                due_ns: _,
+                closed_by,
+                number,
+            } = start;
+            number <= numbers
+                && (closed_by.as_deref()).is_none_or(|closed_by| reads.contains_key(closed_by))
+        };
+        // The numbers of a turn order the items of one instant.
+        let turns = |turn: &WaitingTurn| {
+            let WaitingTurn {
+                start,
+                index: _,
+                way: _,
+                after,
+            } = turn;
+            starts(start) && after.as_ref().is_none_or(starts)
+        };
+        let mut unread = vec![true; events.len()];
+        let mut unspent = vec![true; budgets.len()];
+        let mut items_held = 0;
+        for (name, stream) in in_order(streams) {
+            self.stream_of(name)?;
+            let Some(types) = reads.get(name) else {
+                return unfit(format!(
+                    "the snapshot holds what `{name}` had yet to read, and nothing waits for \
+                     `{name}` in this program"
+                ));
+            };
+            let StreamWaitingCheckpoint {
+                items,
+                read_through_ns,
+                step_clocks_ns,
+                stopped,
+                read_last,
+            } = stream;
+            for item in items {
+                let WaitingItem {
+                    event,
+                    budget,
+                    turn,
+                    refused_by,
+                } = item;
+                // `check_contents` refuses a number past the end.
+                unread[*event] = false;
+                unspent[*budget] = false;
+                let event = &events[*event];
+                if !types.contains(&event.event_type.as_str()) {
+                    return unfit(format!(
+                        "an event of type `{}` waits for `{name}` in the snapshot, and `{name}` \
+                         reads none in this program",
+                        event.event_type
+                    ));
+                }
+                for by in refused_by {
+                    self.stream_of(by)?;
+                }
+                let already_read = event
+                    .time()
+                    .zip(*read_through_ns)
+                    .is_some_and(|(at, ns)| at < chrono::DateTime::from_timestamp_nanos(ns));
+                if already_read || !turns(turn) {
+                    return not_as_written(name, "has yet to read");
+                }
+            }
+            items_held += items.len();
+            let steps = self.streams[name].sase_engine.as_ref();
+            let steps = steps.map_or(&[][..], SaseEngine::step_types);
+            let clocks_known = (step_clocks_ns.keys()).all(|ty| steps.iter().any(|s| **s == **ty));
+            // The clock of this type ends the stop.
+            let moves = |ty: &String| self.router.get_routes(ty).is_some();
+            if !clocks_known
+                || !stopped.as_ref().is_none_or(|(ty, _)| moves(ty))
+                || !read_last.as_ref().is_none_or(turns)
+            {
+                return not_as_written(name, "has yet to read");
+            }
+        }
+        let left_out = held.is_some_and(|held| held != (streams.len(), items_held))
+            || unread.contains(&true)
+            || unspent.contains(&true);
+        if left_out {
+            return unfit(
+                "the snapshot is not whole: some of the events that wait to be read in it wait \
+                 for no stream"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `what` the stream `name` holds in the snapshot is as no engine writes it.
+fn not_as_written(name: &str, what: &str) -> Fits {
+    unfit(format!(
+        "the snapshot was changed since it was taken: what `{name}` {what} is not as it was \
+         written"
+    ))
+}
+
+/// Refuses a count that no engine reaches: one more would not hold in 64
+/// bits.
+fn counted(counts: &[u64]) -> Fits {
+    match counts.iter().find(|count| **count > i64::MAX as u64) {
+        Some(count) => unfit(format!(
+            "the snapshot was changed since it was taken: it counts {count}, which no program \
+             reaches"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The window of a stream.
+struct Window<'a> {
+    /// What it reads: the source of the stream, or the matches of its
+    /// pattern.
+    of: String,
+    key: Option<&'a str>,
+    /// Between the parentheses of `.window()`.
+    args: String,
+    /// For a window of so many events: how many it holds at the most, and how
+    /// many came since its last result, at the most.
+    most: Option<(usize, usize)>,
+}
+
+impl<'a> Window<'a> {
+    /// That of `stream`, if it holds one: the `.window()` of a join does not.
+    fn of(stream: &'a StreamDefinition) -> Option<Self> {
+        if stream.join_buffer.is_some() {
+            return None;
+        }
+        let of = match &stream.source {
+            _ if stream.sase_engine.is_some() => String::new(),
+            RuntimeSource::EventType(name) | RuntimeSource::Stream(name) => name.clone(),
+            RuntimeSource::Join(sources) => format!("join({})", sources.join(", ")),
+            RuntimeSource::Merge(sources) => {
+                let types = sources.iter().map(|source| source.event_type.as_str());
+                format!("merge({})", types.collect::<Vec<_>>().join(", "))
+            }
+            RuntimeSource::Timer(_) => "timer()".to_string(),
+        };
+        let time = |key, args| (key, args, None);
+        let events = |key, size: usize| {
+            let most = (size.saturating_sub(1), 0);
+            (key, size.to_string(), Some(most))
+        };
+        let sliding_events = |key, size: usize, slide: usize| {
+            let most = (size, size.max(slide).saturating_sub(1));
+            (key, format!("{size}, sliding: {slide}"), Some(most))
+        };
+        let sliding = |size, slide| {
+            let (size, slide) = (duration_text(size), duration_text(slide));
+            format!("{size}, sliding: {slide}")
+        };
+        let session = |gap| format!("session: {}", duration_text(gap));
+        let (key, args, most) = stream.operations.iter().find_map(|op| {
+            Some(match op {
+                RuntimeOp::Window(window) => match window {
+                    WindowType::Tumbling(w) => time(None, duration_text(w.duration())),
+                    WindowType::Sliding(w) => {
+                        time(None, sliding(w.window_size(), w.slide_interval()))
+                    }
+                    WindowType::Session(w) => time(None, session(w.gap())),
+                    WindowType::PartitionedTumbling(w) => {
+                        time(Some(w.partition_key()), duration_text(w.duration()))
+                    }
+                    WindowType::PartitionedSliding(w) => time(
+                        Some(w.partition_key()),
+                        sliding(w.window_size(), w.slide_interval()),
+                    ),
+                    WindowType::PartitionedSession(w) => {
+                        time(Some(w.partition_key()), session(w.gap()))
+                    }
+                    WindowType::Count(w) => events(None, w.size()),
+                    WindowType::SlidingCount(w) => {
+                        let (size, slide) = w.sizes();
+                        sliding_events(None, size, slide)
+                    }
+                },
+                RuntimeOp::PartitionedWindow(w) => events(Some(&*w.partition_key), w.window_size),
+                RuntimeOp::PartitionedSlidingCountWindow(w) => {
+                    sliding_events(Some(&*w.partition_key), w.window_size, w.slide_size)
+                }
+                _ => return None,
+            })
+        })?;
+        Some(Self {
+            of,
+            key,
+            args,
+            most,
+        })
+    }
+
+    /// As its program writes it: `Failed.partition_by(user).window(5m)`.
+    fn written(&self) -> String {
+        let key = self.key.map(|key| format!(".partition_by({key})"));
+        let key = key.unwrap_or_default();
+        format!("{}{key}.window({})", self.of, self.args)
+    }
+}
+
+/// The window of `stream` as its program writes it, for a snapshot
+/// ([`WindowCheckpoint::shape`]): the text stays the same from one version to
+/// the next.
+pub(super) fn window_written(stream: &StreamDefinition) -> Option<String> {
+    Window::of(stream).map(|window| window.written())
+}
+
+fn window_fits(name: &str, stream: &StreamDefinition, window: &WindowCheckpoint) -> Fits {
+    let WindowCheckpoint {
+        events,
+        partitions,
+        since_emit,
+        shape,
+        window_start_ms: _,
+        last_emit_ms: _,
+        closed_through_ms: _,
+        clock_ms: _,
+        closed_through_ns: _,
+        clock_ns: _,
+        window_start_ns: _,
+    } = window;
+    let Some(here) = Window::of(stream) else {
+        // The `.window()` of a join holds nothing, and says nothing.
+        if shape.is_none() && events.is_empty() && partitions.is_empty() {
+            return Ok(());
+        }
+        let here = match stream.join_buffer {
+            Some(_) => "is a join",
+            None => "has none",
+        };
+        return unfit(format!(
+            "the snapshot holds the window of `{name}`, and `{name}` {here} in this program"
+        ));
+    };
+    let written = here.written();
+    if let Some(was) = shape.as_ref().filter(|was| **was != written) {
+        return unfit(format!(
+            "the window of `{name}` was `{was}` when the snapshot was taken, and is `{written}` \
+             in this program"
+        ));
+    }
+    // A window without a key takes the events of a snapshot that has none, and
+    // so does one with a key, which counts them (`Partitioned::restore`).
+    if here.key.is_none() && !partitions.is_empty() {
+        return unfit(format!(
+            "the window of `{name}` was one for each key when the snapshot was taken, and is \
+             `{written}` in this program"
+        ));
+    }
+    let Some((most, most_since)) = here.most else {
+        return Ok(());
+    };
+    let each = partitions.values().map(|partition| {
+        let PartitionedWindowCheckpoint {
+            events,
+            since_emit,
+            key: _,
+            window_start_ms: _,
+            closed_through_ms: _,
+            closed_through_ns: _,
+            window_start_ns: _,
+        } = partition;
+        (events.len(), *since_emit)
+    });
+    let mut each = each.chain([(events.len(), *since_emit)]);
+    match each.find(|(held, since)| *held > most || since.is_some_and(|s| s > most_since)) {
+        Some((held, _)) if held > most => unfit(format!(
+            "the window of `{name}` held {held} events when the snapshot was taken, and is \
+             `{written}` in this program"
+        )),
+        Some(_) => not_as_written(name, "had counted in its window"),
+        None => Ok(()),
+    }
+}
+
+fn join_fits(name: &str, here: &JoinBuffer, join: &JoinCheckpoint) -> Fits {
+    let JoinCheckpoint {
+        buffers,
+        sources,
+        // The events go under the key the program gives them now.
+        join_keys: _,
+        window_duration_ms,
+        // A source that it does not name takes the latest time of its events.
+        source_latest_ns: _,
+        shape,
+    } = join;
+    let written = here.written();
+    let differs = match shape {
+        Some(was) => (*was != written).then(|| was.clone()),
+        None => {
+            let window = Duration::try_milliseconds(*window_duration_ms).unwrap_or(Duration::MAX);
+            let same = sources[..] == *here.source_names()
+                && *window_duration_ms == here.window().num_milliseconds();
+            (!same).then(|| {
+                let sources = sources.join(", ");
+                format!("join({sources}).window({})", duration_text(window))
+            })
+        }
+    };
+    if let Some(was) = differs {
+        return unfit(format!(
+            "the join `{name}` was `{was}` when the snapshot was taken, and is `{written}` in \
+             this program"
+        ));
+    }
+    let read = |source: &&str| here.source_names().iter().any(|name| name == source);
+    match in_order(buffers).into_keys().find(|source| !read(source)) {
+        Some(_) => not_as_written(name, "had to join"),
+        None => Ok(()),
+    }
+}
+
+fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits {
+    let SaseCheckpoint {
+        active_runs,
+        partitioned_runs,
+        layout,
+        total_runs_created,
+        total_runs_completed,
+        total_runs_dropped,
+        total_runs_evicted,
+        total_steps_out_of_order,
+        // Where the runs are looked for, not what they are.
+        run_index_on: _,
+        indexed_partitions: _,
+        watermark_ms: _,
+        max_timestamp_ms: _,
+        watermark_ns: _,
+        max_timestamp_ns: _,
+        // Always `None`.
+        type_clocks_ms: _,
+        type_clocks_ns: _,
+    } = pattern;
+    counted(&[
+        *total_runs_created,
+        *total_runs_completed,
+        *total_runs_dropped,
+        *total_runs_evicted,
+        *total_steps_out_of_order,
+    ])?;
+    if layout.is_some_and(|layout| layout != here.layout()) {
+        return unfit(format!(
+            "the pattern of `{name}` is built another way than when the snapshot was taken: a \
+             step, its type, its alias or the key changed in the program, or the engine is \
+             another version"
+        ));
+    }
+    let (runs_elsewhere, key) = match here.partition_by() {
+        Some(key) => (!active_runs.is_empty(), format!("`{key}`")),
+        None => (!partitioned_runs.is_empty(), "none".to_string()),
+    };
+    if runs_elsewhere {
+        return unfit(format!(
+            "the pattern of `{name}` had another key when the snapshot was taken, and has {key} \
+             in this program"
+        ));
+    }
+    let paths = here.paths();
+    let partitions = in_order(partitioned_runs).into_values().flatten();
+    if active_runs
+        .iter()
+        .chain(partitions)
+        .all(|run| run_fits(&paths, run))
+    {
+        return Ok(());
+    }
+    unfit(format!(
+        "the pattern of `{name}` is not the one that the snapshot was taken with: a match that \
+         had begun has no place in it"
+    ))
+}
+
+/// Whether the pattern of `paths` can go on with `run`: what it says by number
+/// is there, and its events lead where it is.
+fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
+    let RunCheckpoint {
+        current_state,
+        stack,
+        captured,
+        kleene_events,
+        closures,
+        and_completed,
+        and_waiting,
+        and_anchored,
+        and_waits_for,
+        or_families,
+        // The key of its partition; what it watches is its step's.
+        partition_key: _,
+        invalidated: _,
+        pending_negation_count: _,
+        // Its times are its own.
+        event_time_started_at_ms: _,
+        event_time_deadline_ms: _,
+        deadline_ms: _,
+        started_at_ms: _,
+        started_at_ns: _,
+        latest_event_ns: _,
+        and_after_ns: _,
+        earliest_event_ns: _,
+        forbidden_let_pass_ns: _,
+        absences_from_ns: _,
+        event_time_within_ns: _,
+        event_time_started_at_ns: _,
+        event_time_deadline_ns: _,
+    } = run;
+    let held = stack
+        .iter()
+        .map(|StackEntryCheckpoint { event, alias }| Held {
+            event_type: &event.event_type,
+            alias: alias.as_deref(),
+        });
+    let held: Vec<Held<'_>> = held.collect();
+    // One in which an event waits alone has none of its operands.
+    let waits = (!and_waiting.is_empty()).then_some(&[][..]);
+    let stands = Stands {
+        state: *current_state,
+        operands: and_completed.as_deref().or(waits),
+    };
+    if !paths.lead(&held, stands) {
+        return false;
+    }
+
+    let under = |alias: &str| held.iter().rfind(|held| held.alias == Some(alias));
+    let captured_fits = captured
+        .iter()
+        .all(|(alias, event)| under(alias).is_some_and(|held| held.event_type == event.event_type))
+        // An alias of two steps can have lost its first event.
+        && (held.iter().filter_map(|held| held.alias))
+            .all(|alias| captured.contains_key(alias) || paths.steps_under(alias) > 1);
+
+    let listed = closures.iter().map(|closure| {
+        let ClosureCheckpoint {
+            alias,
+            listed,
+            truncated: _,
+        } = closure;
+        let fits = alias.as_deref().is_none_or(|alias| {
+            let of_it = held.iter().filter(|held| held.alias == Some(alias));
+            paths.is_closure(alias) && *listed <= of_it.count()
+        });
+        fits.then_some(*listed)
+    });
+    // An older snapshot does not say whose its events are.
+    let closures_fit = closures.is_empty()
+        || listed
+            .sum::<Option<usize>>()
+            .is_some_and(|listed| listed == kleene_events.as_ref().map_or(0, Vec::len));
+
+    let waiting_fits = and_waits_for.len() <= and_waiting.len()
+        && (!*and_anchored || !and_waiting.is_empty())
+        && and_waiting.iter().enumerate().all(|(at, event)| {
+            let operands = and_waits_for.get(at).map_or(&[][..], Vec::as_slice);
+            paths.wait(*current_state, &event.event_type, operands)
+        });
+
+    let families_fit = or_families.iter().all(|membership| {
+        let OrFamilyCheckpoint {
+            group,
+            family,
+            forked,
+            rank,
+        } = membership;
+        i64::try_from(*family).is_ok() && paths.has_alternatives(*group, forked, *rank)
+    });
+    captured_fits && closures_fit && waiting_fits && families_fit
+}

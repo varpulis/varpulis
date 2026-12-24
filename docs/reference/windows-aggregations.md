@@ -241,7 +241,13 @@ judged in event time alone, and gives the same alerts however fast it runs.
 A snapshot keeps every time window: its events, the windows it has given
 and its stream's clock, each time to the nanosecond. It keeps the events that
 wait to be read too, and a version of Varpulis that does not read those
-refuses it. In event time, a
+refuses it.
+
+It is put back in a program whose window reads the same source, by the same
+key, with the same length and slide, or the same gap or number of events. A
+program with another window refuses it, and says which it was and which it is.
+
+In event time, a
 program restored from a snapshot gives what the program that never
 stopped gives: the same results, in the same order, and the same counts,
 whether it was just compiled or went on past the snapshot. This holds for

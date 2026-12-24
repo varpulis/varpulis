@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a snapshot is put back whole, or refused with what differs
+
+`Program::restore` compares the whole of a snapshot with the program before it
+puts anything back. A snapshot that holds something the program has no place for
+is refused, and the program stays as it was. The error (`Error::Snapshot`) names
+the stream and what differs:
+
+```text
+snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was taken, and is `Login.window(10m)` in this program
+```
+
+- Refused: the state of a stream, or of a `timer()`, that the program does not
+  have; a pattern with other steps, other aliases or another key, or that the
+  engine builds another way; a window of another kind, length or key, or over
+  another source; a join of another kind, of other sources, or with another
+  window, lag or delay; an event that waits for a stream that does not read its
+  type; a snapshot that was cut, or changed since it was taken.
+- A condition, a `.within()`, an `.emit()` or a constant can change between the
+  snapshot and the restore, and a stream can be added: what was begun goes on
+  under the program as it is now, until the deadline it had.
+- A snapshot of an earlier version does not say how its patterns are built, nor
+  the lag and the delay of its joins. It is judged by what it holds, and a
+  program of the same source takes it back.
+- `Program::reach` says how far back the events go that a program can still
+  need: its longest `.within()` or join window, with what a `.watermark()` adds,
+  and along the streams that read one another, their sum. A host whose snapshot
+  is refused, or lost, feeds again what it kept of that length, drops what comes
+  out of it, and has the state back. It is `None` where no length is enough, as
+  for a window, which opens where the one before it ended.
+- A restore builds what a closure took once, however many events that is.
+- `StoreError` has a variant `Unfit`, and is `#[non_exhaustive]`.
+  `WindowCheckpoint` and `JoinCheckpoint` have a field `shape`, and
+  `SaseCheckpoint` a field `layout`.
+
+### Fixed: a suggestion counts characters
+
+The name that a message suggests in the place of an unknown one is the closest
+by the number of characters that change, whatever bytes they take: `duree`
+suggests `durée`.
+
 ### Changed (breaking): a string, a list and a map are shared
 
 - To keep a value that is already there, a string, a list or a map, counts one

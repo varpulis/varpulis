@@ -255,10 +255,6 @@ impl RunCheckpointExt for Run {
                     rank: m.rank,
                 })
                 .collect(),
-            kleene_truncated: self
-                .kleene_capture
-                .as_deref()
-                .map_or(0, KleeneCapture::truncated),
             // Held to what nanoseconds in an `i64` hold, so that none is
             // dropped: every time read is inside that range.
             latest_event_ns: self.latest_event_time.map(time_range::nanos),
@@ -324,25 +320,29 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         })
         .collect();
 
+    // What its closures took: how many past those they list, and the events
+    // of a closure whose stack names none. Those of the others are on the
+    // stack, where `SaseEngine::resume_after_restore` finds them.
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
-        let mut kc = KleeneCapture::new();
-        let events = events.iter();
-        let mut events = events.map(|se| Arc::new(restored_event(se, placement)));
+        let mut taken = KleeneCapture::new();
+        let mut events = events.as_slice();
         for closure in &rc.closures {
-            for event in events.by_ref().take(closure.listed) {
-                kc.extend(event, closure.alias.clone());
-            }
-            kc = kc.with_truncated(closure.alias.as_deref(), closure.truncated);
+            let (listed, rest) = events.split_at(closure.listed.min(events.len()));
+            events = rest;
+            let alias = closure.alias.as_deref();
+            let on_the_stack = stack.iter().any(|entry| entry.alias.as_deref() == alias);
+            let listed = if on_the_stack { &[] } else { listed };
+            let listed = listed.iter();
+            let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
+            taken.put_back(alias, listed, closure.truncated);
         }
-        // An older checkpoint does not say whose its events are, and has one
-        // count for the run (`SaseEngine::resume_after_restore`).
-        for event in events {
-            kc.extend(event, None);
+        // An older checkpoint does not say whose its events are.
+        if !events.is_empty() {
+            let events = events.iter();
+            let events = events.map(|se| Arc::new(restored_event(se, placement)));
+            taken.put_back(None, events, 0);
         }
-        if rc.closures.is_empty() {
-            kc = kc.with_truncated(None, rc.kleene_truncated);
-        }
-        Box::new(kc)
+        Box::new(taken)
     });
 
     // A checkpoint written before the fields: the latest and the
@@ -522,6 +522,7 @@ impl SaseCheckpointExt for SaseEngine {
             watermark_ns: self.watermark.map(time_range::nanos),
             max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
             type_clocks_ns: None,
+            layout: Some(self.layout()),
         }
     }
 

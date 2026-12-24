@@ -550,8 +550,13 @@ snapshot. A snapshot written by an earlier version keeps no clocks: the
 restore gives each source the latest time of its events the snapshot holds.
 One older still keeps each event's time to the millisecond, and the restore
 reads it so. A key that such a snapshot filed under two texts holds its
-events in time order. A snapshot does not write the lag or the delay: a
-restore takes the window, the lag and the delay of the program it restores.
+events in time order.
+
+A snapshot names the kind of the join, its sources, its window, its lag and its
+delay, and a program where one of them is another refuses it: it can lack events
+that the join of this program still needs. A snapshot written by an earlier
+version names the sources and the window alone, and the restore takes the lag
+and the delay of the program.
 
 ### Window Time
 

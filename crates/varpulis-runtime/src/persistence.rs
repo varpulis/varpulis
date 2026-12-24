@@ -818,6 +818,12 @@ pub struct WindowCheckpoint {
     /// A restore reads it first.
     #[serde(default)]
     pub window_start_ns: Option<i64>,
+    /// What the window reads, its key and its size, as the program writes
+    /// them (`Reading.partition_by(room).window(5m)`): a restore in a program
+    /// that writes another is refused. Absent from older snapshots, which are
+    /// judged by what they hold.
+    #[serde(default)]
+    pub shape: Option<String>,
 }
 
 impl WindowCheckpoint {
@@ -941,6 +947,7 @@ impl PartitionedWindowCheckpoint {
 
 /// Why a checkpoint is not written, read or restored
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// Serialization error
     #[error("Serialization error: {0}")]
@@ -953,12 +960,21 @@ pub enum StoreError {
         checkpoint_version: u32,
         current_version: u32,
     },
+    /// The checkpoint holds what the program has no place for, or was changed
+    /// since it was taken: what differs, for a person to read.
+    #[error("{0}")]
+    Unfit(String),
 }
 
 /// Current checkpoint schema version: that of a checkpoint with an
 /// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
 /// has no such field.
 pub const CHECKPOINT_VERSION: u32 = 3;
+
+/// The version a checkpoint has from the first that holds what waits
+/// ([`EngineCheckpoint::waiting`]) on: one in which nothing waits has the
+/// version before.
+pub(crate) const WAITING_SINCE: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
 const fn default_checkpoint_version() -> u32 {
@@ -1052,6 +1068,10 @@ pub struct WaitingCheckpoint {
     pub(crate) streams: HashMap<String, StreamWaitingCheckpoint>,
     /// How many input events and closes have a number so far.
     pub(crate) numbers: u64,
+    /// How many streams are in `streams`, and how many items wait for them
+    /// all: one left out on the way is missed.
+    #[serde(default)]
+    pub(crate) held: Option<(usize, usize)>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1129,7 +1149,9 @@ impl EngineCheckpoint {
     /// Validate and migrate a checkpoint to the current schema version.
     ///
     /// Returns `Err` if the checkpoint is from a future version that this
-    /// binary does not understand (forward-incompatible).
+    /// binary does not understand (forward-incompatible). A restore calls it
+    /// on a copy of its own: a checkpoint keeps the version it was written
+    /// with, which says whether it can hold what waits.
     pub const fn validate_and_migrate(&mut self) -> Result<(), StoreError> {
         if self.version > CHECKPOINT_VERSION {
             return Err(StoreError::IncompatibleVersion {
@@ -1221,6 +1243,7 @@ impl EngineCheckpoint {
                 watermark_ns: _,
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
+                layout: _,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
@@ -1235,6 +1258,7 @@ impl EngineCheckpoint {
                 join_keys: _,
                 window_duration_ms: _,
                 source_latest_ns: _,
+                shape: _,
             } = join;
             let mut events = buffers.values().flat_map(HashMap::values).flatten();
             events.try_for_each(|(_, event)| event_within(event))?;
@@ -1254,6 +1278,7 @@ impl WaitingCheckpoint {
             budgets,
             streams,
             numbers: _,
+            held: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {
@@ -1334,6 +1359,7 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
         closed_through_ns: _,
         clock_ns: _,
         window_start_ns: _,
+        shape: _,
     } = window;
     events.iter().try_for_each(event_within)?;
     partitions.values().try_for_each(|partition| {
@@ -1369,7 +1395,6 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         and_anchored: _,
         or_families: _,
         started_at_ns: _,
-        kleene_truncated: _,
         latest_event_ns: _,
         and_after_ns: _,
         earliest_event_ns: _,
@@ -1457,6 +1482,12 @@ pub struct SaseCheckpoint {
     /// Always `None`, as [`Self::type_clocks_ms`].
     #[serde(default)]
     pub type_clocks_ns: Option<HashMap<String, i64>>,
+    /// The number of all that a run refers to by number in its pattern
+    /// (`SaseEngine::layout`): a restore in a pattern that has another is
+    /// refused. Absent from older checkpoints, whose runs are judged one by
+    /// one, as those of every checkpoint are.
+    #[serde(default)]
+    pub layout: Option<u64>,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -1530,12 +1561,6 @@ pub struct RunCheckpoint {
     /// Absent from older checkpoints, which fall back to `started_at_ms`.
     #[serde(default)]
     pub started_at_ns: Option<i64>,
-    /// How many events the run's closures took past those they list, which
-    /// its match carries as `_kleene_truncated`: the sum of those of
-    /// `closures`, whose restore reads each closure's own. Absent from older
-    /// checkpoints, which restore with none.
-    #[serde(default)]
-    pub kleene_truncated: u32,
     /// The time of the latest event the run took whose time was read, to
     /// the nanosecond: an event stamped before it is hidden from the run
     /// (H45). Absent from older checkpoints, which take the latest time of
@@ -1665,6 +1690,12 @@ pub struct JoinCheckpoint {
     /// time of its events the snapshot holds.
     #[serde(default)]
     pub source_latest_ns: HashMap<String, i64>,
+    /// The kind of join and its bounds, as the program writes them
+    /// (`left_join(A, B).window(5m, lag: 1h)`): a restore in a program that
+    /// writes another is refused. Absent from older snapshots, which are
+    /// judged by their sources and their window.
+    #[serde(default)]
+    pub shape: Option<String>,
 }
 
 /// Checkpoint for per-source watermark tracking.

@@ -16,7 +16,8 @@ categories = ["science", "development-tools", "data-structures"]
 #   enum_marked_non_exhaustive
 #       `EngineError` was marked `#[non_exhaustive]`, so that adding an engine
 #       failure mode is not a breaking change again. `TraceEntry` too: a trace
-#       can then say one more kind of thing without breaking a host.
+#       can then say one more kind of thing without breaking a host. And
+#       `persistence::StoreError`, for one more reason to refuse a snapshot.
 #
 #   feature_missing
 #       The platform is retired (ADR-008) and the crate has one engine, the
@@ -90,13 +91,18 @@ categories = ["science", "development-tools", "data-structures"]
 #       `latest_event_time` and `latest_event_time_by_type`, each
 #       `#[serde(default)]` so that an older snapshot still loads. The engine
 #       builds it (`Engine::create_checkpoint`); code that builds one by hand
-#       names the new fields.
+#       names the new fields. So it is for what a restore compares with the
+#       program: `WindowCheckpoint` and `JoinCheckpoint` gained `shape`, and
+#       `SaseCheckpoint` gained `layout`.
 #
 #   struct_pub_field_missing
 #       `engine::compiler::DerivedStreamInfo` has `let_through`, the number of
 #       the stream that a step asks whether it lets an event through, in the
 #       place of `filter`: a step holds no copy of the stream's condition.
 #       The engine builds it, for the steps it compiles.
+#       `persistence::RunCheckpoint` has no `kleene_truncated`: each of its
+#       `closures` has its own. The field came after 0.11.0 and is missing
+#       against `main` alone.
 #
 #   type_mismatched_generic_lifetimes
 #       `sequence::SequenceContext` takes the lifetime of the events a run

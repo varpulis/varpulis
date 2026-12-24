@@ -74,6 +74,10 @@ enum Step {
     /// Put a state back, in a program just loaded as after a restart, or in
     /// one that has gone on.
     Restore { snapshot: String },
+    /// Answers how far back, in milliseconds, the events go that a program
+    /// loaded anew has to be fed to go on as this one; `null` when that is all
+    /// of them.
+    Reach,
     /// Answers what it let go of, by kind.
     Losses,
     /// Answers how many events wait for a stream to read them, for each
@@ -195,6 +199,10 @@ impl Host {
             Step::Restore { snapshot } => {
                 program.restore(snapshot.as_bytes())?;
                 return Ok(json!({ "restored": true }).to_string());
+            }
+            Step::Reach => {
+                let reach = program.reach().map(|reach| reach.as_secs_f64() * 1e3);
+                return Ok(json!({ "reach": reach }).to_string());
             }
             Step::Losses => {
                 let losses = program.losses();
@@ -332,6 +340,30 @@ stream Paid = Order as o
             }] })
         );
         assert_eq!(after[3], json!({ "losses": {} }));
+    }
+
+    /// A snapshot is refused in a program that has no place for it. The host
+    /// feeds that program what it kept of its reach, drops what comes out of
+    /// it, and goes on.
+    #[test]
+    fn a_host_whose_snapshot_is_refused_feeds_again_what_it_kept() {
+        let load = |vpl: &str| json!({ "do": "load", "vpl": vpl });
+        let order = json!({ "do": "feed", "payload": { "event_type": "Order", "timestamp": 1_000, "id": 7 } });
+        let payment = json!({ "do": "feed", "payload": { "event_type": "Payment", "timestamp": 2_000, "order": 7, "amount": 12.5 } });
+        let before = answers(&[load(PAID), order.clone(), json!({ "do": "snapshot" })]);
+        let renamed = PAID.replace("as p\n", "as paid\n");
+        let after = answers(&[
+            load(&renamed.replace("p.amount", "paid.amount")),
+            json!({ "do": "restore", "snapshot": before[2]["snapshot"] }),
+            json!({ "do": "reach" }),
+            order,
+            payment,
+        ]);
+        let refused = after[1]["error"].as_str().unwrap();
+        assert!(refused.starts_with("snapshot: the pattern of `Paid` is built another way"));
+        assert_eq!(after[2], json!({ "reach": 300_000.0 }));
+        assert_eq!(after[3], json!({ "emits": [] }));
+        assert_eq!(after[4]["emits"][0]["payload"]["amount"], 12.5);
     }
 
     /// An event that two `.to()`s take is two outputs, each as it is where

@@ -72,6 +72,16 @@ also tries a rule from a script, in any language.
   them take is published twice. It is `None` for a result that goes by no
   `.to()`: the host decides where that one goes, if anywhere.
 - **`Program::end_of_input`** — close open windows, for bounded input.
+- **`Program::snapshot` / `restore` / `reach`**: the state as bytes, and put
+  back in a program compiled from the same source. All of a snapshot is put
+  back, or nothing: one that holds something the program has no place for, a
+  match of a pattern that has other steps, a window of another length, a stream
+  that is not there, is refused, and the error names the stream and what
+  differs. A condition, a `.within()` or an `.emit()` can change between the
+  two: what was begun goes on. `reach()` is how far back the events go that the
+  program can still need. A host whose snapshot is refused, or lost, feeds
+  again what it kept of that length, drops what comes out of it, and has the
+  state back.
 - **`Program::set_trace` / `take_trace`**: the streams that read each event,
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.
