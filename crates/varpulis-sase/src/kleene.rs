@@ -101,18 +101,50 @@ impl KleeneCapture {
         self.list(self.position(alias), event, alias, true);
     }
 
+    /// The closure `alias` of a run put back from a checkpoint: `events` go to
+    /// the end of its list, their combinations left out ([`Self::combine`]),
+    /// and it took `past` more past them.
+    #[doc(hidden)]
+    pub fn put_back(
+        &mut self,
+        alias: Option<&str>,
+        events: impl IntoIterator<Item = SharedEvent>,
+        past: u32,
+    ) {
+        let at = self.position(alias).unwrap_or_else(|| self.open(alias));
+        let closure = &mut self.closures[at];
+        closure.events.extend(events);
+        closure.truncated = closure.truncated.saturating_add(past);
+    }
+
+    /// Every combination of the events each closure lists. From the last
+    /// event to the first: the node of each goes above those after it, so
+    /// that a list costs as many as it holds.
+    pub(crate) fn combine(&mut self) {
+        for closure in &mut self.closures {
+            closure.combinations = (0..closure.events.len() as u32)
+                .rev()
+                .fold(self.arena.base(), |combinations, place| {
+                    self.arena.product_with_optional(combinations, place)
+                });
+        }
+    }
+
+    /// The closure `alias` takes its first event: its place.
+    fn open(&mut self, alias: Option<&str>) -> usize {
+        self.closures.push(Closure {
+            alias: alias.map(str::to_string),
+            events: Vec::new(),
+            combinations: self.arena.base(), // {∅}
+            truncated: 0,
+        });
+        self.closures.len() - 1
+    }
+
     /// Put `event` at the end of the list of the closure at `at`, or of
     /// `alias`, which takes its first.
     fn list(&mut self, at: Option<usize>, event: SharedEvent, alias: Option<&str>, combine: bool) {
-        let at = at.unwrap_or_else(|| {
-            self.closures.push(Closure {
-                alias: alias.map(str::to_string),
-                events: Vec::new(),
-                combinations: self.arena.base(), // {∅}
-                truncated: 0,
-            });
-            self.closures.len() - 1
-        });
+        let at = at.unwrap_or_else(|| self.open(alias));
         let closure = &mut self.closures[at];
         if combine {
             // S × {∅, {place}} = S ∪ {s ∪ {place} | s ∈ S}
@@ -365,6 +397,39 @@ mod tests {
             assert_eq!(capture.truncated(), 2 * past);
             assert_eq!(capture.event_count(), 2 * listed);
         }
+    }
+
+    /// A closure put back has the combinations it had as it took its events
+    /// one by one, in the same order, and a list costs as many nodes as it
+    /// holds, however long.
+    #[test]
+    fn a_closure_put_back_has_every_combination_of_its_events() {
+        let shown = |capture: &KleeneCapture| {
+            let walked = capture.iter_combinations().map(|taken| {
+                let entry = |e: &StackEntry| (e.alias.clone(), Arc::as_ptr(&e.event));
+                taken.iter().map(entry).collect::<Vec<_>>()
+            });
+            walked.collect::<Vec<_>>()
+        };
+        let (bs, cs) = (events(4), events(3));
+        let mut live = KleeneCapture::new();
+        for (alias, events) in [("b", &bs), ("c", &cs)] {
+            for event in events {
+                live.extend(Arc::clone(event), Some(alias.into()));
+            }
+        }
+        let mut restored = KleeneCapture::new();
+        restored.put_back(Some("b"), bs[..2].iter().cloned(), 0);
+        restored.put_back(Some("b"), bs[2..].iter().cloned(), 0);
+        restored.put_back(Some("c"), cs, 5);
+        restored.combine();
+        assert_eq!(shown(&restored), shown(&live));
+        assert_eq!(restored.truncated(), 5);
+
+        let mut long = KleeneCapture::new();
+        long.put_back(Some("b"), events(5_000), 0);
+        long.combine();
+        assert!(long.node_count() <= 5_002, "{} nodes", long.node_count());
     }
 
     /// The combinations of two closures are the product of theirs, counted

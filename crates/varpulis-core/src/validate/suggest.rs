@@ -1,30 +1,21 @@
 //! "Did you mean?" suggestions using Levenshtein distance.
 
-/// Compute the Levenshtein edit distance between two strings.
+/// Compute the Levenshtein edit distance between two strings, in characters.
 pub fn levenshtein(a: &str, b: &str) -> usize {
-    let a_len = a.len();
-    let b_len = b.len();
-
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let mut prev: Vec<usize> = (0..=b_len).collect();
-    let mut curr = vec![0usize; b_len + 1];
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
 
     for (i, a_ch) in a.chars().enumerate() {
         curr[0] = i + 1;
-        for (j, b_ch) in b.chars().enumerate() {
-            let cost = usize::from(a_ch != b_ch);
+        for (j, b_ch) in b.iter().enumerate() {
+            let cost = usize::from(a_ch != *b_ch);
             curr[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(curr[j] + 1);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
 
-    prev[b_len]
+    prev[b.len()]
 }
 
 /// Find the closest match in `candidates` for `name`, the first by name
@@ -78,6 +69,29 @@ mod tests {
     #[test]
     fn test_levenshtein_one_off() {
         assert_eq!(levenshtein("level", "lvl"), 2);
+    }
+
+    /// A letter is one, however many bytes it takes.
+    #[test]
+    fn a_distance_counts_characters() {
+        for (a, b, distance) in [
+            ("e", "é", 1),
+            ("é", "e", 1),
+            ("", "été", 3),
+            ("été", "", 3),
+            ("durée", "duree", 1),
+            ("durée", "dure", 1),
+            ("温度", "湿度", 1),
+        ] {
+            assert_eq!(levenshtein(a, b), distance, "{a} {b}");
+        }
+        assert_eq!(suggest("duree", &["durée"]).as_deref(), Some("durée"));
+        assert_eq!(
+            suggest("durée", &["débit", "durées"]).as_deref(),
+            Some("durées")
+        );
+        // Three letters of three change.
+        assert_eq!(suggest("foo", &["é"]), None);
     }
 
     #[test]

@@ -477,6 +477,11 @@ impl SlidingWindow {
         self.window_size
     }
 
+    /// How far apart two windows start.
+    pub(crate) const fn slide_interval(&self) -> Duration {
+        self.slide_interval
+    }
+
     /// Take an event. `false` when it comes too late: it is dropped and
     /// counted in [`Self::late_events`].
     pub fn add_shared(&mut self, event: SharedEvent) -> bool {
@@ -989,6 +994,11 @@ impl PartitionedSlidingWindow {
     pub const fn window_size(&self) -> Duration {
         self.template.window_size
     }
+
+    /// How far apart two windows start.
+    pub(crate) const fn slide_interval(&self) -> Duration {
+        self.template.slide_interval
+    }
 }
 
 impl PartitionedSessionWindow {
@@ -1259,6 +1269,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             closed_through_ns: None,
             clock_ns: nanos(self.clock),
             window_start_ns: None,
+            shape: None,
         }
     }
 
@@ -1435,6 +1446,11 @@ impl CountWindow {
         self.events.len()
     }
 
+    /// How many events make a window.
+    pub(crate) const fn size(&self) -> usize {
+        self.count
+    }
+
     /// Create a checkpoint of the current window state.
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
@@ -1452,6 +1468,7 @@ impl CountWindow {
             closed_through_ns: None,
             clock_ns: None,
             window_start_ns: None,
+            shape: None,
         }
     }
 
@@ -1516,6 +1533,11 @@ impl SlidingCountWindow {
         self.events.len()
     }
 
+    /// How many events make a window, and after how many the next one comes.
+    pub(crate) const fn sizes(&self) -> (usize, usize) {
+        (self.window_size, self.slide_size)
+    }
+
     /// Create a checkpoint of the current window state.
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
@@ -1533,6 +1555,7 @@ impl SlidingCountWindow {
             closed_through_ns: None,
             clock_ns: None,
             window_start_ns: None,
+            shape: None,
         }
     }
 

@@ -182,7 +182,9 @@ pub struct LossCounters {
     /// stream passes on under its own name, the output's copy of an event
     /// that something else still holds when it goes out (the stream's input,
     /// a window, a pattern's run, another `.to()`), the copy a `.score()`
-    /// makes, the copy a side output takes. That event goes no further.
+    /// makes, the copy a side output takes. That event goes no further. So
+    /// does an event stopped after more streams than the program has, on a
+    /// circle that the load refuses.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -830,6 +832,33 @@ impl RuntimeOp {
         match self {
             Self::Pattern(matcher) => !matcher.windowed,
             op => op.is_count_window(),
+        }
+    }
+
+    /// Whether it keeps something from one event to the next, or from one
+    /// moment to the next: a window, and `.trend_aggregate()`.
+    pub(super) const fn keeps(&self) -> bool {
+        match self {
+            Self::Window(_)
+            | Self::PartitionedWindow(_)
+            | Self::PartitionedSlidingCountWindow(_)
+            | Self::TrendAggregate(_) => true,
+            Self::WhereClosure(_)
+            | Self::WhereExpr(_)
+            | Self::Aggregate(_)
+            | Self::PartitionedAggregate(_)
+            | Self::Having(_)
+            | Self::Select(_)
+            | Self::Emit(_)
+            | Self::EmitExpr(_)
+            | Self::Print(_)
+            | Self::Log(_)
+            | Self::Sequence(_)
+            | Self::Pattern(_)
+            | Self::Process(_)
+            | Self::To(_)
+            | Self::Score(_)
+            | Self::Alert(_) => false,
         }
     }
 

@@ -10,6 +10,7 @@ pub mod compiler;
 mod dispatch;
 pub mod error;
 pub mod evaluator;
+mod fits;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
@@ -128,10 +129,12 @@ pub struct Engine {
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
-    /// Events the output, or a side output, did not take because the copy
-    /// they needed was past the bytes their input event had left
-    /// ([`LossCounters::calls_cut`]); the streams count their own.
-    pub(super) copies_cut: u64,
+    /// Events that go no further ([`LossCounters::calls_cut`]): those the
+    /// output, or a side output, did not take because the copy they needed
+    /// was past the bytes their input event had left, and those stopped on
+    /// their way round a circle of streams ([`Self::max_chain_depth`]). The
+    /// streams count their own.
+    pub(super) events_cut: u64,
     pub(super) output_events_emitted: u64,
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
@@ -326,7 +329,7 @@ impl Engine {
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
-            copies_cut: 0,
+            events_cut: 0,
             trace_collector: trace::TraceCollector::new(),
         }
     }
@@ -1123,7 +1126,7 @@ impl Engine {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
-            calls_cut: self.copies_cut,
+            calls_cut: self.events_cut,
             events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
             ..LossCounters::default()
         };
@@ -1478,12 +1481,18 @@ impl Engine {
                 }
             }
 
+            if let Some(window) = window_states.get_mut(name) {
+                window.shape = self.window_written(stream);
+            }
+
             if let Some(ref sase) = stream.sase_engine {
                 sase_states.insert(name.clone(), sase.checkpoint());
             }
 
             if let Some(ref jb) = stream.join_buffer {
-                join_states.insert(name.clone(), jb.checkpoint());
+                let mut join = jb.checkpoint();
+                join.shape = Some(self.join_written(jb));
+                join_states.insert(name.clone(), join);
             }
         }
 
@@ -1502,19 +1511,8 @@ impl Engine {
             waiting.get_or_insert_default().first_behind_ns = clocks.collect();
         }
 
-        // An engine that has no place for what waits, for what a run holds or
-        // for what an outer join has still to give alone refuses to go on
-        // without it, and reads the rest.
-        let of_version_3 = waiting.is_some()
-            || sase_states.values().any(|sase| sase.is_of_version_3())
-            || join_states.values().any(|join| !join.unmatched.is_empty());
-
-        EngineCheckpoint {
-            version: if of_version_3 {
-                crate::persistence::CHECKPOINT_VERSION
-            } else {
-                2
-            },
+        let mut cp = EngineCheckpoint {
+            version: crate::persistence::CHECKPOINT_VERSION,
             window_states,
             sase_states,
             join_states,
@@ -1548,7 +1546,12 @@ impl Engine {
                 .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
                 .collect(),
             waiting,
-        }
+        };
+        // An engine that has no place for what waits, for what a run holds or
+        // for what an outer join has still to give alone refuses to go on
+        // without it, and reads the rest.
+        cp.version = cp.version_needed();
+        cp
     }
 
     /// Give each event that a pattern's run of `cp` holds as one of a stream
@@ -1558,11 +1561,16 @@ impl Engine {
         self.through.none_at_hand();
         let patterns = cp.sase_states.values_mut();
         for event in patterns.flat_map(crate::sase_persistence::held_events_mut) {
-            let stream = self.streams.get(&event.event_type);
-            if let Some(source) = stream.and_then(|s| self.through.source(s.declared)) {
+            if let Some(source) = self.type_behind(&event.event_type) {
                 event.event_type = source.to_string();
             }
         }
+    }
+
+    /// The type of the events of the stream `name` at their source, if it
+    /// only filters. A step that names it is compiled with that type.
+    fn type_behind(&self, name: &str) -> Option<&str> {
+        self.through.source(self.streams.get(name)?.declared)
     }
 
     /// Restore engine state from a checkpoint.
@@ -1588,11 +1596,18 @@ impl Engine {
     /// run holds a later one read after the event, it places the event
     /// elsewhere.
     ///
-    /// A checkpoint that holds a list or a map nested past
-    /// [`MAX_VALUE_DEPTH`] levels, files a partition under a key nested that
-    /// deep, or holds a match without an event that a step of it took, is
-    /// refused before anything changes. A value is refused with the error
-    /// [`codec::serialize`](crate::codec::serialize) gives for it.
+    /// A checkpoint is put back whole, or refused before anything changes.
+    /// One of a later version is refused; one that holds a list or a map
+    /// nested past [`MAX_VALUE_DEPTH`] levels, with the error
+    /// [`codec::serialize`](crate::codec::serialize) gives for it; one that
+    /// files a partition under a key nested that deep; one that holds a match
+    /// without an event that a step of it took; and one that holds what this
+    /// program has no place for, as the events of a stream, of a window, of a
+    /// join or of a step that it does not have ([`StoreError::Unfit`]). The
+    /// part of a stream that holds nothing is put back where it fits, and left
+    /// out elsewhere: the stream starts as one that is added does.
+    ///
+    /// [`StoreError::Unfit`]: crate::persistence::StoreError::Unfit
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -1605,6 +1620,8 @@ impl Engine {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
         self.read_at_the_source(&mut migrated);
+        self.fit(&mut migrated, cp.version)?;
+        // Nothing refuses from here on.
         let cp = &migrated;
 
         self.events_processed = cp.events_processed;
