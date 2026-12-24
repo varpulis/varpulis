@@ -3623,7 +3623,9 @@ impl SaseEngine {
         }
 
         if let Some(ahead) = &mut self.ahead {
-            if ahead.note(&event, |step| self.parts.has_refused(step)) {
+            let refused = self.parts.has_read_some()
+                && ahead.is_refused(&event, |step| self.parts.has_refused(step));
+            if !refused && ahead.note(&event) {
                 let evaluator = self.evaluator.as_deref();
                 ahead.sort_out(clocks, |step, event| {
                     self.parts.may_take(step, event, evaluator)

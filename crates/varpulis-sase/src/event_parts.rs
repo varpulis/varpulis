@@ -286,6 +286,13 @@ impl EventParts {
         }
     }
 
+    /// Whether some condition may have been read before the runs for the event
+    /// being processed ([`Self::read_before_runs`]).
+    #[inline]
+    pub(crate) fn has_read_some(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
     /// Whether the step at `state` has refused the event being processed, on the
     /// parts of its condition that read the event alone. One that no run waited
     /// at has refused none.
