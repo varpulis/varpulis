@@ -16,7 +16,7 @@
 //! fed in one batch ([`at_once`]).
 
 use varpulis_engine::{Emit, Program};
-use varpulis_runtime::persistence::{EngineCheckpoint, HeldEvent};
+use varpulis_runtime::persistence::{EngineCheckpoint, HeldEvent, StackEntryCheckpoint};
 use varpulis_runtime::{codec, Event, StreamingEventReader};
 
 /// The events of an event file's lines, `@60s Order { id: 1 }`.
@@ -711,7 +711,8 @@ fn a_closure_at_its_edges_gives_what_the_guide_says() {
 
 /// The checkpoint of a program, with its runs as v0.11.0 writes them: each event
 /// whole wherever a run holds it, the first twenty that its closures took in one
-/// list, and no name for a closure written without one.
+/// list, without the one that brought the run from a closure into the next, and
+/// no name for a closure written without one.
 fn as_v0_11_0(program: &Program) -> Vec<u8> {
     let snapshot = program.snapshot().unwrap();
     let mut checkpoint: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
@@ -725,8 +726,27 @@ fn as_v0_11_0(program: &Program) -> Vec<u8> {
     for sase in checkpoint.sase_states.values_mut() {
         let partitions = sase.partitioned_runs.values_mut().flatten();
         for run in sase.active_runs.iter_mut().chain(partitions) {
-            let taken = run.closures.drain(..).flat_map(|closure| closure.events);
-            let mut listed: Vec<_> = taken.take(20).collect();
+            let closures = std::mem::take(&mut run.closures);
+            // What a closure took: its place among them, and the event's type.
+            let taken = |entry: &StackEntryCheckpoint| {
+                let HeldEvent::At(place) = entry.event else {
+                    unreachable!("a place, in a checkpoint just taken")
+                };
+                let mut each = closures.iter().map(|closure| closure.events.iter());
+                let took = |held: &HeldEvent| matches!(held, HeldEvent::At(at) if *at == place);
+                let closure = each.position(|mut held| held.any(took));
+                closure.map(|closure| (closure, &events[place].event_type))
+            };
+            let mut listed = Vec::new();
+            let mut before = None;
+            for entry in &run.stack {
+                let by = taken(entry);
+                let from_a_closure = before.is_some() && before != by;
+                if by.is_some() && !from_a_closure && listed.len() < 20 {
+                    listed.push(entry.event.clone());
+                }
+                before = by;
+            }
             run.captured.retain(|alias, _| !alias.starts_with('#'));
             for entry in &mut run.stack {
                 entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
@@ -742,8 +762,9 @@ fn as_v0_11_0(program: &Program) -> Vec<u8> {
 
 /// A checkpoint of v0.11.0 says which events a run holds and under which
 /// alias, not what each of its closures took. It lists the first twenty that
-/// its closures took, a second closure's first event past them on the stack
-/// alone, and gives no name to the events of a closure written without one.
+/// its closures took, has the first event of a closure that follows another on
+/// the stack alone, and gives no name to the events of a closure written without
+/// one.
 #[test]
 fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
     let lines = |b, c| {
@@ -786,6 +807,7 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
 /// The closures of a run of v0.11.0 have what they took, after any event, where
 /// a step beside them reads the same type and has no name either, or has the
 /// closure's: the run's list, the steps and the conditions tell which is which.
+/// One of the programs has two closures and a step so.
 #[test]
 fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
     for (steps, fed) in [
@@ -796,6 +818,11 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
         (
             "A as a -> all B where v < 5 -> all B where v >= 5 -> C as c",
             "A0 B1 B2 B7 B8 C9",
+        ),
+        (
+            "A as a -> all B where v < 5 -> all B where v >= 5 and v < 9 \
+             -> B where v == 9 -> C as c",
+            "A0 B1 B2 B7 B8 B9 C10",
         ),
         ("all B as b -> C as b -> D as d", "B1 B2 C3 D4"),
         ("C as b -> all B as b -> D as d", "C1 B2 B3 D4"),

@@ -98,7 +98,7 @@ impl<'n> Paths<'n> {
         let states = self.nfa.states.iter();
         let (closures, steps): (Vec<_>, Vec<_>) = states
             .clone()
-            .filter(|state| takes(state, held))
+            .filter(|state| state.event_type.is_some() && takes(state, held))
             .partition(|state| state.state_type == StateType::Kleene);
         let operands =
             states.flat_map(|state| state.and_config.iter().flat_map(|and| &and.branches));

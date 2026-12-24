@@ -2207,15 +2207,15 @@ depth error (below), and the engine is left as it was.
   field is left out there, and counts in `values_left_out` each time a map
   or a list leaves it out; `a.f`, `first(a).f` and `a[i].f` read it on the
   event itself.
-- A snapshot's checkpoint nests at most 205 levels in JSON: 12 levels of
-  structs, from the checkpoint down to the fields of an event that a match
-  an open run holds is made of, 3 for each of 64 nested maps, and 1 for the
-  value at the bottom. A checkpoint nested deeper is refused with `a
-  document nested deeper than 205 levels`. The reader first reads a document
+- A snapshot's checkpoint nests at most 203 levels in JSON: 10 levels of
+  structs, from the checkpoint down to the fields of an event that an open
+  run holds in a snapshot of v0.11.0, 3 for each of 64 nested maps, and 1
+  for the value at the bottom. A checkpoint nested deeper is refused with `a
+  document nested deeper than 203 levels`. The reader first reads a document
   under serde_json's own limit of 128 levels. A document this read refuses
   is checked in one pass that skips strings, and, within the bound, read
   again with no limit of serde_json's own, which gives the value or the
-  error. With `binary-codec`, the MessagePack reader has the same bound, 140
+  error. With `binary-codec`, the MessagePack reader has the same bound, 138
   levels, a map taking 2 levels there and the value at the bottom none; a
   checkpoint nested deeper holds a value nested past 64 levels, and is
   refused with `a list or a map nested deeper than 64 levels`.

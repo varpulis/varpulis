@@ -2567,12 +2567,13 @@ impl SaseEngine {
     /// has these events too, those of a closure written without an alias under
     /// none: they take the name the engine gives it.
     ///
-    /// An event of the stack is a closure's when it is the next of the list,
-    /// or when no other step takes its type under its alias: the list has
-    /// twenty events at the most, and the first of a closure that comes after
-    /// them is on the stack alone. It is of a closure from which the run's
-    /// events still lead where it is; of several, of the first whose condition
-    /// takes it, or of the first when none does, the condition being that of
+    /// An event of the stack is a closure's when it is the next of the list, or
+    /// when no other step takes its type under its alias. Where one does, a
+    /// closure has the event if the list leaves it out as v0.11.0 does: it is
+    /// the first that this closure took, right after another closure or once
+    /// the list had its twenty. The closure is one from which the run's events
+    /// still lead where the run is; of several, the first whose condition takes
+    /// the event, or the first when none does, the condition being that of
     /// another program.
     fn share_out_closures(&self, run: &mut Run, paths: &Paths<'_>, entries: &[usize]) {
         let listed = run.kleene_capture.take_if(|taken| {
@@ -2584,8 +2585,10 @@ impl SaseEngine {
         };
         let evaluator = self.evaluator.as_deref().map(Uncounted);
         let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+        let full = listed.events().count() >= MAX_KLEENE_EVENTS as usize;
         let mut listed = listed.events().peekable();
         let mut closures = KleeneCapture::new();
+        let mut after_a_closure = false;
         for at in 0..run.stack.len() {
             let StackEntry { event, alias, .. } = run.stack[at].clone();
             let (mut taken_by, another_step) = paths.taken_by(&Held {
@@ -2593,12 +2596,13 @@ impl SaseEngine {
                 alias: alias.as_deref(),
             });
             let is_next = listed.peek().is_some_and(|next| Arc::ptr_eq(next, &event));
-            if another_step && !is_next {
-                continue;
-            }
+            let left_out = after_a_closure || full;
             taken_by.retain(|closure| {
+                let mut taken = closures.by_closure();
+                let is_first = taken.all(|(name, ..)| name != closure.alias.as_deref());
                 run.stack[at].alias.clone_from(&closure.alias);
-                self.entry_through(paths, entries, run).is_some()
+                (is_next || !another_step || (left_out && is_first))
+                    && self.entry_through(paths, entries, run).is_some()
             });
             let takes = |closure: &&&State| {
                 let condition = closure.predicate.as_ref();
@@ -2611,7 +2615,9 @@ impl SaseEngine {
                 0 | 1 => first,
                 _ => taken_by.iter().find(takes).or(first),
             };
-            let Some(name) = closure.and_then(|closure| closure.alias.clone()) else {
+            let name = closure.and_then(|closure| closure.alias.clone());
+            after_a_closure = name.is_some();
+            let Some(name) = name else {
                 run.stack[at].alias = alias;
                 continue;
             };

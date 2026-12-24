@@ -718,7 +718,8 @@ fn test_a_part_that_names_an_event_that_is_not_there_is_refused() {
 /// reads it in another way than the one that wrote it: the run has one of its
 /// own, and the window that held the same one keeps it as it was. `F` gave events
 /// of its own, and lets those of `A` through now; and an event is at a time that
-/// no clock reads. The window says nothing of what it reads, as in v0.11.0.
+/// no clock reads. The checkpoint says nothing of how the program was built, as
+/// those of v0.11.0.
 #[test]
 fn test_a_run_has_its_own_copy_of_an_event_that_it_reads_in_another_way() {
     let program = |f: &str| {
@@ -732,6 +733,7 @@ fn test_a_run_has_its_own_copy_of_an_event_that_it_reads_in_another_way() {
     let [gives_its_own, filters] = [".select(k: k, n: n)", ".where(n >= 0)"].map(program);
     let mut cp = after(&gives_its_own, &[("A", 1)]).create_checkpoint();
     cp.window_states.get_mut("Window").unwrap().shape = None;
+    cp.sase_states.get_mut("Run").unwrap().layout = None;
     let types = |cp: EngineCheckpoint| {
         let types = cp.events.into_iter().map(|event| event.event_type);
         types.collect::<Vec<_>>()

@@ -105,7 +105,7 @@ stream W = A
 
 /// A snapshot this version writes holds every stream with a window, a
 /// pattern or a join, empty or not. This one has W's window taken out, with
-/// what it held, as a snapshot of the program before W was added. The engine
+/// what it held: it is that of the program before W was added. The engine
 /// takes two more A after it, then is rolled back: W starts afresh, and
 /// the A at 25 s gives what it gives in an engine just loaded and
 /// restored from the same snapshot.
@@ -116,6 +116,7 @@ fn a_rollback_starts_afresh_a_stream_the_snapshot_holds_nothing_of() {
     let mut cp = back.snapshot();
     assert!(cp.window_states.remove("W").is_some());
     cp.events.clear();
+    cp.version = 2;
     for s in [2, 3] {
         back.feed(event("A", s));
     }
