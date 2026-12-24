@@ -563,3 +563,37 @@ fn a_field_by_two_names_is_of_its_kind() {
         }
     }
 }
+
+/// A name that a loop binds is the function's, and no event, in all of the loop:
+/// above its `let` it has no value on the first pass, then the one that the pass
+/// before gave. Outside a loop, a name above its `let` is the event.
+#[test]
+fn a_name_that_a_loop_binds_is_the_functions() {
+    let last = "    for i in [1, 2, 3]:\n        let was = o\n        let o = i\n    return was\n";
+    let first = "    for i in [1, 2]:\n        if o is null:\n            n := n + 1\n        \
+                 let o = i\n    return n\n";
+    let in_a_while = "    while n < 3:\n        n := n + 1\n        if o is null:\n            \
+                      m := m + 1\n        let o = n\n    return m\n";
+    let nested = "    for i in [1, 2]:\n        for j in [1, 2]:\n            if o is null:\n                \
+                  n := n + 1\n        let o = i\n    return n\n";
+    let kept = "    for i in [1, 2]:\n        let o = set(o ?? {}, \"k\", i)\n    return o\n";
+    let field = "    for i in [1, 2]:\n        let was = o.id\n        let o = { \"id\": 5 }\n    \
+                 return was\n";
+    let match_ = "    var seen = []\n    for i in [1, 2]:\n        seen := push(seen, S.o is null)\n        \
+                  let S = i\n    return seen\n";
+    let above = "    let o = set(o, \"k\", 1)\n    return o.k + o.id\n";
+    for (body, gives) in [
+        (last, json!(2)),
+        (first, json!(1)),
+        (in_a_while, json!(1)),
+        (nested, json!(2)),
+        (kept, json!({ "k": 2 })),
+        (field, json!(5)),
+        (match_, json!([true, true])),
+        (above, json!(2)),
+    ] {
+        let of = format!("fn of() -> any:\n    var n = 0\n    var m = 0\n{body}\n");
+        let program = format!("{of}{TYPES}stream S = {PAIR}\n    .emit(x: of())\n");
+        assert_eq!(results(&program, FED), [json!({ "x": gives })], "{body}");
+    }
+}

@@ -953,7 +953,8 @@ Before a dot the alias comes first. `user.id` is the first of these that there
 is, in every expression:
 
 1. the entry `id` of what the program binds to `user`: a parameter of the
-   function or of the lambda, or a variable of the function;
+   function or of the lambda, or a variable of the function, which a loop that
+   binds it reads above its `let` too, as the pass before left it;
 2. the field `id` of the event of the step `user`, of the source `user` of a
    join, or of the event that a stream reads `as user`;
 3. the field of the event whose one name is `user.id`;

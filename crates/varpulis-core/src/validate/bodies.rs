@@ -317,7 +317,7 @@ impl<'p> Body<'p> {
     /// binds holds is not known, but where it is called for the match of a
     /// join.
     fn at<'a>(&'a self, anywhere: &'a Reads<'p>) -> At<'a, 'p> {
-        let at = At::of(anywhere).in_a_body(&self.names);
+        let at = At::of(anywhere).in_a_body(&self.names, &self.again);
         let at = at.with_aliases(self.called.map(|called| &called.aliases));
         let at = at.where_called(self.called);
         let events = self.called.and_then(Called::events_of_joins);

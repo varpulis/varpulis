@@ -96,6 +96,8 @@ pub(super) struct At<'a, 'p> {
     bound: Option<&'a Bound<'a, 'p>>,
     /// In the body of a function, the names its statements bind so far.
     locals: Option<&'a HashSet<&'a str>>,
+    /// Those that the loops around bind, before this place or after it.
+    again: Option<&'a HashSet<&'a str>>,
     /// In the body of a function, the aliases of the matches it is called for.
     aliases: Option<&'a Aliases<'a>>,
     /// In the body of a function, its calls.
@@ -195,6 +197,7 @@ impl<'a, 'p> At<'a, 'p> {
             used: Use::Read,
             bound: None,
             locals: None,
+            again: None,
             aliases: None,
             calls: None,
             events: None,
@@ -246,10 +249,16 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
-    /// The same place, in the body of a function that binds `locals` so far.
-    pub(super) fn in_a_body(self, locals: &'a HashSet<&'a str>) -> Self {
+    /// The same place, in the body of a function that binds `locals` so far, and
+    /// in the loops around, `again`.
+    pub(super) fn in_a_body(
+        self,
+        locals: &'a HashSet<&'a str>,
+        again: &'a HashSet<&'a str>,
+    ) -> Self {
         Self {
             locals: Some(locals),
+            again: Some(again),
             ..self
         }
     }
@@ -467,6 +476,12 @@ impl<'a, 'p> At<'a, 'p> {
 
     pub(super) fn binds(self, name: &str) -> bool {
         self.bind(name).is_some()
+    }
+
+    /// Whether `name` is bound here, or by a loop around: above its `let`, a pass
+    /// reads what the one before gave it. Such a name stands for no event.
+    pub(super) fn owns(self, name: &str) -> bool {
+        self.binds(name) || self.again.is_some_and(|again| again.contains(name))
     }
 
     /// Whether it is read in the body of a function.

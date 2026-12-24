@@ -793,7 +793,7 @@ const fn is_asked_for(around: Around<'_>) -> bool {
 /// An event that is read by its name alone.
 pub(super) struct EventAlone<'e, 'a, 'p> {
     /// The name, in the program.
-    name: &'e str,
+    name: &'e String,
     read: Read,
     event: &'a Shape<'p>,
 }
@@ -823,6 +823,7 @@ pub(super) fn event_alone<'e, 'a, 'p>(
         return None;
     }
     let (name, event, stood) = match e {
+        Expr::Ident(name) if at.owns(name) => return None,
         Expr::Ident(name) => {
             let (event, stood) = (at.event()?, stands_for(at, name)?);
             // An alias comes before a constant of its name. Any other name that a
@@ -855,7 +856,7 @@ fn of_a_match<'e, 'a, 'p>(
     let Expr::Ident(of) = &**expr else {
         return None;
     };
-    let event = the_event(v, expr, at).filter(|_| !at.binds(of))?;
+    let event = the_event(v, expr, at).filter(|_| !at.owns(of))?;
     let under = at.event().and_then(|at_hand| at_hand.under(of));
     let is_of_two = under.is_some_and(|under| {
         let first = under.events.first();

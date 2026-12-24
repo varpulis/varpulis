@@ -33,28 +33,34 @@ pub(super) enum Read {
     NamedOrField,
 }
 
-/// The place of a name of the program: its text is nowhere else.
-fn place(name: &str) -> usize {
+/// The place of a name of the program. It takes a `String`, which owns its text:
+/// no other name of the program is there, and no other mark. A text that two
+/// names shared would have one mark for both.
+#[allow(clippy::ptr_arg)]
+fn place(name: &String) -> usize {
     name.as_ptr() as usize
 }
 
 impl Alone {
     /// Keep that `name` is read so.
-    pub(super) fn keep(&mut self, name: &str, read: Read) {
+    pub(super) fn keep(&mut self, name: &String, read: Read) {
         self.read.insert(place(name), read);
     }
 
-    fn of(&self, name: &str) -> Option<Read> {
+    fn of(&self, name: &String) -> Option<Read> {
         self.read.get(&place(name)).copied()
     }
 
     /// Write the events that `program`, the one the names were read in, reads
-    /// by a name alone.
+    /// by a name alone. Each name kept is one of it: a check that reads a copy of
+    /// an expression keeps a name that is not there, and the engine would read a
+    /// field for the event.
     pub(super) fn write(&self, program: &mut Program) {
         if self.read.is_empty() {
             return;
         }
-        program.each_expr_mut(&mut |e| self.write_one(e));
+        let mut written = 0;
+        program.each_expr_mut(&mut |e| written += usize::from(self.write_one(e)));
         let streams = program.statements.iter_mut();
         let ops = streams.filter_map(|stmt| match &mut stmt.node {
             Stmt::StreamDecl { ops, .. } => Some(ops),
@@ -72,15 +78,17 @@ impl Alone {
                 if self.of(name).is_some() {
                     let given = name.clone();
                     let mut e = Expr::Ident(std::mem::take(name));
-                    self.write_one(&mut e);
+                    written += usize::from(self.write_one(&mut e));
                     *item = SelectItem::Alias(given, e);
                 }
             }
         }
+        let kept = self.read.len();
+        debug_assert_eq!(written, kept, "a name kept is one of the program");
     }
 
-    /// Write `e`, of which what it holds is written.
-    fn write_one(&self, e: &mut Expr) {
+    /// Write `e`, of which what it holds is written. Whether it is a name kept.
+    fn write_one(&self, e: &mut Expr) -> bool {
         // `o["x"]` is the field `x` of the event.
         if let Expr::Index { expr, index } = e {
             if let (true, Expr::Str(key)) = (is_an_event(expr), &**index) {
@@ -90,16 +98,16 @@ impl Alone {
                     *e = Expr::Member { expr, member };
                 }
             }
-            return;
+            return false;
         }
         let (Expr::Ident(name)
         | Expr::Member { member: name, .. }
         | Expr::OptionalMember { member: name, .. }) = &*e
         else {
-            return;
+            return false;
         };
         let Some(read) = self.of(name) else {
-            return;
+            return false;
         };
         let named = match read {
             Read::AtHand => Expr::Ident(String::new()),
@@ -111,6 +119,7 @@ impl Alone {
         } else {
             Expr::Member { expr, member }
         };
+        true
     }
 }
 
