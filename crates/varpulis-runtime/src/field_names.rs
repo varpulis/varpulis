@@ -60,34 +60,41 @@ impl Given {
         }
     }
 
-    /// The name, after `prefix`, of the `field` at this place.
+    /// The name, after `prefix`, of the `field` at this place: that of the last
+    /// one there, when it has this name.
     #[inline]
     fn name(&mut self, prefix: &str, at: usize, field: &Arc<str>) -> Arc<str> {
-        match self.names.get(at) {
-            Some(Some(name)) if name.input == self.input && name.field == *field => {
-                Arc::clone(&name.in_result)
+        if let Some(Some(name)) = self.names.get_mut(at) {
+            if name.field == *field {
+                if name.input == self.input {
+                    return Arc::clone(&name.in_result);
+                }
+                // The first of the results of the input event to have it.
+                let size = size(&name.in_result);
+                if self.shared + size <= KEPT {
+                    name.input = self.input;
+                    self.shared += size;
+                    self.made += size;
+                    return Arc::clone(&name.in_result);
+                }
             }
-            _ => self.first(prefix, at, field),
         }
+        self.make(prefix, at, field)
     }
 
-    /// The same, where no result of the input event had it last: the name that
-    /// one of an input event before had there, or one made for it. The results
-    /// after it share it where there is room.
-    fn first(&mut self, prefix: &str, at: usize, field: &Arc<str>) -> Arc<str> {
+    /// The same, where another name is at this place, or where there is no room
+    /// for this one among those that the results of the input event share. They
+    /// share it from here when there is.
+    fn make(&mut self, prefix: &str, at: usize, field: &Arc<str>) -> Arc<str> {
+        let in_result = joined(&[prefix, field]);
+        self.made += size(&in_result);
         if self.names.len() <= at {
             self.names.resize_with(at + 1, || None);
         }
         let place = &mut self.names[at];
-        let before = place.take();
-        if let Some(name) = before.as_ref().filter(|name| name.input == self.input) {
+        if let Some(name) = place.take().filter(|name| name.input == self.input) {
             self.shared -= size(&name.in_result);
         }
-        let in_result = match before {
-            Some(name) if name.field == *field => name.in_result,
-            _ => joined(&[prefix, field]),
-        };
-        self.made += size(&in_result);
         let shared = self.shared + size(&in_result);
         if shared <= KEPT {
             self.shared = shared;
@@ -133,8 +140,9 @@ impl Prefix {
         |at, field| given.name(&self.text, at, field)
     }
 
-    /// The results from here are those of another input event: the first to
-    /// have a name counts it among those it makes.
+    /// The results from here are those of another input event, or none before
+    /// paid for its names: the first to have a name counts it among those it
+    /// makes.
     pub(crate) fn next_input(&mut self) {
         let given = self.given.get_mut();
         let given = given.unwrap_or_else(PoisonError::into_inner);

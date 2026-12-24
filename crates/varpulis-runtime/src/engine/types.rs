@@ -719,7 +719,8 @@ pub struct SequenceMatchConfig {
 
 impl SequenceMatchConfig {
     /// The matches from here are those of another input event, or of another
-    /// deadline: the first pays for the names it shares with those before.
+    /// deadline, or come after one that was not made: the first pays for the
+    /// names it shares with those before.
     pub(super) fn next_input(&mut self) {
         for step in &mut self.steps {
             step.fields.next_input();

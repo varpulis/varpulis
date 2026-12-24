@@ -155,6 +155,9 @@ fn a_match_let_go_of_gives_its_bytes_back() {
 fn an_event_gives_the_matches_that_its_bytes_hold() {
     let events = opened(100, 1000);
     let with_c = [events.clone(), vec![at(101, "C", r#""k": 1"#)]].concat();
+    // The window of the minute that the matches are in ends.
+    let ends = ["A", "B"].map(|ty| at(130, ty, r#""k": 1"#)).to_vec();
+    let past = [events.clone(), ends].concat();
     // What reads the matches, their events, and how many matches it says it
     // had, by what it gives.
     type Had = fn(&[Emit]) -> usize;
@@ -169,8 +172,8 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
             one_each,
         ),
         (
-            "\nstream T = S\n    .window(1h)\n    .aggregate(n: count())\n",
-            &events,
+            "\nstream T = S\n    .window(1m)\n    .aggregate(n: count())\n",
+            &past,
             counted,
         ),
         (
@@ -210,8 +213,8 @@ fn the_bytes_run_out_at_the_same_match_after_a_restore() {
     let long = "x".repeat(400);
     let a = |i| at(i, "A", &format!(r#""n": {i}, "{long}": 1"#));
     let b = |i| at(i, "B", r#""k": 1"#);
-    let ten = (2..12).map(a).collect();
-    let twice = [vec![a(0), b(1)], ten, vec![b(12), b(13)]].concat();
+    let eight = (2..10).map(a).collect();
+    let twice = [vec![a(0), b(1)], eight, vec![b(10), b(11)]].concat();
     for reader in [
         "    .to(Out)\n",
         "\nstream T = S as s\n    -> B as b\n    .within(1h)\n    .emit(n: s.a_n)\n",
@@ -219,7 +222,7 @@ fn the_bytes_run_out_at_the_same_match_after_a_restore() {
     ] {
         let source = format!("{PAIRS}{reader}");
         let mut cuts_seen = Vec::new();
-        for of_an_event in (4_000..7_000).step_by(150) {
+        for of_an_event in (4_000..12_000).step_by(700) {
             let of = |fed| {
                 let (given, cuts) = given(&source, &twice, bytes(of_an_event), fed);
                 (given.len(), cuts)
@@ -233,6 +236,24 @@ fn the_bytes_run_out_at_the_same_match_after_a_restore() {
         cuts_seen.dedup();
         assert!(cuts_seen.len() > 2, "{cuts_seen:?}\n{source}");
     }
+}
+
+/// Two matches alike are both made, or neither is: the names that one had
+/// first, and could not pay for, are not free for the next.
+#[test]
+fn the_names_of_a_match_that_is_cut_are_not_paid() {
+    let names: Vec<String> = (0..40).map(|i| format!(r#""{i:0>100}": {i}"#)).collect();
+    let a = |i| at(i, "A", &names.join(", "));
+    let events = [a(0), a(1), at(2, "B", r#""k": 1"#)];
+    let source = format!("{PAIRS}    .where(match_count < 0)\n    .to(Out)\n");
+    let mut cuts_seen = Vec::new();
+    for of_an_event in (1_000..12_000).step_by(500) {
+        let cuts = FED.map(|fed| given(&source, &events, bytes(of_an_event), fed).1);
+        assert_eq!(cuts, [cuts[0]; 3], "{of_an_event} bytes");
+        cuts_seen.push(cuts[0]);
+    }
+    cuts_seen.dedup();
+    assert_eq!(cuts_seen, [2, 0]);
 }
 
 /// Once an event has no steps left, no other match that it completes is made,

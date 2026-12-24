@@ -254,7 +254,8 @@ fn the_copies_passed_down_each_path_of_a_program_come_off_the_input_events_bytes
 fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
     on_stack(2, || {
         // The match emits a literal: an `.emit()` that computes nothing,
-        // whose event the input event's bytes pay for.
+        // whose event the input event's bytes pay for. The match itself takes
+        // steps.
         let source = format!(
             "event A:\n    k: int\n\nevent B:\n    n: int\n\n{SPIN}\nstream P = A as a\n    -> B where spin(n) > a.k as b\n    .within(1h)\n    .emit(matched: 1)\n"
         );
@@ -266,10 +267,18 @@ fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
         }
         // Each of the ten runs evaluates `spin(100)`, about 300 steps: the
         // conditions past the input event's 2 000 steps are cut, the event
-        // counted once.
+        // counted once. The six before them held, and no step is left for the
+        // matches of their runs, each of which counts.
         let matched = fed(&mut program, "B", &b(100), "matched");
-        assert!((1..10).contains(&matched.len()), "{matched:?}");
-        assert_eq!(program.losses().calls_cut, 1);
+        assert!(matched.is_empty(), "{matched:?}");
+        assert_eq!(program.losses().calls_cut, 1 + 6);
+        // With the steps for all of it, each run gives its match.
+        let mut program = compile_with(&source, &per_event(EvalBudget::new(4_000, 1 << 20)));
+        for k in 0..10 {
+            assert!(fed(&mut program, "A", &a(k), "matched").is_empty());
+        }
+        assert_eq!(fed(&mut program, "B", &b(100), "matched").len(), 10);
+        assert_eq!(program.losses().calls_cut, 0);
     });
 }
 

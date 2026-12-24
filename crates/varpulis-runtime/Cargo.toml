@@ -66,7 +66,11 @@ categories = ["science", "development-tools", "data-structures"]
 #       the windows and of `Aggregator`, `EventFileParser::parse_file`,
 #       `PartitionedSessionWindow::check_expired` and the deprecated
 #       `advance_watermark` and `close_past` of `SessionWindow`,
-#       `evaluator::EvalContext` and `eval_expr_ctx`.
+#       `evaluator::EvalContext` and `eval_expr_ctx`. In `sase`, the calls of
+#       `KleeneCapture` that read the diagram of its subsets
+#       (`combination_count`, `node_count`, `iter_combinations`) and
+#       `event_count`: `sase::Matches` makes the matches of a run, one at a
+#       time.
 #
 #       Nothing that ships calls what went. The `varpulis` command, Vejas and
 #       the browser build run `varpulis-engine`, each without the default
@@ -97,6 +101,9 @@ categories = ["science", "development-tools", "data-structures"]
 #       the stream that a step asks whether it lets an event through, in the
 #       place of `filter`: a step holds no copy of the stream's condition.
 #       The engine builds it, for the steps it compiles.
+#       `sase::State::postponed_predicate` and
+#       `sase::KleeneCapture::deferred_predicate`: a condition is judged as an
+#       event reaches its step, and nothing holds one for later.
 #
 #   type_mismatched_generic_lifetimes
 #       `sequence::SequenceContext` takes the lifetime of the events a run

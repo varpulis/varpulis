@@ -32,12 +32,9 @@ use crate::Event;
 /// match is not made.
 pub(crate) fn hold_match(fields: usize, events: usize, parts: &[Part]) -> Result<Held, Cut> {
     let steps = (fields as u64).saturating_add(events as u64);
-    if !budget::spend(steps.saturating_add(1)) {
-        return Err(Cut::Steps);
-    }
     let parts: usize = parts.iter().map(Part::size).sum();
     let bytes = emitted_size(fields).saturating_add(parts as u64);
-    budget::lend(bytes).ok_or(Cut::Bytes)
+    budget::lend(steps.saturating_add(1), bytes)
 }
 
 /// `event`, which a join has just made of the events it matches, pays as the

@@ -2286,7 +2286,6 @@ impl Engine {
             pipeline::SkipFlags::for_post_window(),
             &self.functions,
             false,
-            None,
         );
         if let Some(from) = dated {
             undate_aggregates(stream, from);
@@ -2617,10 +2616,12 @@ impl Engine {
                 pipeline::SkipFlags::for_join(),
                 functions,
                 unread,
-                times,
             );
         }
 
+        if let Some(RuntimeOp::Sequence(_)) = stream.operations.first() {
+            return pipeline::run_pattern(stream, event, functions, unread, times);
+        }
         pipeline::execute_pipeline_sync(
             stream,
             vec![event],
@@ -2628,7 +2629,6 @@ impl Engine {
             pipeline::SkipFlags::none(),
             functions,
             unread,
-            times,
         )
     }
 

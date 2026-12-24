@@ -946,7 +946,7 @@ fn execute_op_sync(
             // Events continue downstream (not consumed)
         }
 
-        // `execute_pipeline_sync` runs them.
+        // `run_pattern` runs the first, and `execute_pipeline_sync` the other.
         RuntimeOp::Sequence(_) | RuntimeOp::To(_) => {}
     }
 
@@ -963,8 +963,8 @@ fn execute_op_sync(
 /// ([`StreamDefinition::gives`]), where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
 ///
-/// `times`: the clocks the steps of the stream's pattern go by; `None` past
-/// the pattern.
+/// A pattern is the first operator of its stream: [`run_pattern`] offers it an
+/// event, and runs those after it on each match.
 pub(super) fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
@@ -972,7 +972,6 @@ pub(super) fn execute_pipeline_sync(
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
-    times: Option<&StepTimes<'_>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
@@ -983,20 +982,6 @@ pub(super) fn execute_pipeline_sync(
         // Check skip flags
         if should_skip_op(op, skip_flags) {
             continue;
-        }
-
-        // The matches of its pattern are made, and go on, one at a time.
-        if matches!(op, RuntimeOp::Sequence(_)) {
-            let mut all = StreamProcessResult {
-                given,
-                ..Default::default()
-            };
-            for event in current_events {
-                let by = (event.timestamp, event.time_unreadable());
-                let matches = matches_by(stream, event, times);
-                all.take(run_matches(stream, idx, matches, by, functions, unread)?);
-            }
-            return Ok(all);
         }
 
         // They go on one at a time, each through what follows before the
@@ -1014,7 +999,6 @@ pub(super) fn execute_pipeline_sync(
                     skip_flags,
                     functions,
                     unread,
-                    times,
                 )?);
             }
             return Ok(all);
@@ -1109,6 +1093,22 @@ pub(super) fn execute_pipeline_sync(
     })
 }
 
+/// Offer `event` to the pattern of `stream`, its first operator, whose steps go
+/// by the clocks `times`, and run each match that it completes through the
+/// operators after it ([`run_matches`]). `unread`: as [`execute_pipeline_sync`]
+/// has it.
+pub(super) fn run_pattern(
+    stream: &mut StreamDefinition,
+    event: SharedEvent,
+    functions: &FxHashMap<String, UserFunction>,
+    unread: bool,
+    times: Option<&StepTimes<'_>>,
+) -> Result<StreamProcessResult, super::error::EngineError> {
+    let by = (event.timestamp, event.time_unreadable());
+    let matches = matches_by(stream, event, times);
+    run_matches(stream, 0, matches, by, functions, unread)
+}
+
 /// The matches that `event` completes in the pattern of `stream`, whose steps
 /// go by the clocks `times`. None when it is a match of a stream above that its
 /// input event cannot pay for whole ([`matches::offer`]).
@@ -1153,19 +1153,21 @@ pub(super) fn run_matches(
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
-    let mut all = StreamProcessResult::default();
-    let mut is_first = true;
+    let mut all: Option<StreamProcessResult> = None;
+    let mut names_unpaid = true;
     while let Some(next) = matches.first() {
         let RuntimeOp::Sequence(config) = &mut stream.operations[idx] else {
             debug_assert!(false, "'{}' has no pattern at {idx}", stream.name);
             break;
         };
-        if std::mem::take(&mut is_first) {
+        if std::mem::take(&mut names_unpaid) {
             config.next_input();
         }
         let event = match sequence_match_event(&stream.name_arc, config, next, by) {
             Ok(event) => event,
             Err(reason) => {
+                // Those that it was the first to have are paid by no match.
+                names_unpaid = true;
                 let over = reason == Cut::Steps;
                 let not_made = if over { matches.len() as u64 } else { 1 };
                 evaluator::cut_for_input(not_made);
@@ -1178,16 +1180,15 @@ pub(super) fn run_matches(
             }
         };
         matches.advance();
-        all.take(execute_pipeline_sync(
-            stream,
-            vec![event],
-            idx + 1,
-            SkipFlags::none(),
-            functions,
-            unread,
-            None,
-        )?);
+        let after = idx + 1;
+        let none = SkipFlags::none();
+        let result = execute_pipeline_sync(stream, vec![event], after, none, functions, unread)?;
+        match &mut all {
+            Some(all) => all.take(result),
+            None => all = Some(result),
+        }
     }
+    let mut all = all.unwrap_or_default();
     super::output::by_route(&mut all.given);
     Ok(all)
 }

@@ -697,22 +697,29 @@ pub(crate) fn spend(n: u64) -> bool {
     })
 }
 
-/// Take `n` bytes from the input event's for a match, which has them for as
-/// long as something holds it: they come back as what this gives is dropped,
-/// unless it is [kept](Held::keep), and to no other input event. `None` when
-/// fewer are left.
-pub(crate) fn lend(n: u64) -> Option<Held> {
+/// Take `steps` steps from the input event's for a match, and `bytes` bytes,
+/// which it has for as long as something holds it: they come back as what this
+/// gives is dropped, unless it is [kept](Held::keep), and to no other input
+/// event. [`Cut::Steps`] when fewer steps are left, and none is taken;
+/// [`Cut::Bytes`] when fewer bytes are, and the steps are taken.
+pub(crate) fn lend(steps: u64, bytes: u64) -> Result<Held, Cut> {
     INPUT.with(|i| {
         let mut input = i.get();
-        if n > input.bytes {
-            return None;
+        if steps > input.steps {
+            return Err(Cut::Steps);
         }
-        if input.number == 0 {
-            input.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-        }
-        input.bytes -= n;
+        input.steps -= steps;
+        let lent = if bytes > input.bytes {
+            Err(Cut::Bytes)
+        } else {
+            if input.number == 0 {
+                input.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            input.bytes -= bytes;
+            Ok(Held::new(bytes, input.number, take_back))
+        };
         i.set(input);
-        Some(Held::new(n, input.number, take_back))
+        lent
     })
 }
 
