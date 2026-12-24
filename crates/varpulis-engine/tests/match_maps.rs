@@ -6,7 +6,7 @@
 //! counts in `values_left_out` each time an expression builds the map or the
 //! list. `a.f`, `first(a).f` and `a[i].f` read it on the event, whole.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use varpulis_engine::{Event, Program, Value};
@@ -131,7 +131,7 @@ fn a_match_time_completes_counts_the_fields_its_maps_leave_out() {
         .with_field("id", "o-1")
         .with_field("deep", nested_list(64));
     assert!(program.feed(order).unwrap().is_empty());
-    let quiet_since = Instant::now();
+    let quiet_since = Utc::now();
     let out = program
         .tick_at(quiet_since + Duration::from_hours(4) + Duration::from_mins(2))
         .unwrap();

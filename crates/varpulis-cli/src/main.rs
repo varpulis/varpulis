@@ -126,6 +126,7 @@ fn meaning(counter: &str) -> &'static str {
         "statements_without_value" => "statements of a function that had no value to decide on",
         "times_unreadable" => "events with no usable time",
         "times_unreadable_replaced" => "events that took their host's time, having none usable",
+        "times_ahead" => "events stamped after they came, by more than a minute",
         "late_events" => "events dropped for coming too late",
         "streams_reset" => "streams started over: nothing counts one",
         "sequence_steps_out_of_order" => {

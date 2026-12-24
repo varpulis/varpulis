@@ -220,6 +220,11 @@ pub enum TimeTaken {
 ///    time fields hold none in an accepted form.
 ///
 /// A hint outside years 1677 to 2262 is no hint ([`TimeHint::in_range`]).
+///
+/// The arrival time is the one the host gives
+/// ([`crate::decode::EventDecoder::decode_at`]), or now. No event happens after
+/// it has come: where the host gives it, the engine holds the time taken here
+/// to it as the event is fed.
 pub fn take_time(hint: TimeHint, flag: bool, fields: impl FnOnce() -> EventTime) -> TimeTaken {
     match hint.in_range() {
         TimeHint::Override(t) => TimeTaken::Hint(t),

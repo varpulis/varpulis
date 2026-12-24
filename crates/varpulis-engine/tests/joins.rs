@@ -3,7 +3,7 @@
 //! `silent_results/doc_examples/joins.txt`. And what `alias.field` reads, of
 //! a join's match and of a sequence's.
 
-use varpulis_engine::{CompileOptions, Emit, LossCounters, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Emit, LossCounters, Program, TimerClock, Utc};
 use varpulis_runtime::{Event, StreamingEventReader};
 
 /// The events of an event file's lines, `@60s Order { id: 1 }` or JSON.
@@ -1619,14 +1619,14 @@ fn a_stream_waits_again_once_the_outer_join_above_it_has_moved_on() {
 /// read too.
 #[test]
 fn an_event_comes_out_alone_about_a_grace_after_its_instant() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     for first in ["", "@0s Payment { id: 9 }\n"] {
         let mut program = compile(&paid("    .watermark(out_of_order: 1s)\n"));
         program.set_idle_grace(Some(Duration::from_mins(1)));
         for event in events(&format!("{first}@0s Order {{ id: 1 }}")) {
             assert_eq!(shown(&program.feed(event).unwrap()), Vec::<String>::new());
         }
-        let now = Instant::now();
+        let now = Utc::now();
         let mut tick = |secs| shown(&program.tick_at(now + Duration::from_secs(secs)).unwrap());
         assert_eq!(tick(65), Vec::<String>::new());
         assert_eq!(tick(75), ["Paid @10 order=1"]);

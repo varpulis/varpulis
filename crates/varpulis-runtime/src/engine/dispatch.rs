@@ -1,12 +1,14 @@
 //! Event dispatch: processing incoming events through stream pipelines.
 //!
 //! This module contains the `impl Engine` methods for event processing:
-//! `process_batch_sync()`, `tick_sync_at()`, the clocks that close windows
-//! and absences, and their helpers.
+//! `process_batch_sync()`, the clocks that close windows and absences, and
+//! their helpers. What goes by when an event comes, and `tick_sync_at()`, are
+//! in `silence`.
 
 mod gate;
 mod pass;
 mod reach;
+mod silence;
 mod turns;
 
 use std::collections::{BTreeSet, VecDeque};
@@ -17,6 +19,8 @@ use gate::CloseGate;
 pub(crate) use gate::GateShape;
 use pass::Settle;
 use rustc_hash::{FxHashMap, FxHashSet};
+use silence::Arrival;
+pub(crate) use silence::{Heard, HostClock, SilenceKept};
 use tracing::{debug, warn};
 pub(crate) use turns::Turns;
 use varpulis_core::time_range;
@@ -306,8 +310,9 @@ impl StepClock {
 }
 
 /// The clocks a pass follows, as they stood before what moved them: the input
-/// event the pass goes before, or the wall clock. What the pass gives finds
-/// them there, or as far as the instant that closes ([`StepTimes`]).
+/// event the pass goes before, or the silence of quiet types. What the pass
+/// gives finds them there, or as far as the instant that closes
+/// ([`StepTimes`]).
 #[derive(Default)]
 pub(crate) struct Moved {
     /// Each type whose clock moved, with that clock before: the first time
@@ -1056,25 +1061,28 @@ impl Engine {
         !time_range::holds(event.timestamp)
     }
 
-    /// Mark such an event as one with no usable time, at its arrival, for
-    /// [`Self::place`] to place.
+    /// Mark such an event as one with no usable time.
+    #[cold]
     fn mark_outside_the_clocks(event: &mut Event) {
         varpulis_core::event_time::stamp(event, varpulis_core::event_time::EventTime::Unreadable);
-        event.timestamp = Utc::now();
     }
 
-    /// [`Self::place`] an owned input event. Returns whether its time was
-    /// usable.
+    /// Hold an owned input event to its `arrival`, when it has one
+    /// ([`Self::hold_to`]), and [`Self::place`] it, no later than that.
+    /// Returns whether its time was usable.
     #[inline]
-    fn note_time(&mut self, event: &mut Event) -> bool {
-        if Self::outside_the_clocks(event) {
+    fn note_time(&mut self, event: &mut Event, arrival: Option<Arrival>) -> bool {
+        if let Some(arrival) = arrival {
+            self.hold_to(event, arrival);
+        } else if Self::outside_the_clocks(event) {
             Self::mark_outside_the_clocks(event);
+            event.timestamp = Utc::now();
         }
         match self.place(event) {
             Placed::AtItsTime => true,
             Placed::Unreadable(at) => {
                 if let Some(at) = at {
-                    event.timestamp = at;
+                    event.timestamp = arrival.map_or(at, |arrival| arrival.hold(at));
                 }
                 false
             }
@@ -1100,16 +1108,17 @@ impl Engine {
     /// the clock of its type when that type has one, since every stream
     /// that judged it measures from a clock at most that one. So the first
     /// event of a type starts its clock even when every stream of the type
-    /// drops it, and the idle grace counts the type's silence from then.
+    /// drops it, and the idle grace counts the type's silence from its
+    /// `arrival`.
     fn judge_then_move_clock(
         &mut self,
         event: &SharedEvent,
-        readable: bool,
+        (readable, arrival): (bool, Option<Arrival>),
         inputs: &mut Inputs,
         id: InputId,
     ) -> Lateness {
         let lateness = self.judge_lateness(event, inputs, id);
-        if readable && !self.observe_source_clock(event) {
+        if readable && !self.observe_source_clock(event, arrival) {
             return Lateness::Unread;
         }
         lateness
@@ -1380,13 +1389,23 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let _running = self.enter();
         let _outside = super::budget::begin_input(None);
+        self.process(events, None)
+    }
+
+    /// [`Self::process_batch_sync`], for events that came at the time `given`,
+    /// when their host says it.
+    fn process(
+        &mut self,
+        events: Vec<Event>,
+        given: Option<DateTime<Utc>>,
+    ) -> Result<(), super::error::EngineError> {
         if events.is_empty() {
             return Ok(());
         }
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
         self.with_inputs(batch_size, |engine, inputs| {
-            engine.run_batch(events, inputs)
+            engine.run_batch(events, given, inputs)
         })
     }
 
@@ -1415,12 +1434,13 @@ impl Engine {
         done
     }
 
-    /// The events of [`Self::process_batch_sync`], one after another.
+    /// The events of [`Self::process`], one after another.
     #[allow(clippy::inline_always)] // a call of one event costs it no other
     #[inline(always)]
     fn run_batch(
         &mut self,
         events: Vec<Event>,
+        given: Option<DateTime<Utc>>,
         inputs: &mut Inputs,
     ) -> Result<(), super::error::EngineError> {
         let batch_size = events.len();
@@ -1443,7 +1463,8 @@ impl Engine {
             self.floats.hold_event(&mut event);
             // Placed first: an event with no usable time moves no type's
             // clock (see `place`).
-            let readable = self.note_time(&mut event);
+            let arrival = self.arrival(given);
+            let readable = self.note_time(&mut event, arrival);
             let event = Arc::new(event);
             let at = event.timestamp;
             // A pass left out goes before an event behind the clocks, which
@@ -1458,7 +1479,8 @@ impl Engine {
             // A late event is dropped, or goes to a side output, and the
             // clock of its type moves (see `judge_then_move_clock`).
             let input = inputs.add();
-            let lateness = self.judge_then_move_clock(&event, readable, inputs, input);
+            let clock = (readable, arrival);
+            let lateness = self.judge_then_move_clock(&event, clock, inputs, input);
             let clocked = readable && !matches!(lateness, Lateness::Unread);
             let late = if clocked {
                 self.late_by(&event)
@@ -1514,13 +1536,14 @@ impl Engine {
             }
             // The last output that gives the event gives it whole.
             drop(event);
-            // What the wall clock moves comes after all the event gave.
+            // What the host's clock moves comes after all the event gave.
             if self.idle_grace.is_some() {
                 self.send_emitted(&mut emitted, inputs);
             }
             // And what the event made due itself closes.
             if follows {
-                self.after_event(at, read, inputs, &mut emitted, gate.as_mut())?;
+                let fed = arrival.is_some_and(|arrival| !arrival.given);
+                self.after_event((at, read, fed), inputs, &mut emitted, gate.as_mut())?;
             }
             debug_assert!(self.nothing_due(), "a pass left something due");
             if !emitted.is_empty() || self.turns.is_some() {
@@ -1608,22 +1631,25 @@ impl Engine {
 
     /// What follows an input event stamped `at`, `read` at once by a stream or
     /// not, where something can ([`gate::GateShape::follows`]). With an idle
-    /// grace, a type gone quiet moves on with the wall clock then: before
-    /// the event, what moved so would make an event out of order late. The
-    /// streams that take turns all have one then. What the event made due
-    /// itself closes ([`Self::made_due`]), and the clock of each session
-    /// window per key moves.
+    /// grace, and events whose arrival is when they are `fed`, a type gone quiet
+    /// moves on with the host's clock then: before the event, what moved so
+    /// would make late an event that was only fed late. (An arrival that the
+    /// host gives says how late it came: the quiet types move on before it,
+    /// [`Self::process_batch_sync_at`].) The streams that take turns all have
+    /// one then. What the event made due itself closes ([`Self::made_due`]),
+    /// and the clock of each session window per key moves.
     fn after_event(
         &mut self,
-        at: DateTime<Utc>,
-        read: bool,
+        (at, read, fed): (DateTime<Utc>, bool, bool),
         inputs: &mut Inputs,
         emitted: &mut Vec<Emitted>,
         gate: Option<&mut CloseGate>,
     ) -> Result<(), super::error::EngineError> {
         let made = read && self.made_due(at, gate.as_deref());
-        let quiet =
-            self.idle_grace.is_some() && self.advance_quiet_sources(std::time::Instant::now());
+        let quiet = fed && {
+            let now = self.host_now();
+            self.advance_quiet_sources(now)
+        };
         if quiet {
             self.take_turns(None, inputs)?;
         }
@@ -1633,7 +1659,7 @@ impl Engine {
         if due {
             self.close_passed(inputs, emitted, gate)?;
         } else {
-            // No pass follows what the wall clock moved.
+            // No pass follows what the host's clock moved.
             self.moved.clear();
         }
         if self.gate_shape().sessions {
@@ -1689,11 +1715,11 @@ impl Engine {
     /// Move the clock of an input event's type to its timestamp when later,
     /// or start it there, whether a stream reads the event or every stream
     /// of its type drops it ([`Self::judge_then_move_clock`]). With an idle
-    /// grace set, the type's silence counts from now. A type that no stream
-    /// reads has neither (`false`): what is kept is bounded by the program,
-    /// not by its input. The clock as it stood is left in `clock_was`, for the
-    /// pass that follows.
-    fn observe_source_clock(&mut self, event: &SharedEvent) -> bool {
+    /// grace set, the type's silence counts from its `arrival`. A type that no
+    /// stream reads has neither (`false`): what is kept is bounded by the
+    /// program, not by its input. The clock as it stood is left in `clock_was`,
+    /// for the pass that follows.
+    fn observe_source_clock(&mut self, event: &SharedEvent, arrival: Option<Arrival>) -> bool {
         let has_clock = match self.source_clocks.get_mut(&*event.event_type) {
             Some(clock) => {
                 self.clock_was = *clock;
@@ -1711,22 +1737,8 @@ impl Engine {
                 read
             }
         };
-        if self.idle_grace.is_some() {
-            let now = std::time::Instant::now();
-            self.first_read.get_or_insert((event.timestamp, now));
-            match self.source_seen.get_mut(&*event.event_type) {
-                Some((latest, seen_at)) => {
-                    if event.timestamp > *latest {
-                        *latest = event.timestamp;
-                    }
-                    *seen_at = now;
-                }
-                None if has_clock => {
-                    self.source_seen
-                        .insert(event.event_type.to_string(), (event.timestamp, now));
-                }
-                None => {}
-            }
+        if let (Some(arrival), true) = (arrival, self.idle_grace.is_some()) {
+            self.hear(event, arrival, has_clock);
         }
         has_clock
     }
@@ -1741,8 +1753,8 @@ impl Engine {
     ///
     /// The clock of a step can go back then, this once: that of a type
     /// streams make went by the types feeding them, and that of a type not
-    /// read yet by the wall clock, past the idle grace. The runs it had
-    /// passed end first ([`Self::end_runs_over`]).
+    /// read yet by its silence, past the idle grace. The runs it had passed
+    /// end first ([`Self::end_runs_over`]).
     pub(super) fn start_clock(&mut self, event_type: &str, at: DateTime<Utc>) {
         if self.step_inputs.is_none() {
             self.work_out_step_inputs();
@@ -1781,95 +1793,6 @@ impl Engine {
         if let Some(turns) = &mut self.turns {
             turns.let_clocks_go_back();
         }
-    }
-
-    /// For a live host: once an input event type has sent nothing for
-    /// `grace` of wall-clock time, its event time moves on with the wall
-    /// clock, less the grace (events still in flight may be that late), so
-    /// the windows it feeds close even when it has nothing more to say. A
-    /// brute force on a sparse source is then raised about a grace after its
-    /// window ends, instead of whenever that source speaks again.
-    ///
-    /// `None`, the default, judges a program in event time alone, which a
-    /// replay needs: the same events give the same alerts however fast they
-    /// are fed. [`Self::tick_sync_at`] applies it while nothing arrives.
-    pub fn set_idle_grace(&mut self, grace: Option<std::time::Duration>) {
-        self.idle_grace = grace;
-        if grace.is_none() {
-            self.source_seen.clear();
-            self.first_read = None;
-            self.unread_clock = None;
-            self.first_behind.clear();
-        }
-        self.seed_quiet_sources();
-    }
-
-    /// Start counting silence from now for every type whose clock is known
-    /// but that has not been read since (a restored snapshot, a grace just
-    /// set), and for the types not read yet, from the latest time read.
-    pub(super) fn seed_quiet_sources(&mut self) {
-        if self.idle_grace.is_none() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        for (source, clock) in &self.source_clocks {
-            self.source_seen
-                .entry(source.clone())
-                .or_insert((*clock, now));
-        }
-        if self.first_read.is_none() {
-            if let Some(latest) = self.source_clocks.values().max() {
-                self.first_read = Some((*latest, now));
-            }
-        }
-    }
-
-    /// Move the clock of every type that has been quiet past the grace to
-    /// its latest event time plus the silence beyond the grace, as of `now`.
-    /// Whether one moved that something can wait for.
-    pub(super) fn advance_quiet_sources(&mut self, now: std::time::Instant) -> bool {
-        let Some(grace) = self.idle_grace else {
-            return false;
-        };
-        self.moved.clear();
-        let mut any_moved = false;
-        for (source, (latest, seen_at)) in &self.source_seen {
-            let silent = now.saturating_duration_since(*seen_at);
-            let Some(beyond) = silent.checked_sub(grace) else {
-                continue;
-            };
-            let moved = time_range::add_std(*latest, beyond);
-            let was = self.source_clocks.get(source).copied();
-            if was.is_none_or(|was| moved > was) {
-                self.source_clocks.insert(source.clone(), moved);
-                let was = was.unwrap_or(DateTime::<Utc>::MIN_UTC);
-                self.moved.types.push((Arc::from(source.as_str()), was));
-                any_moved = true;
-            }
-        }
-        // A type not read yet has been quiet since the first event read.
-        self.moved.unread = Some(self.unread_clock.unwrap_or(DateTime::<Utc>::MIN_UTC));
-        self.unread_clock = self.first_read.and_then(|(first, read_at)| {
-            let beyond = now.saturating_duration_since(read_at).checked_sub(grace)?;
-            Some(time_range::add_std(first, beyond))
-        });
-        any_moved || (self.unread_clock.is_some() && self.gate_shape().unread)
-    }
-
-    /// Close, as of `now`, the windows that time has closed while nothing
-    /// arrived: with an idle grace set, a quiet type's event time has moved
-    /// on (see [`Self::set_idle_grace`]). A live host calls it when it has
-    /// had nothing to feed for a while; without a grace it only closes what
-    /// the clocks already passed. What is emitted is collected like the
-    /// output of a batch.
-    pub fn tick_sync_at(
-        &mut self,
-        now: std::time::Instant,
-    ) -> Result<(), super::error::EngineError> {
-        let _running = self.enter();
-        let _outside = super::budget::begin_input(None);
-        self.advance_quiet_sources(now);
-        self.close_windows_sync()
     }
 
     /// Every stream, upstream first: a stream comes after those that give

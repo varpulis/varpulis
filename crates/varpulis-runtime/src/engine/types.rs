@@ -323,6 +323,13 @@ pub struct LossCounters {
     /// `Program`, which takes the hint; an [`crate::Engine`] takes none and
     /// leaves it at 0.
     pub times_unreadable_replaced: u64,
+    /// Events stamped more than a minute after they came: by a clock that is
+    /// ahead, or in a field that is not when they happened. Each is read at its
+    /// arrival, as one that is ahead by less is, which does not count. Only an
+    /// event whose arrival is known counts: the one its host gives
+    /// ([`crate::Engine::process_batch_sync_at`]), or, under an idle grace, when
+    /// it was fed.
+    pub times_ahead: u64,
     /// Events dropped for coming too late: by a stream that declares
     /// `.allowed_lateness()`, before it reads them, when they are stamped
     /// before its clock less that lateness (the other streams of their
@@ -419,6 +426,7 @@ impl LossCounters {
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
+            times_ahead,
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
@@ -439,6 +447,7 @@ impl LossCounters {
             ("statements_without_value", statements_without_value),
             ("times_unreadable", times_unreadable),
             ("times_unreadable_replaced", times_unreadable_replaced),
+            ("times_ahead", times_ahead),
             ("late_events", late_events),
             ("streams_reset", streams_reset),
             ("sequence_steps_out_of_order", sequence_steps_out_of_order),
@@ -466,6 +475,7 @@ impl LossCounters {
             statements_without_value,
             times_unreadable,
             times_unreadable_replaced,
+            times_ahead,
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
@@ -489,6 +499,7 @@ impl LossCounters {
                 times_unreadable_replaced,
                 other.times_unreadable_replaced,
             ),
+            times_ahead: f(times_ahead, other.times_ahead),
             late_events: f(late_events, other.late_events),
             streams_reset: f(streams_reset, other.streams_reset),
             sequence_steps_out_of_order: f(
@@ -1679,12 +1690,13 @@ mod loss_counters_tests {
             statements_without_value: 10,
             times_unreadable: 11,
             times_unreadable_replaced: 12,
-            late_events: 13,
-            streams_reset: 14,
-            sequence_steps_out_of_order: 15,
-            events_read_early: 16,
-            inputs_cut: 17,
-            closure_events_unasked: 18,
+            times_ahead: 13,
+            late_events: 14,
+            streams_reset: 15,
+            sequence_steps_out_of_order: 16,
+            events_read_early: 17,
+            inputs_cut: 18,
+            closure_events_unasked: 19,
         }
     }
 
@@ -1705,9 +1717,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=18).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=19).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 18);
+        assert_eq!(LossCounters::default().iter().count(), 19);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1719,14 +1731,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 13,
+            late_events: 14,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 0, 14, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19]
         );
     }
 }

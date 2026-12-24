@@ -232,6 +232,7 @@ impl Engine {
             // Clocks by type: those of a type nobody reads are left out.
             first_behind_ns: _,
             held,
+            silence: _,
         } = waiting;
         let items = streams.values().map(|stream| stream.items.len());
         let held_here = (streams.len(), items.sum());

@@ -47,6 +47,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   program that changed, whatever it asks and whatever its mode, an event that waits no
   more gives no match, and the others go on.
 
+### Changed (breaking): a host says when an event came, and silence is counted on it
+
+`Program::feed_json_at` and `Program::feed_at` take the arrival of an event: when
+the host's bus stored it, say ([The time of an
+event](docs/language/syntax.md#the-time-of-an-event), [A live
+host](crates/varpulis-engine/README.md#a-live-host)).
+
+- An event is never read at a time later than its arrival. One that a machine
+  whose clock is ahead has stamped is read when it came, and takes the clock of
+  its type no further. It counts in `losses().times_ahead` when it is ahead by
+  more than a minute. An event with no time takes its arrival.
+- Under an idle grace, a type is silent from the arrival of its last event to
+  that of the event at hand, and what the silence has closed by then comes out
+  before that event is read. A backlog read at once gives what the live run
+  gives, however often the host ticks, and so does a program stopped anywhere
+  and restored: a snapshot keeps the arrivals. The type of a `timer()` that the
+  events fire (`TimerClock::EventTime`) is never silent: what waits for it comes
+  with its next event.
+- `Program::tick_at` and `Engine::tick_sync_at` take the time, a `DateTime<Utc>`
+  on the clock of the arrivals, in place of an `Instant`; one before the last
+  moves nothing back. `Program` refuses a tick or an arrival outside years 1677
+  to 2262 (`Error::Time`). `Program::tick` goes by the clock of the machine as
+  the program first read it, then by the time that has gone by since: a clock
+  that is set closes nothing.
+- A host that gives no arrival and sets an idle grace has its events come as it
+  feeds them: one stamped later than the clock of the machine shows is read at
+  that clock's time. With neither, the clock of the machine counts only for an
+  event that has no time.
+- `LossCounters` has a field `times_ahead`. `Engine::process_batch_sync_at` and
+  `EventDecoder::decode_at` are the same for a host that drives an engine itself.
+
 ### Changed (breaking): a constant is held once, and names no result
 
 - Every place that reads a top-level `let` or `const`, in a stream, a pattern, a
@@ -293,8 +324,9 @@ same results at the same calls.
   deadline: after the alerts of other keys whose deadline is later. A window, in
   its stream or in one below, waits for it, once an event of the type that can
   cancel it has been read.
-- One event stamped far ahead takes the clock of its type with it, and what the
-  type starts after it waits that much longer. At the maximum of open runs
+- An event stamped far ahead takes the clock of its type with it in a replay, and
+  what the type starts after it waits that much longer; one whose arrival is known
+  is read when it came. At the maximum of open runs
   (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
   its alert, the earliest first; with `partition by`, at most as many stay open
   past theirs over all the keys.

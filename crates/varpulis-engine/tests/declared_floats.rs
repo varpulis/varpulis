@@ -24,11 +24,11 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{check_refused, refused};
 use serde_json::{json, Value};
-use varpulis_engine::{event_from_json, CompileOptions, Emit, EvalBudget, Event, Program};
+use varpulis_engine::{event_from_json, CompileOptions, Emit, EvalBudget, Event, Program, Utc};
 
 /// Where a number declared `float` may go.
 const FLOATS: &str = r#"
@@ -785,7 +785,7 @@ fn what_an_idle_source_gives_is_held_too() {
     program.set_idle_grace(Some(Duration::from_secs(1)));
     assert!(program.feed(event("T {\"n\": 1}", 0)).unwrap().is_empty());
     let quiet = program
-        .tick_at(Instant::now() + Duration::from_mins(1))
+        .tick_at(Utc::now() + Duration::from_mins(1))
         .unwrap();
     assert_eq!(given(&quiet), [("S".to_string(), json!({"half": 0.5}))]);
 }
