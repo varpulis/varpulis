@@ -726,9 +726,9 @@ fn a_hint_keeps_what_was_meant() {
         ),
         (
             &*matches,
-            "round(match_duration_ms / 1000.0) >= 2s",
-            "a number of seconds: write `round(match_duration_ms / 1000.0) >= 2`",
-            2.0,
+            "round(match_duration_ms / 1000.0) < 2s",
+            "a number of seconds: write `round(match_duration_ms / 1000.0) < 2`",
+            1.0,
         ),
         (
             &*matches,

@@ -3,8 +3,11 @@
 //! Each test constructs a VPL program string, parses it, and runs validation
 //! to verify that the correct diagnostic codes are emitted.
 
+use varpulis_core::span::Span;
 use varpulis_core::validate::support::check_sync_engine_support;
-use varpulis_core::validate::{diagnostic_position, validate, Severity};
+use varpulis_core::validate::{
+    diagnostic_position, validate, Diagnostic, Severity, ValidationResult,
+};
 use varpulis_parser::parse;
 
 // =============================================================================
@@ -1132,6 +1135,20 @@ fn w003_unbounded_kleene_reports_its_cap() {
             "W003 must name the actual cap: {diags:?}\n{sequence}"
         );
     }
+    // Its hint names what stops at the list, and what counts the whole closure.
+    let vpl =
+        "stream S = A as a -> all B as b -> C as c\n    .within(5m)\n    .emit(n: count(b))\n";
+    let found = validate(vpl, &parse(vpl).unwrap()).diagnostics;
+    let of_the_list = found.iter().find(|d| d.code == Some("W003"));
+    let hint = of_the_list.and_then(|d| d.hint.as_deref()).unwrap();
+    for part in [
+        "`b.x` reads the last event",
+        "`count(b)`, `collect(b.x)` and the aggregates over it stop",
+        "under .longest(), `match_count` counts every event of the match",
+        "`_kleene_truncated`",
+    ] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
 }
 
 #[test]
@@ -1447,6 +1464,33 @@ fn validation_result_format_includes_codes() {
         formatted.contains("duplicate"),
         "Formatted output should contain 'duplicate': {formatted}"
     );
+}
+
+#[test]
+fn each_diagnostic_is_written_at_its_place_whatever_comes_before_it() {
+    let source = "\u{feff}\u{e9} = 1\n\nb\u{1d11e} = 2\r\nc";
+    let ends = source.char_indices().map(|(at, _)| at);
+    let places: Vec<usize> = ends.chain([source.len()]).collect();
+    let warning = |at: usize| Diagnostic {
+        severity: Severity::Warning,
+        span: Span { start: at, end: at },
+        message: String::new(),
+        code: None,
+        hint: None,
+        related: Vec::new(),
+    };
+    for first in &places {
+        for second in &places {
+            let diagnostics = vec![warning(*first), warning(*second)];
+            let written = [first, second].map(|at| {
+                let (line, column) = diagnostic_position(source, *at);
+                format!("{line}:{column}: warning\n")
+            });
+            let result = ValidationResult { diagnostics };
+            assert_eq!(result.format(source), written.concat());
+        }
+    }
+    assert_eq!(diagnostic_position(source, source.len()), (4, 2));
 }
 
 #[test]

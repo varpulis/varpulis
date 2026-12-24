@@ -1287,6 +1287,70 @@ impl Expr {
         }
     }
 
+    /// [`each_child`](Self::each_child), to change them.
+    #[doc(hidden)]
+    pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_)
+            | Self::Ident(_) => {}
+            Self::Array(items) => items.iter_mut().for_each(f),
+            Self::Map(entries) => entries.iter_mut().for_each(|(_, value)| f(value)),
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => f(expr),
+            Self::Index { expr, index } => {
+                f(expr);
+                f(index);
+            }
+            Self::Slice { expr, start, end } => {
+                f(expr);
+                for bound in [start, end].into_iter().flatten() {
+                    f(bound);
+                }
+            }
+            Self::Call { func, args } => {
+                f(func);
+                for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                    f(arg);
+                }
+            }
+            Self::Lambda { body, .. } => f(body),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(cond);
+                f(then_branch);
+                f(else_branch);
+            }
+            Self::Coalesce { expr, default } => {
+                f(expr);
+                f(default);
+            }
+            Self::Range { start, end, .. } => {
+                f(start);
+                f(end);
+            }
+            Self::Block { stmts, result } => {
+                for (_, _, value, _) in stmts {
+                    f(value);
+                }
+                f(result);
+            }
+        }
+    }
+
     /// Whether the expression reads the event a pattern captured as
     /// `alias`: `alias.field`, `alias?.field`, `alias[i]`, at any depth.
     ///
