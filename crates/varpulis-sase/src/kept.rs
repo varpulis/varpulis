@@ -90,7 +90,7 @@ impl Place {
 
 /// `at` as one number, in the order of the instants, before 1970 too. One no
 /// count of nanoseconds holds is numbered as the nearest that has one.
-pub(crate) fn instant(at: DateTime<Utc>) -> u64 {
+fn instant(at: DateTime<Utc>) -> u64 {
     let nanos = at.timestamp_nanos_opt().unwrap_or_else(|| {
         if at < DateTime::UNIX_EPOCH {
             i64::MIN

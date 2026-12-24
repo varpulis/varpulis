@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
 use varpulis_engine::{Emit, LossCounters, Program};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{codec, Event, StreamingEventReader};
@@ -454,6 +455,150 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
         ),
     ];
     give(rows);
+}
+
+/// What the condition of a step reads of an event alone is asked once the answer
+/// is needed: when many events wait for it, when a run reads on, or for a
+/// snapshot. It says then what it says to a stream that reads it at each event,
+/// of a declared field, a constant or a function as well.
+#[test]
+fn a_condition_asked_later_says_what_it_says_at_each_event() {
+    const DECLARED: &str = "
+const LIMIT = 3
+const TOWNS = ['Paris', 'Lyon']
+
+event A:
+    k: int
+    n: int
+
+event B:
+    k: int
+    n: int
+    v: int
+    load: float
+    day: timestamp
+    ring: duration
+    city: str
+    geo: {str: str}
+    gone: int
+
+fn heavy(v: int) -> bool:
+    return v > LIMIT
+";
+    let b = |n: i64| {
+        let i = n as usize;
+        let city = ["Paris", "paris", "Lyon", "Rome"][i % 4];
+        let ring = [json!(1500), json!("2500ms"), json!("3s")][i % 3].clone();
+        let mut fields = json!({
+            "k": 1, "n": n, "v": n % 7, "load": n % 5, "ring": ring, "city": city,
+            "day": format!("2026-01-01T0{}:00:00+0{}:00", n % 6, n % 4),
+            "geo": { "city": city },
+        });
+        if n % 4 == 1 {
+            fields["gone"] = json!(n % 3);
+        }
+        fields
+    };
+    let event = |ty: &str, millis: i64, fields: serde_json::Value| {
+        let mut line = json!({ "event_type": ty, "timestamp": millis });
+        let fields = fields.as_object().unwrap().clone();
+        line.as_object_mut().unwrap().extend(fields);
+        events(&line.to_string()).remove(0)
+    };
+    // Past the number that makes a step ask, and few enough to restart after each.
+    for many in [300, 8] {
+        let later = (0..many).map(|n| event("B", 1_000 * n + 1_000, b(n)));
+        let late = (0..many).step_by(3);
+        let late = late.map(|n| event("A", 1_000 * n + 500, json!({ "k": 1, "n": n })));
+        let input: Vec<Event> = later.chain(late).collect();
+        for condition in [
+            "v > 2",
+            "v * 2 + 1 == 7",
+            "not (v > 2)",
+            "v > 5 or city == 'Lyon'",
+            "v in [1, 2, 5]",
+            "v > LIMIT",
+            "city in TOWNS",
+            "load / 2 > 1",
+            "city == 'Paris'",
+            "lower(city) == 'paris'",
+            "len(city) > 4",
+            "regex_match(city, '(?i)^p.*s$')",
+            "geo.city == 'Rome'",
+            "ring > 2s",
+            "day >= '2026-01-01T02:00:00Z'",
+            "gone > 1",
+            "gone is null",
+            "coalesce(gone, 9) > 1",
+            "heavy(v)",
+        ] {
+            let rule = format!(
+                "{DECLARED}
+stream Out = A as a -> B where {condition} and k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+"
+            );
+            let at_each_event = format!(
+                "{DECLARED}
+stream Kept = B
+    .where({condition})
+
+stream Seen = Kept
+    .emit(n: n)
+
+stream Out = A as a -> Kept where k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+"
+            );
+            let given = compile(&at_each_event).feed_batch(input.clone()).unwrap();
+            let (expected, kept): (Vec<_>, Vec<_>) = shown(&given)
+                .into_iter()
+                .partition(|result| result.starts_with("Out "));
+            assert!((1..many as usize).contains(&kept.len()), "{condition}");
+            let given = if many < 10 {
+                calls(&rule, &input).concat()
+            } else {
+                shown(&compile(&rule).feed_batch(input.clone()).unwrap())
+            };
+            assert_eq!(given, expected, "{condition}");
+        }
+    }
+}
+
+/// An event that a condition cannot judge counts where a run waits for it, and
+/// nowhere else: not where the step is asked of it later, nor at a snapshot.
+#[test]
+fn an_event_judged_later_counts_nothing() {
+    let vpl = "
+stream Out = A as a -> B where gone > 1 and k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+";
+    let line = |ty: &str, at: i64| format!("@{at}s {ty} {{ k: 1, n: {at} }}\n");
+    let without: Vec<String> = (10..310).map(|at| line("B", at)).collect();
+    let without = without.concat();
+    let (first, after) = (line("A", 1), line("B", 310));
+    for (input, counted) in [
+        (format!("{first}{without}"), 300),
+        (without.clone(), 0),
+        (format!("{without}{first}"), 0),
+        (format!("{without}{first}{after}"), 1),
+    ] {
+        let mut alone = compile(vpl);
+        let mut beside_snapshots = compile(vpl);
+        for event in events(&input) {
+            for program in [&mut alone, &mut beside_snapshots] {
+                assert!(program.feed(event.clone()).unwrap().is_empty());
+            }
+            beside_snapshots.snapshot().unwrap();
+            assert_eq!(alone.losses(), beside_snapshots.losses(), "{event:?}");
+        }
+        let mut expected = LossCounters::default();
+        expected.filters_without_value = counted;
+        assert_eq!(alone.losses(), expected);
+    }
 }
 
 /// A sequence keeps 10,000 events for a step. A run that starts before the last

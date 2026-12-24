@@ -3,7 +3,7 @@
 //! handed it. What a changed program can use is put back.
 
 use serde_json::{json, Value};
-use varpulis_engine::{CompileOptions, Error, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Error, EvalBudget, Program, TimerClock};
 use varpulis_runtime::codec::deserialize;
 use varpulis_runtime::persistence::EngineCheckpoint;
 
@@ -951,6 +951,66 @@ fn what_a_rule_had_read_ahead_goes_on_under_the_rule_as_it_is_now() {
     assert_eq!(gives("-> B as b", "-> D as b").len(), 0);
     let another = restored("stream S = B\n    .emit(n: n)\n", &snapshot);
     assert_eq!(read(&another)["sase_states"], json!({}));
+}
+
+/// A snapshot has the events that a step's condition lets through, and says the
+/// same whether the step had been asked of them or not.
+#[test]
+fn a_snapshot_says_the_same_whatever_had_been_asked_before() {
+    let vpl = "\
+stream S = A where n > 0 as a
+    -> B where n > 2 as b
+    .within(20s)
+    .emit(a: a.n)
+";
+    // The number of `B`s, before an `A` that comes behind most of them: the first
+    // step refuses it, or it finds its `B`, and the match is over.
+    for many in [30, 300] {
+        let of = |n: i64| {
+            let read = (0..many).map(|i| ("B", 10 + i / 7 - i % 3, i % 5));
+            let read: Vec<_> = read.chain([("A", 11, n)]).collect();
+            let mut snapshot = taken_after(vpl, &read);
+            let after = read.iter().filter(|(_, at, n)| *at > 11 && *n > 2);
+            let held = &mut snapshot["sase_states"]["S"];
+            assert_eq!(
+                held["read_ahead"]["events"].as_array().unwrap().len(),
+                after.count()
+            );
+            assert_eq!(held["active_runs"], json!([]));
+            let counts = ["total_runs_created", "total_runs_completed"];
+            let counts = counts.map(|name| held[name].take());
+            let given = snapshot["output_events_emitted"].take();
+            (snapshot, counts, given)
+        };
+        let ((refused, none, _), (found, one, _)) = (of(0), of(1));
+        assert_eq!((none, one), ([json!(0), json!(0)], [json!(1), json!(1)]));
+        assert_eq!(refused, found);
+    }
+}
+
+/// A step refuses an event whose condition goes past the budget of the program,
+/// for a snapshot too.
+#[test]
+fn a_snapshot_has_what_the_budget_of_the_program_lets_through() {
+    let vpl = "\
+stream S = A as a
+    -> B where len(xs.map(x => x + n)) > 1 as b
+    .within(20s)
+    .emit(a: a.n)
+";
+    let small = EvalBudget::new(100, EvalBudget::DEFAULT.bytes());
+    for (budget, held) in [(EvalBudget::DEFAULT, 6), (small, 3)] {
+        let mut program = compile(vpl);
+        program.set_eval_budget(budget);
+        for (second, long) in [2, 200, 3, 300, 400, 4].into_iter().enumerate() {
+            let event = json!({ "n": 1, "timestamp": 1000 * second, "xs": vec![0; long] });
+            let given = program.feed_json("B", event.to_string().as_bytes());
+            assert!(given.unwrap().is_empty());
+        }
+        let snapshot = read(&program);
+        let events = &snapshot["sase_states"]["S"]["read_ahead"]["events"];
+        assert_eq!(events.as_array().unwrap().len(), held, "{budget:?}");
+    }
 }
 
 /// A snapshot that no engine wrote: what a run, a window, a join or what waits
