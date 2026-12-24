@@ -4268,7 +4268,8 @@ impl SaseEngine {
                 }
             }
             let left = Left::to(&event, past, kept, steps, clocks);
-            let left = left.as_ref();
+            // As in the pass over a list of runs: the loop below has its own.
+            let before = left;
             // The parts of each condition that read the event alone, once
             // in this partition, before any run.
             if parts.waits() {
@@ -4277,7 +4278,7 @@ impl SaseEngine {
                     &partition.runs,
                     partition.index.as_deref(),
                     &late,
-                    left,
+                    before.as_ref(),
                     &event,
                     now,
                     evaluator,
@@ -4289,7 +4290,7 @@ impl SaseEngine {
             let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
             let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
-                index.candidates(&event, refuses, left, &mut woken);
+                index.candidates(&event, refuses, before.as_ref(), &mut woken);
             }
             wake_late(&late, refuses, &mut woken);
             // An absence, or a closure, that ends the pattern gives its match
@@ -4684,7 +4685,9 @@ impl SaseEngine {
             self.wake_kept(&event, None, clocks)
         };
         let left = Left::to(&event, past, &self.kept, self.steps.as_ref(), clocks);
-        let left = left.as_ref();
+        // What comes before the loop reads a copy: nothing points to the
+        // loop's own, which it need not load again for each run.
+        let before = left;
 
         // The parts of each condition that read the event alone, once,
         // before any run.
@@ -4694,7 +4697,7 @@ impl SaseEngine {
                 &self.runs,
                 self.run_index.as_deref(),
                 &late,
-                left,
+                before.as_ref(),
                 &event,
                 now,
                 self.evaluator.as_deref(),
@@ -4706,7 +4709,7 @@ impl SaseEngine {
         let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
         let mut woken = Vec::new();
         if let Some(index) = self.run_index.as_mut() {
-            index.candidates(&event, refuses, left, &mut woken);
+            index.candidates(&event, refuses, before.as_ref(), &mut woken);
         }
         wake_late(&late, refuses, &mut woken);
         let mut pass = OrPass::default();
