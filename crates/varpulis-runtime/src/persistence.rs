@@ -1058,8 +1058,8 @@ pub struct EngineCheckpoint {
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
     /// What the streams have yet to read, what they keep of the order they read
-    /// in, and how late what a silence left comes: `None` while there is none of
-    /// it.
+    /// in, how late what a silence left comes, and how long each type had been
+    /// silent: `None` while there is none of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }
@@ -1089,6 +1089,25 @@ pub struct WaitingCheckpoint {
     /// all: one left out on the way is missed.
     #[serde(default)]
     pub(crate) held: Option<(usize, usize)>,
+    /// How long each type had been silent. It stays the last field, or MessagePack
+    /// reads the field after it in its place: a snapshot of a host that gives no
+    /// arrival has none, and leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silence: Option<SilenceCheckpoint>,
+}
+
+/// How long each type had been silent, on the arrivals that the host gives with
+/// the events: when the last of it came, in nanoseconds since the epoch. An
+/// engine that has no place for it counts silence from its restore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SilenceCheckpoint {
+    /// For each type read, the latest time read and the latest arrival.
+    pub(crate) types_ns: HashMap<String, (i64, i64)>,
+    /// The time and the arrival of the first event read, whatever its type.
+    pub(crate) first_ns: Option<(i64, i64)>,
+    /// The clock of a type not read yet, once it has been silent past the idle
+    /// grace.
+    pub(crate) unread_ns: Option<i64>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1179,7 +1198,7 @@ impl EngineCheckpoint {
     pub(crate) fn version_needed(&self) -> u32 {
         let mut patterns = self.sase_states.values();
         let mut joins = self.join_states.values();
-        let of_version_3 = self.waiting.is_some()
+        let of_version_3 = (self.waiting.as_ref()).is_some_and(WaitingCheckpoint::is_of_version_3)
             || patterns.any(SaseCheckpoint::is_of_version_3)
             || joins.any(|join| !join.unmatched.is_empty());
         if of_version_3 {
@@ -1332,6 +1351,22 @@ impl EngineCheckpoint {
 }
 
 impl WaitingCheckpoint {
+    /// Whether an engine that has no place for it would go on wrongly without
+    /// it: it holds more than the silence, which such an engine counts from its
+    /// restore.
+    pub(crate) fn is_of_version_3(&self) -> bool {
+        let Self {
+            events,
+            budgets: _,
+            streams,
+            numbers: _,
+            first_behind_ns,
+            held: _,
+            silence: _,
+        } = self;
+        !events.is_empty() || !streams.is_empty() || !first_behind_ns.is_empty()
+    }
+
     /// [`EngineCheckpoint::check_contents`]'s test for what waits.
     fn within(&self) -> Result<(), StoreError> {
         let Self {
@@ -1341,6 +1376,7 @@ impl WaitingCheckpoint {
             numbers: _,
             first_behind_ns: _,
             held: _,
+            silence: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {

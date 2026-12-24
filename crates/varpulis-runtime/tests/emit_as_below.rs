@@ -21,7 +21,7 @@
 //! stream as a reader of an `.emit as` type is, and gives the same.
 
 use std::collections::BTreeMap;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -418,7 +418,7 @@ fn run_src(src: &str, input: &[Event], path: Path) -> Gives {
     }
     if matches!(path, Path::Idle) {
         engine
-            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .tick_sync_at(Utc::now() + StdDuration::from_hours(1))
             .unwrap();
         out.extend(engine.take_collected_outputs());
     }
@@ -1185,7 +1185,7 @@ fn the_idle_grace_moves_a_clock_that_a_dropped_event_started() {
             );
         }
         engine
-            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .tick_sync_at(Utc::now() + StdDuration::from_hours(1))
             .unwrap();
         let at_tick = engine.take_collected_outputs();
         engine.flush_end_of_input_sync().unwrap();

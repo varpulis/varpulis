@@ -1551,7 +1551,7 @@ fn what_time_gives_goes_by_the_tos_of_its_stream() {
     for fed in ["T@6000 n=1 region=eu", "T@7000 n=2 region=us"] {
         assert!(program.feed(event(fed)).unwrap().is_empty());
     }
-    let quiet = std::time::Instant::now() + std::time::Duration::from_mins(1);
+    let quiet = Utc::now() + std::time::Duration::from_mins(1);
     assert_eq!(
         show(program.tick_at(quiet).unwrap()),
         [

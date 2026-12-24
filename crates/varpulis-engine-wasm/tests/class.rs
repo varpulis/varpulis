@@ -357,9 +357,9 @@ fn a_refused_array_counts_no_loss() {
     assert_eq!(read(&engine.losses())["inputs_cut"], 1, "a new program");
 }
 
-/// A page reads every counter of the engine under its name, but two that stay
-/// at 0 for it: it gives an event no time but the one the event carries, and
-/// no stream starts over.
+/// A page reads every counter of the engine under its name, but those that stay
+/// at 0 for it: it gives an event no time but the one the event carries, nor
+/// when it came, and no stream starts over.
 #[test]
 fn every_counter_of_the_engine_comes_out_under_its_name() {
     let mut counters = LossCounters::default();
@@ -384,7 +384,9 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         *counter = n;
     }
     let want: BTreeMap<&str, u64> = (counters.iter())
-        .filter(|(name, _)| !["streams_reset", "times_unreadable_replaced"].contains(name))
+        .filter(|(name, _)| {
+            !["streams_reset", "times_unreadable_replaced", "times_ahead"].contains(name)
+        })
         .collect();
     assert!(want.values().all(|n| *n > 0), "one is not set: {want:?}");
     let given = serde_json::to_value(simulate::Losses::from(counters)).unwrap();

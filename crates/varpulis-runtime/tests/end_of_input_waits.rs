@@ -18,7 +18,7 @@
 //! or feed, dated at or after them, and the waits only their time passes,
 //! with what those reach below.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -322,7 +322,7 @@ fn an_idle_clock_completes_a_wait_before_a_later_result_unless_a_watermark_holds
         // The clocks move on by 11.5 seconds: those of the sales and of the
         // clicks pass 12 s, and not 15 seconds past the deadline.
         engine
-            .tick_sync_at(Instant::now() + Duration::from_millis(12_500))
+            .tick_sync_at(Utc::now() + Duration::from_millis(12_500))
             .unwrap();
         let ticked = engine.take_collected_outputs();
         engine.flush_end_of_input_sync().unwrap();

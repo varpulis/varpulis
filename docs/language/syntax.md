@@ -703,6 +703,27 @@ count, and a `timer()` fire does not. `timestamp` has no value on it, and
 it counts in the `times_unreadable` loss counter. Naming the field that
 holds the time, or its format, is not possible yet.
 
+No event is read at a time later than its arrival, where the engine is told
+when it came: nothing happens after it has come. A host that embeds the engine
+gives the arrival with the event (`Program::feed_json_at`,
+`Program::feed_at`): the time its bus stored the message, say, which is the
+same however late the message is read.
+
+| The event's fields and its host give | With an arrival | Without |
+|---|---|---|
+| a time before the arrival, however far back | that time | that time |
+| a time after it, from a clock that is ahead | the arrival | that time |
+| no time | the arrival | now |
+| none in an accepted form | as above, and never after the arrival | as above |
+
+An event stamped more than a minute after it came counts in the `times_ahead`
+loss counter: the clock of what stamped it is ahead, or the field is not when
+it happened. Under an idle grace
+([When windows close](../reference/windows-aggregations.md#when-windows-close)),
+an event that comes without an arrival has come as it is fed, by the clock of
+the machine. With neither, as in `varpulis simulate`, an event keeps the time it
+is stamped, and one stamped a day ahead takes the clock of its type there.
+
 An event file has a clock, which stands for the arrival: an event with none
 of these fields is at the time of the line before it. An `@` or a `BATCH`
 gives the time in place of the fields, and one past 2262 gives none. See

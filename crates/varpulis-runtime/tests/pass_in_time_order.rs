@@ -18,7 +18,7 @@
 //! type has reached is late, and the lateness rules apply to it as to an
 //! input event.
 
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -391,7 +391,7 @@ stream WB = B
     }
     let before = out.len();
     engine
-        .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+        .tick_sync_at(Utc::now() + StdDuration::from_hours(1))
         .unwrap();
     out.extend(engine.take_collected_outputs());
     let tick = &out[before..];
@@ -496,7 +496,7 @@ fn the_idle_clock_closes_a_window_between_the_absences_above_it() {
         of(&out, &["G", "W"])
     );
     engine
-        .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+        .tick_sync_at(Utc::now() + StdDuration::from_hours(1))
         .unwrap();
     out.extend(engine.take_collected_outputs());
     interleaved(&out, "the idle clock");
@@ -518,7 +518,7 @@ fn a_window_an_earlier_pass_opened_closes_between_the_absences_above_it() {
         out.extend(engine.process_batch_sync_collect(vec![e]).unwrap());
     }
     engine
-        .tick_sync_at(Instant::now() + StdDuration::from_secs(614))
+        .tick_sync_at(Utc::now() + StdDuration::from_secs(614))
         .unwrap();
     out.extend(engine.take_collected_outputs());
     let shown = of(&out, &["G", "W"]);
@@ -526,7 +526,7 @@ fn a_window_an_earlier_pass_opened_closes_between_the_absences_above_it() {
     assert!(of(&out, &["W"]).is_empty(), "{shown:?}");
     out.clear();
     engine
-        .tick_sync_at(Instant::now() + StdDuration::from_secs(1209))
+        .tick_sync_at(Utc::now() + StdDuration::from_secs(1209))
         .unwrap();
     out.extend(engine.take_collected_outputs());
     let shown = of(&out, &["G", "W"]);

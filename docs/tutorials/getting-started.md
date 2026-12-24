@@ -91,16 +91,20 @@ assert_eq!(emits[0].to_json()["rule"], "lateral_movement");
 A payload's `@timestamp` (RFC 3339), else its `timestamp` (epoch
 milliseconds or RFC 3339), else its `ts` (epoch milliseconds), is the
 event's time; a string `event_type` names its type, else the one you pass.
-If your bus knows when it wrote each payload,
-`program.feed_json_with_time(event_type, payload, TimeHint::Fallback(written))`
-gives that time to a payload whose fields give none.
+If your bus knows when it stored each payload,
+`program.feed_json_at(event_type, payload, TimeHint::None, stored)` says when it
+came: a payload whose fields give no time takes that one, and none is read at a
+later time, so a machine whose clock is ahead closes no window early. A live
+host sets an idle grace as well, for what waits on a source that goes quiet
+([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 `program.snapshot()` gives you the engine's state as bytes — open sequences
 with their deadlines, windows, joins — and `restore()` puts it back into a
 fresh program of the same source. A program that has no place for what it
 holds, because a step or the length of a window changed, refuses it, names the
 stream, and stays as it was. A rule that holds nothing at the time can change,
 or go: the others go on. Start the program without a snapshot that it refuses,
-or give it its state back: feed it again the events you kept, as far back as
+or give it its state back: feed it again the events you kept, in the order they
+came, each with its arrival, as far back as
 `program.reach()` says where they come in order within their type, or late by
 no more than the `.watermark()`, and by how much more where yours can come
 later. Drop the results that come out of them, which you have had already: from

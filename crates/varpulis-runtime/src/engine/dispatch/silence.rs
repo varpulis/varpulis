@@ -1,0 +1,458 @@
+//! When events come, and how long a type has been silent.
+//!
+//! An event has a time, when it happened, and an arrival, when it came. A host
+//! that knows the arrival gives it ([`Engine::process_batch_sync_at`]): when
+//! its bus stored the message, say, so that a message read again, or hours
+//! late, arrived when it did the first time.
+//!
+//! - Nothing happens after it has come: an event stamped later than its
+//!   arrival is read at its arrival ([`Engine::hold_to`]).
+//! - Silence is counted on arrivals. With an idle grace
+//!   ([`Engine::set_idle_grace`]), a type has been silent since its last event
+//!   came, and a type not read yet since the first event of any type did, up
+//!   to the arrival of the event at hand, or to the time the host tells when
+//!   nothing comes ([`Engine::tick_sync_at`]). So what silence closes depends
+//!   on what came, and when, and on nothing else: neither on how fast the
+//!   events are fed, nor on how often the host ticks, nor on a restart, since
+//!   a snapshot keeps the arrivals.
+//!
+//! Where the host gives no arrival, an event arrives as it is fed, by the
+//! host's own clock ([`HostClock`]), under an idle grace alone: without one, it
+//! has none.
+
+use std::time::Instant;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use tracing::warn;
+use varpulis_core::time_range;
+
+use super::super::budget;
+use super::super::error::EngineError;
+use super::super::output::Output;
+use super::Engine;
+use crate::event::Event;
+use crate::persistence::SilenceCheckpoint;
+
+/// How far ahead of its arrival an event is stamped before it counts in
+/// [`crate::engine::LossCounters::times_ahead`]: the clocks of two machines
+/// drift apart by less.
+const DRIFT: TimeDelta = TimeDelta::minutes(1);
+
+/// When an input event came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Arrival {
+    pub(super) at: DateTime<Utc>,
+    /// Whether the host says so. It is when the event was fed otherwise, by
+    /// [`HostClock`].
+    pub(super) given: bool,
+}
+
+impl Arrival {
+    /// `time`, no later than this arrival.
+    #[inline]
+    pub(super) fn hold(self, time: DateTime<Utc>) -> DateTime<Utc> {
+        if time <= self.at {
+            return time;
+        }
+        if self.given {
+            return self.at;
+        }
+        // The host's clock is behind the wall clock once the machine has slept
+        // or its clock was set forward, and the event may be right.
+        time.min(self.at.max(Utc::now()))
+    }
+}
+
+/// What has come of an input event type, or first of any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Heard {
+    /// The latest time read.
+    latest: DateTime<Utc>,
+    /// The latest arrival.
+    arrival: Arrival,
+}
+
+impl Heard {
+    /// Another event of the type, stamped `at`, came at `arrival`. One that
+    /// came before the last, as a message that is read again does, leaves the
+    /// silence as it is.
+    fn hear(&mut self, at: DateTime<Utc>, arrival: Arrival) {
+        self.latest = self.latest.max(at);
+        self.arrival = if arrival.given && !self.arrival.given {
+            arrival
+        } else {
+            Arrival {
+                at: self.arrival.at.max(arrival.at),
+                given: arrival.given,
+            }
+        };
+    }
+
+    /// Where the clock of the type stands at `now`, once it has been silent
+    /// past `grace`: at the latest time read, plus the silence beyond the
+    /// grace.
+    fn silent_until(
+        &mut self,
+        now: DateTime<Utc>,
+        grace: std::time::Duration,
+    ) -> Option<DateTime<Utc>> {
+        // Not given, it is when this process fed the event or took it from a
+        // snapshot, which can be long after the time that the host tells: a
+        // host that reads what came while it was down. The silence starts with
+        // the first time told.
+        if !self.arrival.given && now < self.arrival.at {
+            self.arrival.at = now;
+        }
+        let silent = (now - self.arrival.at).to_std().ok()?;
+        let beyond = silent.checked_sub(grace)?;
+        Some(time_range::add_std(self.latest, beyond))
+    }
+
+    /// For a snapshot, in nanoseconds since the epoch, when the host gave the
+    /// arrival.
+    fn saved(&self) -> Option<(i64, i64)> {
+        let at = [self.latest, self.arrival.at].map(time_range::nanos);
+        self.arrival.given.then_some((at[0], at[1]))
+    }
+
+    const fn restored((latest_ns, arrival_ns): (i64, i64)) -> Self {
+        Self {
+            latest: DateTime::from_timestamp_nanos(latest_ns),
+            arrival: Arrival {
+                at: DateTime::from_timestamp_nanos(arrival_ns),
+                given: true,
+            },
+        }
+    }
+}
+
+/// The clock of a host that says of no event when it came: one reading of the
+/// wall clock, then what an [`Instant`] has counted. A wall clock that is set,
+/// back or forward, moves nothing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostClock {
+    from: DateTime<Utc>,
+    since: Instant,
+}
+
+impl HostClock {
+    fn start() -> Self {
+        Self {
+            from: Utc::now(),
+            since: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        time_range::add_std(self.from, self.since.elapsed())
+    }
+}
+
+/// The silence of a snapshot, put back before the host has set an idle grace.
+#[derive(Debug, Clone)]
+pub(crate) struct SilenceKept {
+    saved: SilenceCheckpoint,
+    /// How many events the engine had read: it is of no use once one more is.
+    events: u64,
+}
+
+impl Engine {
+    /// [`Self::process_batch_sync`], for events that came at `arrival`, as
+    /// their host knows it: when its bus stored them, say.
+    ///
+    /// An event stamped later than `arrival` is read at `arrival`: nothing
+    /// happens after it has come. It counts in
+    /// [`LossCounters::times_ahead`](super::super::LossCounters::times_ahead)
+    /// when it is stamped more than a minute later. One with no usable time is
+    /// placed at the latest time read of its type, else of any type, else at
+    /// its arrival, and never after its arrival.
+    ///
+    /// With an idle grace set, silence is counted on the arrivals, and what it
+    /// had closed by `arrival` closes before the events are read, as if the
+    /// host had called [`Self::tick_sync_at`] with `arrival` just before. So
+    /// the results are the same, whatever the number of ticks and however fast
+    /// the events are fed. Events are given in the order they came: one that
+    /// came before the last moves nothing back.
+    ///
+    /// The clock of the machine counts for nothing. An `arrival` outside the
+    /// clocks' range (years 1677 to 2262) is none, and the events are read as
+    /// [`Self::process_batch_sync`] reads them.
+    pub fn process_batch_sync_at(
+        &mut self,
+        events: Vec<Event>,
+        arrival: DateTime<Utc>,
+    ) -> Result<(), EngineError> {
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
+        let given = Some(arrival).filter(|&at| time_range::holds(at));
+        if let (Some(arrival), false) = (given, events.is_empty()) {
+            if self.advance_quiet_sources(arrival) {
+                self.close_windows_sync()?;
+            }
+            self.moved.clear();
+        }
+        self.process(events, given)
+    }
+
+    /// [`Self::process_batch_sync_outputs`] for the events that the host's
+    /// timers fired as it told them the time `now`. They are its own: none is
+    /// ahead of its arrival. In a program whose events come with their
+    /// arrivals, the type of each has been silent since `now`, and no other type
+    /// moves on.
+    #[doc(hidden)]
+    pub fn process_fired_outputs(
+        &mut self,
+        events: Vec<Event>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Output>, EngineError> {
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
+        self.collected_outputs.clear();
+        let mut heard = self.source_seen.values();
+        let arrivals_given = heard.any(|heard| heard.arrival.given);
+        self.process(events, arrivals_given.then_some(now))?;
+        Ok(self.take_outputs())
+    }
+
+    /// When an input event comes: at the time `given`, or now under an idle
+    /// grace. `None` where nothing goes by it.
+    #[inline]
+    pub(super) fn arrival(&mut self, given: Option<DateTime<Utc>>) -> Option<Arrival> {
+        match given {
+            Some(at) => Some(Arrival { at, given: true }),
+            None if self.idle_grace.is_some() => Some(Arrival {
+                at: self.host_now(),
+                given: false,
+            }),
+            None => None,
+        }
+    }
+
+    /// The time on the host's own clock.
+    #[inline(never)]
+    pub(in super::super) fn host_now(&mut self) -> DateTime<Utc> {
+        let clock = self.host_clock.get_or_insert_with(HostClock::start);
+        clock.now()
+    }
+
+    /// Hold `event`, fed next, to when it comes ([`Self::hold_to`]): for a
+    /// host that reads its time first.
+    #[doc(hidden)]
+    pub fn hold_to_arrival(&mut self, event: &mut Event, given: Option<DateTime<Utc>>) {
+        let given = given.filter(|&at| time_range::holds(at));
+        if let Some(arrival) = self.arrival(given) {
+            self.hold_to(event, arrival);
+        }
+    }
+
+    /// Hold the time of `event` to its `arrival`. An event with no usable time
+    /// stands at its arrival until [`Engine::place`] places it. What a
+    /// `timer()` fires is stamped by the host, when it is due, and stays there.
+    pub(super) fn hold_to(&mut self, event: &mut Event, arrival: Arrival) {
+        if event.time_unreadable() {
+            if arrival.given {
+                event.timestamp = arrival.at;
+            }
+            return;
+        }
+        let at = arrival.hold(event.timestamp);
+        if at == event.timestamp || (!arrival.given && self.is_timer_event(&event.event_type)) {
+            return;
+        }
+        if event.timestamp - at > DRIFT {
+            self.note_ahead(event, at);
+        }
+        event.timestamp = at;
+    }
+
+    /// Count `event`, which came at `arrival` and is stamped later. Its type is
+    /// a text of the input: the log has it in quotes, escaped.
+    #[cold]
+    fn note_ahead(&mut self, event: &Event, arrival: DateTime<Utc>) {
+        self.times_ahead += 1;
+        if self.times_ahead.is_power_of_two() {
+            warn!(
+                event_type = ?event.event_type,
+                time = %event.timestamp,
+                %arrival,
+                times_ahead = self.times_ahead,
+                "an event is stamped after it came, and is read at its arrival: the clock of what \
+                 stamped it is ahead, or the field is not when it happened"
+            );
+        }
+    }
+
+    /// `event`, whose type has a clock or not, came at `arrival`: the silence
+    /// of its type starts again, and that of the types not read yet starts with
+    /// the first event.
+    pub(super) fn hear(&mut self, event: &Event, arrival: Arrival, has_clock: bool) {
+        let heard = Heard {
+            latest: event.timestamp,
+            arrival,
+        };
+        // An arrival that the host gives takes the place of one it did not.
+        let first = self.first_read.as_ref();
+        if first.is_none_or(|first| arrival.given && !first.arrival.given) {
+            self.first_read = Some(heard);
+        }
+        match self.source_seen.get_mut(&*event.event_type) {
+            Some(last) => last.hear(event.timestamp, arrival),
+            None if has_clock => {
+                self.source_seen.insert(event.event_type.to_string(), heard);
+            }
+            None => {}
+        }
+    }
+
+    /// For a live host: once an input event type has sent nothing for `grace`,
+    /// its event time moves on with the time that goes by, less the grace
+    /// (events still in flight may be that late), so the windows it feeds
+    /// close even when it has nothing more to say. A brute force on a sparse
+    /// source is then raised about a grace after its window ends, instead of
+    /// whenever that source speaks again.
+    ///
+    /// A host that gives the arrival of each event
+    /// ([`Self::process_batch_sync_at`]) tells the time that goes by with it,
+    /// and with [`Self::tick_sync_at`] while nothing comes. For one that gives
+    /// none, it is that of the machine: silence is counted on its clock, from
+    /// when an event is fed, and an event stamped after that is read at the
+    /// time it is fed.
+    ///
+    /// `None`, the default, judges a program in event time alone.
+    pub fn set_idle_grace(&mut self, grace: Option<std::time::Duration>) {
+        self.idle_grace = grace;
+        if grace.is_none() {
+            self.forget_silence();
+            self.first_behind.clear();
+        } else if let Some(kept) = self.silence_kept.take() {
+            if kept.events == self.events_processed {
+                self.take_up_silence(&kept.saved);
+            }
+        }
+        self.seed_quiet_sources();
+    }
+
+    fn forget_silence(&mut self) {
+        self.source_seen.clear();
+        self.first_read = None;
+        self.unread_clock = None;
+    }
+
+    /// Start counting silence from now for every type whose clock is known
+    /// but whose last event is not (a snapshot without arrivals, a grace just
+    /// set), and for the types not read yet, from the latest time read.
+    fn seed_quiet_sources(&mut self) {
+        let Some(arrival) = self.arrival(None) else {
+            return;
+        };
+        for (source, clock) in &self.source_clocks {
+            self.source_seen.entry(source.clone()).or_insert(Heard {
+                latest: *clock,
+                arrival,
+            });
+        }
+        if self.first_read.is_none() {
+            let latest = self.source_clocks.values().copied().max();
+            self.first_read = latest.map(|latest| Heard { latest, arrival });
+        }
+    }
+
+    /// Move the clock of every type that has been quiet past the grace to
+    /// its latest event time plus the silence beyond the grace, as of `now`.
+    /// Whether one moved that something can wait for. None goes back, where
+    /// `now` is before the last.
+    pub(in super::super) fn advance_quiet_sources(&mut self, now: DateTime<Utc>) -> bool {
+        let Some(grace) = self.idle_grace else {
+            return false;
+        };
+        self.moved.clear();
+        let mut any_moved = false;
+        for (source, heard) in &mut self.source_seen {
+            let Some(moved) = heard.silent_until(now, grace) else {
+                continue;
+            };
+            let was = self.source_clocks.get(source).copied();
+            if was.is_none_or(|was| moved > was) {
+                self.source_clocks.insert(source.clone(), moved);
+                let was = was.unwrap_or(DateTime::<Utc>::MIN_UTC);
+                self.moved.types.push((source.as_str().into(), was));
+                any_moved = true;
+            }
+        }
+        // A type not read yet has been quiet since the first event read.
+        self.moved.unread = Some(self.unread_clock.unwrap_or(DateTime::<Utc>::MIN_UTC));
+        let first = self.first_read.as_mut();
+        let unread = first.and_then(|first| first.silent_until(now, grace));
+        // `None` is before any time.
+        self.unread_clock = self.unread_clock.max(unread);
+        any_moved || (self.unread_clock.is_some() && self.gate_shape().unread)
+    }
+
+    /// Close, as of `now`, the windows that time has closed while nothing
+    /// arrived: with an idle grace set, a quiet type's event time has moved
+    /// on (see [`Self::set_idle_grace`]). A live host calls it when it has
+    /// had nothing to feed for a while; without a grace it only closes what
+    /// the clocks already passed. What is emitted is collected like the
+    /// output of a batch.
+    ///
+    /// `now` is on the clock of the arrivals ([`Self::process_batch_sync_at`]),
+    /// or on the host's own when it gives none, and every event that came
+    /// before it has been given: a type that has one left to give is silent
+    /// until then. A `now` before the last, or before the last arrival, moves
+    /// nothing back; one outside the clocks' range (years 1677 to 2262) moves
+    /// nothing.
+    pub fn tick_sync_at(&mut self, now: DateTime<Utc>) -> Result<(), EngineError> {
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
+        if time_range::holds(now) {
+            self.advance_quiet_sources(now);
+        }
+        self.close_windows_sync()
+    }
+
+    /// The silence as it stands, for a snapshot: `None` without an idle grace,
+    /// and where the host gave no arrival. The silence of such a host starts
+    /// again with its next process: the time it was down is none of its
+    /// sources', and what they sent then is still to be read.
+    pub(in super::super) fn silence_checkpoint(&self) -> Option<SilenceCheckpoint> {
+        self.idle_grace?;
+        let types = self.source_seen.iter();
+        let types = types.filter_map(|(source, heard)| Some((source.clone(), heard.saved()?)));
+        let saved = SilenceCheckpoint {
+            types_ns: types.collect(),
+            first_ns: self.first_read.as_ref().and_then(Heard::saved),
+            unread_ns: self.unread_clock.map(time_range::nanos),
+        };
+        (!saved.types_ns.is_empty() || saved.first_ns.is_some()).then_some(saved)
+    }
+
+    /// The silence goes on as it stood in a snapshot, `saved`, or counts from
+    /// now for what the snapshot does not say. With no idle grace set yet, it
+    /// is kept for the grace that the host sets before it feeds an event.
+    pub(in super::super) fn restore_silence(&mut self, saved: Option<&SilenceCheckpoint>) {
+        self.forget_silence();
+        self.silence_kept = None;
+        if let Some(saved) = saved {
+            if self.idle_grace.is_some() {
+                self.take_up_silence(saved);
+            } else {
+                self.silence_kept = Some(Box::new(SilenceKept {
+                    saved: saved.clone(),
+                    events: self.events_processed,
+                }));
+            }
+        }
+        self.seed_quiet_sources();
+    }
+
+    /// The silence of the types that this program reads, as it stood.
+    fn take_up_silence(&mut self, saved: &SilenceCheckpoint) {
+        let types = saved.types_ns.iter();
+        self.source_seen = types
+            .filter(|(source, _)| self.source_clocks.contains_key(*source))
+            .map(|(source, at)| (source.clone(), Heard::restored(*at)))
+            .collect();
+        self.first_read = saved.first_ns.map(Heard::restored);
+        self.unread_clock = saved.unread_ns.map(DateTime::from_timestamp_nanos);
+    }
+}

@@ -7,8 +7,9 @@
 mod common;
 
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use chrono::Utc;
 use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
@@ -182,7 +183,7 @@ fn a_close_has_the_patterns_of_the_program_compiled() {
     let closes: [fn(&mut varpulis_runtime::Engine); 3] = [
         |engine| engine.flush_watermark_sync().unwrap(),
         |engine| engine.flush_end_of_input_sync().unwrap(),
-        |engine| engine.tick_sync_at(Instant::now()).unwrap(),
+        |engine| engine.tick_sync_at(Utc::now()).unwrap(),
     ];
     for (i, close) in closes.into_iter().enumerate() {
         let patterns = [

@@ -35,6 +35,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -280,7 +281,36 @@ impl EventDecoder {
         payload: &[u8],
         hint: TimeHint,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
-        let decoded = self.read_exact(default_event_type, payload, hint)?;
+        self.decode_told(default_event_type, payload, Told::hint(hint))
+    }
+
+    /// [`EventDecoder::decode_with_time`], for an event that came at
+    /// `arrival`, as its host knows it: when its bus stored the payload, say.
+    ///
+    /// An event that has no time otherwise is placed at `arrival`, where
+    /// [`EventDecoder::decode`] places it at the time the machine's clock
+    /// shows; that clock is not read. The time that the hint or the fields
+    /// give stands, even one later than `arrival`: the engine holds it to its
+    /// arrival as the event is fed. An arrival outside years 1677 to 2262 is
+    /// none ([`crate::time_range::holds`]).
+    pub fn decode_at(
+        &mut self,
+        default_event_type: &str,
+        payload: &[u8],
+        hint: TimeHint,
+        arrival: DateTime<Utc>,
+    ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        let arrival = Some(arrival).filter(|&at| crate::time_range::holds(at));
+        self.decode_told(default_event_type, payload, Told { hint, arrival })
+    }
+
+    fn decode_told(
+        &mut self,
+        default_event_type: &str,
+        payload: &[u8],
+        told: Told,
+    ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        let decoded = self.read_exact(default_event_type, payload, told)?;
         self.count_cut(&decoded.0);
         Ok(decoded)
     }
@@ -295,7 +325,7 @@ impl EventDecoder {
         hint: TimeHint,
         type_of: impl FnOnce(&Event) -> Option<Arc<str>>,
     ) -> Result<Option<(Event, TimeTaken)>, serde_json::Error> {
-        let (mut event, taken) = self.read_exact(NO_EVENT_TYPE, payload, hint)?;
+        let (mut event, taken) = self.read_exact(NO_EVENT_TYPE, payload, Told::hint(hint))?;
         if &*event.event_type == NO_EVENT_TYPE {
             let Some(event_type) = type_of(&event) else {
                 return Ok(None);
@@ -311,18 +341,18 @@ impl EventDecoder {
         &mut self,
         default_event_type: &str,
         payload: &[u8],
-        hint: TimeHint,
+        told: Told,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
         // The first payload leaves the type of its event.
         if self.texts.is_empty() && !self.types.is_empty() {
             self.texts.resize_with(TEXTS_KEPT, Kept::default);
         }
-        let mut decoded = self.read(default_event_type, payload, hint);
+        let mut decoded = self.read(default_event_type, payload, told);
         // The JSON reader gives an integer that no `u64` holds as a float,
         // which has lost its last digits, and refuses one past the floats.
         if self.past_u64 || decoded.is_err() {
             if let Some(payload) = long_integers_as_text(payload) {
-                decoded = self.read(default_event_type, &payload, hint).or(decoded);
+                decoded = self.read(default_event_type, &payload, told).or(decoded);
             }
         }
         decoded
@@ -347,7 +377,7 @@ impl EventDecoder {
         &mut self,
         default_event_type: &str,
         payload: &[u8],
-        hint: TimeHint,
+        told: Told,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
         self.cut = None;
         self.past_u64 = false;
@@ -355,7 +385,7 @@ impl EventDecoder {
         let decoded = EventSeed {
             decoder: self,
             default_event_type,
-            hint,
+            told,
         }
         .deserialize(&mut de)?;
         de.end()?;
@@ -542,10 +572,33 @@ pub(crate) fn is_long_integer(number: &[u8]) -> bool {
 // Top-level seed: a JSON document → Event
 // ---------------------------------------------------------------------------
 
+/// What the host says of a payload's time.
+#[derive(Clone, Copy)]
+struct Told {
+    hint: TimeHint,
+    /// When the payload came, inside the range of the clocks.
+    arrival: Option<DateTime<Utc>>,
+}
+
+impl Told {
+    const fn hint(hint: TimeHint) -> Self {
+        Self {
+            hint,
+            arrival: None,
+        }
+    }
+
+    /// Where an event with no usable time is placed: when it came, which is
+    /// now where the host does not say.
+    fn arrived(self) -> DateTime<Utc> {
+        self.arrival.unwrap_or_else(Utc::now)
+    }
+}
+
 struct EventSeed<'a, 'b> {
     decoder: &'a mut EventDecoder,
     default_event_type: &'b str,
-    hint: TimeHint,
+    told: Told,
 }
 
 impl<'de> DeserializeSeed<'de> for EventSeed<'_, '_> {
@@ -652,7 +705,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         let flag = flag_slot
             .and_then(|i| data.get_index(i))
             .is_some_and(|(_, v)| matches!(v, crate::Value::Bool(true)));
-        let taken = crate::event_time::take_time(self.hint, flag, || {
+        let taken = crate::event_time::take_time(self.told.hint, flag, || {
             crate::event_time::event_time(|i, _| {
                 let (_, value) = data.get_index(time_slots[i]?)?;
                 Some(crate::event_time::TimeValue::of(value))
@@ -667,7 +720,8 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
                 Event::from_fields_with_timestamp(event_type, ts, data)
             }
             TimeTaken::Fields(other) => {
-                let mut event = Event::from_fields(event_type, data);
+                let at = self.told.arrived();
+                let mut event = Event::from_fields_with_timestamp(event_type, at, data);
                 crate::event_time::stamp(&mut event, other);
                 event
             }
@@ -689,11 +743,12 @@ impl EventSeed<'_, '_> {
     /// time field.
     fn empty_event(self) -> (Event, TimeTaken) {
         let event_type = self.decoder.intern_type(self.default_event_type);
-        let taken = crate::event_time::take_time(self.hint, false, || EventTime::Absent);
-        let event = match taken {
-            TimeTaken::Hint(t) | TimeTaken::HintForUnreadable(t) => Event::new_at(event_type, t),
-            TimeTaken::Fields(_) => Event::new(event_type),
+        let taken = crate::event_time::take_time(self.told.hint, false, || EventTime::Absent);
+        let at = match taken {
+            TimeTaken::Hint(t) | TimeTaken::HintForUnreadable(t) => t,
+            TimeTaken::Fields(_) => self.told.arrived(),
         };
+        let event = Event::new_at(event_type, at);
         (event, taken)
     }
 }

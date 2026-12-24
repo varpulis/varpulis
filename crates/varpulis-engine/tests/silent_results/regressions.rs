@@ -297,12 +297,12 @@ fn the_idle_grace_completes_a_closure_on_a_quiet_feed() {
                .longest()\n    .emit(n: count(b))\n";
     let mut program = Program::compile(vpl).unwrap();
     program.set_idle_grace(Some(std::time::Duration::from_secs(1)));
-    let start = chrono::Utc::now().timestamp_millis();
+    let start = chrono::Utc::now().timestamp_millis() - 5_000;
     for (ty, secs) in [("A", 0), ("B", 1), ("B", 2)] {
         let json = format!("{{\"ts\":{}}}", start + secs * 1000);
         assert!(program.feed_json(ty, json.as_bytes()).unwrap().is_empty());
     }
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let later = chrono::Utc::now() + std::time::Duration::from_secs(30);
     let ticked = program.tick_at(later).unwrap();
     assert_eq!(ticked.len(), 1, "the grace completes the closure");
     assert_eq!(ticked[0].to_json()["n"], 2);
@@ -354,12 +354,13 @@ fn an_absence_waits_for_a_type_not_read_yet() {
 /// each dated at its deadline.
 #[test]
 fn the_idle_grace_releases_an_absence_whose_cancelling_type_never_came() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let vpl = "pattern P = Order as o -> NOT Ack where id == o.id within 5s\n\
                stream S = P\n    .emit(order: o.id)\n";
     let mut program = Program::compile(vpl).unwrap();
     program.set_idle_grace(Some(Duration::from_secs(1)));
-    let start = chrono::Utc::now().timestamp_millis();
+    // Both came already: no event is ahead of the clock of the machine.
+    let start = chrono::Utc::now().timestamp_millis() - 10_000;
     for (id, secs) in [("o1", 0), ("o2", 10)] {
         let json = format!(r#"{{"ts":{},"id":"{id}"}}"#, start + secs * 1000);
         assert!(program
@@ -367,9 +368,9 @@ fn the_idle_grace_releases_an_absence_whose_cancelling_type_never_came() {
             .unwrap()
             .is_empty());
     }
-    let within_the_grace = Instant::now() + Duration::from_millis(500);
+    let within_the_grace = chrono::Utc::now() + Duration::from_millis(500);
     assert!(program.tick_at(within_the_grace).unwrap().is_empty());
-    let later = Instant::now() + Duration::from_secs(30);
+    let later = chrono::Utc::now() + Duration::from_secs(30);
     let ticked = program.tick_at(later).unwrap();
     let mut raised: Vec<(i64, serde_json::Value)> = ticked
         .iter()

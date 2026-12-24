@@ -202,8 +202,7 @@ impl Timers {
 /// epoch milliseconds as its `timestamp` field.
 fn timer_event(event_type: &str, at_ns: i64) -> Event {
     let at = DateTime::from_timestamp_nanos(at_ns);
-    let mut event = Event::new(event_type.to_string());
-    event.timestamp = at;
+    let mut event = Event::new_at(event_type.to_string(), at);
     event
         .data
         .insert("timestamp".into(), Value::Int(at.timestamp_millis()));

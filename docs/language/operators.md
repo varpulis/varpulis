@@ -488,25 +488,36 @@ on the stream covers both, whatever the rate: it holds every deadline 30 seconds
 longer, so a lag within that bound still cancels. Under a watermark of 30
 seconds, an order 40 seconds behind makes its run wait 10 seconds more.
 
-One event stamped far ahead, from a machine whose clock is a day fast, takes the
-clock of its type with it: the others of that type then come a day behind, and
-the waits they start end a day later, or at the [maximum of open
+An event stamped far ahead, by a machine whose clock is a day fast, is read when
+it came, where the host tells the engine when that was or sets an idle grace
+([The time of an event](syntax.md#the-time-of-an-event)): it moves the clock of
+its type no further than an event of a machine that is right. A replay has only
+the times of the events. There it takes the clock of its type a day ahead: the
+others of that type then come a day behind, and the waits they start end a day
+later, or at the [maximum of open
 runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
 
 - On a live stream that goes silent after the trigger, the alert comes all
   the same where the host sets an idle grace (a Vejas detect unit does, 60
-  seconds by default): a quiet type's event time then moves on with the wall
-  clock, less the grace, and "no acknowledgement within 4h" is raised about
-  a grace after the four hours, with nothing arriving at all. A type not
+  seconds by default): a quiet type's event time then moves on with the time
+  that goes by, less the grace, and "no acknowledgement within 4h" is raised
+  about a grace after the four hours, with nothing arriving at all. A type not
   read yet moves on the same way from the first event the program read, so
   where no `Ack` ever comes each alert is raised about a grace after its
-  deadline, and later still by how far behind the program was when it read
-  that first event, on a backlog for example. What happened in a silence and
-  is read at its end comes behind the clock that the grace has moved: an
-  `Order` of that time waits for its `Ack` as much longer, and its alert comes
-  later than its deadline by as much as the `Order` was read late, and by as
-  much again where the `Ack`s read with it are late too and no other comes.
-  Without a grace (`varpulis simulate`, a replay) only events move time.
+  deadline. Without a grace (`varpulis simulate`, a replay) only events move
+  time.
+- Silence is counted between arrivals, those the host gives with its events. A
+  backlog read at once, after an outage, then gives what the live run would have
+  given: an `Ack` that came in time cancels its alert, and an alert that was due
+  while the program was down comes out before the event that came after it. So
+  does a program stopped and restored from its snapshot, where a silence goes on
+  as it stood.
+- A host that gives no arrival has its events come as it feeds them, and counts
+  silence on the clock of the machine, from its restart where it restarts. An
+  alert then comes later than its deadline by as much as the program was behind
+  when it read the events that say so: the `Order`, for a type that was never
+  read the first event of all, and by as much again where the `Ack`s read with
+  the `Order` are late too and no other comes.
 - The end of a replayed file releases the quiet types, and those not read
   yet, to the latest time read of the types feeding the pattern, or of the
   events and results the pattern reads, those of the windows the end of the
