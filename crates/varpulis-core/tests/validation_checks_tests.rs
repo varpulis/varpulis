@@ -4883,6 +4883,7 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
         "stream S = E\n    .select(limit, more: limit + 1)\n    .emit(x: 1)\n",
         "stream S = E\n    .emit(x: [name, limit])\n",
         "stream S = E\n    .where(name != \"a # b\" and limit > 3)\n    .emit(x: 1)\n",
+        "stream T = E\n    .emit(x: 1)\nstream S = merge(T, F)\n    .where(limit > 3)\n    .emit(x: 1)\n",
     ] {
         let told = reads(stream);
         assert!(
@@ -4890,6 +4891,15 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
             "{stream}{told:?}"
         );
     }
+    // The match of a join holds the field of each source, and its name says whose.
+    let joined = reads(
+        "stream S = join(E, F)\n    .on(E.limit == F.limit)\n    .window(1m)\n    \
+         .where(limit > 3)\n    .emit(x: 1)\n",
+    );
+    let says =
+        "1:1 W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
+                reads the constant; rename one of them; `E.limit` gives the field";
+    assert!(joined.iter().any(|d| d == says), "{joined:?}");
     // Nothing reads the constant where the event has the field.
     for stream in [
         "",

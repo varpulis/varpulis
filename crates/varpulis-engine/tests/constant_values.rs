@@ -909,6 +909,26 @@ const PLACES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The ways that a program gives a value, `@`, to a constant, and what reads it.
+const FORMS: &[(&str, &str)] = &[
+    ("const K = @\n", "K"),
+    ("let K = @\n", "K"),
+    ("const K = [null, @][1]\n", "K"),
+    ("let K = if N is null then @ else 0\nconst N = null\n", "K"),
+    ("const K = J\nconst J = @\n", "K"),
+    ("const K = {here: @, there: 0}\n", "K.here"),
+    ("const K = [{here: @}]\n", "K[-1][\"here\"]"),
+    // An entry, or an item, that is a constant itself.
+    ("const K = {here: J, there: 0}\nconst J = @\n", "K.here"),
+    ("const K = [{here: J}]\nconst J = @\n", "K[-1][\"here\"]"),
+    ("const K = {by: {here: J}}\nconst J = @\n", "K.by.here"),
+    (
+        "const K = HELD.here\nconst HELD = {here: J}\nconst J = @\n",
+        "K",
+    ),
+    ("const J = @\n", "[J][0]"),
+];
+
 /// What `program` gives, with the topic of each result, its connectors and
 /// what it lost.
 fn whole(program: &str) -> String {
@@ -945,14 +965,7 @@ fn every_place_reads_a_constant_as_its_value() {
             let meant = meant.replace('@', value).replace("{5}", "5");
             let meant = whole(&format!("{declared}{meant}"));
             let read = program.replace('@', "K");
-            for (form, name) in [
-                ("const K = @\n", "K"),
-                ("let K = @\n", "K"),
-                ("const K = [null, @][1]\n", "K"),
-                ("let K = if N is null then @ else 0\nconst N = null\n", "K"),
-                ("const K = {here: @, there: 0}\n", "K.here"),
-                ("const K = [{here: @}]\n", "K[-1][\"here\"]"),
-            ] {
+            for (form, name) in FORMS {
                 // A list of names, and a text that holds one, take no index.
                 if name.len() > 1 && program.contains(".select(v, @)")
                     || name.contains('[') && program.contains("{@}")
@@ -983,6 +996,37 @@ fn every_place_reads_a_constant_as_its_value() {
                 check_refused(&source, &format!("{line}:1"), "E055", &[&says]);
                 assert_eq!(refused(&source).matches("error[").count(), 1, "{source}");
             }
+        }
+    }
+}
+
+/// What is refused of a value is refused of a constant that holds it, once, and
+/// the message quotes what reads the constant.
+#[test]
+fn a_constant_is_refused_where_its_value_is() {
+    for (value, code, reads) in [
+        ("\"a\"", "E060", ".where(@)"),
+        ("5", "E060", ".where(k == \"a\" or @)"),
+        ("5", "E060", ".select(v, y: if @ then 1 else 0)"),
+        ("0", "E062", ".where(1 / @ > v)"),
+        ("5s", "E062", ".where(len(k) > @)"),
+        ("[1, 2]", "E062", ".where(@ - v > 0)"),
+        ("\"5\"", "E062", ".where(len(k) == @)"),
+    ] {
+        let program = |form: &str, read: &str| {
+            let reads = reads.replace('@', read);
+            let form = form.replace('@', value);
+            format!("{form}stream S = A\n    {reads}\n    .emit(x: v)\n")
+        };
+        for (form, name) in std::iter::once(&("", value)).chain(FORMS) {
+            let source = program(form, name);
+            let error = refused(&source);
+            assert_eq!(error.matches("error[").count(), 1, "{source}\n{error}");
+            let says = format!("error[{code}]");
+            assert!(
+                error.contains(&says) && error.contains(name),
+                "{source}\n{error}"
+            );
         }
     }
 }

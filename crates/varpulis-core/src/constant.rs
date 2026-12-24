@@ -51,6 +51,15 @@ impl Constant {
     /// The constant that holds `literal`, where the program writes it out.
     /// `None` when that is no literal.
     pub fn new(literal: Expr) -> Option<Self> {
+        // An entry that a constant gives, `LIMITS.high` in `{high: HIGH}`: it is what
+        // that one holds, and [`Self::literal`] gives no other constant.
+        if let Expr::Constant(held) = literal {
+            let written = None;
+            return Some(Self {
+                written,
+                ..Arc::unwrap_or_clone(held)
+            });
+        }
         let size = size(&literal)?;
         // Of a range, which counts its bounds alone, no list is made here.
         let value = (!has_a_range(&literal)).then(|| value(&literal, &mut 0).ok());

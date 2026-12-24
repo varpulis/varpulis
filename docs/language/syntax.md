@@ -196,10 +196,11 @@ function (W055), which keeps nothing from a call to the next.
 
 A constant comes before a field of the same name: `.where(limit > 3)` reads
 `const limit`, whatever the event carries. A stream that reads it so on an event
-whose type declares a field of that name gives a warning (W018). What binds the
-name closer wins: a sequence alias (`as a`), a lambda parameter, a function's
-parameters and the names its body gives a value, a block's own `let`; and
-`lower(x)` stays a call to `lower` even next to a `let lower`.
+whose type declares a field of that name, or on the match of a `join()` with such
+an event, gives a warning (W018). What binds the name closer wins: a sequence
+alias (`as a`), a lambda parameter, a function's parameters and the names its body
+gives a value, a block's own `let`; and `lower(x)` stays a call to `lower` even
+next to a `let lower`.
 
 A name says one thing. Two `let`, `const` or `var` of one name at the top
 level are refused (E018), unless they are the same line twice, and so is a

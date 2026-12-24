@@ -217,16 +217,20 @@ impl<'p> Clashes<'p> {
             for given in one.origins().iter().filter(|given| given.gives(name)) {
                 Self::each_item(given, name, held, f);
             }
-            match one.emitted {
-                Some(Emitted::As(event_type)) => {
-                    let fields = self.by_type.get(event_type).into_iter().flatten();
-                    for (stream, _) in fields.filter(|(_, fields)| is_another(fields, name, held)) {
-                        let giver = stream.map(|stream| Giver::EmitAs(event_type, stream));
-                        f(giver.unwrap_or(Giver::Function), None);
+            for emitted in one.emitted.iter() {
+                match *emitted {
+                    // What its `event` declares comes from outside too.
+                    Emitted::As(event_type) if v.declared.field(event_type, name).is_some() => {}
+                    Emitted::As(event_type) => {
+                        let all = self.by_type.get(event_type).into_iter().flatten();
+                        for (stream, _) in all.filter(|(_, all)| is_another(all, name, held)) {
+                            let giver = stream.map(|stream| Giver::EmitAs(event_type, stream));
+                            f(giver.unwrap_or(Giver::Function), None);
+                        }
                     }
+                    Emitted::By(e) if self.is_emitted(e, name, held) => f(Giver::Function, None),
+                    Emitted::By(_) => {}
                 }
-                Some(Emitted::By(e)) if self.is_emitted(e, name, held) => f(Giver::Function, None),
-                Some(Emitted::By(_)) | None => {}
             }
             todo.extend(one.made_of());
         }
@@ -291,34 +295,37 @@ impl<'p> Clashes<'p> {
     fn is_a_field(&self, v: &Validator, event: Rc<Shape<'p>>, name: &str, held: &Expr) -> bool {
         let mut fields = self.fields.borrow_mut();
         let known = fields.entry(name.to_string()).or_default();
-        let first = Rc::clone(&event);
-        let mut seen = Vec::new();
-        let mut todo = vec![event];
-        let mut is_one = false;
-        while let Some(event) = todo.pop().filter(|_| !is_one) {
+        // The events looked at, each with the place of the one that keeps its field.
+        let mut seen: Vec<(*const Shape<'p>, Option<usize>)> = Vec::new();
+        let mut todo = vec![(event, None)];
+        while let Some((event, mut keeper)) = todo.pop() {
             let at = Rc::as_ptr(&event);
-            if let Some((_, found)) = known.get(&at) {
-                is_one = *found;
-                continue;
+            let is_one = if let Some((_, found)) = known.get(&at) {
+                *found
+            } else {
+                // Not so, unless one that it comes from says otherwise.
+                known.insert(at, (Rc::clone(&event), false));
+                seen.push((at, keeper));
+                keeper = Some(seen.len() - 1);
+                let is_given = event.origins().iter().any(|given| given.gives(name));
+                // The parser keeps the name of a field that an event declares.
+                let mut is_one = !is_given && self.declared.contains(name);
+                self.each_giver(v, &event, name, held, &mut |_, kept| match kept {
+                    Some(event) => todo.push((event, keeper)),
+                    None => is_one = true,
+                });
+                is_one
+            };
+            if is_one {
+                // So is it of each that keeps it. All the others looked at are done.
+                while let Some((at, by)) = keeper.map(|place| seen[place]) {
+                    known.entry(at).and_modify(|(_, found)| *found = true);
+                    keeper = by;
+                }
+                return true;
             }
-            // Not so, unless one that it comes from says otherwise.
-            known.insert(at, (Rc::clone(&event), false));
-            seen.push(at);
-            let is_given = event.origins().iter().any(|given| given.gives(name));
-            // The parser keeps the name of a field that an event declares.
-            is_one = !is_given && self.declared.contains(name);
-            self.each_giver(v, &event, name, held, &mut |_, kept| match kept {
-                Some(event) => todo.push(event),
-                None => is_one = true,
-            });
         }
-        if is_one {
-            for at in seen {
-                known.remove(&at);
-            }
-            known.insert(Rc::as_ptr(&first), (first, true));
-        }
-        is_one
+        false
     }
 
     /// What gives something under `name` where `at` reads it, but for what gives

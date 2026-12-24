@@ -2096,6 +2096,14 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "9:5",
         "a field that the `.emit as Sums(...)` of `T` gives",
     ),
+    // One of the events of a `merge()`, which another stream passes on.
+    (
+        "event A:\n    v: float\nevent B:\n    v: float\nevent Sums:\n    n: float\nstream T = A\n    \
+         .emit as Sums(n: v, total: v)\nstream M = merge(Sums, B)\nstream S = M\n    \
+         .where(total > 50)\n    .emit(x: 1)\n",
+        "12:5",
+        "a field that the `.emit as Sums(...)` of `T` gives",
+    ),
     // A block's own `let` is read from there on.
     (
         "stream T = A\n    .emit(total: v)\nstream S = T\n    .emit(x: [1].map(e => { let y = total\n\

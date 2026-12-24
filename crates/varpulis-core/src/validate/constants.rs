@@ -505,26 +505,40 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
 }
 
 /// W018 on the constant `name`, once and at its declaration, where the program
-/// reads it at `span` on `event`, whose type declares a field of that name: the
-/// constant is read.
+/// reads it at `span` on `event`, whose type declares a field of that name, or
+/// that of a source of the join whose match it is: the constant is read.
 pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &str, span: Span) {
     let Some(&Constant { span: declared, .. }) = v.constants.get(name) else {
         return;
     };
     let said = |d: &Diagnostic| d.code == Some(A_FIELD_TOO) && d.span == declared;
-    if !event.fields.declares(name) || v.diagnostics.iter().any(said) {
+    let declares = |event: &Shape<'_>| event.fields.declares(name);
+    let side = event.sides().find(|side| declares(&side.event));
+    let mut events = std::iter::once(event).chain(event.events_behind());
+    let of = match side {
+        Some(side) => Some(&*side.event),
+        None => events.find(|event| declares(event)),
+    };
+    let Some(of) = of else { return };
+    if v.diagnostics.iter().any(said) {
         return;
     }
-    let of = event.fields.only_type();
+    let of = of.fields.only_type();
     let of = of.map_or_else(|| "the event".to_string(), |ty| format!("`event {ty}`"));
     let message = format!(
         "`{name}` is a constant and a field of {of}: a stream that reads `{name}` reads the \
          constant"
     );
-    let hint = format!(
-        "rename one of them; `.select({name})` gives the field, and so does `e.{name}` where \
-         `e` is the alias of the event"
-    );
+    let hint = match side {
+        Some(side) => format!(
+            "rename one of them; `{}.{name}` gives the field",
+            side.source
+        ),
+        None => format!(
+            "rename one of them; `.select({name})` gives the field, and so does `e.{name}` where \
+             `e` is the alias of the event"
+        ),
+    };
     v.diagnostics.push(Diagnostic {
         severity: Severity::Warning,
         span: declared,

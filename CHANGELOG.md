@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are read; and for a field that a function emits or that an `.emit as T(...)`
   gives, where no `event` declares it. Rename one of them. An alias says which of
   the two is read: `Sums.total` is the result.
+- `varpulis check` warns (W018) about a constant that has the name of a field which
+  the `event` of a source declares, where a stream reads it on the match of a
+  `join()`, as on the event itself: the constant is read, and `Sale.limit` is the
+  field.
 - A constant named `timestamp`, `event_type`, `match_duration_ms` or
   `match_count` is refused at its declaration (E018), once a stream reads that
   name: every event, or every match, has something under it.

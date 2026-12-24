@@ -379,6 +379,16 @@ pub(super) enum Emitted<'p> {
     By(&'p Expr),
 }
 
+impl<'p> Emitted<'p> {
+    /// The type, or the place of the expression.
+    fn by(&self) -> (&'p str, *const Expr) {
+        match *self {
+            Self::As(event_type) => (event_type, std::ptr::null()),
+            Self::By(e) => ("", e),
+        }
+    }
+}
+
 /// The key of `.partition_by()`, or of a source of a join, read by `reader`
 /// on each event it gets.
 #[derive(Debug, Clone)]
@@ -587,7 +597,9 @@ pub(super) struct Shape<'p> {
     /// After a `.process()`, the names that the `emit`s of the program's
     /// functions give: it holds no other.
     given: Option<Rc<BTreeSet<&'p str>>>,
-    pub(super) emitted: Option<Emitted<'p>>,
+    /// What gives it fields that its names do not say: of an event of a `merge()`,
+    /// what gives them to each that it may be.
+    pub(super) emitted: Rc<[Emitted<'p>]>,
     pub(super) fields: Fields,
     pub(super) names: Names<'p>,
 }
@@ -619,7 +631,7 @@ impl<'p> Shape<'p> {
             matched: Rc::from([]),
             known: true,
             given: None,
-            emitted: None,
+            emitted: Rc::from([]),
             fields: Fields::Unknown,
             names: Names::Open,
         })
@@ -1020,7 +1032,7 @@ impl<'p> Shape<'p> {
     /// The events it is made of, those that these are made of, and so on: none
     /// for an event that is no match of a join. What one is made of is looked
     /// at once.
-    fn events_behind(&self) -> impl Iterator<Item = &Self> {
+    pub(super) fn events_behind(&self) -> impl Iterator<Item = &Self> {
         let mut seen = BTreeSet::new();
         let mut todo: Vec<&Self> = self.made_of().collect();
         std::iter::from_fn(move || {
@@ -1639,13 +1651,15 @@ impl<'p> Shapes<'p> {
     }
 
     fn event_of(&self, name: &'p str) -> Rc<Shape<'p>> {
+        let made_here = self.left_out.contains_key(name) || self.emitted.contains_key(name);
+        let emitted: Rc<[_]> = made_here.then_some(Emitted::As(name)).into_iter().collect();
         let of_the_type = |types| {
             Rc::new(Shape {
                 itself: vec![name],
                 fields: Fields::Of(Rc::clone(&self.declared), types),
                 left_out: self.left_out.get(name).cloned().unwrap_or_default(),
-                emitted: Some(Emitted::As(name)),
-                made_here: self.left_out.contains_key(name) || self.emitted.contains_key(name),
+                emitted: Rc::clone(&emitted),
+                made_here,
                 ..(*Shape::made()).clone()
             })
         };
@@ -1660,7 +1674,7 @@ impl<'p> Shapes<'p> {
             (None, Some(types)) => of_the_type(types),
             (None, None) => Rc::new(Shape {
                 itself: vec![name],
-                emitted: Some(Emitted::As(name)),
+                emitted: Rc::clone(&emitted),
                 names: self.emitted.get(name).cloned().unwrap_or(Names::Open),
                 ..(*Shape::made()).clone()
             }),
@@ -1740,12 +1754,16 @@ impl<'p> Shapes<'p> {
         let joins = events.iter().flat_map(|event| event.joins.iter());
         let joins = joins.filter(|sides| seen.insert(Rc::as_ptr(sides).cast::<Side<'p>>()));
         let joins: Rc<[Sides<'p>]> = joins.cloned().collect();
+        let mut seen = HashSet::new();
+        let emitted = events.iter().flat_map(|event| event.emitted.iter());
+        let emitted = emitted.filter(|emitted| seen.insert(emitted.by())).copied();
         let or_no_match = events.iter().any(|event| !event.is_joined());
         let a_match = |event: &Rc<Shape<'p>>| {
             event.is_of_a_join() || !event.matched.is_empty() || !event.one_of.is_empty()
         };
         let merged = Shape {
             joins,
+            emitted: emitted.collect(),
             more: events.iter().any(|event| event.more),
             or_no_match,
             made_here,
@@ -2136,7 +2154,7 @@ impl<'p> Shapes<'p> {
             if let StreamOp::Process(e) = op {
                 let made = Rc::make_mut(&mut shape);
                 made.given = Some(Rc::clone(&self.given));
-                made.emitted = Some(Emitted::By(e));
+                made.emitted = Rc::from([Emitted::By(e)]);
             }
         }
         StreamReads {
