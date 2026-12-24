@@ -39,7 +39,8 @@ at its group's next event of the trend's type, or when the clock of that type ha
 passed its end. An event of another type does not end it: a reading that comes
 late, but inside the `within`, goes on with the trend. Where a `.not()` or an
 absence after the trend forbids another type, the match waits for the clock of
-that type as well, so a forbidden event that comes late cancels it ([One run per
+that type as well, so a forbidden event that comes late cancels it; under
+`.strict()`, it waits for every type the pattern reads ([One run per
 trend](docs/guides/sase-patterns.md#one-run-per-trend)).
 
 - Over an input in time order too, some matches come at a later call, with the

@@ -94,10 +94,10 @@ pub struct Run {
     pub fingerprint: Fingerprint,
     /// The furthest behind the clock of its own type that an event the run
     /// took came ([`Arrival::late`]). What else the run needs can come as far
-    /// behind, so it is over that much later than its deadline says
-    /// ([`Run::is_over_by`]). Which events it takes, and the date of a match
-    /// that time completes, stay those of its deadline. Zero for a run
-    /// restored from a checkpoint written without it.
+    /// behind, so it is over that much later than its deadline says. Which
+    /// events it takes, and the date of a match that time completes, stay
+    /// those of its deadline. Zero for a run restored from a checkpoint
+    /// written without it.
     pub late: Duration,
 }
 
