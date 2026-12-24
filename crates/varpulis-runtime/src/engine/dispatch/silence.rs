@@ -506,7 +506,7 @@ mod tests {
     fn engine(hours_ahead: i64) -> Engine {
         let program = varpulis_parser::parse(
             "pattern Open = Order as o -> NOT Payment
-    within 10s
+    within 10m
 
 stream Unpaid = Open
     .emit(order: o.id)
@@ -593,11 +593,11 @@ stream Read = E
                 let event = event.with_timestamp(from + TimeDelta::seconds(after));
                 engine.process_batch_sync(vec![event]).unwrap();
             }
-            for (gone_by, comes) in [(0, false), (69, false), (3, true)] {
+            for (gone_by, comes) in [(0, false), (630, false), (60, true)] {
                 let clock = engine.host_clock.as_mut().unwrap();
                 clock.from += TimeDelta::seconds(gone_by);
                 engine.flush_watermark_sync().unwrap();
-                let expected = comes.then(|| ("Unpaid".to_string(), 10));
+                let expected = comes.then(|| ("Unpaid".to_string(), 600));
                 let given = given(&mut engine, from);
                 assert_eq!(
                     given,
@@ -622,9 +622,9 @@ stream Read = E
             engine.process_batch_sync_at(event("Order"), from).unwrap();
             engine.tick_sync_at(out).unwrap();
             assert_eq!(given(&mut engine, from), []);
-            let told = from + TimeDelta::seconds(71);
+            let told = from + TimeDelta::seconds(661);
             engine.tick_sync_at(told).unwrap();
-            assert_eq!(given(&mut engine, from), [("Unpaid".to_string(), 10)]);
+            assert_eq!(given(&mut engine, from), [("Unpaid".to_string(), 600)]);
             // Without a grace, an event that no arrival is told for keeps its time.
             engine.set_idle_grace(None);
             engine.process_batch_sync_at(event("E"), out).unwrap();

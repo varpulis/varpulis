@@ -706,7 +706,8 @@ fn a_time_outside_the_range_of_the_clocks_is_refused() {
     assert_eq!(given, [vec![], vec!["Unpaid @10000 id=7".to_string()]]);
 }
 
-/// An order that no payment follows within 10 s, and the beats of a minute.
+/// An order that no payment follows within 10 s, and the visits and the beats of
+/// a minute.
 const WATCHED: &str = "\
 pattern Open = Order as o -> NOT Payment where id == o.id
     within 10s
@@ -717,6 +718,11 @@ stream Unpaid = Open
 stream Logins = Login
     .where(id < 0)
     .emit(id: id)
+
+stream Visits = Visit
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
 
 stream Beat = timer(5s)
 
@@ -848,11 +854,11 @@ fn what_came_without_its_arrival_takes_no_clock_ahead() {
         ),
         (
             "one event of a type comes without its arrival, after another",
-            "Payment 0
-             Payment ? 5
-             Order 90
-             tick 180
-             tick 188: Unpaid @100 id=7",
+            "Visit 0
+             Visit ? 5
+             Login 90
+             tick 146
+             tick 147: Visits @59.999 n=2",
         ),
     ]);
 }
