@@ -1283,14 +1283,11 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.windows.clear();
         self.due.clear();
         self.empty.clear();
-        self.without_key += cp.events.len() as u64;
-        for (text, pcp) in &cp.partitions {
-            let Some(key) = pcp.key(&self.partition_key, text) else {
-                self.without_key += pcp.events.len() as u64;
-                continue;
-            };
+        let (windows, without_key) = cp.by_key(&self.partition_key);
+        self.without_key += without_key;
+        for (key, held) in windows {
             let mut window = self.template.fresh();
-            window.restore_partition(pcp);
+            window.restore_partition(&held);
             if let Some(at) = window.wake_at() {
                 let filed = if window.is_empty() {
                     &mut self.empty
@@ -1446,7 +1443,7 @@ impl CountWindow {
     pub fn new(count: usize) -> Self {
         Self {
             count,
-            events: Vec::with_capacity(count),
+            events: Vec::new(),
             last: PutLast::default(),
         }
     }
@@ -1455,9 +1452,11 @@ impl CountWindow {
     /// window gives when it is full.
     pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
         self.last.put(by);
+        // Those that the input event put are the last ones held.
+        let others = (self.events.len() + 1).saturating_sub(self.last.events);
         let events = self.add_shared(event)?;
-        let own = std::mem::take(&mut self.last.events);
-        let of_others = events.len().saturating_sub(own);
+        let of_others = others.min(events.len());
+        self.last.events -= events.len() - of_others;
         Some(Filled {
             events,
             of_others,
@@ -1465,11 +1464,15 @@ impl CountWindow {
         })
     }
 
-    /// Add a shared event, returning completed window if count reached.
+    /// Add a shared event, returning completed window if count reached: its
+    /// first events, when a restore left it more than one window.
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
         self.events.push(event);
-
-        (self.events.len() >= self.count).then(|| std::mem::take(&mut self.events))
+        if self.events.len() < self.count {
+            return None;
+        }
+        let rest = self.events.split_off(self.count.max(1));
+        Some(std::mem::replace(&mut self.events, rest))
     }
 
     /// Add an event (wraps in Arc).
@@ -1548,7 +1551,7 @@ impl SlidingCountWindow {
         Self {
             window_size,
             slide_size,
-            events: VecDeque::with_capacity(window_size),
+            events: VecDeque::new(),
             events_since_emit: 0,
             last: PutLast::default(),
         }
@@ -1626,16 +1629,17 @@ impl SlidingCountWindow {
         }
     }
 
-    /// Restore window state from a checkpoint. A snapshot written before it
-    /// kept the count since the last emission counts from the restore.
+    /// Restore window state from a checkpoint, with the last events of one
+    /// that holds more than a window, as that of two keys which are one can: its
+    /// next result comes with the next event, whatever more it counts. A snapshot
+    /// written before it kept the count since the last emission counts from the
+    /// restore.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.events = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect::<Vec<_>>()
-            .into();
-        self.events_since_emit = cp.since_emit.unwrap_or(0);
+        let more = cp.events.len().saturating_sub(self.window_size);
+        let events = cp.events.iter().skip(more);
+        self.events = events.map(|se| Arc::new(Event::from(se.clone()))).collect();
+        let most = self.window_size.max(self.slide_size).saturating_sub(1);
+        self.events_since_emit = cp.since_emit.unwrap_or(0).min(most);
     }
 }
 
@@ -2119,6 +2123,17 @@ mod tests {
             // Each window has events of its own.
             let wanted: Vec<_> = wanted.iter().map(|&others| (others, others)).collect();
             assert_eq!(of_others(by, |event, by| window.put(event, by)), wanted);
+        }
+        // One restored with more than a window: its first events come out first.
+        let held = vec![SerializableEvent::from(&Event::new("A")); 5];
+        for (by, wanted) in [([1, 1, 1, 1], [3, 2, 0]), ([1, 2, 3, 4], [3, 3, 2])] {
+            let mut window = CountWindow::new(3);
+            window.restore(&WindowCheckpoint {
+                events: held.clone(),
+                ..WindowCheckpoint::default()
+            });
+            let wanted: Vec<_> = wanted.iter().map(|&others| (others, others)).collect();
+            assert_eq!(of_others(&by, |event, by| window.put(event, by)), wanted);
         }
         let sliding: [(&[u64], &[Others]); 4] = [
             (&[1, 2, 3, 4, 5], &[(2, 2), (2, 2), (2, 2)]),

@@ -1,6 +1,7 @@
 //! Runtime values for VPL
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
+use crate::arith;
 use crate::validate::args::DurationText;
 
 /// Type alias for IndexMap with FxBuildHasher for faster key lookups.
@@ -25,8 +27,8 @@ pub type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 ///
 /// A value takes 24 bytes, beside what it shares.
 ///
-/// Note: PartialEq is implemented manually to ensure consistency with Hash
-/// for Float values (NaN equals NaN, -0.0 equals 0.0).
+/// Rust's `==` tells the kinds apart: `7` is not `7.0`. A program's `==` is
+/// [`Value::vpl_eq`], and values that it holds equal hash alike.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 #[derive(Default)]
@@ -87,20 +89,16 @@ fn buffered<R>(make: impl FnOnce(&mut String) -> R) -> R {
 #[doc(hidden)]
 pub const LONG_TEXT: usize = 256;
 
-/// Helper function to compare f64 values consistently with Hash impl.
-/// Treats NaN == NaN and -0.0 == 0.0.
+/// Two floats, as `==` compares them: every NaN is one value, and so are the
+/// two zeros.
 #[inline]
 fn float_eq(a: f64, b: f64) -> bool {
-    if a.is_nan() && b.is_nan() {
-        true
-    } else if a == 0.0 && b == 0.0 {
-        // Both are zero (handles -0.0 == 0.0)
-        true
-    } else {
-        a == b
-    }
+    a == b || (a.is_nan() && b.is_nan())
 }
 
+/// The same value of the same kind: it tells `7` from `7.0`, for a test, a host,
+/// or a restore that looks for one event of a snapshot. What a program compares
+/// goes by [`Value::vpl_eq`].
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -119,30 +117,106 @@ impl PartialEq for Value {
 }
 
 impl Value {
-    /// Equality as VPL's `==` and `!=` operators define it: identical to
-    /// [`PartialEq`] except that an `int` and a `float` compare by numeric
-    /// value.
+    /// Whether a program's `==` holds between two values. They are then one
+    /// value for `in`, `contains()` and `unique()`, one key for whatever
+    /// groups, and one element for whatever counts the distinct.
     ///
-    /// [`PartialEq`] deliberately keeps `Int(445) != Float(445.0)`, because
-    /// `Value` is also `Hash` and is used as a map key (`distinct`,
-    /// `count_distinct`, partition and group keys) where `Eq`/`Hash` must agree
-    /// on type. VPL's `==` has no such obligation, and every *other* VPL
-    /// comparison — `<`, `<=`, `>`, `>=` — already widens `int` to `float`.
-    /// Leaving `==` alone made `DestinationPort == 445` miss a float-typed
-    /// port, and made `.having(total == 100)` unsatisfiable because every
-    /// numeric aggregate returns a `Float`.
+    /// An int and a float are equal when they are one number, with no
+    /// rounding: 7 is 7.0, and 2^53 + 1 is not the float 2^53. So are the
+    /// elements of two lists and the values of two maps, at every level. Every
+    /// NaN is one value.
     ///
-    /// The SASE+ predicate evaluator and the expression evaluator both route
-    /// `==` through here, so a predicate means the same thing inside a `->`
-    /// sequence step as it does in `.where()`.
+    /// Rust's `==` stays strict: it tells `7` from `7.0`. What a program
+    /// compares goes by this one, what it orders by [`Self::vpl_cmp`], and what
+    /// it groups by [`Hash`] too, which agrees with both.
     #[inline]
     #[must_use]
     pub fn vpl_eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
-                float_eq(*a as f64, *b)
+            (Self::Array(a), Self::Array(b)) if Arc::ptr_eq(a, b) => true,
+            (Self::Map(a), Self::Map(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self
+                .vpl_eq_at_once(other)
+                .or_else(|| self.vpl_eq_paid(other, 0, &|_, _| Some(())))
+                .unwrap_or(false),
+        }
+    }
+
+    /// [`Self::vpl_eq`], the walk through the two values paid for:
+    /// `pay(depth, steps)` is asked for a step before each element of a list or
+    /// of a map, and for one for each [`LONG_TEXT`] bytes of a text or of a
+    /// name before it is read, `depth` lists and maps down from the first.
+    /// `None` once it says so.
+    #[doc(hidden)]
+    pub fn vpl_eq_paid(
+        &self,
+        other: &Self,
+        depth: usize,
+        pay: &impl Fn(usize, u64) -> Option<()>,
+    ) -> Option<bool> {
+        let read = |text: &str, depth| match text.len() / LONG_TEXT {
+            0 => Some(()),
+            steps => pay(depth, steps as u64),
+        };
+        let down = depth + 1;
+        match (self, other) {
+            (Self::Str(a), Self::Str(b)) if a.len() == b.len() => {
+                read(a, depth)?;
+                Some(a == b)
             }
-            _ => self == other,
+            (Self::Array(a), Self::Array(b)) if a.len() == b.len() => {
+                for (a, b) in a.iter().zip(b.iter()) {
+                    pay(down, 1)?;
+                    if !a.vpl_eq_paid(b, down, pay)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            (Self::Map(a), Self::Map(b)) if a.len() == b.len() => {
+                for (name, a) in a.iter() {
+                    pay(down, 1)?;
+                    read(name, down)?;
+                    match b.get(name) {
+                        Some(b) if a.vpl_eq_paid(b, down, pay)? => {}
+                        _ => return Some(false),
+                    }
+                }
+                Some(true)
+            }
+            _ => Some(self.vpl_eq_at_once(other).unwrap_or(false)),
+        }
+    }
+
+    /// How a program's `<`, `<=`, `>` and `>=` order two values: two numbers
+    /// by what they are, as [`Self::vpl_eq`] compares them, two texts, two
+    /// times or two durations. `None` for a NaN, and for any other two.
+    #[allow(clippy::inline_always)] // a comparison costs no call of its own
+    #[inline(always)]
+    #[must_use]
+    pub fn vpl_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
+            (Self::Int(a), Self::Float(b)) => arith::order(*a, *b),
+            (Self::Float(a), Self::Int(b)) => arith::order(*b, *a).map(Ordering::reverse),
+            (Self::Str(a), Self::Str(b)) => Some(a.cmp(b)),
+            (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
+            (Self::Duration(a), Self::Duration(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+
+    /// Whether the order of two values is one that `takes`, `Ordering::is_lt` for
+    /// `<`. A NaN is a number, in no order with another: false. Any other two that
+    /// have no order give no value.
+    #[allow(clippy::inline_always)] // as [`Self::vpl_cmp`]
+    #[inline(always)]
+    #[must_use]
+    pub fn vpl_ordered(&self, other: &Self, takes: impl Fn(Ordering) -> bool) -> Option<bool> {
+        match self.vpl_cmp(other) {
+            Some(order) => Some(takes(order)),
+            None => self.as_float().and(other.as_float()).map(|_| false),
         }
     }
 
@@ -176,7 +250,7 @@ impl Value {
             }
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
-                float_eq(*a as f64, *b)
+                arith::order(*a, *b) == Some(Ordering::Equal)
             }
             (Self::Float(a), Self::Float(b)) => float_eq(*a, *b),
             (Self::Bool(a), Self::Bool(b)) => a == b,
@@ -256,7 +330,7 @@ impl Value {
     pub const fn as_int(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
-            Self::Float(f) => crate::arith::whole(*f),
+            Self::Float(f) => arith::whole(*f),
             _ => None,
         }
     }
@@ -270,7 +344,7 @@ impl Value {
     pub fn as_exact_int(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
-            Self::Float(f) => crate::arith::integral(*f),
+            Self::Float(f) => arith::integral(*f),
             _ => None,
         }
     }
@@ -414,25 +488,23 @@ impl From<Arc<str>> for Value {
     }
 }
 
+/// Values that [`Value::vpl_eq`] holds equal hash alike, at every level.
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash discriminant first to distinguish variants
+        // A float that is a whole number hashes as the integer it equals.
+        if let Some(n) = self.as_exact_int() {
+            std::mem::discriminant(&Self::Int(n)).hash(state);
+            return n.hash(state);
+        }
         std::mem::discriminant(self).hash(state);
         match self {
-            Self::Null => {}
+            // Hashed above.
+            Self::Null | Self::Int(_) => {}
             Self::Bool(b) => b.hash(state),
-            Self::Int(n) => n.hash(state),
+            // Every NaN is one value.
             Self::Float(f) => {
-                // Use bit representation for f64 hashing
-                // Normalize -0.0 to 0.0 and handle NaN consistently
-                let bits = if f.is_nan() {
-                    f64::NAN.to_bits()
-                } else if *f == 0.0 {
-                    0u64
-                } else {
-                    f.to_bits()
-                };
-                bits.hash(state);
+                let f = if f.is_nan() { f64::NAN } else { *f };
+                f.to_bits().hash(state);
             }
             Self::Str(s) => s.hash(state),
             Self::Timestamp(ts) => ts.hash(state),
@@ -445,12 +517,8 @@ impl Hash for Value {
             }
             Self::Map(map) => {
                 map.len().hash(state);
-                // Order-independent: `PartialEq` for maps is order-independent
-                // (indexmap compares by content), so the hash must be too, or
-                // equal maps built in different insertion orders would hash
-                // differently — violating the Hash/Eq contract. Combine each
-                // entry's hash with XOR (commutative) rather than feeding them
-                // to the hasher in iteration order.
+                // Two maps are equal whatever the order of their entries, so
+                // each entry is hashed alone and the hashes combined with XOR.
                 let mut combined: u64 = 0;
                 for (k, v) in map.iter() {
                     let mut entry_hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1017,6 +1085,60 @@ mod tests {
 
         // Should only have one zero value
         assert_eq!(set.len(), 1);
+    }
+
+    /// An int and a float are the numbers they are, on both sides of 2^53 and
+    /// at the ends of the integers: equal, ordered and hashed as such, alone or
+    /// one inside another.
+    #[test]
+    fn an_int_and_a_float_are_compared_by_the_numbers_they_are() {
+        use std::hash::BuildHasher;
+
+        let past = 1_i64 << 53;
+        // In order; two on one line are one number.
+        let numbers = [
+            vec![Value::Float(f64::NEG_INFINITY)],
+            vec![Value::Int(i64::MIN), Value::Float(i64::MIN as f64)],
+            vec![Value::Int(i64::MIN + 1)],
+            vec![Value::Int(-past - 1)],
+            vec![Value::Int(-past), Value::Float(-past as f64)],
+            vec![Value::Float(-0.5)],
+            vec![Value::Int(0), Value::Float(0.0), Value::Float(-0.0)],
+            vec![Value::Float(6.5)],
+            vec![Value::Int(7), Value::Float(7.0)],
+            vec![Value::Int(past), Value::Float(past as f64)],
+            vec![Value::Int(past + 1)],
+            vec![Value::Int(past + 2), Value::Float((past + 2) as f64)],
+            vec![Value::Int(i64::MAX)],
+            vec![Value::Float(i64::MAX as f64)],
+            vec![Value::Float(f64::INFINITY)],
+        ];
+        let map = |v: &Value| Value::map(std::iter::once(("a".into(), v.clone())).collect());
+        let inside: [&dyn Fn(&Value) -> Value; 3] = [
+            &|v| Value::array(vec![Value::str("x"), v.clone()]),
+            &map,
+            &|v| Value::array(vec![map(v)]),
+        ];
+        let hash = |v: &Value| FxBuildHasher.hash_one(v);
+        let place = |row: usize| numbers[row].iter().map(move |v| (row, v));
+        let all: Vec<_> = (0..numbers.len()).flat_map(place).collect();
+        for (i, a) in &all {
+            for (j, b) in &all {
+                assert_eq!(a.vpl_cmp(b), Some(i.cmp(j)), "{a:?} and {b:?}");
+                assert_eq!(a.vpl_eq(b), i == j, "{a:?} and {b:?}");
+                assert_eq!(hash(a) == hash(b), i == j, "{a:?} and {b:?}");
+                for of in inside {
+                    let (a, b) = (of(a), of(b));
+                    assert_eq!(a.vpl_eq(&b), i == j, "{a:?} and {b:?}");
+                    assert_eq!(hash(&a) == hash(&b), i == j, "{a:?} and {b:?}");
+                    assert_eq!(a.vpl_cmp(&b), None, "{a:?} and {b:?}");
+                }
+            }
+            let nan = Value::Float(f64::NAN);
+            assert!(!a.vpl_eq(&nan) && a.vpl_cmp(&nan).is_none(), "{a:?}");
+        }
+        // Rust's `==` tells the kinds apart.
+        assert_ne!(Value::Int(7), Value::Float(7.0));
     }
 
     // ==========================================================================

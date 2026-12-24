@@ -50,7 +50,7 @@ These functions work within `.aggregate()` blocks on windowed streams.
 | `first(expr)` | Value of `expr` in the first event of the window that has one | `first(timestamp)` | Implemented |
 | `last(expr)` | Value of `expr` in the last event of the window that has one | `last(value)` | Implemented |
 | `stddev(expr)` | Standard deviation | `stddev(values)` | Implemented |
-| `count_distinct(expr)` | Count of distinct values | `count_distinct(user_id)` | Implemented |
+| `count_distinct(expr)` | Count of distinct values, [as `==` holds them](operators.md#what-is-equal-is-one-value); a null counts for none | `count_distinct(user_id)` | Implemented |
 | `ema(expr, period)` | Exponential moving average | `ema(price, 12)` | Implemented |
 | `median(expr)` | Median (50th percentile) | `median(latency)` | Implemented |
 | `percentile(expr, q)` | Percentile (0.0–1.0) | `percentile(latency, 0.99)` | Implemented |
@@ -224,7 +224,7 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `pop(arr)` / `arr.pop()` | Copy without the last element; no value for an empty list |
 | `sort(arr)` / `arr.sort()` | Sorted copy: strings in order, numbers by value |
 | `reverse(arr)` / `arr.reverse()` | Reversed copy |
-| `unique(arr)` / `arr.unique()` | Deduplicated copy |
+| `unique(arr)` / `arr.unique()` | Copy with the first of the elements that `==` holds equal: `unique([7, 7.0])` is `[7]` |
 | `contains(arr, val)` / `arr.contains(val)` | Membership test, compared as `==` does (`contains([3.0], 3)` holds) |
 | `arr.filter(x => cond)` | Filter with lambda |
 | `arr.map(x => expr)` | Transform with lambda; `(a, b) => expr` takes each pair apart |
@@ -464,7 +464,7 @@ These functions read the events a step took, a closure (`all`) or not, in every 
 | `min(alias.field)` | Minimum field value | `min(t.latency)` |
 | `max(alias.field)` | Maximum field value | `max(t.amount)` |
 | `count(alias)` | Number of events matched by alias | `count(t)` |
-| `distinct_count(alias.field)` | Number of unique values | `distinct_count(s.source_ip)` |
+| `distinct_count(alias.field)` | Number of unique values, as `count_distinct(alias.field)` | `distinct_count(s.source_ip)` |
 | `first(alias).field` | Field from first matched event | `first(f).city` |
 | `last(alias).field` | Field from last matched event | `last(f).city` |
 | `alias[i].field` | Field of the event at `i`, from 0 | `f[0].city` |

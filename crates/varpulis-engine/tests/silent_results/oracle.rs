@@ -76,13 +76,12 @@ fn eval(ex: &Ex, scope: &Scope<'_>) -> R<Out> {
                 });
             };
             let verdict = match (a, b) {
-                // operators.md: "All six widen `int` to `float` when the two
-                // sides differ in numeric type".
+                // operators.md: "An `int` and a `float` are compared as the
+                // numbers they are".
                 (Val::Int(x), Val::Int(y)) => Some(cmp_ord(op, x.cmp(y))),
-                (Val::Int(_) | Val::Float(_), Val::Int(_) | Val::Float(_)) => {
-                    let (x, y) = (a.num().unwrap_or(0.0), b.num().unwrap_or(0.0));
-                    x.partial_cmp(&y).map(|o| cmp_ord(op, o))
-                }
+                (Val::Float(x), Val::Float(y)) => x.partial_cmp(y).map(|o| cmp_ord(op, o)),
+                (Val::Int(x), Val::Float(y)) => exact(*x, *y).map(|o| cmp_ord(op, o)),
+                (Val::Float(x), Val::Int(y)) => exact(*y, *x).map(|o| cmp_ord(op, o.reverse())),
                 (Val::Str(x), Val::Str(y)) => match *op {
                     "==" => Some(x == y),
                     "!=" => Some(x != y),
@@ -212,6 +211,14 @@ fn eval(ex: &Ex, scope: &Scope<'_>) -> R<Out> {
             clean(Some(Val::Bool(found != *negated)))
         }
     }
+}
+
+/// How `n` and `f` are ordered, by the whole part of `f`, which an `i128` holds
+/// or which is past every `i64`, then by what is left of it. None for a NaN.
+fn exact(n: i64, f: f64) -> Option<std::cmp::Ordering> {
+    let whole = f.trunc();
+    let by_whole = i128::from(n).cmp(&(whole as i128));
+    (!f.is_nan()).then(|| by_whole.then(whole.total_cmp(&f)))
 }
 
 fn cmp_ord(op: &str, o: std::cmp::Ordering) -> bool {

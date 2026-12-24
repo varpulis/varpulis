@@ -348,8 +348,10 @@ value, nor has the condition that reads it, and the event is treated as not
 matching. `errors * 100 / total > 5` has none for a `total` of 0. `null` is
 a value, tested with `is null`, which holds for a null and for a field the
 event does not carry; `==` and `!=` with `null` are refused (E064).
-Otherwise `==` and `!=` have a value for any two values (see
-[Comparison operators](operators.md#comparison-operators)). `and` and `or`
+Otherwise `==` and `!=` have a value for any two values, two lists or two maps
+among them (see [Comparison operators](operators.md#comparison-operators)):
+[what `==` holds equal](operators.md#what-is-equal-is-one-value) is one value for
+`in`, one key and one element of a distinct count. `and` and `or`
 read an operand without a value as false, and stop at the operand that
 decides. `not` of a condition without a value holds, so `selection and not
 filter` keeps the events that lack the filter's field; `not` of a value that

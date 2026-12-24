@@ -238,12 +238,12 @@ impl EqualFields {
                 note_without_value();
                 return false;
             }
-            let equal = self.taken.iter().filter(|(_, same)| *same == own.number);
-            let mut there = equal.filter(|((operand, _), _)| operand.is_none_or(&matched));
+            let alike = self.taken.iter().filter(|(_, same)| *same == own.number);
+            let mut there = alike.filter(|((operand, _), _)| operand.is_none_or(&matched));
             there.all(|((_, with), _)| {
                 let other = captured.get(&with.alias);
                 other.is_none_or(|other| {
-                    can_be_equal(value.as_deref(), with.of(other).as_deref(), evaluator)
+                    equal(value.as_deref(), with.of(other).as_deref(), evaluator)
                 })
             })
         })
@@ -262,10 +262,8 @@ impl EqualFields {
         };
         own.iter().all(|own| {
             let value = own.field.of(one);
-            let mut equal = fields.iter().filter(|with| with.number == own.number);
-            equal.all(|with| {
-                can_be_equal(value.as_deref(), with.field.of(other).as_deref(), evaluator)
-            })
+            let mut equals = fields.iter().filter(|with| with.number == own.number);
+            equals.all(|with| equal(value.as_deref(), with.field.of(other).as_deref(), evaluator))
         })
     }
 }
@@ -285,19 +283,14 @@ fn is_always_read(alias: &str, read: &[Vec<Option<Vec<Comparison>>>]) -> bool {
     })
 }
 
-/// Whether two values can be equal, or each equal to a third: an integer is
-/// compared as a float, which can be equal to two integers that differ. An
-/// equality without a value does not hold, and neither does one that is cut.
-fn can_be_equal(
+/// Whether two values are equal: not when there is none, nor when it is cut.
+fn equal(
     one: Option<&Value>,
     other: Option<&Value>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    match (one, other) {
-        (Some(Value::Int(one)), Some(other)) => Value::Float(*one as f64).vpl_eq(other),
-        (Some(one), Some(other)) => are_equal(one, other, evaluator),
-        _ => false,
-    }
+    one.zip(other)
+        .is_some_and(|(one, other)| are_equal(one, other, evaluator))
 }
 
 /// An event an AND holds until the siblings its operands read have matched.

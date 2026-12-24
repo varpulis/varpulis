@@ -200,10 +200,9 @@ pub trait ExprEvaluator: Send + Sync {
     /// (checked integer arithmetic, `f64` otherwise, no division by zero,
     /// no value for a float that is not finite);
     /// `==` and `!=` have a value between any two values, equality being
-    /// `Value::vpl_eq`; `< <= > >=` have one between two numbers, with
-    /// integers widened to `f64` against floats and a NaN comparing false,
-    /// and between two strings, and none between a number or a string and
-    /// a value of another kind.
+    /// `Value::vpl_eq`; `< <= > >=` have one between two numbers and between
+    /// two strings, ordered by `Value::vpl_cmp`, a NaN comparing false, and
+    /// none between a number or a string and a value of another kind.
     ///
     /// When `true`, the index also files runs under comparisons written as
     /// expressions (`a.id == id`, `price > a.p * 1.05`). The default,

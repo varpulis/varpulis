@@ -350,7 +350,7 @@ struct StatePlan {
 }
 
 /// An `f64` that is never NaN and never `-0.0`, so `total_cmp` agrees with
-/// the `partial_cmp` the predicates use.
+/// the order of the predicates.
 #[derive(Debug, Clone, Copy)]
 struct OrdF64(f64);
 
@@ -1725,49 +1725,22 @@ pub(crate) fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p 
     }
 }
 
-/// Feed `value` to `hasher` so that values `Value::vpl_eq` calls equal hash
-/// alike. `false` for the kinds the index does not file.
+/// Feed `value` to `hasher`: two values that `==` holds equal hash alike.
+/// `false` for the kinds the index does not file.
 pub(crate) fn hash_eq_value(value: &Value, hasher: &mut FxHasher) -> bool {
-    match value {
-        Value::Bool(b) => {
-            0u8.hash(hasher);
-            b.hash(hasher);
-        }
-        // `vpl_eq` widens an integer to compare it with a float, so both
-        // kinds hash the widened value. Integers that widen to the same f64
-        // share a bucket; the predicate tells them apart.
-        Value::Int(i) => {
-            1u8.hash(hasher);
-            canonical_bits(*i as f64).hash(hasher);
-        }
-        Value::Float(f) => {
-            1u8.hash(hasher);
-            canonical_bits(*f).hash(hasher);
-        }
-        Value::Str(s) => {
-            2u8.hash(hasher);
-            s.hash(hasher);
-        }
-        _ => return false,
+    let filed = matches!(
+        value,
+        Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_)
+    );
+    if filed {
+        value.hash(hasher);
     }
-    true
+    filed
 }
 
-/// One bit pattern per equality class of `float_eq`: every NaN, and both
-/// zeros, compare equal there.
-fn canonical_bits(f: f64) -> u64 {
-    if f.is_nan() {
-        f64::NAN.to_bits()
-    } else if f == 0.0 {
-        0
-    } else {
-        f.to_bits()
-    }
-}
-
-/// `value` as an ordered-set key, for the kinds `<` and `>` compare.
-/// Integers widen to `f64` as the comparison does when kinds mix; when they
-/// do not mix, the widening is monotonic, so an inclusive search cannot miss.
+/// `value` as an ordered-set key, for the kinds `<` and `>` compare. An
+/// integer is filed as the float nearest to it, which keeps the order of the
+/// numbers: an inclusive search cannot miss, and the condition tells the rest.
 fn ord_key(value: &Value) -> Option<OrdKey> {
     let num = |f: f64| OrdF64(if f == 0.0 { 0.0 } else { f });
     match value {
@@ -1967,7 +1940,7 @@ mod tests {
     }
 
     #[test]
-    fn equality_widens_like_vpl_eq() {
+    fn an_int_and_a_float_find_each_other() {
         let nfa = seq(cref("key", CompareOp::Eq, "a", "key"));
         let mut index = RunIndex::new(&nfa, true).expect("plannable");
         park(
