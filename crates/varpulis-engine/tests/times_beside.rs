@@ -709,6 +709,54 @@ fn texts_that_write_one_time() {
     }
 }
 
+/// `.increasing(v)` and `.decreasing(v)` are the condition that they stand for, with
+/// the alias of the closure or without one, in a stream and in a named pattern.
+#[test]
+fn a_trend_of_a_field_declared_a_duration_or_a_date() {
+    // In the order of the times that they write, which their characters do not have.
+    let durations = [
+        Value::str("800ms"),
+        Value::Int(5000),
+        Value::str("9s"),
+        Value::str("50s"),
+        Value::Float(61_000.5),
+        Value::str("2m"),
+    ];
+    let dates = [
+        Value::str("2026-01-01T00:30:00+01:00"),
+        Value::str("2026-01-01"),
+        Value::str("2026-01-01T00:00:00.5Z"),
+        Value::str("2026-01-01T03:00:00+02:00"),
+        Value::Int(1_767_229_200_001),
+        Value::str("2026-01-01T02:00:00Z"),
+    ];
+    for (ty, values) in [("duration", durations), ("timestamp", dates)] {
+        for (trend, sign, rises) in [("increasing", '>', true), ("decreasing", '<', false)] {
+            let emit = ".emit(x: match_duration_ms / 1000)";
+            let program = format!(
+                "event St:\n    x: int\nevent A:\n    v: {ty}\n\
+                 pattern P = St as a -> all A.{trend}(v) as b within 1h\n\
+                 stream Named = P\n    {emit}\n\
+                 stream Trend = St as a\n    -> all A.{trend}(v) as b\n    .within(1h)\n    {emit}\n\
+                 stream NoAlias = St as a\n    -> all A.{trend}(v)\n    .within(1h)\n    {emit}\n\
+                 stream Condition = St as a\n    -> all A where v {sign} b.v as b\n    .within(1h)\n    \
+                 .longest()\n    {emit}"
+            );
+            for (l, first) in values.iter().enumerate() {
+                for (r, second) in values.iter().enumerate() {
+                    let event = |v: &Value| Event::new("A").with_field("v", v.clone());
+                    // The third is as long as the second, or as late: it ends the trend.
+                    let events = [first, second, second].map(event);
+                    let events = std::iter::once(Event::new("St")).chain(events);
+                    let (emits, _) = run(&program, events.collect());
+                    let taken = if l != r && (l < r) == rises { 2 } else { 1 };
+                    assert_eq!(passed(&emits), [taken; 4], "{program}\n{first} {second}");
+                }
+            }
+        }
+    }
+}
+
 /// The kind of a value in the grids.
 fn given_kind(value: Option<&Value>) -> char {
     match value {

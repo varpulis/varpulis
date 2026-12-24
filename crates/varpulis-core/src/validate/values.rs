@@ -33,7 +33,8 @@ use super::kinds::{LeftOut, WITHOUT_A_VALUE};
 use super::shapes::{Reads, Shapes};
 use super::{args, bodies, constants, given, kinds, names, Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
+    Arg, BinOp, Expr, FollowedByClause, MonotonicOp, Program, SelectItem, Stmt, StreamOp,
+    StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
 use crate::{arith, beside, constant, Value};
@@ -240,7 +241,7 @@ fn statement<'p>(
                     StreamOp::FollowedBy(FollowedByClause {
                         monotonic: Some(trend),
                         ..
-                    }) => given::check_trend(v, trend.field(), at, op_span),
+                    }) => check_trend(v, trend, at, op_span),
                     _ => {}
                 }
             }
@@ -262,7 +263,7 @@ fn statement<'p>(
             for item in pattern.items() {
                 if let Some(trend) = &item.monotonic {
                     let event = Reads::Event(shapes.event(&item.event_type));
-                    given::check_trend(v, trend.field(), At::of(&event).over(&events), span);
+                    check_trend(v, trend, At::of(&event).over(&events), span);
                 }
             }
             for e in within.iter().chain(partition_by.iter()) {
@@ -287,6 +288,15 @@ fn statement<'p>(
         | Stmt::Emit { .. } => {
             bodies::check(v, &[], std::slice::from_ref(stmt), emitting, None);
         }
+    }
+}
+
+/// The checks of `trend`, `.increasing(x)`, whose field is read where `at` says.
+fn check_trend(v: &mut Validator, trend: &MonotonicOp, at: At<'_, '_>, span: Span) {
+    given::check_trend(v, trend.field(), at, span);
+    let field = Expr::Ident(trend.field().to_string());
+    if let Some(declared) = kinds::declared_time(v, &field, at) {
+        v.of_times.keep_trend(trend, declared);
     }
 }
 

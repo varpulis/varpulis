@@ -249,8 +249,8 @@ stream Second = Call as a
 A `ring` of 25000 and one of `"25s"` are above `20s`. Two dates that came as texts
 are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
 `"2026-01-01T08:00:00Z"`, and two durations as durations, `"900ms"` below
-`"2s"`. In a program that declares no `Call`, those are texts, and `<` compares
-their characters.
+`"2s"`. A trend, `all Call.increasing(at)`, goes by the dates too. In a program that
+declares no `Call`, those are texts, and `<` compares their characters.
 
 What the field gives is what came: the `ring` that is emitted is 25000 or
 `"25s"`. A text that writes no duration and no date is a text, as in a field that

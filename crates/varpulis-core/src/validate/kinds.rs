@@ -878,14 +878,9 @@ pub(super) fn declared_times(
     within: At<'_, '_>,
 ) -> [Option<Time>; 2] {
     use BinOp::{Add, Eq, Ge, Gt, In, Le, Lt, NotEq, NotIn, Sub};
-    let declared = |e: &Expr, other: &Expr| {
-        let as_one = |time| {
-            let is_one = |ty: &Type| time_of(v, ty) == Some(time);
-            within.declared_as(v, e, is_one).is_some()
-        };
-        let is_beside = matches!(other.literal(), Expr::Duration(_) | Expr::Timestamp(_));
-        let mut times = [Time::Date, Time::Duration].into_iter();
-        times.find(|time| !is_beside && as_one(*time))
+    let declared = |e: &Expr, other: &Expr| match other.literal() {
+        Expr::Duration(_) | Expr::Timestamp(_) => None,
+        _ => declared_time(v, e, within),
     };
     match op {
         Eq | NotEq | Lt | Le | Gt | Ge | Add | Sub => {
@@ -896,6 +891,14 @@ pub(super) fn declared_times(
         }
         _ => [None, None],
     }
+}
+
+/// The time that `e` is declared to hold, when it is a field declared one.
+pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
+    [Time::Date, Time::Duration].into_iter().find(|time| {
+        let is_one = |ty: &Type| time_of(v, ty) == Some(*time);
+        within.declared_as(v, e, is_one).is_some()
+    })
 }
 
 /// The time that a value of type `ty` is, the one that it is an option of, or that

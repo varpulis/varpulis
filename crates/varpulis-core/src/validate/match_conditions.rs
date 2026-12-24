@@ -149,8 +149,7 @@ impl Step<'_> {
             _ => return false,
         };
         match self.monotonic {
-            Some(MonotonicOp::Increasing(field)) => rises && *field == by,
-            Some(MonotonicOp::Decreasing(field)) => !rises && *field == by,
+            Some(trend) => rises == trend.rises() && trend.field() == by,
             // `p > t.p` in its `where`.
             None => {
                 let mut goes_so = false;
@@ -989,8 +988,8 @@ impl<'p> Pattern<'p> {
             ""
         };
         let goes = match step.monotonic {
-            Some(MonotonicOp::Increasing(field)) => format!(".increasing({field})"),
-            Some(MonotonicOp::Decreasing(field)) => format!(".decreasing({field})"),
+            Some(trend) if trend.rises() => format!(".increasing({})", trend.field()),
+            Some(trend) => format!(".decreasing({})", trend.field()),
             None => String::new(),
         };
         let own = step.filter.map_or("", |_| "... and ");

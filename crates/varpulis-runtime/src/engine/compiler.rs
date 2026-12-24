@@ -803,9 +803,11 @@ fn single_event(
 fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: Option<&str>) -> Predicate {
     use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
     let alias = alias.unwrap_or(UNNAMED_CLOSURE).to_string();
-    let (field, op, bin_op) = match mono {
-        MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
-        MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
+    let field = mono.field().to_string();
+    let (op, bin_op) = if mono.rises() {
+        (CompareOp::Gt, BinOp::Gt)
+    } else {
+        (CompareOp::Lt, BinOp::Lt)
     };
     if every_event_has(&field) {
         Predicate::Expr(Box::new(Expr::Binary {
@@ -817,11 +819,18 @@ fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: Option<&st
             }),
         }))
     } else {
-        Predicate::CompareRef {
+        let comparison = Predicate::CompareRef {
             field: field.clone(),
             op,
             ref_alias: alias,
             ref_field: field,
+        };
+        match mono {
+            MonotonicOp::OfTimes { declared, .. } => Predicate::OfTimes {
+                comparison: Box::new(comparison),
+                declared: [Some(*declared); 2],
+            },
+            _ => comparison,
         }
     }
 }

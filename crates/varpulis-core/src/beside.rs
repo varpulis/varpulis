@@ -319,8 +319,12 @@ fn milliseconds(ns: i128) -> Option<Value> {
     }
 }
 
-/// `ns` nanoseconds in milliseconds, as the nearest float.
+/// `ns` nanoseconds in milliseconds, as the nearest float: `1239us` is 1.239.
 fn as_float(ns: i128) -> f64 {
+    // Rounded once, by the division, when a float holds the nanoseconds.
+    if ns.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS {
+        return ns as f64 / MS as f64;
+    }
     (ns / MS) as f64 + (ns % MS) as f64 / MS as f64
 }
 
@@ -705,5 +709,19 @@ mod tests {
         assert_eq!(Time::Date.of(&past), None);
         assert_eq!(Time::Date.milliseconds_of(&past), Some(past));
         assert_eq!(Time::Duration.of(&Value::Int(-1)), None);
+    }
+
+    #[test]
+    fn a_fraction_of_a_millisecond_goes_out_as_its_decimals_write_it() {
+        let nearest = |ms: u64, us: u64| format!("{ms}.{us:03}").parse::<f64>().ok();
+        for us in 0..100_000 {
+            let duration = out(&ns(us * 1000)).unwrap();
+            assert_eq!(duration.as_float(), nearest(us / 1000, us % 1000), "{us}us");
+        }
+        for us in (0..100_000).step_by(37) {
+            let at = Value::Timestamp(DAY_MS * 1_000_000 + us as i64 * 1000);
+            let ms = DAY_MS as u64 + us / 1000;
+            assert_eq!(out(&at).unwrap().as_float(), nearest(ms, us % 1000), "{ms}");
+        }
     }
 }

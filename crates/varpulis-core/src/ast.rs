@@ -719,14 +719,38 @@ pub enum MonotonicOp {
     Increasing(String),
     /// .decreasing(field) — each value < previous
     Decreasing(String),
+    /// One of the two, of a field that the program declares `timestamp` or
+    /// `duration`. The load makes it once the checks are done, as it makes an
+    /// [`Expr::OfTimes`]: no program writes one.
+    #[doc(hidden)]
+    OfTimes {
+        /// The field.
+        field: String,
+        /// Whether each value is above the previous, or below it.
+        rises: bool,
+        /// What the field is declared to hold.
+        declared: Time,
+    },
 }
 
 impl MonotonicOp {
     /// The field whose values rise or fall.
-    pub(crate) fn field(&self) -> &str {
+    #[doc(hidden)]
+    pub fn field(&self) -> &str {
         match self {
-            Self::Increasing(field) | Self::Decreasing(field) => field,
+            Self::Increasing(field) | Self::Decreasing(field) | Self::OfTimes { field, .. } => {
+                field
+            }
         }
+    }
+
+    /// Whether they rise.
+    #[doc(hidden)]
+    pub const fn rises(&self) -> bool {
+        matches!(
+            self,
+            Self::Increasing(_) | Self::OfTimes { rises: true, .. }
+        )
     }
 }
 
