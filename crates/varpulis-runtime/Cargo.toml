@@ -116,6 +116,25 @@ categories = ["science", "development-tools", "data-structures"]
 #       `closures` has its own. The field came after 0.11.0 and is missing
 #       against `main` alone.
 #
+#   struct_pub_field_missing / enum_missing / inherent_method_missing
+#       A snapshot has one list of events, and what holds one names its place:
+#       `persistence::SerializableEvent` has no `taken`, `ClosureCheckpoint` no
+#       `listed` and `UnmatchedCheckpoint` no `key`, `UnmatchedEvent` is gone,
+#       and so are `EngineCheckpoint::check_partition_texts`, which
+#       `validate_and_migrate` does, and `sase::KleeneCapture::with_truncated`.
+#       They came after 0.11.0 and are missing against `main` alone.
+#
+#   method_parameter_count_changed / trait_method_parameter_count_changed
+#       For the same list, `checkpoint()` of a window, of a join, of
+#       `RunCheckpointExt` and of `SaseCheckpointExt` takes the
+#       `persistence::EventList` that the parts of a snapshot share, and
+#       `restore()` and `from_checkpoint()` the events that it gives back.
+#       `Engine::create_checkpoint` and `restore_checkpoint` call them.
+#
+#   inherent_method_const_removed
+#       `persistence::EngineCheckpoint::validate_and_migrate` reads all that the
+#       snapshot holds.
+#
 #   type_mismatched_generic_lifetimes
 #       `sequence::SequenceContext` takes the lifetime of the events a run
 #       lends to a condition of its step. `varpulis-engine` does not show it to
@@ -140,6 +159,9 @@ enum_variant_missing = "allow"
 pub_module_level_const_missing = "allow"
 function_missing = "allow"
 inherent_method_missing = "allow"
+inherent_method_const_removed = "allow"
+method_parameter_count_changed = "allow"
+trait_method_parameter_count_changed = "allow"
 type_mismatched_generic_lifetimes = "allow"
 
 [dependencies]

@@ -382,6 +382,26 @@ impl Engine {
         }
     }
 
+    /// Once a snapshot is put back: each session window per key that it gives no
+    /// clock takes the close time of its stream. An earlier version wrote none,
+    /// and a stream added since is not in it. The next event is judged by it, as
+    /// in a program that did not stop: a key that the event opens takes its bound
+    /// from it.
+    pub(in crate::engine) fn start_session_clocks(&mut self) {
+        let orders = [self.window_close_order(), self.turns_close_order()];
+        let closers = orders.iter().flat_map(|order| order.iter());
+        for closer in closers.filter(|closer| closer.keyed_sessions) {
+            let times = self.close_times::<false>(closer);
+            let stream = self.streams.get_mut(&closer.stream);
+            let window = stream.and_then(first_time_window_mut);
+            if let Some((_, WindowType::PartitionedSession(window))) = window {
+                if let Some((wm, _)) = times.filter(|_| !window.has_clock()) {
+                    window.move_clock(wm);
+                }
+            }
+        }
+    }
+
     /// What the gate waits for, the earliest time anything a stream holds
     /// can close, which a stream's `.watermark()` and the hold-back of the
     /// types feeding it put that much later (`WindowCloser::lag`).

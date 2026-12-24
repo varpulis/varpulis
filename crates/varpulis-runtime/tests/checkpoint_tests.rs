@@ -428,10 +428,10 @@ fn test_kill_restart_watermark_state_preserved() {
     }
 }
 
-/// Test that a checkpoint in which nothing waits is written in version 2,
-/// which has no place for what waits.
+/// Test that a checkpoint that holds no event is written in version 2, which
+/// has no list of events.
 #[test]
-fn test_checkpoint_without_anything_waiting_is_of_version_2() {
+fn test_checkpoint_without_an_event_is_of_version_2() {
     let program = load_vpl("checkpoint_variables.vpl");
     let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
@@ -439,24 +439,37 @@ fn test_checkpoint_without_anything_waiting_is_of_version_2() {
 
     let cp = engine.create_checkpoint();
     assert_eq!(cp.version, 2);
-    assert!(cp.waiting.is_none());
+    assert!(cp.events.is_empty() && cp.waiting.is_none());
 }
 
-/// Test that a checkpoint is written in version 3 while a run holds what
-/// version 2 has no place for, and that the run goes on from it: two places in
-/// one family, in an `or` that starts an alternative of another, or an event
-/// that waits in an `and` since before one that the absence forbids. A run in
-/// an `or` further in an alternative, or in an `and` alone, is of version 2.
+/// The version of a checkpoint that `engine` takes: 3 when it holds an event,
+/// which version 2 has no list for. The engine that comes back from it.
+fn taken_and_restored(
+    engine: &varpulis_runtime::Engine,
+    program: &varpulis_core::ast::Program,
+) -> varpulis_runtime::Engine {
+    let cp = engine.create_checkpoint();
+    assert_eq!(cp.version, if cp.events.is_empty() { 2 } else { 3 });
+    let mut restored = varpulis_runtime::Engine::new_sync();
+    restored.load(program).expect("Failed to load");
+    restored.restore_checkpoint(&cp).unwrap();
+    restored
+}
+
+/// Test that a run goes on from a checkpoint taken after each event: one with
+/// two places in one family, in an `or` that starts an alternative of another,
+/// one in an `or` further in an alternative, and one in an `and`, whether the
+/// event that waits there came before one that the absence forbids or after.
 #[test]
-fn test_checkpoint_of_a_run_that_version_2_has_no_place_for_is_of_version_3() {
+fn test_checkpoint_of_a_run_in_an_or_and_in_an_and() {
     let nested = "X as x -> (((A as a or (Z as z -> B as b)) -> C as c) or D as d)";
     let further = "X as x -> ((A as a -> ((B as b -> Y as y) or C as c)) or D as d)";
     let absence = "X as x -> NOT N -> (A as a and B where v == a.v as b)";
-    for (pattern, events, versions, matches) in [
-        (nested, "X Z B C", [2, 3, 2, 2], 1),
-        (further, "X A B Y", [2, 2, 2, 2], 1),
-        (absence, "X B N A", [2, 2, 3, 2], 1),
-        (absence, "X N B A", [2, 2, 2, 2], 0),
+    for (pattern, events, matches) in [
+        (nested, "X Z B C", 1),
+        (further, "X A B Y", 1),
+        (absence, "X B N A", 1),
+        (absence, "X N B A", 0),
     ] {
         for by in ["", "partition by k"] {
             let program =
@@ -465,29 +478,24 @@ fn test_checkpoint_of_a_run_that_version_2_has_no_place_for_is_of_version_3() {
             let mut engine = varpulis_runtime::Engine::new_sync();
             engine.load(&program).expect("Failed to load");
             let mut given = 0;
-            for (at, (kind, version)) in events.split(' ').zip(versions).enumerate() {
+            for (at, kind) in events.split(' ').enumerate() {
                 let time = chrono::DateTime::from_timestamp(1_600_000_000 + at as i64, 0);
                 let event = Event::new(kind).with_field("k", 1i64).with_field("v", 1i64);
                 let event = event.with_timestamp(time.unwrap());
                 engine.process_batch_sync(vec![event]).unwrap();
                 given += engine.take_collected_outputs().len();
-                let cp = engine.create_checkpoint();
-                assert_eq!(cp.version, version, "{pattern} {by}, after {kind}");
-                engine = varpulis_runtime::Engine::new_sync();
-                engine.load(&program).expect("Failed to load");
-                engine.restore_checkpoint(&cp).unwrap();
+                engine = taken_and_restored(&engine, &program);
             }
             assert_eq!(given, matches, "{pattern} {by}, {events}");
         }
     }
 }
 
-/// Test that a checkpoint is written in version 3 while a run holds an event
-/// that came behind the clock of its type: an engine that reads no further than
-/// version 2 would end the run at its deadline. So it is when the event waits
-/// in an `and`.
+/// Test that a run which holds an event that came behind the clock of its type
+/// goes on from a checkpoint, past its deadline by as much. So it is when the
+/// event waits in an `and`.
 #[test]
-fn test_checkpoint_of_a_run_that_came_late_is_of_version_3() {
+fn test_checkpoint_of_a_run_that_came_late() {
     let absence = "A as a -> NOT B where k == a.k";
     let waits = "(A as a and B where k == a.k as b) -> NOT C where k == a.k";
     for (pattern, late, end) in [(absence, "A", "B"), (waits, "B", "C")] {
@@ -497,23 +505,19 @@ fn test_checkpoint_of_a_run_that_came_late_is_of_version_3() {
         engine.load(&program).expect("Failed to load");
         let mut given = 0;
         // A run of key 2 opens 8 s behind another of the same type.
-        let mut read = vec![(late, 1i64, 20, 2), (late, 2, 12, 3)];
+        let mut read = vec![(late, 1i64, 20), (late, 2, 12)];
         if late == "B" {
-            read.push(("A", 2, 13, 3));
+            read.push(("A", 2, 13));
         }
         // Key 1 goes on, and key 2 cancels its own.
-        read.extend([(end, 1, 21, 3), (end, 2, 14, 2)]);
-        for (kind, k, secs, version) in read {
+        read.extend([(end, 1, 21), (end, 2, 14)]);
+        for (kind, k, secs) in read {
             let time = chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0);
             let event = Event::new(kind).with_field("k", k);
             let event = event.with_timestamp(time.unwrap());
             engine.process_batch_sync(vec![event]).unwrap();
             given += engine.take_collected_outputs().len();
-            let cp = engine.create_checkpoint();
-            assert_eq!(cp.version, version, "{pattern}, after {kind} of {k}");
-            engine = varpulis_runtime::Engine::new_sync();
-            engine.load(&program).expect("Failed to load");
-            engine.restore_checkpoint(&cp).unwrap();
+            engine = taken_and_restored(&engine, &program);
         }
         assert_eq!(given, 0, "{pattern}");
     }
@@ -552,11 +556,288 @@ fn test_checkpoint_with_an_event_waiting_is_of_version_3() {
     let given: Vec<&str> = given.iter().map(|event| &*event.event_type).collect();
     assert_eq!(given, ["Count", "Next"]);
 
-    let mut lost = serde_json::to_value(&cp).unwrap();
-    lost["waiting"]["events"] = serde_json::json!([]);
-    let lost: EngineCheckpoint = serde_json::from_value(lost).unwrap();
+    let mut lost = cp;
+    lost.events.pop().unwrap();
     let err = engine().restore_checkpoint(&lost).unwrap_err();
-    assert!(err.to_string().contains("does not hold"), "{err}");
+    let says = "stream 'Next' holds an event that the checkpoint does not have";
+    assert!(err.to_string().contains(says), "{err}");
+}
+
+/// `vpl`, restored from `cp`.
+fn restored(vpl: &str, cp: &EngineCheckpoint) -> varpulis_runtime::Engine {
+    let mut engine = varpulis_runtime::Engine::new_sync();
+    engine.load(&parse(vpl).unwrap()).expect("Failed to load");
+    engine.restore_checkpoint(cp).unwrap();
+    engine
+}
+
+/// `vpl` after `events`: a type, a second and an `n`, each of the key 1.
+fn after(vpl: &str, events: &[(&str, i64)]) -> varpulis_runtime::Engine {
+    let mut engine = varpulis_runtime::Engine::new_sync();
+    engine.load(&parse(vpl).unwrap()).expect("Failed to load");
+    read_each(&mut engine, events);
+    engine
+}
+
+/// What `engine` gives for each of `events`, by the name of its stream.
+fn read_each(engine: &mut varpulis_runtime::Engine, events: &[(&str, i64)]) -> Vec<Event> {
+    for (ty, second) in events {
+        let at = chrono::DateTime::from_timestamp(1_600_000_000 + second, 0).unwrap();
+        let event = Event::new(*ty).with_timestamp(at);
+        let event = event.with_field("k", 1i64).with_field("n", *second);
+        engine.process_batch_sync(vec![event]).unwrap();
+    }
+    engine.take_collected_outputs()
+}
+
+/// Streams that hold the same events: a window, one by key, two joins, a run
+/// with a closure, one in an `and`, a match in a window, and an inbox.
+const HOLD: &str = "\
+stream Window = B
+    .window(1h)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Join = left_join(A, B)
+    .on(A.k == B.k)
+    .window(1h)
+    .emit(n: B.n)
+
+stream Run = A as a -> all B as b -> C as c
+    .within(1h)
+    .longest()
+    .emit(n: count(b))
+
+stream Match = A as a -> B as b
+    .within(1h)
+
+stream Held = Match
+    .window(100)
+    .aggregate(n: sum(b.n))
+    .emit(n: n)
+
+stream Keyed = B
+    .partition_by(k)
+    .window(100)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Count = D
+    .window(10s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Waits = Count as c -> B as b
+    .within(1h)
+    .emit(n: b.n)
+
+stream Alone = left_join(B, C)
+    .on(B.k == C.k)
+    .window(1h)
+    .emit(n: B.n)
+
+pattern InAnyOrder = (C as c and B where n > c.n as b) within 1h
+
+stream Both = InAnyOrder
+    .emit(n: b.n)
+";
+
+/// What they read before a checkpoint, which has each of them.
+const HELD: &[(&str, i64)] = &[("D", 0), ("A", 11), ("B", 12), ("B", 13)];
+
+/// Test that a checkpoint has one place for each event, whatever holds it, and
+/// that all of them share the event again after a restore: the engine then
+/// writes the same list, with one event for each place.
+#[test]
+fn test_what_held_an_event_shares_it_after_a_restore() {
+    let first = after(HOLD, HELD);
+    let cp = first.create_checkpoint();
+    let types = cp.events.iter().map(|event| event.event_type.as_str());
+    let mut types: Vec<_> = types.collect();
+    types.sort_unstable();
+    assert_eq!(types, ["A", "B", "B", "D", "Match"]);
+    let second = restored(HOLD, &cp);
+    let as_json = |cp: &EngineCheckpoint| serde_json::to_value(cp).unwrap();
+    assert_eq!(as_json(&second.create_checkpoint()), as_json(&cp));
+
+    let gives = |mut engine: varpulis_runtime::Engine| {
+        let given = read_each(&mut engine, &[("D", 20), ("C", 21), ("B", 22)]);
+        let of = |name: &str| given.iter().any(|event| &*event.event_type == name);
+        assert!(
+            ["Count", "Join", "Run", "Waits"].into_iter().all(of),
+            "{given:?}"
+        );
+        let given = given.into_iter();
+        let given: Vec<_> = given.map(|event| (event.event_type, event.data)).collect();
+        given
+    };
+    assert_eq!(gives(second), gives(first));
+}
+
+/// Test that a checkpoint is refused where a part of it, whichever it is, names
+/// an event that the checkpoint does not have, with the name of its stream and
+/// whatever version it says.
+#[test]
+fn test_a_part_that_names_an_event_that_is_not_there_is_refused() {
+    let mut engine = after(HOLD, HELD);
+    let cp = serde_json::to_value(engine.create_checkpoint()).unwrap();
+    let first_key = |of: &str| {
+        let keys = cp.pointer(of).and_then(serde_json::Value::as_object);
+        keys.unwrap().keys().next().unwrap().clone()
+    };
+    let by_key = first_key("/window_states/Keyed/partitions");
+    let joined = first_key("/join_states/Join/buffers/A");
+    let run = |of: &str, held: &str| format!("/sase_states/{of}/active_runs/0/{held}");
+    for (stream, path) in [
+        ("Window", "/window_states/Window/events/0".to_string()),
+        (
+            "Keyed",
+            format!("/window_states/Keyed/partitions/{by_key}/events/0"),
+        ),
+        ("Join", format!("/join_states/Join/buffers/A/{joined}/0/1")),
+        ("Alone", "/join_states/Alone/unmatched/0/event".to_string()),
+        ("Run", run("Run", "stack/0/event")),
+        ("Run", run("Run", "captured/a")),
+        ("Run", run("Run", "closures/0/events/0")),
+        ("Both", run("Both", "and_waiting/0")),
+        ("Waits", "/waiting/streams/Waits/items/0/event".to_string()),
+    ] {
+        let mut changed = cp.clone();
+        let place = changed
+            .pointer_mut(&path)
+            .unwrap_or_else(|| panic!("{path}\n{cp}"));
+        assert!(place.is_u64(), "{path}: {place}");
+        *place = serde_json::json!(5);
+        let mut changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
+        for version in [2, 3] {
+            changed.version = version;
+            let refused = engine.restore_checkpoint(&changed).unwrap_err().to_string();
+            let says =
+                format!("stream '{stream}' holds an event that the checkpoint does not have");
+            assert!(
+                refused.contains(&says),
+                "{path}, version {version}: {refused}"
+            );
+        }
+    }
+}
+
+/// Test that a restore changes an event for the runs alone, where the engine
+/// reads it in another way than the one that wrote it: the run has one of its
+/// own, and the window that held the same one keeps it as it was. `F` gave events
+/// of its own, and lets those of `A` through now; and an event is at a time that
+/// no clock reads. The checkpoint says nothing of how the program was built, as
+/// those of v0.11.0.
+#[test]
+fn test_a_run_has_its_own_copy_of_an_event_that_it_reads_in_another_way() {
+    let program = |f: &str| {
+        format!(
+            "stream F = A\n    {f}\n\n\
+             stream Window = F\n    .window(2)\n    .aggregate(of: first(event_type), n: sum(n))\n    \
+             .emit(of: of, n: n)\n\n\
+             stream Run = F as f -> B as b\n    .within(1h)\n    .emit(of: f.event_type, n: f.n)\n"
+        )
+    };
+    let [gives_its_own, filters] = [".select(k: k, n: n)", ".where(n >= 0)"].map(program);
+    let mut cp = after(&gives_its_own, &[("A", 1)]).create_checkpoint();
+    cp.window_states.get_mut("Window").unwrap().shape = None;
+    cp.sase_states.get_mut("Run").unwrap().layout = None;
+    let types = |cp: EngineCheckpoint| {
+        let types = cp.events.into_iter().map(|event| event.event_type);
+        types.collect::<Vec<_>>()
+    };
+    assert_eq!(types(cp.clone()), ["F"]);
+
+    let mut back = restored(&filters, &cp);
+    // That of the run, then that of the window.
+    assert_eq!(types(back.create_checkpoint()), ["A", "F"]);
+    let given = read_each(&mut back, &[("B", 2), ("A", 3)]).into_iter();
+    let given = given.filter(|event| &*event.event_type != "F");
+    let given = given.map(|event| (event.event_type.to_string(), event.get("of").cloned()));
+    let expected = [("Run", "A"), ("Window", "F")];
+    let expected = expected.map(|(stream, of)| (stream.to_string(), Some(of.into())));
+    assert_eq!(given.collect::<Vec<_>>(), expected);
+
+    cp.events[0].timestamp_ns = None;
+    cp.events[0].timestamp_ms = -11_676_096_000_000;
+    let back = restored(&gives_its_own, &cp);
+    assert_eq!(back.loss_counters().times_unreadable, 1);
+    let events = back.create_checkpoint().events.into_iter();
+    let unreadable = events.map(|event| event.fields.contains_key("@time_unreadable"));
+    assert_eq!(unreadable.collect::<Vec<_>>(), [true, false]);
+}
+
+/// Test that a checkpoint in a form that no release wrote is refused: a match
+/// with a list of its own, what waits with one, and a join or a closure that
+/// says how many events it has, or where among its own.
+#[test]
+fn test_a_checkpoint_in_a_form_that_no_release_wrote_is_refused() {
+    use serde_json::json;
+    let holds = "\
+stream Match = A as a -> B as b
+    .within(1h)
+
+stream Held = Match
+    .window(100)
+    .aggregate(n: sum(b.n))
+    .emit(n: n)
+";
+    let closes =
+        "stream Run = A as a -> all B as b -> C as c\n    .within(1h)\n    .longest()\n    \
+                  .emit(n: count(b))\n";
+    let joins =
+        "stream Join = left_join(A, B)\n    .on(A.k == B.k)\n    .window(1h)\n    .emit(n: B.n)\n";
+    let waits =
+        "stream Count = D\n    .window(10s)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                 stream Waits = Count as c -> B as b\n    .within(1h)\n    .emit(n: b.n)\n";
+    /// Writes a checkpoint in such a form, with the events of its list.
+    type Form = fn(&mut serde_json::Value, Vec<serde_json::Value>);
+    /// The program, the events it reads before the checkpoint, and the form.
+    type Row = (&'static str, &'static [(&'static str, i64)], Form);
+    let forms: [Row; 4] = [
+        (holds, &[("A", 1), ("B", 2)], |cp, mut events| {
+            let mut held = events.pop().unwrap();
+            held["taken"] = json!(events);
+            cp["window_states"]["Held"]["events"] = json!([held]);
+            cp["sase_states"] = json!({});
+        }),
+        (closes, &[("A", 1), ("B", 2)], |cp, events| {
+            let run = &mut cp["sase_states"]["Run"]["active_runs"][0];
+            run["stack"][0]["event"] = events[0].clone();
+            run["stack"][1]["event"] = events[1].clone();
+            run["captured"] = json!({ "a": events[0], "b": events[1] });
+            run["kleene_events"] = json!([events[1]]);
+            run["closures"] = json!([{ "alias": "b", "listed": 1, "truncated": 0 }]);
+        }),
+        (joins, &[("A", 1)], |cp, events| {
+            let join = &mut cp["join_states"]["Join"];
+            let key = join["buffers"]["A"].as_object().unwrap().keys().next();
+            let key = key.unwrap().clone();
+            join["buffers"]["A"][&key][0][1] = events[0].clone();
+            join["unmatched"] = json!([{ "source": "A", "key": key, "event": { "Held": 0 } }]);
+        }),
+        (waits, &[("D", 0), ("B", 12)], |cp, events| {
+            cp["window_states"]["Count"]["events"] = json!([events[0]]);
+            cp["waiting"]["events"] = json!([events[1]]);
+            let items = &mut cp["waiting"]["streams"]["Waits"]["items"];
+            items[0]["event"] = json!(0);
+        }),
+    ];
+    for (vpl, events, form) in forms {
+        let mut engine = after(vpl, events);
+        let cp = engine.create_checkpoint();
+        restored(vpl, &cp);
+        let mut cp = serde_json::to_value(cp).unwrap();
+        let events = cp["events"].take();
+        cp.as_object_mut().unwrap().remove("events");
+        form(&mut cp, serde_json::from_value(events).unwrap());
+        let read = serde_json::from_value::<EngineCheckpoint>(cp.clone());
+        let refused = match read {
+            Ok(read) => engine.restore_checkpoint(&read).map_err(|e| e.to_string()),
+            Err(unread) => Err(unread.to_string()),
+        };
+        assert!(refused.is_err(), "{vpl}\n{cp}");
+    }
 }
 
 /// Test that restoring a checkpoint with a future version is rejected.

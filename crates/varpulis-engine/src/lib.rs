@@ -1110,7 +1110,11 @@ impl Program {
     /// ([`Program::feed_at`]). The host keeps it next to whatever
     /// names the position in its input — a stream sequence, an offset — and
     /// gives it to [`Program::restore`] on a `Program` compiled from the
-    /// same source.
+    /// same source, by this version of the engine or a later one: an earlier
+    /// one can refuse it.
+    ///
+    /// Each event is written once, however many windows, sequences, joins and
+    /// matches hold it, and they share it again after a restore.
     ///
     /// Every value reads back as it was written, an event's fields in their
     /// order. In JSON, a float that is not finite is written as `"NaN"`,
@@ -1181,9 +1185,17 @@ impl Program {
     /// the time of the snapshot.
     ///
     /// What no program writes is refused too: a snapshot cut short, or whose
-    /// parts do not agree with one another, a match without an event that a
-    /// step of it took, a value or a partition key nested past 64 levels, a
-    /// float written as anything but a number, `"NaN"`, `"inf"` or `"-inf"`.
+    /// parts do not agree with one another, one that names an event it does not
+    /// have, or has one that nothing in it holds, a match without an event that
+    /// a step of it took, or that comes through more streams, each reading the
+    /// one before it, than the program has and a hundred more, a value or a
+    /// partition key nested past 64 levels, a float written as anything but a
+    /// number, `"NaN"`, `"inf"` or `"-inf"`.
+    ///
+    /// Of a snapshot of an earlier version: a null where a float is due reads as
+    /// a NaN, which it writes for the three in JSON; and a match at an absence
+    /// right after a closure, with an event that the closure did not take, is
+    /// over, and dropped.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)

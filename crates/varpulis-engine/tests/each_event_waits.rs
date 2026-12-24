@@ -1240,10 +1240,10 @@ fn an_event_taken_under_another_condition_waits_by_itself() {
     }
 }
 
-/// A snapshot says which events of a closure wait no more, and is of version 3
-/// then: a reader of version 2 would give their matches.
+/// A snapshot says which events of a closure wait no more, by their places in the
+/// list of the closure.
 #[test]
-fn a_snapshot_with_an_event_that_waits_no_more_is_of_version_3() {
+fn a_snapshot_says_which_events_of_a_closure_wait_no_more() {
     let vpl = "stream S = Login as l -> all Purchase as p -> Refund where order == p.order as r
         .within(1h) .emit(order: r.order)";
     let lines = "@1s Login { user: \"u\" }; @2s Purchase { order: 1 }; @3s Purchase { order: 2 }; \
@@ -1256,28 +1256,28 @@ fn a_snapshot_with_an_event_that_waits_no_more_is_of_version_3() {
         let gone = runs
             .flat_map(|run| &run.closures)
             .map(|closure| closure.gone.clone());
-        (checkpoint.version, gone.collect::<Vec<_>>())
+        gone.collect::<Vec<_>>()
     });
-    assert_eq!(
-        said.collect::<Vec<_>>(),
-        [
-            (2, vec![]),
-            (2, vec![vec![]]),
-            (2, vec![vec![]]),
-            (3, vec![vec![0]]),
-            (2, vec![]),
-        ]
-    );
-    // It is refused where the closure lists no event at that place.
+    let gone = [vec![], vec![vec![]], vec![vec![]], vec![vec![0]], vec![]];
+    assert_eq!(said.collect::<Vec<_>>(), gone);
+    // Each is in it once, in order, and is one that the closure lists.
     let mut program = compile(vpl);
     for event in events(lines).into_iter().take(4) {
         program.feed(event).unwrap();
     }
-    for (place, fits) in [(0, true), (1, true), (2, false)] {
+    for (gone, fits) in [
+        (&[0][..], true),
+        (&[1], true),
+        (&[0, 1], true),
+        (&[2], false),
+        (&[0, 2], false),
+        (&[1, 0], false),
+        (&[1, 1], false),
+    ] {
         let mut edited = checkpoint(&program);
         let sase = edited.sase_states.values_mut().next().unwrap();
-        sase.active_runs[0].closures[0].gone = vec![place];
+        sase.active_runs[0].closures[0].gone = gone.to_vec();
         let edited = codec::serialize(&edited, codec::CheckpointFormat::active()).unwrap();
-        assert_eq!(compile(vpl).restore(&edited).is_ok(), fits, "{place}");
+        assert_eq!(compile(vpl).restore(&edited).is_ok(), fits, "{gone:?}");
     }
 }

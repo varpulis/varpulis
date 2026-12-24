@@ -17,9 +17,13 @@
 //! reads it, and restored as JSON; with the feature, `Program::restore`
 //! reads it.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use varpulis_engine::{DateTime, Event, Program, Utc};
 use varpulis_runtime::codec::{self, CheckpointFormat};
-use varpulis_runtime::persistence::{EngineCheckpoint, RunCheckpoint};
+use varpulis_runtime::persistence::{
+    EngineCheckpoint, HeldEvent, RunCheckpoint, SerializableEvent,
+};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v0.11.0");
 
@@ -128,6 +132,33 @@ fn runs(checkpoint: &EngineCheckpoint) -> Vec<&RunCheckpoint> {
         .collect()
 }
 
+/// The place in the list of its checkpoint of an event that a run holds.
+fn place(held: &HeldEvent) -> usize {
+    match held {
+        HeldEvent::At(place) => *place,
+        HeldEvent::Whole(event) => panic!("it has no place: {event:?}"),
+    }
+}
+
+/// What the stack of `run` holds, each event as `checkpoint` lists it.
+fn stack(checkpoint: &EngineCheckpoint, run: &RunCheckpoint) -> Vec<SerializableEvent> {
+    let places = run.stack.iter().map(|entry| place(&entry.event));
+    places.map(|at| checkpoint.events[at].clone()).collect()
+}
+
+/// The events that the runs of `checkpoint` hold, by their places.
+fn held_by_runs(checkpoint: &EngineCheckpoint) -> BTreeMap<usize, String> {
+    let held = runs(checkpoint).into_iter().flat_map(|run| {
+        let stack = run.stack.iter().map(|entry| &entry.event);
+        stack.chain(run.captured.values())
+    });
+    let events = held.map(place).map(|at| {
+        let event = serde_json::to_string(&checkpoint.events[at]);
+        (at, event.unwrap())
+    });
+    events.collect()
+}
+
 /// The checkpoint as JSON, without what depends on the wall clock at the
 /// restore, and with each list of keys a set holds in one order.
 fn comparable(checkpoint: &EngineCheckpoint) -> serde_json::Value {
@@ -201,7 +232,8 @@ fn a_message_pack_snapshot_of_v0_11_0_reads_as_its_json() {
 
 /// Each snapshot restores with its runs, and from MessagePack as from JSON:
 /// the same state, then the same results, losses and state after the rest
-/// of the events.
+/// of the events. A snapshot taken right after the restore gives the same, and
+/// has each event of the runs once.
 #[test]
 fn each_snapshot_of_v0_11_0_restores_and_goes_on_alike_in_both_formats() {
     let events = events();
@@ -212,16 +244,25 @@ fn each_snapshot_of_v0_11_0_restores_and_goes_on_alike_in_both_formats() {
             let mut msgpack = restored(program, &format!("{program}.{cut}.msgpack"));
             let state = checkpoint(&json);
             assert!(!runs(&state).is_empty(), "{at}: no run restored");
+            // The runs share an event, however many of them hold it.
+            let held = held_by_runs(&state);
+            let different: BTreeSet<_> = held.values().collect();
+            assert_eq!(held.len(), different.len(), "{at}: {held:?}");
             assert_eq!(
                 comparable(&state),
                 comparable(&checkpoint(&msgpack)),
                 "{at}"
             );
+            let mut again = compile(program);
+            again.restore(&json.snapshot().unwrap()).unwrap();
             assert_eq!(
-                calls(&mut json, &events[cut..]),
-                calls(&mut msgpack, &events[cut..]),
-                "{at}"
+                comparable(&state),
+                comparable(&checkpoint(&again)),
+                "{at}, taken again"
             );
+            let rest = calls(&mut json, &events[cut..]);
+            assert_eq!(rest, calls(&mut msgpack, &events[cut..]), "{at}");
+            assert_eq!(rest, calls(&mut again, &events[cut..]), "{at}, taken again");
             assert_eq!(
                 format!("{:?}", json.losses()),
                 format!("{:?}", msgpack.losses())
@@ -246,11 +287,8 @@ fn a_run_of_v0_11_0_restored_on_event_time_has_the_window_of_a_run_that_read_its
             let at = format!("{program} after {cut} events");
             let restored = checkpoint(&restored(program, &format!("{program}.{cut}.json")));
             for run in runs(&restored) {
-                let read: Vec<Event> = run
-                    .stack
-                    .iter()
-                    .map(|entry| Event::from(entry.event.clone()))
-                    .collect();
+                let held = stack(&restored, run);
+                let read: Vec<Event> = held.into_iter().map(Event::from).collect();
                 let mut reader = compile(program);
                 for event in &read {
                     reader.feed(event.clone()).unwrap();
@@ -258,8 +296,8 @@ fn a_run_of_v0_11_0_restored_on_event_time_has_the_window_of_a_run_that_read_its
                 let fresh = checkpoint(&reader);
                 let twin = runs(&fresh)
                     .into_iter()
-                    .find(|fresh| comparable_stack(fresh) == comparable_stack(run))
-                    .unwrap_or_else(|| panic!("{at}: no run here reads {:?}", run.stack));
+                    .find(|twin| comparable_stack(&fresh, twin) == comparable_stack(&restored, run))
+                    .unwrap_or_else(|| panic!("{at}: no run here reads {read:?}"));
                 let opened = read[0].timestamp.timestamp_millis();
                 assert_eq!(run.event_time_started_at_ms, Some(opened), "{at}");
                 assert_eq!(
@@ -297,8 +335,10 @@ fn a_run_of_v0_11_0_restored_on_event_time_has_the_window_of_a_run_that_read_its
     }
 }
 
-fn comparable_stack(run: &RunCheckpoint) -> serde_json::Value {
-    serde_json::to_value(&run.stack).unwrap()
+/// The stack of `run`, to compare with that of a run of another engine.
+fn comparable_stack(checkpoint: &EngineCheckpoint, run: &RunCheckpoint) -> serde_json::Value {
+    let aliases: Vec<_> = run.stack.iter().map(|entry| &entry.alias).collect();
+    serde_json::json!({ "events": stack(checkpoint, run), "aliases": aliases })
 }
 
 /// Restored, then fed the rest of the events, a snapshot of v0.11.0 gives
@@ -352,15 +392,18 @@ fn a_snapshot_of_v0_11_0_goes_on_as_the_run_that_never_stopped() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
-/// A run's stack and window, to compare with a run of another engine.
-fn window_and_stack(run: &RunCheckpoint) -> serde_json::Value {
-    serde_json::json!({
-        "state": run.current_state,
-        "stack": run.stack,
-        "start": run.event_time_started_at_ns,
-        "deadline": run.event_time_deadline_ns,
-        "within": run.event_time_within_ns,
-    })
+/// The stack and the window of each run, to compare with those of another engine.
+fn windows_and_stacks(checkpoint: &EngineCheckpoint) -> Vec<serde_json::Value> {
+    let each = runs(checkpoint).into_iter().map(|run| {
+        serde_json::json!({
+            "state": run.current_state,
+            "stack": comparable_stack(checkpoint, run),
+            "start": run.event_time_started_at_ns,
+            "deadline": run.event_time_deadline_ns,
+            "within": run.event_time_within_ns,
+        })
+    });
+    each.collect()
 }
 
 /// v0.11.0 holds an event stamped outside the range of the clocks (1677 to
@@ -380,8 +423,7 @@ fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
     for event in &events[..cut] {
         reader.feed(event.clone()).unwrap();
     }
-    let read = checkpoint(&reader);
-    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    let here = windows_and_stacks(&checkpoint(&reader));
     assert_eq!(here.len(), 3);
     let counted = reader.losses().times_unreadable;
     assert_eq!(counted, 2);
@@ -390,8 +432,7 @@ fn a_run_of_v0_11_0_opened_outside_the_range_of_the_clocks_goes_on_as_here() {
     for format in ["json", "msgpack"] {
         let at = format!("outside.{cut}.{format}");
         let mut resumed = restored("outside", &at);
-        let state = checkpoint(&resumed);
-        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        let back = windows_and_stacks(&checkpoint(&resumed));
         assert_eq!(back.len(), here.len(), "{at}");
         for run in &back {
             assert!(here.contains(run), "{at}: {run}\nnot among {here:#?}");
@@ -497,15 +538,13 @@ fn a_run_of_v0_11_0_with_no_within_restores_with_its_start() {
     let events = events_in("unbounded.events.txt");
     let mut reader = compile("unbounded");
     reader.feed(events[0].clone()).unwrap();
-    let read = checkpoint(&reader);
-    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    let here = windows_and_stacks(&checkpoint(&reader));
     let whole = calls(&mut reader, &events[1..]);
     assert_eq!(whole[0].len(), 1, "{whole:?}");
     for format in ["json", "msgpack"] {
         let at = format!("unbounded.1.{format}");
         let mut resumed = restored("unbounded", &at);
-        let state = checkpoint(&resumed);
-        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        let back = windows_and_stacks(&checkpoint(&resumed));
         assert_eq!(back, here, "{at}");
         assert_eq!(calls(&mut resumed, &events[1..]), whole, "{at}");
     }
@@ -529,8 +568,7 @@ fn an_event_of_v0_11_0_outside_the_clocks_is_placed_by_its_type() {
     for event in &events[..cut] {
         reader.feed(event.clone()).unwrap();
     }
-    let read = checkpoint(&reader);
-    let here: Vec<_> = runs(&read).into_iter().map(window_and_stack).collect();
+    let here = windows_and_stacks(&checkpoint(&reader));
     assert_eq!(here.len(), 3);
     let counted = reader.losses().times_unreadable;
     assert_eq!(counted, 2);
@@ -539,8 +577,7 @@ fn an_event_of_v0_11_0_outside_the_clocks_is_placed_by_its_type() {
     for format in ["json", "msgpack"] {
         let at = format!("placed.{cut}.{format}");
         let mut resumed = restored("placed", &at);
-        let state = checkpoint(&resumed);
-        let back: Vec<_> = runs(&state).into_iter().map(window_and_stack).collect();
+        let back = windows_and_stacks(&checkpoint(&resumed));
         assert_eq!(back.len(), here.len(), "{at}");
         for run in &back {
             assert!(here.contains(run), "{at}: {run}\nnot among {here:#?}");

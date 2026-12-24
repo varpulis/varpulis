@@ -23,8 +23,9 @@ use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
+use varpulis_runtime::persistence::{shared_events, EventList};
 use varpulis_runtime::sase::{
-    EmissionMode, PatternBuilder, SaseEngine, SasePattern, TimeSemantics,
+    EmissionMode, PatternBuilder, Run, SaseEngine, SasePattern, TimeSemantics,
 };
 use varpulis_runtime::sase_persistence::RunCheckpointExt;
 
@@ -38,6 +39,13 @@ fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
 
 fn stamped(event_type: &str, ts: DateTime<Utc>) -> Event {
     Event::new(event_type).with_timestamp(ts)
+}
+
+/// `run`, by way of a checkpoint.
+fn put_back(run: &Run) -> Run {
+    let mut list = EventList::default();
+    let saved = run.checkpoint(&mut list);
+    Run::from_checkpoint(&saved, &shared_events(list.into_events()))
 }
 
 /// Read a repository file, panicking loudly if it has moved — a regression
@@ -344,7 +352,7 @@ fn event_time_deadline_survives_checkpoint_restore() {
         .runs
         .first()
         .expect("Login should have started a run");
-    let restored = varpulis_runtime::sase::Run::from_checkpoint(&run.checkpoint());
+    let restored = put_back(run);
 
     assert_eq!(
         restored.event_time_deadline,
@@ -375,7 +383,7 @@ fn processing_time_deadline_survives_checkpoint_restore() {
     let deadline = run
         .deadline
         .expect("processing-time run carries a deadline");
-    let restored = varpulis_runtime::sase::Run::from_checkpoint(&run.checkpoint());
+    let restored = put_back(run);
 
     let restored_deadline = restored
         .deadline
