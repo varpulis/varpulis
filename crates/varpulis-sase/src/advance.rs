@@ -2145,13 +2145,10 @@ pub(crate) fn offer_to_and(
     }
 
     if and_state.all_completed(config.branches.len()) {
+        // Nothing waits any more: no branch is left to wait for.
         run.current_state = config.join_state;
         run.and_state = None;
-        // What still waits has no branch left.
-        return match and_state.before_forbidden {
-            None if !strict || and_state.waiting.is_empty() => AndOffer::Completed,
-            _ => AndOffer::Refuted,
-        };
+        return AndOffer::Completed;
     }
     run.and_state = Some(and_state);
     AndOffer::Taken
@@ -2277,7 +2274,6 @@ impl Operands<'_> {
             return AndOffer::Refuted;
         }
         if and_state.waiting.len() >= limits.max_events as usize {
-            and_state.waiting_dropped = and_state.waiting_dropped.saturating_add(1);
             let oldest = usize::from(and_state.waiting_anchor().is_some());
             if oldest >= and_state.waiting.len() {
                 self.evicted(limits);

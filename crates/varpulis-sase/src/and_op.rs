@@ -324,11 +324,8 @@ pub struct AndState {
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
     /// matched, and is not taken until then. Bounded by the Kleene event cap;
-    /// past it the oldest leaves, but for the anchor, and
-    /// [`AndState::waiting_dropped`] counts it.
+    /// past it the oldest leaves, but for the anchor.
     pub waiting: Vec<WaitingEvent>,
-    /// Events that left [`AndState::waiting`] at the cap, unjudged.
-    pub waiting_dropped: u32,
     /// The waiting event that opened this run, when an AND at the start of
     /// the pattern opened it with one (see `offer_to_and`). The oldest of
     /// those that wait, for as long as it waits.
@@ -352,7 +349,6 @@ impl AndState {
             completed: Vec::new(),
             branch_events: Vec::new(),
             waiting: Vec::new(),
-            waiting_dropped: 0,
             anchor: None,
             before_forbidden: None,
             after: None,
@@ -435,7 +431,6 @@ impl AndState {
             completed,
             branch_events,
             waiting: Vec::new(),
-            waiting_dropped: 0,
             anchor: None,
             before_forbidden: None,
             after: None,
