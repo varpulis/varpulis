@@ -988,6 +988,10 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
     if let Some(stood) = stands_for(at, name) {
         return alone(v, name, around, event, &stood, at, span);
     }
+    if event.may_leave_out(name) {
+        is_a_source_too(v, (name, name), Way::TwoNames, event, around, at, span);
+        return;
+    }
     let of_a_trend = matches!(around, Around::Trend);
     if !of_a_trend && is_computed(v, name, event, at.is_in_a_body(), span) {
         return;
@@ -1384,11 +1388,21 @@ impl OnAMatch<'_, '_> {
             "{} reads the field {field} of the events{why}",
             quoted(self.read)
         );
-        // No `event` declares a field whose name has a dot.
-        let hint = if carried.contains('.') {
-            write.to_string()
-        } else {
-            format!("{write}, or declare the field {field} in the `event` that carries it")
+        let mut sides = self.event.sides();
+        let declared = sides.find(|side| side.event.holds(carried));
+        let its_own = |source| quoted(&self.way.write(source, carried, false));
+        let hint = match declared {
+            // No `event` declares a field whose name has a dot.
+            _ if carried.contains('.') => write.to_string(),
+            Some(side) if self.event.may_leave_out(carried) => format!(
+                "{write}; an object {field} is read as {}: declare the type of that field for \
+                 {field} to be one of the two",
+                its_own(side.source)
+            ),
+            Some(side) => format!("{write}; the field is {}", its_own(side.source)),
+            None => {
+                format!("{write}, or declare the field {field} in the `event` that carries it")
+            }
         };
         say(
             v,
@@ -1406,7 +1420,8 @@ impl OnAMatch<'_, '_> {
     /// that name, which is what `an_object` reads. Else an event of the
     /// outside may carry it, whatever its type declares: a warning where
     /// nothing but a plain value is read so, where the types are declared
-    /// without it, and where the name is that of two sources.
+    /// without it, where one has it and does not say if it is an object, and
+    /// where the name is that of two sources.
     fn severity(
         &self,
         fields: &[&str],
@@ -1416,7 +1431,9 @@ impl OnAMatch<'_, '_> {
         let event = self.event;
         let may_hold = event.may_hold(fields);
         let of_two = event.is_of_one_join() && !under.either.is_empty();
-        if an_object && !may_hold {
+        if fields.iter().any(|field| event.may_leave_out(field)) {
+            Some(Severity::Warning)
+        } else if an_object && !may_hold {
             Some(Severity::Error)
         } else if fields.iter().any(|field| event.is_held(field)) {
             None
@@ -1739,13 +1756,30 @@ fn is_a_source(
     at: At<'_, '_>,
     span: Span,
 ) -> bool {
-    let Some(under) = event.under(name).filter(|_| !event.holds(name)) else {
+    if event.holds(name) && !event.may_leave_out(name) {
         return false;
-    };
+    }
     let read = format!("{object}.{name}");
     let around = around(v, at, name);
+    is_a_source_too(v, (&read, name), way, event, around, at, span)
+}
+
+/// Whether `name`, which the program writes `read`, is a source of the join
+/// whose match `event` is, alone: then it is said of, whatever the match holds.
+fn is_a_source_too(
+    v: &mut Validator,
+    (read, name): (&str, &str),
+    way: Way<'_>,
+    event: &Shape<'_>,
+    around: Around<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) -> bool {
+    let Some(under) = event.under(name) else {
+        return false;
+    };
     let read = OnAMatch {
-        read: &read,
+        read,
         event,
         way,
         at,

@@ -10,7 +10,6 @@ use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
-use super::constants::MOST_ALIASES;
 use super::scope::*;
 use super::shapes::{naming, Naming, Shape, Shapes, OF_A_MATCH};
 use super::suggest::did_you_mean;
@@ -1449,7 +1448,7 @@ fn check_chain(v: &mut Validator, root: &str, event: &str, chain: &[&str], span:
     let object = || declared.field(event, root).filter(|_| root == event);
     let (ty, entries) = match declared.field(event, first) {
         Some(ty) => (ty, &chain[1..]),
-        None => match object().filter(|ty| may_hold_entries(followed(v, ty))) {
+        None => match object().filter(|ty| may_hold_entries(declared.followed(ty))) {
             Some(ty) => (ty, chain),
             None => return check_declared_field(v, event, first, span),
         },
@@ -1465,7 +1464,7 @@ fn check_chain(v: &mut Validator, root: &str, event: &str, chain: &[&str], span:
 fn undeclared_entry(v: &Validator, ty: &Type, entries: &[&str]) -> Option<(String, String)> {
     let mut ty = ty;
     for &entry in entries {
-        let Type::Named(name) = followed(v, ty) else {
+        let Type::Named(name) = v.declared.followed(ty) else {
             return None;
         };
         let fields = &v.symbols.types.get(name)?.fields;
@@ -1484,24 +1483,6 @@ fn undeclared_entry(v: &Validator, ty: &Type, entries: &[&str]) -> Option<(Strin
         ty = next;
     }
     None
-}
-
-/// The type that `ty` stands for: what `type A = B` names, and the type of a
-/// value that may be missing.
-fn followed<'t>(v: &'t Validator, ty: &'t Type) -> &'t Type {
-    let mut ty = ty;
-    // `type T = T` leads to itself.
-    for _ in 0..MOST_ALIASES {
-        ty = match ty {
-            Type::Optional(inner) => inner,
-            Type::Named(name) => match v.aliases.get(name) {
-                Some(named) => named,
-                None => return ty,
-            },
-            _ => return ty,
-        };
-    }
-    ty
 }
 
 /// Whether a value of type `ty` may have entries, which a name reads after a

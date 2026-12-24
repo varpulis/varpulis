@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{check_refused, check_warned, refused, results, said_of, Events};
+use common::{check_refused, check_warned, refused, results, said_of, warnings, Events};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
 
@@ -290,6 +290,118 @@ fn a_match_gives_the_event_of_a_source() {
         taken.replace('@', "m.Order.zz")
     );
     assert!(said_of(&zz).contains("reference to undeclared field 'zz' on event 'Order'"));
+}
+
+/// An object that an event has under the name of a source is under the name of
+/// its own source alone, `network.process`: `process` is the event of the source
+/// `process`, by its second name and through a join of joins too. A field that is
+/// no object comes first, and one that may be either is warned about.
+#[test]
+fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
+    let fed: Events<'_> = &[
+        (
+            "network",
+            r#""host": "h1", "port": 443, "process": {"pid": 7}"#,
+        ),
+        ("login", r#""host": "h1", "user": "ann""#),
+        ("process", r#""host": "h1", "name": "curl""#),
+    ];
+    let declared = |of: &str, streams: &str| {
+        format!(
+            "type Proc:\n    pid: int\ntype Object = {{str: any}}\nevent network:\n    host: str\n    \
+             port: int\n    process: {of}\nevent process:\n    host: str\n    name: str\nevent login:\n    \
+             host: str\n    user: str\n\nfn is_there() -> bool:\n    return process is not null\n\n\
+             fn name_of(e: any) -> any:\n    return e.name\n\n{streams}"
+        )
+    };
+    let on = |sources: &str| {
+        let (one, other) = sources.split_once(", ").unwrap();
+        let on = format!(".on({one}.host == {other}.host)\n    .window(1h)");
+        format!("left_join({sources})\n    {on}")
+    };
+    let direct = on("network, process");
+    let both = format!("stream J = {direct}\n");
+    let forms = "gone: process is null, all: process, name: name_of(process), there: is_there(), \
+                 is: [process]";
+    let of_the_source = [
+        (String::new(), direct.clone(), forms.to_string()),
+        (
+            "stream Named = process.where(name != \"\")\n".to_string(),
+            on("network, Named"),
+            forms.to_string(),
+        ),
+        (
+            "stream Net = network\n    .select(host, port, process)\n".to_string(),
+            on("Net, process"),
+            forms.to_string(),
+        ),
+        (
+            "stream Net = network as n\n    .emit(host: n.host, process: n.process)\n".to_string(),
+            on("Net, process"),
+            forms.to_string(),
+        ),
+        (both.clone(), "J".to_string(), forms.to_string()),
+        (
+            both,
+            "J as m".to_string(),
+            forms.replace("process", "m.process"),
+        ),
+        (
+            format!("stream L = {}\n", on("login, process")),
+            on("network, L"),
+            forms.to_string(),
+        ),
+    ];
+    let whole = json!({ "host": "h1", "name": "curl", "event_type": "process" });
+    for of in ["map", "map?", "{str: any}", "Proc", "Object"] {
+        for (above, source, forms) in &of_the_source {
+            let program = declared(
+                of,
+                &format!("{above}stream S = {source}\n    .emit({forms})\n"),
+            );
+            assert_eq!(warnings(&program), Vec::<String>::new(), "{program}");
+            let given = results(&program, fed);
+            let last = given.last().unwrap();
+            let expected = json!({
+                "gone": false, "all": whole, "name": "curl", "there": true, "is": [whole]
+            });
+            assert_eq!(fields(last), expected, "{program}");
+        }
+    }
+    let unmatched = "    .where(process is null)\n    .emit(port: network.port)\n";
+    let unmatched = declared("map", &format!("stream S = {direct}\n{unmatched}"));
+    assert_eq!(results(&unmatched, fed), [json!({ "port": 443 })]);
+
+    // What is no object is the field.
+    let read = "    .emit(gone: process is null, all: process)\n";
+    let fed: Events<'_> = &[
+        ("network", r#""host": "h1", "process": 7"#),
+        ("process", r#""host": "h1", "name": "curl""#),
+    ];
+    for of in ["int", "any"] {
+        let program = declared(of, &format!("stream S = {direct}\n{read}"));
+        let row = json!({ "gone": false, "all": 7 });
+        assert_eq!(results(&program, fed), [row.clone(), row], "{program}");
+    }
+    let silent = declared("int", &format!("stream S = {direct}\n{read}"));
+    assert_eq!(warnings(&silent), Vec::<String>::new());
+    for (read, says) in [
+        ("process is null", "test its key: `process.host is null`"),
+        ("process", "read one of its fields: `process.host`"),
+        ("process > 5", "read one of its fields: `process.host`"),
+    ] {
+        let either = declared(
+            "any",
+            &format!("stream S = {direct}\n    .emit(x: {read})\n"),
+        );
+        let place = format!("{}:5", either.lines().count());
+        let says = [
+            "`process` reads the field `process` of the events, and not the source `process`",
+            says,
+            "an object `process` is read as `network.process`: declare the type of that field",
+        ];
+        check_warned(&either, &place, "W055", &says);
+    }
 }
 
 /// The alias that a stream reads a match by is that match, also where a step of
@@ -576,10 +688,12 @@ fn a_name_that_a_loop_binds_is_the_functions() {
                       m := m + 1\n        let o = n\n    return m\n";
     let nested = "    for i in [1, 2]:\n        for j in [1, 2]:\n            if o is null:\n                \
                   n := n + 1\n        let o = i\n    return n\n";
-    let of_a_for = "    var seen = []\n    for i in [1, 2]:\n        seen := push(seen, o)\n        \
+    let of_a_for =
+        "    var seen = []\n    for i in [1, 2]:\n        seen := push(seen, o)\n        \
                     for o in [1, 2]:\n            m := o\n    return seen\n";
     // The condition of a `while` is read again after its body.
-    let tested = "    while o is null or o < 3:\n        n := n + 1\n        let o = n\n    return n\n";
+    let tested =
+        "    while o is null or o < 3:\n        n := n + 1\n        let o = n\n    return n\n";
     let kept = "    for i in [1, 2]:\n        let o = set(o ?? {}, \"k\", i)\n    return o\n";
     let field = "    for i in [1, 2]:\n        let was = o.id\n        let o = { \"id\": 5 }\n    \
                  return was\n";
