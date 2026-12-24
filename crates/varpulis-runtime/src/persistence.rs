@@ -1034,8 +1034,9 @@ pub struct EngineCheckpoint {
     /// event, and ends no run until then.
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
-    /// What the streams have yet to read, and what they keep of the order
-    /// they read in: `None` while there is neither.
+    /// What the streams have yet to read, what they keep of the order they read
+    /// in, and how late what a silence left comes: `None` while there is none of
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }
@@ -1055,6 +1056,12 @@ pub struct WaitingCheckpoint {
     pub(crate) streams: HashMap<String, StreamWaitingCheckpoint>,
     /// How many input events and closes have a number so far.
     pub(crate) numbers: u64,
+    /// The types whose first event came behind the clock that an idle grace
+    /// gave those not read yet, each with that clock, in nanoseconds since the
+    /// epoch, while its own has not passed it: what comes of them is late by
+    /// it.
+    #[serde(default)]
+    pub(crate) first_behind_ns: HashMap<String, i64>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1104,6 +1111,11 @@ pub(crate) struct WaitingTurn {
     pub(crate) way: Vec<(usize, usize)>,
     /// What it comes out with, where that is not `start`.
     pub(crate) after: Option<WaitingStart>,
+    /// How far behind the clock of its type the input event came, in
+    /// nanoseconds, held at `u64::MAX` ([`RunCheckpoint::late_ns`]). Absent
+    /// when it came in time, and for what a close gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) late_ns: Option<u64>,
 }
 
 /// An input event or a close.
@@ -1145,8 +1157,8 @@ impl EngineCheckpoint {
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        // v2 → v3: waiting, unmatched and and_before_forbidden added, which a
-        // v2 checkpoint has none of.
+        // v2 → v3: waiting, unmatched, and_before_forbidden and late_ns added,
+        // which a v2 checkpoint has none of.
         if self.version < CHECKPOINT_VERSION {
             self.version = CHECKPOINT_VERSION;
         }
@@ -1275,6 +1287,7 @@ impl WaitingCheckpoint {
             budgets,
             streams,
             numbers: _,
+            first_behind_ns: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {
@@ -1372,6 +1385,11 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
     })
 }
 
+/// The nanoseconds of `span`, held at `u64::MAX`.
+pub(crate) fn span_ns(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
     let RunCheckpoint {
         current_state: _,
@@ -1402,6 +1420,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         closures: _,
         and_waits_for: _,
         and_before_forbidden: _,
+        late_ns: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1642,10 +1661,17 @@ pub struct RunCheckpoint {
     /// checkpoints.
     #[serde(default)]
     pub and_before_forbidden: Option<usize>,
+    /// How far behind the clock of its type the latest of the run's events
+    /// came, in nanoseconds, held at `u64::MAX`: the run is over that much
+    /// later than its deadline. Absent for a run whose events all came in
+    /// time, and from older checkpoints, whose runs are over at their deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_ns: Option<u64>,
 }
 
 impl RunCheckpoint {
-    /// Whether version 2 has no place for something the run holds: an
+    /// Whether version 2 has no place for something the run holds: a
+    /// [`late_ns`](Self::late_ns), an
     /// [`and_before_forbidden`](Self::and_before_forbidden), or two places in
     /// one family. It tells the families by their number alone, and a run has
     /// two under one number in an `or` that starts an alternative of another.
@@ -1654,7 +1680,9 @@ impl RunCheckpoint {
         let again = |(at, own): (usize, &OrFamilyCheckpoint)| {
             families[..at].iter().any(|m| m.family == own.family)
         };
-        self.and_before_forbidden.is_some() || families.iter().enumerate().any(again)
+        self.late_ns.is_some()
+            || self.and_before_forbidden.is_some()
+            || families.iter().enumerate().any(again)
     }
 }
 

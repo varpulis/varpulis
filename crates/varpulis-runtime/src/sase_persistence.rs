@@ -273,14 +273,13 @@ impl RunCheckpointExt for Run {
                 self.absences_from
                     .map_or(persistence::ABSENCES_FROM_NO_TIME, time_range::nanos),
             ),
-            event_time_within_ns: self
-                .event_time_within
-                .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
+            event_time_within_ns: self.event_time_within.map(persistence::span_ns),
             event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
             closures,
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
+            late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
         }
     }
 
@@ -435,6 +434,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         absences_from,
         // Taken again at the first event that asks for it.
         fingerprint: Fingerprint::default(),
+        late: std::time::Duration::from_nanos(rc.late_ns.unwrap_or(0)),
     }
 }
 

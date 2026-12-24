@@ -101,13 +101,13 @@ use super::super::evaluator::through::Through;
 use super::super::output::Outgoing;
 use super::super::types::{RuntimeOp, StreamDefinition, StreamProcessResult, Waiting, WindowType};
 use super::{
-    before, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted, Engine,
-    Lateness, Passed, Rank, StepTimes, WindowCloser,
+    before, closes_on_time, gate, has_late_waits, output_routed, pass, step_times, Below, Emitted,
+    Engine, Lateness, Passed, Rank, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
-    SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
-    WaitingTurn,
+    span_ns, SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem,
+    WaitingStart, WaitingTurn,
 };
 use crate::window::WindowEnd;
 
@@ -141,6 +141,9 @@ struct Turn {
     /// passed through had read something that comes out later, and what a
     /// stream gives comes out in the order it gives it.
     after: Option<(DateTime<Utc>, (usize, u64))>,
+    /// How late the input event it is or comes from came
+    /// ([`super::Cause::late`]). Zero for what a close gave.
+    late: std::time::Duration,
 }
 
 /// The passage of an item through a stream, on its way from a close.
@@ -212,9 +215,13 @@ impl Turn {
         order
     }
 
-    /// That of the input event numbered `number`, of the time `at`.
-    const fn of_event(at: DateTime<Utc>, number: u64) -> Self {
-        Self::of(at, (0, number))
+    /// That of the input event numbered `number`, of the time `at`, which came
+    /// `late`.
+    fn of_event(at: DateTime<Utc>, number: u64, late: std::time::Duration) -> Self {
+        Self {
+            late,
+            ..Self::of(at, (0, number))
+        }
     }
 
     /// That of the close numbered `number` of the stream at `place`.
@@ -230,6 +237,7 @@ impl Turn {
             passed: 0,
             way: None,
             after: None,
+            late: std::time::Duration::ZERO,
         }
     }
 
@@ -250,6 +258,7 @@ impl Turn {
             index: self.index,
             way: way.map(|step| step.at).collect(),
             after: self.after.map(start),
+            late_ns: (!self.late.is_zero()).then(|| span_ns(self.late)),
         }
     }
 
@@ -270,6 +279,7 @@ impl Turn {
             passed: saved.way.len(),
             way: saved.way.iter().rev().fold(None, step),
             after: saved.after.as_ref().map(start),
+            late: std::time::Duration::from_nanos(saved.late_ns.unwrap_or(0)),
         }
     }
 }
@@ -625,14 +635,16 @@ impl Turns {
         self.count.saturating_add(1)
     }
 
-    /// An input event, `input`, to the inboxes of its `readers`, but those it
-    /// came too late for, by their places among the readers of its type.
+    /// An input event, `input`, which came `late`, to the inboxes of its
+    /// `readers`, but those it came too late for, by their places among the
+    /// readers of its type.
     fn take_event(
         &mut self,
         event: &SharedEvent,
         readers: &Readers,
         late_for: Option<&[usize]>,
         refused: &Refused,
+        late: std::time::Duration,
         input: InputId,
     ) {
         self.count = self.next_number();
@@ -641,7 +653,7 @@ impl Turns {
             if late_for.is_some_and(|late| late.binary_search(&reader.place).is_ok()) {
                 continue;
             }
-            let turn = Turn::of_event(at, self.count);
+            let turn = Turn::of_event(at, self.count, late);
             let given = Given {
                 refused: refused.clone(),
                 ..reader.given(event, turn, input)
@@ -680,11 +692,18 @@ impl Turns {
     /// stream that reads its type: each comes after the stream that gave it,
     /// whose results carry no type but those the load saw
     /// ([`StreamDefinition::carries`]).
-    fn give(&mut self, event: &SharedEvent, index: usize, source: &Source) {
+    fn give(
+        &mut self,
+        event: &SharedEvent,
+        index: usize,
+        source: &Source,
+        late: Option<std::time::Duration>,
+    ) {
         let Some(readers) = self.readers(&event.event_type) else {
             return;
         };
-        let turn = self.turn_of(event, index, source);
+        let mut turn = self.turn_of(event, index, source);
+        turn.late = late.unwrap_or(turn.late);
         for reader in &readers.seats {
             let seat = reader.seat;
             debug_assert!(seat > self.now, "a stream reads what comes after it");
@@ -1307,11 +1326,12 @@ impl Engine {
         &mut self,
         event: &SharedEvent,
         lateness: &Lateness,
+        late: std::time::Duration,
         readers: &Readers,
         input: InputId,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
-        self.file_event(event, lateness, readers, input);
+        self.file_event(event, lateness, late, readers, input);
         self.take_turns(Some(&readers.below), inputs)?;
         self.moved.clear();
         Ok(())
@@ -1323,6 +1343,7 @@ impl Engine {
         &mut self,
         event: &SharedEvent,
         lateness: &Lateness,
+        late: std::time::Duration,
         readers: &Readers,
         input: InputId,
     ) {
@@ -1332,11 +1353,11 @@ impl Engine {
         if self.step_inputs.is_none() {
             self.work_out_step_inputs();
         }
-        self.note_made(event);
+        let late = self.note_made(event).unwrap_or(late);
         let late_for = late_for.as_deref();
         let refused = late_for.and_then(|late| self.refused(event, late));
         if let Some(turns) = &mut self.turns {
-            turns.take_event(event, readers, late_for, &refused, input);
+            turns.take_event(event, readers, late_for, &refused, late, input);
         }
     }
 
@@ -1382,9 +1403,15 @@ impl Engine {
                 let event = Arc::new(event);
                 let input = inputs.add();
                 let lateness = engine.judge_then_move_clock(&event, readable, inputs, input);
+                let clocked = readable && !matches!(lateness, Lateness::Unread);
+                let late = if clocked {
+                    engine.late_by(&event)
+                } else {
+                    std::time::Duration::ZERO
+                };
                 let turns = engine.turns.as_deref();
                 if let Some(readers) = turns.and_then(|turns| turns.readers(&event.event_type)) {
-                    engine.file_event(&event, &lateness, &readers, input);
+                    engine.file_event(&event, &lateness, late, &readers, input);
                 }
             }
             Ok(())
@@ -1406,14 +1433,16 @@ impl Engine {
     }
 
     /// Move the clock of the type of `event`, when it has one of its own that
-    /// a step goes by ([`super::StepClock::Own`]).
-    fn note_made(&mut self, event: &SharedEvent) {
-        let own = self.step_inputs.as_ref().map(|steps| &steps.own);
-        if own.is_some_and(|own| own.contains(&*event.event_type)) {
-            let was = self.made_type_clocks.get(&*event.event_type).copied();
-            self.moved.note_made(&event.event_type, was);
-            self.move_made_clock(event);
+    /// a pattern goes by ([`super::StepClock::Own`]). How late the event comes
+    /// by it.
+    fn note_made(&mut self, event: &SharedEvent) -> Option<std::time::Duration> {
+        let own = self.step_inputs.as_ref().map(|steps| &steps.own)?;
+        if !own.contains(&*event.event_type) {
+            return None;
         }
+        let was = self.made_type_clocks.get(&*event.event_type).copied();
+        self.moved.note_made(&event.event_type, was);
+        Some(self.move_made_clock(event))
     }
 
     /// The end of the input: a turn for each stream, in which it reads all it
@@ -1682,6 +1711,9 @@ impl Engine {
         turns: &mut Turns,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
+        if self.late_waits {
+            self.end_lateness_in(closer, turns.end);
+        }
         let times = match limit {
             Some(at) if turns.end => (at, closer.absences.then_some(at)),
             None if turns.end => {
@@ -1752,6 +1784,7 @@ impl Engine {
         for &place in given.refused.iter().flat_map(|places| &**places) {
             self.through.refuse(place);
         }
+        let late = given.turn.late;
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {
@@ -1770,6 +1803,7 @@ impl Engine {
             upto: upto.unwrap_or(DateTime::<Utc>::MAX_UTC),
             from: turns.end.then_some(at),
             seen,
+            late,
             read_of_own: as_in_a_pass.then_some(&*turns.read_of_own),
             ..step_times!(self)
         };
@@ -1782,6 +1816,7 @@ impl Engine {
             &mut self.trace_collector,
             Some(&times),
         )?;
+        self.late_waits |= has_late_waits(stream);
         self.give_result(result, routed, &source, turns);
         Ok(())
     }
@@ -1802,10 +1837,12 @@ impl Engine {
         }
         if routed {
             for (i, event) in result.output_events.iter().enumerate() {
-                if !turns.end {
-                    self.note_made(event);
-                }
-                turns.give(event, i, source);
+                let late = if turns.end {
+                    None
+                } else {
+                    self.note_made(event)
+                };
+                turns.give(event, i, source, late);
             }
         }
     }

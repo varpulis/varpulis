@@ -1052,26 +1052,44 @@ stream Q = Gap
 ";
 
 /// An event behind the clocks can open what they have passed already: the
-/// event at 300 s starts a wait that ends at 600 s, which the clock of
+/// `B` at 300 s starts a wait that ends at 600 s, which the clock of
 /// `A`, the one it goes by through `X`, has passed. One event at a time
 /// closes it after that event; so does a batch, before its next event runs.
+///
+/// An `A` in its place, 400 s behind its own type, starts a wait that lasts as
+/// much longer: it closes before the event that takes the clock past 1,000 s.
 #[test]
 fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
-    let src = format!("{EVENTS}{ABSENT_RESULT}");
-    let input = vec![
-        a("a", 0, 1),
-        a("b", 250, 1),
-        a("c", 700, 1),
-        a("e", 300, 1),
-        a("f", 800, 1),
-    ];
-    let paths = every_batch_path(&src, &input);
-    assert_eq!(differing(&paths), Vec::<String>::new());
-    for (path, got, _) in &paths {
-        let ended = got.0.iter().position(|r| r.starts_with("Q@600000000000 "));
-        let next = got.0.iter().position(|r| r.starts_with("S@800000000000 "));
-        assert!(ended.is_some() && ended < next, "{path}: {got:?}");
-    }
+    let behind_its_type = format!("{EVENTS}{ABSENT_RESULT}");
+    let in_time = behind_its_type.replace(
+        "stream S = A\n    .select(u: u, n: v + 1, v: v)",
+        "stream S = B\n    .select(u: u, n: w + 1, v: w)",
+    );
+    assert_ne!(in_time, behind_its_type);
+    let ended_between = |src: &str, input: &[Event], before: &str, after: &str| {
+        let paths = every_batch_path(src, input);
+        assert_eq!(differing(&paths), Vec::<String>::new());
+        for (path, got, _) in &paths {
+            let place = |what: &str| got.0.iter().position(|r| r.starts_with(what));
+            let ended = place("Q@600000000000 ");
+            assert!(
+                place(before) < ended && ended < place(after),
+                "{path}: {got:?}"
+            );
+        }
+    };
+    let as_far = [a("a", 0, 1), a("b", 250, 1), a("c", 700, 1)];
+    let mut input = as_far.to_vec();
+    input.extend([b("e", 300, 1), b("f", 800, 1)]);
+    ended_between(&in_time, &input, "S@300000000000 ", "S@800000000000 ");
+    let mut input = as_far.to_vec();
+    input.extend([a("e", 300, 1), a("f", 1000, 1), a("g", 1001, 1)]);
+    ended_between(
+        &behind_its_type,
+        &input,
+        "S@1000000000000 ",
+        "S@1001000000000 ",
+    );
 }
 
 /// The results of a batch come in the order its events give them one at a

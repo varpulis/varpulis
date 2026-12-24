@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): what starts behind the clock waits as long as what starts in time
+
+A partial match that an event of a slow key opens, behind the latest of its type,
+waits as much longer as that event came late: it ends, or its absence completes,
+once the clock it waits for has passed its deadline by that much
+([Absence](docs/language/operators.md#absence-not-b), [Timeout
+Handling](docs/guides/sase-patterns.md#timeout-handling)). Where every event of a
+site comes ten minutes behind those of another, its sequences find their steps
+and its acknowledgements cancel its alerts, with no `.watermark()`, while those of
+the other keep coming. Which events join or cancel a partial match is still
+judged by their own time against the `within`. An input in time order gives the
+same results at the same calls.
+
+- The lag of an event is counted from the latest event of its type that has been
+  read, so it shows short by the time since the others' latest one: not at all
+  where theirs come less often than the lag is long.
+  `.watermark(out_of_order: 10m)` covers it whatever the rate.
+- The alert of an absence that started late comes later, still dated at its
+  deadline: after the alerts of other keys whose deadline is later. A window, in
+  its stream or in one below, waits for it, once an event of the type that can
+  cancel it has been read.
+- One event stamped far ahead takes the clock of its type with it, and what the
+  type starts after it waits that much longer. At the maximum of open runs
+  (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
+  its alert, the earliest first; with `partition by`, at most as many stay open
+  past theirs over all the keys.
+- An event that lags more than the events before it in its partial match can
+  still find it given up: `.watermark(out_of_order: ...)` covers that lag. On
+  every type that a partial match of the pattern waits for, whatever step it is
+  at, it covers as much of the wait too: only the rest of a lag makes one wait
+  longer still.
+- In a pattern that ends with an absence, a partial match that waits for a step
+  is given up once the clock of that step has passed its deadline, as in any
+  other.
+- Under `.stnm()`, a partial match that starts with a closure lasts until the
+  closure's own type has passed its deadline too: a failed login that comes late
+  goes on with the attempts it belongs to, and starts no others.
+- At the maximum of open runs, a partial match past its deadline that waits for a
+  step gives its place to a new one. Where only the lag of its events kept it
+  open, its match could still come, and it counts in `runs_dropped`.
+- A snapshot is of version 3 while a partial match holds an event that came
+  behind its type: an earlier version of Varpulis would end it at its deadline.
+- `RunCheckpoint` has a field `late_ns`. In `varpulis-sase`, `Run` has a field
+  `late`, and `Run::push_at` and `push_at_kleene` take an `Arrival`, when the
+  event was read and how far behind its type it came. A host says the latter with
+  `StepClocks::late_by`, and ends with `SaseEngine::end_lateness` what its clock
+  has passed: `earliest_end` is the first time at which something is over,
+  `has_late_waits` says whether something is over later than its deadline, and
+  `let_a_late_wait_go` whether the last event ended such a wait.
+
+### Changed (breaking): a trend past its `within` ends by its own readings
+
+A trend (`.increasing()`, `.decreasing()`, a closure whose condition reads its
+own alias) that ends the pattern, once its `within` has passed, gives its match
+at its group's next event of the trend's type, or when the clock of that type has
+passed its end. An event of another type does not end it: a reading that comes
+late, but inside the `within`, goes on with the trend. A match that an event
+completes comes at once, and a forbidden event read after it cancels nothing;
+one that time completes waits for the clock of the types that can cancel it, that
+of a `.not()` or of an absence after the trend, or under `.strict()` any the
+pattern reads ([One run per
+trend](docs/guides/sase-patterns.md#one-run-per-trend)).
+
+- Over an input in time order too, some matches come at a later call, with the
+  same date: in `Login as l -> all Reading.increasing(v) as r`, at the next
+  `Reading` past the `within`, whatever `Login` comes first; with `-> NOT Reset`
+  after the trend, once a `Reset` past it has been read, or at the end of the
+  input. Until then the trend counts among the open runs.
+
 ### Changed (breaking): a condition after a pattern says which event the run takes
 
 A `.where()` after the last step of a pattern is split at its `and`s, and each part
@@ -158,8 +227,9 @@ gives and the other reads wait for one another.
   time and for which type.
 - A snapshot taken while an event waits, or while an outer join has one still to
   give alone, is of version 3, which an earlier version of Varpulis refuses. So
-  is one that holds a run of the two kinds named at the end of the entry on `and`
-  and `or`. Any other is of version 2, which it reads.
+  is one that holds a run with an event that came behind its type, or a run of the
+  two kinds named at the end of the entry on `and` and `or`. Any other is of
+  version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
