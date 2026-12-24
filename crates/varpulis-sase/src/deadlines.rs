@@ -367,19 +367,23 @@ impl PartitionDeadlines {
 
     /// A run of partition `key` that was held as `was` took an event: it can
     /// wait for its deadline now, an `and` can move that, and the event can have
-    /// come late.
+    /// come late. One that a closure takes changes none of it as a rule.
     #[inline]
     pub(crate) fn moved(&mut self, was: Held, run: &Run, key: &PartitionKey) {
-        if !run.late.is_zero() || !was.late.is_zero() {
-            self.leave(was, key);
-            return self.enter(run.held(), key);
+        let is = run.held();
+        if was == is {
+            return;
         }
-        self.waits.moved(Some(was), Some(run.held()));
-        if run.event_time_deadline != was.deadline {
+        if !is.late.is_zero() || !was.late.is_zero() {
+            self.leave(was, key);
+            return self.enter(is, key);
+        }
+        self.waits.moved(Some(was), Some(is));
+        if is.deadline != was.deadline {
             if let Some(was) = was.deadline {
                 self.let_go(was, key);
             }
-            self.count(run.event_time_deadline, key);
+            self.count(is.deadline, key);
         }
     }
 
@@ -629,16 +633,20 @@ impl ListedDeadlines {
     /// [`PartitionDeadlines::moved`], for a listed run.
     #[inline]
     pub(crate) fn moved(&mut self, was: Held, run: &Run) {
-        if !run.late.is_zero() || !was.late.is_zero() {
-            self.leave(was);
-            return self.enter(run.held());
+        let is = run.held();
+        if was == is {
+            return;
         }
-        self.waits.moved(Some(was), Some(run.held()));
-        if run.event_time_deadline != was.deadline {
+        if !is.late.is_zero() || !was.late.is_zero() {
+            self.leave(was);
+            return self.enter(is);
+        }
+        self.waits.moved(Some(was), Some(is));
+        if is.deadline != was.deadline {
             if let Some(was) = was.deadline {
                 self.let_go(was);
             }
-            self.count(run.event_time_deadline);
+            self.count(is.deadline);
         }
     }
 

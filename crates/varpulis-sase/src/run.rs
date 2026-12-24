@@ -122,11 +122,11 @@ impl Arrival {
 }
 
 /// What a run counts for among the deadlines ([`Run::held`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Held {
+    pub(crate) state: usize,
     pub(crate) deadline: Option<DateTime<Utc>>,
     pub(crate) late: Duration,
-    pub(crate) state: usize,
 }
 
 /// A run's place in the family of runs following one `or`.
@@ -582,13 +582,13 @@ impl Run {
         })
     }
 
-    /// Its deadline, how late it is, and the state it waits in.
+    /// The state it waits in, its deadline, and how late it is.
     #[inline]
     pub(crate) const fn held(&self) -> Held {
         Held {
+            state: self.current_state,
             deadline: self.event_time_deadline,
             late: self.late,
-            state: self.current_state,
         }
     }
 

@@ -4336,8 +4336,6 @@ impl SaseEngine {
                                deadlines: Option<&mut PartitionDeadlines>,
                                offered: &mut Offered|
              -> Visit {
-                // An `and` that takes an event stamped before the run's start
-                // moves the run's window, deadline included, earlier.
                 let was = run.held();
                 let advanced = advance_run_shared(
                     nfa,
@@ -4354,7 +4352,10 @@ impl SaseEngine {
                 if !effects.is_empty() {
                     pass.take(&mut effects);
                 }
-                if let Some(deadlines) = deadlines {
+                let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
+                // An `and` that takes an event stamped before the run's start
+                // moves the run's window, deadline included, earlier.
+                if let Some(deadlines) = deadlines.filter(|_| !unmoved) {
                     deadlines.moved(was, run, partition_key);
                 }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
@@ -4369,7 +4370,6 @@ impl SaseEngine {
                         trends, nfa, run, was.state, &advanced, &event, evaluator, parts,
                     );
                 }
-                let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
                 let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
                 completed_seq.resize(completed.len(), run.seq);
                 Visit::of(keep, unmoved)
