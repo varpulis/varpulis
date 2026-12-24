@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use varpulis_core::PartitionKey;
+use varpulis_core::validate::match_conditions::Judged;
+use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
     advance_run_shared, complete_at_deadline, complete_run, could_take, join_ors,
@@ -191,6 +192,10 @@ pub struct SaseEngine {
     /// The parts of the conditions that read the event alone, read once per
     /// event before any run ([`EventParts`]).
     parts: EventParts,
+    /// What a restore asks of the runs it brings back
+    /// ([`Self::judge_restored_runs`]), each with the state of its step: a run at it,
+    /// or past it, took its event.
+    judged_again: Vec<(usize, Judged)>,
     /// Where the runs stand with respect to the pattern's trends: one run
     /// per group ([`Self::open_runs`]).
     trends: Trends,
@@ -1338,6 +1343,7 @@ impl SaseEngine {
             index_plan: None,
             leaving: Leaving::default(),
             parts,
+            judged_again: Vec::new(),
             trends,
             fingerprints,
             #[cfg(test)]
@@ -1684,6 +1690,22 @@ impl SaseEngine {
             let closure_waits = self.resolved_emission_mode() != EmissionMode::Each;
             self.steps = Steps::new(&self.nfa, closure_waits);
         }
+    }
+
+    /// Have a restore ask each of `conditions` of the runs it brings back that took
+    /// the event of its step. A run whose event does not meet it goes, and counts
+    /// nowhere.
+    ///
+    /// They are conditions of steps that take one event, written after the pattern.
+    /// An earlier version of the host asked them of the match: a run that it wrote
+    /// may hold an event that the step refuses, and gave no match there either.
+    pub fn judge_restored_runs(&mut self, conditions: Vec<Judged>) {
+        let states = self.nfa.states.iter();
+        let waits_for_its_own = states.filter(|state| state.event_type.is_some());
+        let states: Vec<usize> = waits_for_its_own.map(|state| state.id).collect();
+        let judged = conditions.into_iter();
+        let judged = judged.filter_map(|judged| Some((*states.get(judged.step)?, judged)));
+        self.judged_again = judged.collect();
     }
 
     /// The types the pattern's runs wait for at a step, in the order
@@ -2245,9 +2267,11 @@ impl SaseEngine {
     /// constraint of each run waiting out a negated step, each closure's
     /// capture as the run took it, the operands of an `and` that a waiting
     /// event waits for, and the order of the runs' deadlines. The
-    /// runs that were kept past their end are kept again.
+    /// runs that were kept past their end are kept again. Those that hold an
+    /// event their step refuses go ([`Self::judge_restored_runs`]).
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
+        self.drop_refused_runs();
         self.name_closures_of_older_runs();
         self.date_restored_runs();
         self.restore_pending_negations();
@@ -2261,6 +2285,34 @@ impl SaseEngine {
         self.behind_from = self
             .earliest_deadline()
             .filter(|deadline| own.is_some_and(|own| *deadline < own));
+    }
+
+    /// Let go of the restored runs that hold an event which its step refuses
+    /// ([`Self::judge_restored_runs`]).
+    fn drop_refused_runs(&mut self) {
+        let Some(evaluator) = self.evaluator.as_deref() else {
+            return;
+        };
+        let judged_again = &self.judged_again;
+        let meets = |run: &Run| {
+            judged_again.iter().all(|(state, it)| {
+                let event = match &it.alias {
+                    _ if run.current_state < *state => None,
+                    Some(alias) => run.captured.get(alias),
+                    // It ends the pattern, or the condition does not read it.
+                    None => run.stack.last().map(|entry| &entry.event),
+                };
+                event.is_none_or(|event| {
+                    let value = evaluator.eval_uncounted(&it.condition, event, &run.captured);
+                    value == Some(Value::Bool(true))
+                })
+            })
+        };
+        self.runs.retain(meets);
+        self.partitioned_runs.retain(|_, partition| {
+            partition.runs.retain(meets);
+            !partition.runs.is_empty()
+        });
     }
 
     /// The latest time read of the events the runs the last restore brought

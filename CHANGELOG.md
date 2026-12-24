@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a condition after a pattern says which event the run takes
+
+A `.where()` after the last step of a pattern is split at its `and`s, and each part
+is judged on the last step it reads, as the `where` of that step is: the run waits for
+the first event that passes. What no step can answer filters the match, and holds back
+no other part ([Inline Stream Patterns](docs/guides/sase-patterns.md#inline-stream-patterns)).
+`varpulis check` warns (W039) where a filter can lose the match of another event.
+
+With `stream S = Login as l -> Transfer as t .within(1h) .where(is_large(t.amount))`, a
+small transfer does not end the run: the first large one gives the match. For a rule
+about the first transfer, whatever it is, say that no small one comes before:
+`.not(Transfer where not is_large(amount))`. The run waits until its `.within()`, so more
+runs are held: a pattern holds 10,000 at most, a new login then opens none, and
+`runs_dropped` counts it. `.partition_by(user)` gives each user a maximum of their own.
+A run restored from a snapshot of an earlier version goes if it holds an event that the
+condition refuses.
+
 ### Changed (breaking): an outer join gives an event that nothing matched once, alone, when nothing can match it any more
 
 A `left_join`, a `right_join` and a `full_join` give the pairs that the `join`
