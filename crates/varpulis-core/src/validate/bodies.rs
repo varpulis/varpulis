@@ -210,6 +210,8 @@ impl<'p> Body<'p> {
                 self.repeated(v, body);
             }
             Stmt::While { cond, body } => {
+                // Read again after each pass, which binds the names of the body.
+                self.again.extend(bound(body));
                 self.condition(v, cond, "the `while`", span);
                 self.repeated(v, body);
             }

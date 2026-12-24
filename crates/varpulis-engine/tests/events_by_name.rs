@@ -576,6 +576,10 @@ fn a_name_that_a_loop_binds_is_the_functions() {
                       m := m + 1\n        let o = n\n    return m\n";
     let nested = "    for i in [1, 2]:\n        for j in [1, 2]:\n            if o is null:\n                \
                   n := n + 1\n        let o = i\n    return n\n";
+    let of_a_for = "    var seen = []\n    for i in [1, 2]:\n        seen := push(seen, o)\n        \
+                    for o in [1, 2]:\n            m := o\n    return seen\n";
+    // The condition of a `while` is read again after its body.
+    let tested = "    while o is null or o < 3:\n        n := n + 1\n        let o = n\n    return n\n";
     let kept = "    for i in [1, 2]:\n        let o = set(o ?? {}, \"k\", i)\n    return o\n";
     let field = "    for i in [1, 2]:\n        let was = o.id\n        let o = { \"id\": 5 }\n    \
                  return was\n";
@@ -587,6 +591,8 @@ fn a_name_that_a_loop_binds_is_the_functions() {
         (first, json!(1)),
         (in_a_while, json!(1)),
         (nested, json!(2)),
+        (of_a_for, json!([null, 2])),
+        (tested, json!(3)),
         (kept, json!({ "k": 2 })),
         (field, json!(5)),
         (match_, json!([true, true])),
