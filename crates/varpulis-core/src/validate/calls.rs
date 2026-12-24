@@ -35,11 +35,12 @@ use super::builtins::{
 };
 use super::called::{Aliases, Called, CalledFor};
 use super::kinds::Kinds;
-use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
+use super::shapes::{Held, Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
 use super::values::{is_no_integer, is_past_the_integers, NO_VALUE, WRITE_AN_INTEGER};
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
+use crate::beside::Time;
 use crate::span::Span;
 use crate::types::Type;
 
@@ -751,33 +752,25 @@ impl<'a, 'p> At<'a, 'p> {
         event.fields.declared_as(field, is)
     }
 
-    /// Whether the field that `e` reads is declared with a type that `is` one looked for,
-    /// under each of the names that it may have: those of [`Self::declared_as`], `Order?.x`
-    /// for a source of a join, `Big.x` for a branch of a `merge()`, and `a_x` for the field
-    /// `x` of the step `a` of a match.
-    pub(super) fn reads_one_declared(
+    /// [`Shape::held`] for the field that `e` reads, by each of the names that it may have:
+    /// `x`, `a.x`, `Order?.x` for a source of a join, `Big.x` for a branch of a `merge()`.
+    pub(super) fn held(
         self,
         v: &Validator,
         e: &Expr,
-        is: impl Fn(&Type) -> bool + Copy,
-    ) -> bool {
-        let under_a_source = || {
-            let (Expr::Member { expr, member } | Expr::OptionalMember { expr, member }) = e else {
-                return None;
-            };
-            let Expr::Ident(source) = expr.as_ref() else {
-                return None;
-            };
-            let event = self.event().filter(|_| !self.binds(source))?;
-            Some(event.reads_one_declared(Some(source), member, is))
-        };
-        let of_the_event = || {
-            let (event, field) = self.field(v, e)?;
-            Some(event.reads_one_declared(None, field, is))
-        };
-        self.declared_as(v, e, is).is_some()
-            || under_a_source() == Some(true)
-            || of_the_event() == Some(true)
+        time: impl Fn(&Type) -> Option<Time>,
+    ) -> Option<Held> {
+        if let Expr::Member { expr, member } | Expr::OptionalMember { expr, member } = e {
+            if let Expr::Ident(source) = expr.as_ref() {
+                let event = self.event().filter(|_| !self.binds(source));
+                let held = event.and_then(|event| event.held(Some(source), member, &time));
+                if held.is_some() {
+                    return held;
+                }
+            }
+        }
+        let (event, field) = self.field(v, e)?;
+        event.held(None, field, time)
     }
 }
 

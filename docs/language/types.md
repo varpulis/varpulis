@@ -254,11 +254,14 @@ are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
 declares no `Call`, those are texts, and `<` compares their characters.
 
 The declaration holds for each name of the field: `a.at` and `a_at` in a match,
-`Call.at` in a join, `at` in a stream that reads one of them. In a `merge()`, the
-field is read so when each event that has it declares it so, and in a function, when
-each event that it is called for does. A parameter, a `let`, a name that a
-`.select()`, an `.aggregate()` or an `.emit()` gives, and an element of a
-`[timestamp]` or an entry of a `{str: duration}` hold the value that came.
+`Call.at` and `at` in a join, in that stream and in one that reads it. Where several
+types may have the field, in a `merge()`, under `at` alone in a join, and in a
+function that is called for each of them, the operator reads it so when all of them
+declare it so.
+
+A parameter, a `let`, a name that a `.select()`, an `.aggregate()` or an `.emit()`
+gives, and an element of a `[timestamp]` or an entry of a `{str: duration}` hold the
+value that came.
 
 What the field gives is what came: the `ring` that is emitted is 25000 or
 `"25s"`, and `ring - 20s` is the number 5000 or the duration `5s`, which both go

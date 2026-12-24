@@ -976,12 +976,14 @@ fn a_field_declared_a_date_wherever_it_is_compared() {
 #[test]
 fn a_field_declared_a_date_by_each_of_its_names() {
     let declared = "type Stay:\n    l: timestamp\n\
-        event A:\n    k: int\n    l: timestamp\n    stay: Stay\n\
-        event B:\n    k: int\n    r: timestamp\n\
+        event A:\n    k: int\n    l: timestamp\n    a_l: str\n    stay: Stay\n\
+        event B:\n    k: int\n    r: timestamp\n    a_l: str\n\
         event C:\n    k: int\n\
         event D:\n    l: str\n    r: str\n\
         event E:\n    k: int\n    l: timestamp\n    r: timestamp\n\
         fn is_before() -> bool:\n    return a_l < b_r\n\
+        fn is_open() -> bool:\n    return l < r\n\
+        stream Never = C\n    .where(is_open())\n    .emit(x: 0)\n\
         stream Read = E\n    .where(k > 0)\n\
         stream Named = E\n    .select(k: k, l: l, r: r)\n\
         stream Pair = A as a\n    -> B as b\n    .within(1h)\n\
@@ -994,6 +996,8 @@ fn a_field_declared_a_date_by_each_of_its_names() {
     let are_dates = [
         ("Read", "Read.l < Read.r"),
         ("Read as e", "e.l < e?.r"),
+        // Which `Never` calls too, on an event that has none of the two.
+        ("Read", "is_open()"),
         ("Read as e", "e[\"l\"] < e[\"r\"]"),
         // In a match, `a_l` is `a.l`.
         (pair, "a_l < b_r"),
@@ -1040,6 +1044,11 @@ fn a_field_declared_a_date_by_each_of_its_names() {
             "join(Named, C)\n    .on(Named.k == C.k)\n    .window(1h)",
             "Named.l < Named.r",
         ),
+        // Both have the field, and it is the one of `Named`.
+        (
+            "join(Named, A)\n    .on(Named.k == A.k)\n    .window(1h)",
+            "l < \"2026-01-01T07:30:00Z\"",
+        ),
         // The key of a pattern has its name before a field of a step.
         (
             "A as a\n    -> B as b\n    .within(1h)\n    .partition_by(a_l)",
@@ -1056,14 +1065,23 @@ fn a_field_declared_a_date_by_each_of_its_names() {
         format!("stream S{x} = {stream}\n    .where({test})\n    .emit(x: {x})\n")
     });
     let program = declared.to_string() + &streams.collect::<String>();
-    let l = || Value::str("2026-01-01T09:00:00+02:00");
-    let events = ["C", "A", "B", "D", "C", "E"].map(|ty| {
-        let event = Event::new(ty).with_field("k", 1).with_field("a_l", l());
-        let stay = Value::map(std::iter::once(("l".into(), l())).collect());
-        let event = event.with_field("stay", stay).with_field("l", l());
-        event.with_field("r", Value::str("2026-01-01T08:00:00Z"))
-    });
-    let mut read = passed(&run(&program, events.to_vec()).0);
+    let [l, r] = ["2026-01-01T09:00:00+02:00", "2026-01-01T08:00:00Z"].map(Value::str);
+    let stay = Value::map(std::iter::once(("l".into(), l.clone())).collect());
+    let of = |ty: &str, fields: &[(&'static str, &Value)]| {
+        let event = Event::new(ty).with_field("k", 1);
+        let with =
+            |event: Event, (name, value): &(_, &Value)| event.with_field(*name, (*value).clone());
+        fields.iter().fold(event, with)
+    };
+    let events = vec![
+        of("C", &[]),
+        of("A", &[("l", &l), ("a_l", &l), ("stay", &stay)]),
+        of("B", &[("r", &r), ("a_l", &l)]),
+        of("D", &[("l", &l), ("r", &r)]),
+        of("C", &[]),
+        of("E", &[("l", &l), ("r", &r)]),
+    ];
+    let mut read = passed(&run(&program, events).0);
     read.dedup();
     for (x, row) in are_dates.iter().enumerate() {
         assert!(read.contains(&x), "{row:?}");

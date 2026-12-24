@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use super::args::{self, render};
 use super::calls::{values_given, At, Mode, Use};
 use super::given::event_alone;
-use super::shapes::{may_be_a_list, Shape};
+use super::shapes::{may_be_a_list, Held, Shape};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{builtins, constants, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, SasePatternExpr, StreamOp, StreamSource, UnaryOp};
@@ -891,44 +891,53 @@ pub(super) fn declared_times(
     }
 }
 
-/// The time that `e` is declared to hold, when it is a field declared one. In the
-/// body of a function, one that each event it is called for declares so.
+/// The time that `e` is declared to hold, when it is a field that each event that has it
+/// declares one. In the body of a function, those are the events it is called for.
 pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
-    let Some(calls) = within.calls else {
-        return declared_there(v, e, within);
+    let held = if let Some(calls) = within.calls {
+        let mut of = e;
+        while let Some((object, _)) = entry(of) {
+            of = object;
+        }
+        if matches!(of, Expr::Ident(name) if within.owns(name)) {
+            return None;
+        }
+        let mut on_each = calls
+            .each(within)
+            .filter_map(|(at, _)| declared_there(v, e, at));
+        let held = on_each.next()?;
+        on_each.all(|other| other == held).then_some(held)
+    } else {
+        declared_there(v, e, within)
     };
-    let mut of = e;
-    while let Some((object, _)) = entry(of) {
-        of = object;
+    match held? {
+        Held::Time(time) => Some(time),
+        Held::Another => None,
     }
-    if matches!(of, Expr::Ident(name) if within.owns(name)) {
-        return None;
-    }
-    let mut on_each = calls.each(within).map(|(at, _)| declared_there(v, e, at));
-    let time = on_each.next()??;
-    on_each.all(|other| other == Some(time)).then_some(time)
 }
 
-/// [`declared_time`] on the event that `within` is read on: that of a field of the
-/// event, or of the struct that one is declared.
-fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
+/// What the events that `within` reads and that have `e` are declared to hold in it: a
+/// field of the event, or of the struct that one is declared.
+fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Held> {
     let named = by_names(e);
     let mut field = named.as_ref().unwrap_or(e);
     // Those read in the field, the last first.
     let mut names: Vec<&str> = Vec::new();
+    let mut another = None;
     loop {
-        let time = [Time::Date, Time::Duration].into_iter().find(|time| {
-            let is_one = |ty: &Type| {
-                let mut names = names.iter().rev();
-                let ty = names.try_fold(ty, |ty, name| v.declared.field_in(ty, name));
-                ty.and_then(|ty| time_of(v, ty)) == Some(*time)
-            };
-            within.reads_one_declared(v, field, is_one)
+        let held = within.held(v, field, |ty| {
+            let mut names = names.iter().rev();
+            let ty = names.try_fold(ty, |ty, name| v.declared.field_in(ty, name))?;
+            time_of(v, ty)
         });
-        if time.is_some() {
-            return time;
+        match held {
+            Some(Held::Another) => another = held,
+            Some(Held::Time(_)) => return held,
+            None => {}
         }
-        let (object, name) = entry(field)?;
+        let Some((object, name)) = entry(field) else {
+            return another;
+        };
         names.push(name);
         field = object;
     }

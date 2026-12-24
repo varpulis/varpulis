@@ -30,6 +30,7 @@ use super::{join, names, Validator};
 use crate::ast::{
     Expr, JoinClause, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
 };
+use crate::beside::Time;
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Spanned;
 use crate::types::Type;
@@ -41,6 +42,15 @@ pub(super) enum Fields {
     Unknown,
     /// An event of one of these types.
     Of(Rc<Declared>, Types),
+}
+
+/// What the events that have a field are declared to hold in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Held {
+    /// Each a duration, or each a date.
+    Time(Time),
+    /// Something else, or not all the same.
+    Another,
 }
 
 impl Fields {
@@ -1367,16 +1377,16 @@ impl<'p> Shape<'p> {
         types.all(|ty| ty.is_some()).then_some(first)
     }
 
-    /// Whether the field `name`, read alone or as `source.name`, is declared with a type
-    /// that `is` one looked for by each event that has it: the one read here, one that
-    /// `source` names, of a join or of a `merge()`, and one of the steps of a match, whose
-    /// field `x` it has as `a_x`.
-    pub(super) fn reads_one_declared(
+    /// What the events that have the field `name`, read alone or as `source.name`, are
+    /// declared to hold in it: the event read here, one that `source` names, of a join or
+    /// of a `merge()`, and one of a step of a match, whose field `x` it has as `a_x`.
+    /// `time` is what a type is. `None` where no event is known to have it.
+    pub(super) fn held(
         &self,
         source: Option<&str>,
         name: &str,
-        is: impl Fn(&Type) -> bool + Copy,
-    ) -> bool {
+        time: impl Fn(&Type) -> Option<Time>,
+    ) -> Option<Held> {
         let under = source.and_then(|source| self.under(source));
         let found = under.iter().flat_map(|under| &under.events);
         let events = match source {
@@ -1386,30 +1396,32 @@ impl<'p> Shape<'p> {
         let events = events.into_iter().chain(found.map(|found| found.event));
         let mut todo: Vec<_> = events.map(|event| (event, name)).collect();
         let mut seen = BTreeSet::new();
-        let mut is_declared = false;
+        let mut held = None;
         while let Some((event, name)) = todo.pop() {
-            if !seen.insert((std::ptr::from_ref(event), name.len())) || event.lacks(name) {
+            if !seen.insert((std::ptr::from_ref(event), name.len())) {
                 continue;
             }
-            let mut declared = event.fields.declared(name).flatten().peekable();
-            if declared.peek().is_some() {
-                if !declared.all(is) {
-                    return false;
+            let mut types = event.fields.declared(name).flatten().peekable();
+            if types.peek().is_some() {
+                for ty in types {
+                    let one = time(ty).map_or(Held::Another, Held::Time);
+                    if *held.get_or_insert(one) != one {
+                        return Some(Held::Another);
+                    }
                 }
-                is_declared = true;
                 continue;
             }
             let others = todo.len();
             if event.made_of().next().is_some() {
                 todo.extend(event.made_of().map(|event| (event, name)));
-            } else if !event.holds(name) {
+            } else if !event.is_given(name) {
                 todo.extend(event.of_its_steps(name));
             }
-            if todo.len() == others {
-                return false;
+            if todo.len() == others && !event.lacks(name) {
+                return Some(Held::Another);
             }
         }
-        is_declared
+        held
     }
 
     /// Whether the event holds the names it was given and no other. One of a
