@@ -1030,7 +1030,12 @@ a login stamped 10:25 has been read by then.
   behind the latest login, keeps its run for eight more minutes by the clock of
   the uploads. Of the events a run holds, the one furthest behind decides.
   Whether an event is inside the `within` is still judged by its own time. What
-  a `.watermark()` holds back already covers as much of that lag.
+  a window, an absence or a timer gives comes behind nothing, and a run it
+  starts waits no longer.
+- Where a `.watermark()` holds back every type that a run of the pattern waits
+  for, whatever step it is at (`Ack` alone in `Order -> NOT Ack`), it already
+  covers as much of that lag, the least of them where they differ: only what the
+  events of a run lag beyond it makes the run wait longer still.
 - The lag of an event is counted from the latest event of its type that has been
   read, so it shows short by the time since the others' latest one. Where their
   logins come often, that is little. Where they come less often than a site is

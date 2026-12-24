@@ -15,10 +15,10 @@ once the clock it waits for has passed its deadline by that much
 ([Absence](docs/language/operators.md#absence-not-b), [Timeout
 Handling](docs/guides/sase-patterns.md#timeout-handling)). Where every event of a
 site comes ten minutes behind those of another, its sequences find their steps
-and its acknowledgements cancel its alerts, with no `.watermark()`, while the
-other's keep coming. Which events join or cancel a partial match is still judged
-by their own time against the `within`. An input in time order gives the same
-results at the same calls.
+and its acknowledgements cancel its alerts, with no `.watermark()`, while those of
+the other keep coming. Which events join or cancel a partial match is still
+judged by their own time against the `within`. An input in time order gives the
+same results at the same calls.
 
 - The lag of an event is counted from the latest event of its type that has been
   read, so it shows short by the time since the others' latest one: not at all
@@ -34,16 +34,28 @@ results at the same calls.
   its alert, the earliest first; with `partition by`, at most as many stay open
   past theirs over all the keys.
 - An event that lags more than the events before it in its partial match can
-  still find it given up: `.watermark(out_of_order: ...)` covers that lag. What
-  it holds back covers as much of the wait: only the rest of a lag makes a
-  partial match wait longer still.
-- In a pattern that ends with an absence, a partial match that waits for a step is
-  given up once the clock of that step has passed its deadline, as in any other.
+  still find it given up: `.watermark(out_of_order: ...)` covers that lag. On
+  every type that a partial match of the pattern waits for, whatever step it is
+  at, it covers as much of the wait too: only the rest of a lag makes one wait
+  longer still.
+- In a pattern that ends with an absence, a partial match that waits for a step
+  is given up once the clock of that step has passed its deadline, as in any
+  other.
 - Under `.stnm()`, a partial match that starts with a closure lasts until the
   closure's own type has passed its deadline too: a failed login that comes late
   goes on with the attempts it belongs to, and starts no others.
+- At the maximum of open runs, a partial match past its deadline that waits for a
+  step gives its place to a new one. Where only the lag of its events kept it
+  open, its match could still come, and it counts in `runs_dropped`.
 - A snapshot is of version 3 while a partial match holds an event that came
   behind its type: an earlier version of Varpulis would end it at its deadline.
+- `RunCheckpoint` has a field `late_ns`. In `varpulis-sase`, `Run` has a field
+  `late`, and `Run::push_at` and `push_at_kleene` take an `Arrival`, when the
+  event was read and how far behind its type it came. A host says the latter with
+  `StepClocks::late_by`, and ends with `SaseEngine::end_lateness` what its clock
+  has passed: `earliest_end` is the first time at which something is over,
+  `has_late_waits` says whether something is over later than its deadline, and
+  `let_a_late_wait_go` whether the last event ended such a wait.
 
 ### Changed (breaking): a trend past its `within` ends by its own readings
 
@@ -62,7 +74,8 @@ trend](docs/guides/sase-patterns.md#one-run-per-trend)).
   same date: in `Login as l -> all Reading.increasing(v) as r`, at the next
   `Reading` past the `within`, whatever `Login` comes first; with `-> NOT Reset`
   after the trend, once a `Reset` past it has been read, or at the end of the
-  input.
+  input. Until then the trend counts among the open runs.
+
 ### Changed (breaking): an `and` and an `or` take their events in whatever order they come
 
 - `A and B and C` matches in each of its six orders, also when `B` and `C` read
