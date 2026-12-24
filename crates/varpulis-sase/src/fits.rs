@@ -587,16 +587,32 @@ mod tests {
         let keyed = keyed.with_partition_by("k".to_string());
         assert_ne!(keyed.layout(), two, "a key");
 
+        let b_where = |condition| SasePattern::Event {
+            event_type: "B".to_string(),
+            predicate: Some(condition),
+            alias: Some("b".to_string()),
+        };
         let above = Predicate::Compare {
             field: "v".to_string(),
             op: CompareOp::Gt,
             value: varpulis_core::Value::Int(3),
         };
-        let mut b = P::event_where("B", above);
-        if let SasePattern::Event { alias, .. } = &mut b {
-            *alias = Some("b".to_string());
-        }
-        let pattern = P::seq(vec![step("a"), b]);
+        // A trend keeps its runs by group: each `B` is compared with the one
+        // before it.
+        let rises = Predicate::CompareRef {
+            field: "v".to_string(),
+            op: CompareOp::Gt,
+            ref_alias: "b".to_string(),
+            ref_field: "v".to_string(),
+        };
+        let all = |condition| layout(vec![step("a"), P::one_or_more(b_where(condition))]);
+        assert_eq!(
+            all(above.clone()),
+            layout(vec![step("a"), P::one_or_more(step("b"))])
+        );
+        assert_ne!(all(rises), all(above.clone()), "a trend");
+
+        let pattern = P::seq(vec![step("a"), b_where(above)]);
         assert_eq!(SaseEngine::new(pattern.clone()).layout(), two);
         let within = P::within(pattern, Duration::from_secs(3));
         assert_eq!(SaseEngine::new(within).layout(), two);
@@ -618,6 +634,10 @@ mod tests {
             let both = P::and(P::event_as("A", "x"), P::event_as("A", "y"));
             SaseEngine::new(P::seq(vec![both, step("c")]))
         };
+        // An `and` after a step, or two.
+        let bc = || P::and(step("b"), step("c"));
+        let second = SaseEngine::new(P::seq(vec![step("a"), bc()]));
+        let third = SaseEngine::new(P::seq(vec![step("a"), step("d"), bc()]));
         let (closure, conjunction, alternatives) = (closure("b"), conjunction(), alternatives());
         for (engine, held_text, state, operands, leads) in [
             (&three, "A:a", Some("A"), None, true),
@@ -633,8 +653,10 @@ mod tests {
             (&three, "A:a B:x", Some("B"), None, false),
             (&three, "A:a C:b", Some("B"), None, false),
             (&three, "A:a", Some("A"), Some(&[true][..]), false),
+            (&three, "A:a", Some("A"), Some(&[][..]), false),
             (&closure, "A:a B:b B:b B:b", Some("B"), None, true),
             (&closure, "A:a A:a B:b", Some("B"), None, false),
+            (&closure, "A:a B:b C:b", Some("B"), None, false),
             (&without_a_name, "A:a B B", Some("B"), None, true),
             (&without_a_name, &named, Some("B"), None, true),
             (&without_a_name, "A:a B:b", Some("B"), None, false),
@@ -658,6 +680,14 @@ mod tests {
             (&conjunction, "", None, Some(&[true][..]), false),
             (&twice, "A:y", None, Some(&[false, true][..]), true),
             (&twice, "A:y", None, Some(&[true, false][..]), false),
+            // The steps before it have their events, one that waits or not.
+            (&second, "A:a", None, Some(&[][..]), true),
+            (&second, "A:a", None, None, true),
+            (&second, "A:a C:c", None, Some(&[false, true][..]), true),
+            (&second, "A:a", None, Some(&[true, false][..]), false),
+            (&second, "", None, Some(&[][..]), false),
+            (&third, "A:a D:d", None, Some(&[][..]), true),
+            (&third, "A:a", None, Some(&[][..]), false),
         ] {
             let stands = Stands {
                 state: at(engine, state),
@@ -677,6 +707,20 @@ mod tests {
             let lead = |text| conjunction.paths().lead(&held(text), stands);
             assert!(lead("A:a B:b") && lead("B:b A:a"));
             assert!(!lead("A:a") && !lead("A:a A:a"));
+        }
+        // The `A` that came first leaves the operand that the `B` can have
+        // for the one that the `B` cannot.
+        let either = P::or(P::event("A"), P::event("B"));
+        let and = P::and(either, P::event("A"));
+        let and = SaseEngine::new(P::seq(vec![and, step("c")]));
+        let mut configs = and.nfa().states.iter();
+        let state = configs.find_map(|state| Some(state.and_config.as_ref()?.join_state));
+        let after = Stands {
+            state: state.unwrap(),
+            operands: None,
+        };
+        for (text, leads) in [("A B", true), ("B A", true), ("A A", true), ("B B", false)] {
+            assert_eq!(and.paths().lead(&held(text), after), leads, "{text}");
         }
         // The absence that follows a closure is there from its first event on.
         let closure = P::one_or_more(step("b"));
@@ -720,6 +764,9 @@ mod tests {
             [1, 1, 0]
         );
         let twice = SaseEngine::new(P::seq(vec![step("a"), P::event_as("B", "a")]));
+        assert_eq!(twice.paths().steps_under("a"), 2);
+        let operand = P::and(P::event_as("B", "a"), step("c"));
+        let twice = SaseEngine::new(P::seq(vec![step("a"), operand]));
         assert_eq!(twice.paths().steps_under("a"), 2);
     }
 }

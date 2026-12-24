@@ -98,8 +98,10 @@ gives that time to a payload whose fields give none.
 bytes — open sequences with their deadlines, windows, joins — and
 `restore()` puts it back into a fresh program of the same source. A program
 that has no place for what it holds, because a step or the length of a window
-changed, refuses it, says what differs, and stays as it was. Start it without
-the snapshot then, or give it its state back: feed it again the events you
+changed, refuses it, names the stream, and stays as it was. A rule that holds
+nothing at the time can change, or go: the others go on. Start the program
+without a snapshot that it refuses, or give it its state back: feed it again
+the events you
 kept, as far back as `program.reach()` says where they come in order within
 their type, or late by no more than the `.watermark()`, and by how much more
 where yours can come later. Drop the results that come out of them, which you

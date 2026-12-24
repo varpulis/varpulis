@@ -6,17 +6,21 @@
 //!
 //! What the program has no place for is refused, with what differs: the state
 //! of a stream it does not have, a window of another length, a join by another
-//! key, a match whose events do not lead where it says it is. What a snapshot
-//! does not name starts afresh, and one that says less, as those of earlier
-//! versions do, is judged by what it says. A condition, a `within` or a mode
-//! that changed refuses nothing: what was begun goes on under those of the
-//! program, with what the former ones let in.
+//! key, a match whose events do not lead where it says it is. So a rule that
+//! holds something keeps its shape from the snapshot to the restore. One that
+//! holds nothing can be removed or changed: the snapshot of the others is put
+//! back, and it starts as a rule that is added does.
+//!
+//! What a snapshot does not name starts afresh, and one that says less, as
+//! those of earlier versions do, is judged by what it says. A condition, a
+//! `within` or a mode that changed refuses nothing: what was begun goes on
+//! under those of the program, with what the former ones let in.
 //!
 //! Each part of the snapshot is taken apart by the names of its fields: a
 //! field added to one does not compile until it says here what it needs of
 //! the program.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Duration;
 use varpulis_core::ast::JoinType;
@@ -28,8 +32,8 @@ use crate::join::JoinBuffer;
 use crate::persistence::{
     ClosureCheckpoint, EngineCheckpoint, JoinCheckpoint, OrFamilyCheckpoint,
     PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, StackEntryCheckpoint, StoreError,
-    StreamWaitingCheckpoint, TimerCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
-    WaitingTurn, WindowCheckpoint,
+    StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart, WaitingTurn,
+    WindowCheckpoint,
 };
 use crate::sase::{Held, Paths, SaseEngine, Stands};
 
@@ -52,11 +56,40 @@ fn duration_text(span: Duration) -> String {
     format_duration(ns.map_or(u64::MAX, |ns| ns.unsigned_abs()))
 }
 
+/// Refuses the first of `parts`, by name, that does not fit and holds
+/// something. Those that do not fit and hold nothing are taken out: the names
+/// of their streams.
+fn keep_what_fits<P>(
+    parts: &mut HashMap<String, P>,
+    holds_nothing: impl Fn(&str, &P) -> bool,
+    fits: impl Fn(&str, &P) -> Fits,
+) -> Result<BTreeSet<String>, StoreError> {
+    let mut gone = BTreeSet::new();
+    for (name, part) in in_order(parts) {
+        if let Err(differs) = fits(name, part) {
+            if !holds_nothing(name, part) {
+                return Err(differs);
+            }
+            gone.insert(name.to_string());
+        }
+    }
+    parts.retain(|name, _| !gone.contains(name));
+    Ok(gone)
+}
+
 impl Engine {
     /// Refuses `cp`, which a restore is to put back whole, when it holds what
-    /// the program has no place for. `written` is the version it says it is
-    /// of.
-    pub(super) fn check_fits(&self, cp: &EngineCheckpoint, written: u32) -> Fits {
+    /// the program has no place for. The part of a stream that differs and
+    /// holds nothing is taken out of `cp`: the stream, if the program has it,
+    /// starts as one that is added does. `written` is the version `cp` says it
+    /// is of.
+    pub(super) fn fit(&self, cp: &mut EngineCheckpoint, written: u32) -> Fits {
+        if written > cp.version_needed() {
+            return unfit(format!(
+                "it is not whole: it is of version {written}, and holds nothing that version is \
+                 for"
+            ));
+        }
         let EngineCheckpoint {
             version: _,
             window_states,
@@ -76,47 +109,57 @@ impl Engine {
             distinct_states: _,
             limit_states: _,
             source_offsets: _,
-            timers,
+            // Schedules alone, which the host keeps: that of a timer the
+            // program does not have, or has with another period, is left out.
+            timers: _,
             waiting,
         } = cp;
         counted(&[*events_processed, *output_events_emitted])?;
-        for (name, window) in in_order(window_states) {
+        let pattern = |name: &str, pattern: &SaseCheckpoint| {
+            let Some(here) = &self.stream_of(name)?.sase_engine else {
+                return unfit(format!(
+                    "it holds matches of the pattern of `{name}`, and `{name}` has no pattern in \
+                     this program"
+                ));
+            };
+            pattern_fits(name, here, pattern)
+        };
+        let join = |name: &str, join: &JoinCheckpoint| {
+            let Some(here) = &self.stream_of(name)?.join_buffer else {
+                return unfit(format!(
+                    "it holds the events that the join `{name}` kept, and `{name}` joins nothing \
+                     in this program"
+                ));
+            };
+            join_fits(name, here, self.join_written(here), join)
+        };
+        let window = |name: &str, window: &WindowCheckpoint| {
             let stream = self.stream_of(name)?;
-            window_fits(name, stream, Window::of(stream, self), window)?;
-        }
-        for (name, pattern) in in_order(sase_states) {
-            match &self.stream_of(name)?.sase_engine {
-                Some(here) => pattern_fits(name, here, pattern)?,
-                None => {
-                    return unfit(format!(
-                        "the snapshot holds the matches that the pattern of `{name}` had begun, \
-                         and `{name}` has no pattern in this program"
-                    ))
-                }
-            }
-        }
-        for (name, join) in in_order(join_states) {
-            match &self.stream_of(name)?.join_buffer {
-                Some(here) => join_fits(name, here, self.join_written(here), join)?,
-                None => {
-                    return unfit(format!(
-                        "the snapshot holds the events that the join `{name}` kept, and `{name}` \
-                         joins nothing in this program"
-                    ))
-                }
-            }
-        }
-        if let Some(timers) = timers {
-            self.timers_fit(timers)?;
-        }
-        if written > cp.version_needed() {
-            return unfit(format!(
-                "the snapshot is not whole: it is of version {written}, and holds nothing that \
-                 version is for"
-            ));
-        }
+            window_fits(name, stream, Window::of(stream, self), window)
+        };
+        // The window behind a pattern holds the matches of that pattern, and
+        // starts anew with it.
+        let no_window_holds = |name: &str| {
+            let window = window_states.get(name);
+            window.is_none_or(WindowCheckpoint::holds_nothing)
+        };
+        let mut anew = keep_what_fits(
+            sase_states,
+            |name, pattern| pattern.holds_nothing() && no_window_holds(name),
+            pattern,
+        )?;
+        anew.extend(keep_what_fits(
+            join_states,
+            |name, join| join.holds_nothing() && no_window_holds(name),
+            join,
+        )?);
+        window_states.retain(|name, _| !anew.contains(name));
+        let mut windows = keep_what_fits(window_states, |_, w| w.holds_nothing(), window)?;
+        // What waits for the stream is for its pattern, or for its join.
+        windows.retain(|name| !sase_states.contains_key(name) && !join_states.contains_key(name));
+        anew.extend(windows);
         match waiting {
-            Some(waiting) => self.waiting_fits(waiting),
+            Some(waiting) => self.waiting_fits(waiting, &anew),
             None => Ok(()),
         }
     }
@@ -166,36 +209,18 @@ impl Engine {
         self.streams.get(name).map_or_else(
             || {
                 unfit(format!(
-                    "the snapshot holds the state of a stream `{name}`, which this program does \
-                     not have"
+                    "it holds the state of a stream `{name}`, which this program does not have"
                 ))
             },
             Ok,
         )
     }
 
-    fn timers_fit(&self, timers: &TimerCheckpoint) -> Fits {
-        let TimerCheckpoint {
-            clock_ns: _,
-            next_fire_ns,
-        } = timers;
-        let here = self.get_timers();
-        let unknown = in_order(next_fire_ns)
-            .into_keys()
-            .find(|name| !here.iter().any(|(_, _, timer)| timer == name));
-        match unknown {
-            Some(name) => unfit(format!(
-                "the snapshot says when the timer `{}` fires next, and this program has no such \
-                 timer",
-                name.strip_prefix("Timer_").unwrap_or(name)
-            )),
-            None => Ok(()),
-        }
-    }
-
     /// What waits is given to the streams it waits for, each item in its
-    /// turn, and nothing of it is left out.
-    fn waiting_fits(&self, waiting: &WaitingCheckpoint) -> Fits {
+    /// turn, and nothing of it is left out. Where nothing waits for a stream,
+    /// how far it had read is left out when nothing can wait for it, or when
+    /// it starts `anew`.
+    fn waiting_fits(&self, waiting: &mut WaitingCheckpoint, anew: &BTreeSet<String>) -> Fits {
         let WaitingCheckpoint {
             events,
             budgets,
@@ -204,19 +229,15 @@ impl Engine {
             numbers,
             held,
         } = waiting;
+        let items = streams.values().map(|stream| stream.items.len());
+        let held_here = (streams.len(), items.sum());
         let reads = self.turns.as_ref().map(|turns| turns.reads());
         let reads = reads.unwrap_or_default();
-        // An input event, or a close of a stream that takes turns.
-        let starts = |start: &WaitingStart| {
-            let WaitingStart {
-                due_ns: _,
-                closed_by,
-                number,
-            } = start;
-            number <= numbers
-                && (closed_by.as_deref()).is_none_or(|closed_by| reads.contains_key(closed_by))
-        };
-        // The numbers of a turn order the items of one instant.
+        let nothing_can_wait =
+            |name: &String| anew.contains(name) || !reads.contains_key(name.as_str());
+        streams.retain(|name, stream| !stream.items.is_empty() || !nothing_can_wait(name));
+        // The numbers of a turn order the items of one instant. The stream
+        // whose close gave one can be gone.
         let turns = |turn: &WaitingTurn| {
             let WaitingTurn {
                 start,
@@ -224,24 +245,32 @@ impl Engine {
                 way: _,
                 after,
             } = turn;
-            starts(start) && after.as_ref().is_none_or(starts)
+            let numbered = |start: &WaitingStart| {
+                let WaitingStart {
+                    due_ns: _,
+                    closed_by: _,
+                    number,
+                } = start;
+                *number <= *numbers
+            };
+            numbered(start) && after.as_ref().is_none_or(numbered)
         };
         let mut unread = vec![true; events.len()];
         let mut unspent = vec![true; budgets.len()];
-        let mut items_held = 0;
         for (name, stream) in in_order(streams) {
             self.stream_of(name)?;
             let Some(types) = reads.get(name) else {
                 return unfit(format!(
-                    "the snapshot holds what `{name}` had yet to read, and nothing waits for \
-                     `{name}` in this program"
+                    "it holds what `{name}` had yet to read, and nothing waits for `{name}` in \
+                     this program"
                 ));
             };
             let StreamWaitingCheckpoint {
                 items,
                 read_through_ns,
-                step_clocks_ns,
-                stopped,
+                // Those of the types its pattern waits for are put back.
+                step_clocks_ns: _,
+                stopped: _,
                 read_last,
             } = stream;
             for item in items {
@@ -257,13 +286,18 @@ impl Engine {
                 let event = &events[*event];
                 if !types.contains(&event.event_type.as_str()) {
                     return unfit(format!(
-                        "an event of type `{}` waits for `{name}` in the snapshot, and `{name}` \
-                         reads none in this program",
+                        "an event of type `{}` waits for `{name}` in it, and `{name}` reads none \
+                         in this program",
                         event.event_type
                     ));
                 }
-                for by in refused_by {
-                    self.stream_of(by)?;
+                // Under another name, the filter would let the event through.
+                let gone = |by: &&String| !self.streams.contains_key(by.as_str());
+                if let Some(by) = refused_by.iter().find(gone) {
+                    return unfit(format!(
+                        "an event that waits for `{name}` in it came too late for `{by}`, which \
+                         this program does not have"
+                    ));
                 }
                 let already_read = event
                     .time()
@@ -273,28 +307,24 @@ impl Engine {
                     return not_as_written(name, "has yet to read");
                 }
             }
-            items_held += items.len();
-            let steps = self.streams[name].sase_engine.as_ref();
-            let steps = steps.map_or(&[][..], SaseEngine::step_types);
-            let clocks_known = (step_clocks_ns.keys()).all(|ty| steps.iter().any(|s| **s == **ty));
-            // The clock of this type ends the stop.
-            let moves = |ty: &String| self.router.get_routes(ty).is_some();
-            if !clocks_known
-                || !stopped.as_ref().is_none_or(|(ty, _)| moves(ty))
-                || !read_last.as_ref().is_none_or(turns)
-            {
+            if !read_last.as_ref().is_none_or(turns) {
                 return not_as_written(name, "has yet to read");
             }
         }
-        let left_out = held.is_some_and(|held| held != (streams.len(), items_held))
+        let left_out = held.is_some_and(|held| held != held_here)
             || unread.contains(&true)
             || unspent.contains(&true);
         if left_out {
             return unfit(
-                "the snapshot is not whole: some of the events that wait to be read in it wait \
-                 for no stream"
+                "it is not whole: some of the events that wait to be read in it wait for no \
+                 stream"
                     .to_string(),
             );
+        }
+        // The clock of the type ends the stop, and that of one nobody reads
+        // never moves.
+        for stream in streams.values_mut() {
+            (stream.stopped).take_if(|(ty, _)| self.router.get_routes(ty).is_none());
         }
         Ok(())
     }
@@ -303,8 +333,7 @@ impl Engine {
 /// `what` the stream `name` holds in the snapshot is as no engine writes it.
 fn not_as_written(name: &str, what: &str) -> Fits {
     unfit(format!(
-        "the snapshot was changed since it was taken: what `{name}` {what} is not as it was \
-         written"
+        "it was changed since it was taken: what `{name}` {what} is not as it was written"
     ))
 }
 
@@ -313,8 +342,7 @@ fn not_as_written(name: &str, what: &str) -> Fits {
 fn counted(counts: &[u64]) -> Fits {
     match counts.iter().find(|count| **count > i64::MAX as u64) {
         Some(count) => unfit(format!(
-            "the snapshot was changed since it was taken: it counts {count}, which no program \
-             reaches"
+            "it was changed since it was taken: it counts {count}, which no program reaches"
         )),
         None => Ok(()),
     }
@@ -347,7 +375,9 @@ impl<'a> Window<'a> {
             RuntimeSource::Join(sources) => format!("join({})", sources.join(", ")),
             RuntimeSource::Merge(sources) => {
                 let types = sources.iter().map(|source| read(&source.event_type));
-                format!("merge({})", types.collect::<Vec<_>>().join(", "))
+                let mut types: Vec<String> = types.collect();
+                types.sort_unstable();
+                format!("merge({})", types.join(", "))
             }
             RuntimeSource::Timer(_) => "timer()".to_string(),
         };
@@ -449,8 +479,8 @@ fn window_fits(
         window_start_ns: _,
     } = window;
     let Some(here) = here else {
-        // The `.window()` of a join holds nothing, and says nothing.
-        if shape.is_none() && events.is_empty() && partitions.is_empty() {
+        // The `.window()` of a join has a clock alone, and says nothing.
+        if shape.is_none() && window.holds_nothing() {
             return Ok(());
         }
         let here = match stream.join_buffer {
@@ -458,22 +488,22 @@ fn window_fits(
             None => "has none",
         };
         return unfit(format!(
-            "the snapshot holds the window of `{name}`, and `{name}` {here} in this program"
+            "it holds the window of `{name}`, and `{name}` {here} in this program"
         ));
     };
     let written = here.written();
     if let Some(was) = shape.as_ref().filter(|was| **was != written) {
         return unfit(format!(
-            "the window of `{name}` was `{was}` when the snapshot was taken, and is `{written}` \
-             in this program"
+            "the window of `{name}` was `{was}` when it was taken, and is `{written}` in this \
+             program"
         ));
     }
     // A window without a key takes the events of a snapshot that has none, and
     // so does one with a key, which counts them (`Partitioned::restore`).
     if here.key.is_none() && !partitions.is_empty() {
         return unfit(format!(
-            "the window of `{name}` was one for each key when the snapshot was taken, and is \
-             `{written}` in this program"
+            "the window of `{name}` was one for each key when it was taken, and is `{written}` in \
+             this program"
         ));
     }
     let Some((most, most_since)) = here.most else {
@@ -494,8 +524,8 @@ fn window_fits(
     let mut each = each.chain([(events.len(), *since_emit)]);
     match each.find(|(held, since)| *held > most || since.is_some_and(|s| s > most_since)) {
         Some((held, _)) if held > most => unfit(format!(
-            "the window of `{name}` held {held} events when the snapshot was taken, and is \
-             `{written}` in this program"
+            "the window of `{name}` held {held} events when it was taken, and is `{written}` in \
+             this program"
         )),
         Some(_) => not_as_written(name, "had counted in its window"),
         None => Ok(()),
@@ -534,8 +564,7 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
     };
     if let Some(was) = differs {
         return unfit(format!(
-            "the join `{name}` was `{was}` when the snapshot was taken, and is `{written}` in \
-             this program"
+            "the join `{name}` was `{was}` when it was taken, and is `{written}` in this program"
         ));
     }
     let read = |source: &String| here.source_names().contains(source);
@@ -577,9 +606,8 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
     ])?;
     if layout.is_some_and(|layout| layout != here.layout()) {
         return unfit(format!(
-            "the pattern of `{name}` is built another way than when the snapshot was taken: a \
-             step, its type, its alias or the key changed in the program, or the engine is \
-             another version"
+            "the pattern of `{name}` is built another way than when it was taken: a step, its \
+             type, its alias or the key changed in the program, or the engine is another version"
         ));
     }
     let (runs_elsewhere, key) = match here.partition_by() {
@@ -588,8 +616,8 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
     };
     if runs_elsewhere {
         return unfit(format!(
-            "the pattern of `{name}` had another key when the snapshot was taken, and has {key} \
-             in this program"
+            "the pattern of `{name}` had another key when it was taken, and has {key} in this \
+             program"
         ));
     }
     let paths = here.paths();
@@ -602,8 +630,8 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
         return Ok(());
     }
     unfit(format!(
-        "the pattern of `{name}` is not the one that the snapshot was taken with: a match that \
-         had begun has no place in it"
+        "the pattern of `{name}` is not the one that it was taken with: a match that had begun \
+         has no place in it"
     ))
 }
 

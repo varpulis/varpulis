@@ -556,11 +556,10 @@ pub(crate) fn restore_placing(
     // Every run is replaced. The predicate indexes are put back as the
     // checkpoint had them, once the runs are.
     engine.discard_parked_runs();
-    engine.runs = cp
-        .active_runs
-        .iter()
-        .map(|rc| restored_run(rc, placement))
-        .collect();
+    // One that was cancelled is over.
+    let goes_on = |rc: &&persistence::RunCheckpoint| !rc.invalidated;
+    let runs = cp.active_runs.iter().filter(goes_on);
+    engine.runs = runs.map(|rc| restored_run(rc, placement)).collect();
 
     // Each run goes back to the partition of the key on the event that
     // opened it. A snapshot taken before keys had a type gave a number
@@ -572,7 +571,8 @@ pub(crate) fn restore_placing(
         rustc_hash::FxHashMap::default();
     let mut dropped: u64 = 0;
     for (k, runs) in &cp.partitioned_runs {
-        for run in runs.iter().map(|rc| restored_run(rc, placement)) {
+        let runs = runs.iter().filter(goes_on);
+        for run in runs.map(|rc| restored_run(rc, placement)) {
             let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
             // `EngineCheckpoint::check_partition_texts` refuses a text
             // naming a key nested too deep before a restore.

@@ -245,9 +245,11 @@ refuses it.
 
 It is put back in a program whose window reads the same source, by the same
 key, with the same length and slide, or the same gap or number of events. A
-program with another window refuses it, and says which it was and which it is.
-The source is the type behind the streams that only filter: a condition above
-the window can change, and the events that it let in before stay.
+program with another window refuses it while the window holds an event, and says
+which it was and which it is. The source is the type behind the streams that
+only filter: a condition above the window can change, and the events that it let
+in before stay. A snapshot written by an earlier version does not say which
+window it was: the restore goes by the key and the number of events alone.
 
 In event time, a
 program restored from a snapshot gives what the program that never

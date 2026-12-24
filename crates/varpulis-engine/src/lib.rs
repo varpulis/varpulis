@@ -966,19 +966,28 @@ impl Program {
     ///
     /// All of the snapshot is put back, or nothing: a restore that is refused
     /// ([`Error::Snapshot`]) leaves the program as it was. It is refused when
-    /// the snapshot holds something that the program has no place for, and the
-    /// error names the stream and what differs: the stream is not there; its
-    /// pattern has other steps, other aliases or another key; its window is of
-    /// another length or kind, by another key, or over another type; its join
-    /// is of another kind, has other sources or other keys, or has another
-    /// window, lag or delay; its timer is gone. So it is where the source was
-    /// changed so, and where another version of the engine builds a pattern
-    /// another way. A condition, a `within`, an `.emit()` or a constant can
-    /// change between the two, and a stream can come: what was begun goes on,
-    /// until the deadline it had, under the program as it is now. What has been
-    /// let in, and what a stream has given, stays as it was.
-    /// [`Program::reach`] says how a host whose snapshot is refused has the
-    /// state back.
+    /// the snapshot holds something that the program has no place for: a match
+    /// that had begun, where the pattern has other steps, other aliases or
+    /// another key, or is built another way by another version of the engine;
+    /// an event in a window, where the window is of another length or kind, by
+    /// another key, or over another type or another pattern; one in a join,
+    /// where the join is of another kind, has other sources or other keys, or
+    /// has another window, lag or delay; one that waits to be read, where its
+    /// stream does not read its type, or reads each event as it comes, or where
+    /// it came too late for a filter that is gone; and any of these where the
+    /// stream is not there. The error names the stream, and says of a window or
+    /// of a join what it was and what it is. [`Program::reach`] says how a host
+    /// whose snapshot is refused has the state back.
+    ///
+    /// What can change between the two: a condition, an `.emit()`, an
+    /// aggregate, a constant, a mode, a `.within()`, the period of a timer, the
+    /// `.watermark()` or the `.allowed_lateness()` of a pattern or of a window,
+    /// a stream added, a rule that holds nothing, removed or changed; what has
+    /// been let in, and what a stream has given, stays as it was. What was
+    /// begun goes on, until the deadline it had, under the program as it is
+    /// now. A rule that held nothing and changed starts as one that is added
+    /// does, and a timer that has another period starts its schedule at the
+    /// time of the snapshot.
     ///
     /// What no program writes is refused too: a snapshot cut short, or whose
     /// parts do not agree with one another, a match without an event that a
@@ -1004,8 +1013,9 @@ impl Program {
         self.losses_base.filters_without_value = before.filters_without_value;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
-            // have, and a snapshot taken before the timers started leaves
-            // them to start on the next time given.
+            // have, one of another period by its own from there on, and a
+            // snapshot taken before the timers started leaves them to start
+            // on the next time given.
             self.timers.restore(checkpoint.timers.as_ref());
         }
         restored

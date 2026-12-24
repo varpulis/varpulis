@@ -12,26 +12,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `Program::restore` compares the whole of a snapshot with the program before it
 puts anything back. A snapshot that holds something the program has no place for
 is refused, and the program stays as it was. The error (`Error::Snapshot`) names
-the stream, what differs, and what to do next:
+the stream and what to do next, and says of a window or of a join what it was
+and what it is:
 
 ```text
-snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was taken, and is `Login.window(10m)` in this program. Start without this snapshot, or feed the events again, as far back as `reach()` says
+snapshot: the window of `Burst` was `Login.window(5m)` when it was taken, and is `Login.window(10m)` in this program. Start without it, or feed the events again, as far back as `reach()` says, if it gives a length
 ```
 
-- Refused: the state of a stream, or of a `timer()`, that the program does not
-  have; a pattern with other steps, other aliases or another key, or that the
-  engine builds another way; a window of another kind, length or key, or over
-  another type; a join of another kind, of other sources or by other keys, or
-  with another window, lag or delay; an event that waits for a stream that does
-  not read its type; a snapshot that was cut short, or whose parts do not agree
-  with one another.
-- A condition, a `.within()`, an `.emit()` or a constant can change between the
-  snapshot and the restore, and a stream can be added: what was begun goes on
-  under the program as it is now, until the deadline it had. What has been let
-  in, and what a stream has given, stays as it was.
-- A snapshot of an earlier version does not say how its patterns are built, nor
-  the lag and the delay of its joins. It is judged by what it holds, and a
-  program of the same source takes it back.
+- Refused: a match that had begun, of a pattern with other steps, other aliases
+  or another key, or that the engine builds another way; an event of a window of
+  another kind, length or key, or over another type or another pattern; an event
+  of a join of another kind, of other sources or by other keys, or with another
+  window, lag or delay; an event that waits for a stream that does not read its
+  type, or that reads each event as it comes, or that came too late for a filter
+  that is gone; any of these of a stream that the program does not have; a
+  snapshot that was cut short, or whose parts do not agree with one another.
+- What can change between the two: a condition, an `.emit()`, an aggregate, a
+  constant, a mode, a `.within()`, the period of a timer, the `.watermark()` or
+  the `.allowed_lateness()` of a pattern or of a window, a stream added, a rule
+  that holds nothing, removed or changed; what has been let in, and what a
+  stream has given, stays as it was. What was begun goes on, until the deadline
+  it had, under the program as it is now. A rule that held nothing and changed
+  starts as one that is added does, and a timer that has another period starts
+  its schedule at the time of the snapshot.
+- A snapshot of an earlier version does not say how its patterns are built, what
+  its windows read nor how long they are, nor the lag and the delay of its joins.
+  It is judged by what it holds, and a program of the same source takes it back.
 - `Program::reach` says how far back the events go that a program can still
   need, where they come in order within their type, or late by no more than the
   `.watermark()`: its longest `.within()` or join window, with that
@@ -42,8 +48,8 @@ snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was tak
   opens where the one before it ended.
 - A restore builds what a closure took once, however many events that is.
 - `StoreError` has a variant `Unfit`, and is `#[non_exhaustive]`.
-  `WindowCheckpoint` and `JoinCheckpoint` have a field `shape`, and
-  `SaseCheckpoint` a field `layout`.
+  `WindowCheckpoint` and `JoinCheckpoint` have a field `shape`,
+  `SaseCheckpoint` a field `layout`, and `TimerCheckpoint` a field `every_ns`.
 
 ### Fixed: a suggestion counts characters
 

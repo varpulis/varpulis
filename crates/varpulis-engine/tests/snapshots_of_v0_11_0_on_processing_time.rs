@@ -10,6 +10,7 @@
 //! compiled: each compile here sets it, holding [`TIME_MODE`].
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use varpulis_engine::{Event, Program};
@@ -82,6 +83,16 @@ fn runs(checkpoint: &EngineCheckpoint) -> Vec<&RunCheckpoint> {
                 .chain(sase.partitioned_runs.values().flatten())
         })
         .collect()
+}
+
+/// Under a deadline that goes by when events arrive, no length of events by
+/// their own times is enough.
+#[test]
+fn a_program_on_processing_time_has_no_reach() {
+    let source = "stream S = A as a\n    -> B as b\n    .within(1h)\n    .emit(v: b.v)\n";
+    let reach = |time| compile_on(time, source).reach();
+    assert_eq!(reach(Time::Event), Some(Duration::from_secs(3600)));
+    assert_eq!(reach(Time::Processing), None);
 }
 
 #[test]

@@ -1581,8 +1581,10 @@ impl Engine {
     /// [`codec::serialize`](crate::codec::serialize) gives for it; one that
     /// files a partition under a key nested that deep; one that holds a match
     /// without an event that a step of it took; and one that holds what this
-    /// program has no place for, a stream, a window, a join, a step or a timer
-    /// that it does not have ([`StoreError::Unfit`]).
+    /// program has no place for, as the events of a stream, of a window, of a
+    /// join or of a step that it does not have ([`StoreError::Unfit`]). The
+    /// part of a stream that holds nothing is put back where it fits, and left
+    /// out elsewhere: the stream starts as one that is added does.
     ///
     /// [`StoreError::Unfit`]: crate::persistence::StoreError::Unfit
     pub fn restore_checkpoint(
@@ -1594,7 +1596,7 @@ impl Engine {
         cp.check_partition_texts()?;
         cp.check_contents()?;
         self.read_at_the_source(&mut migrated);
-        self.check_fits(&migrated, cp.version)?;
+        self.fit(&mut migrated, cp.version)?;
         // Nothing refuses from here on.
         let cp = &migrated;
 
