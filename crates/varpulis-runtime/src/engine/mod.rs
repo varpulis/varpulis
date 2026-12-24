@@ -120,6 +120,9 @@ pub struct Engine {
     /// Events whose time fields gave no usable time
     /// ([`LossCounters::times_unreadable`]).
     pub(super) times_unreadable: u64,
+    /// Events stamped more than a minute after they came
+    /// ([`LossCounters::times_ahead`]).
+    pub(super) times_ahead: u64,
     /// The latest time read of an input event of any type the program
     /// reads, `timer()` fires aside: where an event with no usable time is
     /// placed when none of its type has been read (see `Engine::place`).
@@ -148,18 +151,26 @@ pub struct Engine {
     /// event of those types, not only one that reaches the window.
     pub(super) source_clocks: FxHashMap<String, DateTime<Utc>>,
     /// For a live host: how long a source may send nothing before its event
-    /// time moves on with the wall clock (see [`Self::set_idle_grace`]).
+    /// time moves on with the time that goes by (see [`Self::set_idle_grace`]).
     pub(super) idle_grace: Option<std::time::Duration>,
-    /// Per input event type, the latest event time read and the wall-clock
-    /// instant its last input event came at, one that every stream of the
-    /// type drops included; kept only while an idle grace is set.
-    pub(super) source_seen: FxHashMap<String, (DateTime<Utc>, std::time::Instant)>,
-    /// The time of the first input event read, and the wall-clock instant
-    /// it was read at (after a restore, the latest time the snapshot had
-    /// read, at the restore); kept only while an idle grace is set. A type
-    /// that can cancel an absence, or match an event that an outer join keeps,
-    /// and has not been read is quiet from then.
-    pub(super) first_read: Option<(DateTime<Utc>, std::time::Instant)>,
+    /// The host's own clock, once something went by it: what says when an event
+    /// came, under an idle grace, where the host does not.
+    pub(super) host_clock: Option<dispatch::HostClock>,
+    /// Per input event type, the latest event time read and the arrival of its
+    /// last input event, one that every stream of the type drops included; kept
+    /// only while an idle grace is set.
+    pub(super) source_seen: FxHashMap<String, dispatch::Heard>,
+    /// The same of the first input event read, whatever its type (after the
+    /// restore of a snapshot that has no arrival, the latest time it had read,
+    /// at the restore); kept only while an idle grace is set. A type that can
+    /// cancel an absence, or match an event that an outer join keeps, and has
+    /// not been read is quiet from then.
+    pub(super) first_read: Option<dispatch::Heard>,
+    /// The silence of a snapshot restored before an idle grace was set.
+    pub(super) silence_kept: Option<Box<dispatch::SilenceKept>>,
+    /// The types of the timers that the events fire
+    /// ([`Self::timers_go_by_events`]).
+    pub(super) never_silent: FxHashSet<String>,
     /// The clock of a type not read yet, once it has been quiet past the
     /// idle grace since [`Self::first_read`]: it releases the absences and the
     /// events of outer joins that type would hold back. None while it holds
@@ -300,8 +311,11 @@ impl Engine {
             watermark_tracker: None,
             source_clocks: FxHashMap::default(),
             idle_grace: None,
+            host_clock: None,
             source_seen: FxHashMap::default(),
             first_read: None,
+            silence_kept: None,
+            never_silent: FxHashSet::default(),
             unread_clock: None,
             first_behind: FxHashMap::default(),
             window_close_order: None,
@@ -327,6 +341,7 @@ impl Engine {
             shared_hamlet_aggregators: Vec::new(),
             udf_registry: UdfRegistry::new(),
             times_unreadable: 0,
+            times_ahead: 0,
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
@@ -1133,6 +1148,7 @@ impl Engine {
     pub fn loss_counters(&self) -> LossCounters {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
+            times_ahead: self.times_ahead,
             late_events: self.late_events,
             calls_cut: self.events_cut,
             events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
@@ -1519,6 +1535,9 @@ impl Engine {
             let clocks = clocks.map(|(ty, at)| (ty.clone(), time_range::nanos(*at)));
             waiting.get_or_insert_default().first_behind_ns = clocks.collect();
         }
+        if let Some(silence) = self.silence_checkpoint() {
+            waiting.get_or_insert_default().silence = Some(silence);
+        }
 
         let mut cp = EngineCheckpoint {
             version: crate::persistence::CHECKPOINT_VERSION,
@@ -1767,11 +1786,9 @@ impl Engine {
         // The readers of a type that streams make wait on the clock the
         // snapshot holds of it, or on none.
         self.forget_what_clocks_wait_for();
-        // With an idle grace, silence counts from the restore.
-        self.source_seen.clear();
-        self.first_read = None;
-        self.unread_clock = None;
-        self.seed_quiet_sources();
+        // Silence goes on from the arrivals that the snapshot keeps, and
+        // counts from the restore without them.
+        self.restore_silence(cp.waiting.as_ref().and_then(|saved| saved.silence.as_ref()));
         let behind = cp.waiting.iter().flat_map(|saved| &saved.first_behind_ns);
         self.first_behind = behind
             .filter(|(source, _)| self.router.get_routes(source).is_some())
@@ -1847,13 +1864,17 @@ impl Engine {
     /// Close every window and absence the clocks of the event types feeding
     /// it have passed, and give alone each event of an outer join that they
     /// have passed, as [`Self::process_batch_sync`] does before each event:
-    /// with an idle grace set, a quiet type's clock has moved on too. What is
+    /// with an idle grace set, a quiet type's clock has moved on too, with the
+    /// clock of the host: a reading of the wall clock, then the time that has
+    /// gone by since, so that a wall clock that is set closes nothing.
+    /// [`Self::tick_sync_at`] is the same at a time that the host tells. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
-            self.advance_quiet_sources(std::time::Instant::now());
+            let now = self.host_now();
+            self.advance_quiet_sources(now);
         }
         self.close_windows_sync()
     }

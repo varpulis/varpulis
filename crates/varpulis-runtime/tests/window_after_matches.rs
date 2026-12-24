@@ -9,7 +9,7 @@
 //! A `.pattern()` matcher sees the events of its window, each alone where
 //! its stream has none.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use varpulis_runtime::{Engine, Event};
@@ -261,7 +261,7 @@ fn live(src: &str, names: &[&str], input: &[Event]) -> Vec<String> {
         .load_with_source(src, &program)
         .unwrap_or_else(|e| panic!("{e}\n{src}"));
     engine.set_idle_grace(Some(Duration::from_mins(1)));
-    let start = Instant::now();
+    let start = Utc::now();
     let mut out = engine.process_batch_sync_collect(input.to_vec()).unwrap();
     let span = input[input.len() - 1].timestamp - input[0].timestamp;
     for secs in 0..span.num_seconds() as u64 + 200 {

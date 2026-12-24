@@ -1104,7 +1104,7 @@ a login stamped 10:25 has been read by then.
   pattern. How far behind events may come is what [`.watermark(out_of_order:
   ...)`](../reference/windows-aggregations.md#when-windows-close) declares.
 - A type not read yet has no clock, and ends no run. On a live stream, the idle
-  grace moves the clock of a quiet type on with the wall clock, as for an
+  grace moves the clock of a quiet type on with the time that goes by, as for an
   absence.
 - A step fed through a count window, or a session window, whose events go on
   without an `.aggregate()` goes by the latest time among the events that reach
