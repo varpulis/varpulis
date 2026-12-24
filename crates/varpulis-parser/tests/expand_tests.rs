@@ -186,16 +186,12 @@ fn strings(source: &str) -> Vec<(String, String)> {
         .statements
         .iter()
         .filter_map(|s| match &s.node {
-            Stmt::VarDecl {
-                name,
-                value: Expr::Str(value),
-                ..
+            Stmt::VarDecl { name, value, .. } | Stmt::ConstDecl { name, value, .. } => {
+                match value.literal() {
+                    Expr::Str(value) => Some((name.clone(), value.to_string())),
+                    _ => None,
+                }
             }
-            | Stmt::ConstDecl {
-                name,
-                value: Expr::Str(value),
-                ..
-            } => Some((name.clone(), value.to_string())),
             _ => None,
         })
         .collect()

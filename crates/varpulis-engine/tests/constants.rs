@@ -8,7 +8,8 @@
 mod common;
 
 use common::assert_linear;
-use varpulis_engine::Program;
+use serde_json::json;
+use varpulis_engine::{CompileOptions, EvalBudget, Program};
 
 fn fires(src: &str, json: &str) -> bool {
     let mut program = Program::compile(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
@@ -92,14 +93,13 @@ fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
             let src = format!("{}\nstream R = T\n    .emit(v: k{n})\n", chain(n, "[K]"));
             let error = Program::check(&src).expect_err("too deep");
             let message = error.to_string();
-            assert!(message.contains("nesting exceeds"), "{message}");
-            // `k0` is one level, so `k256`, line 257, is the first past 256.
-            assert!(message.contains("Line 257"), "{message}");
-            assert!(message.contains("`k255`"), "{message}");
+            // `k64`, line 65, is the last that nests no deeper than a value.
+            assert!(message.contains("Line 66"), "{message}");
+            let says = "The constant `k65` nests lists or maps deeper than 64 levels";
+            assert!(message.contains(says), "{message}");
             src
         };
-        // Each `[k]` nests one level more: 4000 overflowed the stack.
-        for n in [300, 4000, 20_000] {
+        for n in [65, 4000, 20_000] {
             let src = refused(n);
             assert!(Program::compile(&src).is_err());
         }
@@ -111,30 +111,21 @@ fn a_constant_nested_past_the_limit_is_refused_where_it_is_declared() {
 }
 
 #[test]
-fn a_constant_that_makes_a_stream_too_deep_is_refused_there() {
+fn a_constant_nests_as_deep_as_a_value() {
     on_worker_stack(|| {
-        // A map nested 60 levels is a value, and is emitted.
-        let src = format!("{}\nstream R = T\n    .emit(v: k60)\n", chain(60, "{a: K}"));
-        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
-        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
-        assert_eq!(emits.len(), 1);
-        let consts = chain(250, "{a: K}");
-        // 250 fits, alone and in a shallow expression, as an expression: the
-        // map it builds nests past the 64 levels a value may, so its
-        // evaluation is cut and counted.
-        let src = format!("{consts}\nstream R = T\n    .emit(v: k250)\n");
-        let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
-        let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
-        assert!(emits.is_empty());
-        assert_eq!(program.losses().calls_cut, 1);
-        // Ten levels further down, it does not.
-        let deep = format!("{}k250", "1 ** ".repeat(10));
-        let src = format!("{consts}\nstream R = T\n    .emit(v: {deep})\n");
-        let error = Program::compile(&src).expect_err("too deep once substituted");
-        let message = error.to_string();
-        assert!(message.contains("nesting exceeds"), "{message}");
-        assert!(message.contains("`k250`"), "{message}");
-        assert!(Program::check(&src).is_err());
+        for wrap in ["[K]", "{a: K}", "{a: [K]}"] {
+            let n = if wrap.len() > 6 { 32 } else { 64 };
+            let gives = |value: String| {
+                let consts = chain(n, wrap);
+                let src = format!("{consts}\nstream R = T\n    .emit(v: {value})\n");
+                let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
+                let emits = program.feed_json("T", br#"{"x": 1}"#).unwrap();
+                (emits.len(), program.losses().calls_cut)
+            };
+            assert_eq!(gives(format!("k{n}")), (1, 0), "{wrap}");
+            // One level more is no value: the evaluation that makes it is cut.
+            assert_eq!(gives(format!("[k{n}]")), (0, 1), "{wrap}");
+        }
     });
 }
 
@@ -174,13 +165,116 @@ fn many_constants_are_gathered_in_linear_time() {
 #[test]
 fn a_large_constant_read_by_many_streams_is_not_refused() {
     let iocs: Vec<String> = (0..10_000).map(|i| format!("'ioc{i}'")).collect();
-    let mut src = format!("const IOC = [{}]\n\n", iocs.join(", "));
+    let mut src = format!(
+        "const IOC = [{}]\nconst BY_KIND = {{ip: IOC}}\n\n",
+        iocs.join(", ")
+    );
+    // The name of another constant alone, and the path to an entry, are the same list.
     for s in 0..100 {
         src.push_str(&format!(
-            "stream S{s} = T\n    .where(n in IOC)\n    .emit(n: n)\n\n"
+            "const IOC{s} = IOC\nconst IP{s} = BY_KIND.ip\nstream S{s} = T\n    \
+             .where(n in IOC and n in IOC{s} and n in IP{s})\n    .emit(n: n)\n\n"
         ));
     }
     let mut program = Program::compile(&src).unwrap_or_else(|e| panic!("{e}"));
     let emits = program.feed_json("T", br#"{"n": "ioc42"}"#).unwrap();
     assert_eq!(emits.len(), 100);
+}
+
+/// The program holds a constant, and no evaluation builds it: one that reads it
+/// pays for what it looks at.
+#[test]
+fn a_constant_costs_an_evaluation_what_it_looks_at() {
+    let joined = |write: fn(u32) -> String| (0..10_000).map(write).collect::<Vec<_>>().join(", ");
+    let declared = format!(
+        "const HOSTS = [{}]\nconst PORTS = {{all: {{{}}}}}\n\
+         fn at(hosts: [str], i: int) -> str:\n    return hosts[i]\n\n",
+        joined(|i| format!("'host{i}'")),
+        joined(|i| format!("port{i}: {i}")),
+    );
+    for (read, gives, steps) in [
+        ("n in HOSTS", json!(true), 60),
+        ("len(HOSTS)", json!(10_000), 20),
+        ("HOSTS[i]", json!("host9999"), 20),
+        ("at(HOSTS, i)", json!("host9999"), 20),
+        ("PORTS.all.port42", json!(42), 20),
+        ("PORTS.all[p]", json!(9999), 20),
+    ] {
+        let src = format!("{declared}stream R = T\n    .emit(v: {read})\n");
+        let options = CompileOptions::new().eval_budget(EvalBudget::new(steps, 1_000));
+        let mut program = Program::compile_with(&src, &options).unwrap_or_else(|e| panic!("{e}"));
+        let event = br#"{"n": "host42", "i": 9999, "p": "port9999"}"#;
+        let emits = program.feed_json("T", event).unwrap();
+        assert_eq!(program.losses(), Default::default(), "{read}");
+        assert_eq!(emits[0].to_json()["v"], gives, "{read}");
+    }
+}
+
+/// A list written as a range is made where it is read. An entry of a constant is
+/// read alone: no range beside it is made, whoever reads the entry, by a key that is
+/// written there or by one that the event gives.
+#[test]
+fn an_entry_is_read_without_the_ranges_beside_it() {
+    let declared = "const NEAR = {a: 1..10, b: 1..5000000, n: 7}\n\
+                    const LISTS = [1..10, 1..5000000, [7, 8]]\n\
+                    const DEEP = {eu: {a: 1..10, b: 1..5000000}, us: 1..5000000}\n";
+    let from_two = json!([2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let reads = [
+        ("len(NEAR.a)", json!(9)),
+        ("NEAR.a[2]", json!(3)),
+        ("NEAR?.a.map(i => i + 1)", from_two.clone()),
+        ("n in NEAR.b", json!(true)),
+        ("n in NEAR[k]", json!(true)),
+        ("NEAR[k][2]", json!(3)),
+        ("NEAR.n + 1", json!(8)),
+        ("NEAR[\"none\"] ?? NEAR.none ?? 5", json!(5)),
+        ("len(LISTS[0])", json!(9)),
+        ("LISTS[i - 3].map(i => i + 1)", from_two.clone()),
+        ("LISTS[-1][i - 2]", json!(8)),
+        ("DEEP.eu.a.map(i => i + 1)", from_two),
+        ("DEEP.eu[k][-1]", json!(9)),
+        ("DEEP[\"e\" + \"u\"].a[2]", json!(3)),
+    ];
+    let of_a_function = "fn read(n: int, k: str, i: int) -> any:\n    return @\n\
+                         stream R = T\n    .emit(v: read(n, k, i))\n";
+    let of_a_step =
+        "stream R = T as a -> T where ((@) == a.w) as b\n    .within(1m)\n    .emit(v: b.w)\n";
+    let options = CompileOptions::new().eval_budget(EvalBudget::new(100, 10_000));
+    let check = |program: &str, gives: &serde_json::Value| {
+        let program = format!("{declared}{program}");
+        let mut loaded =
+            Program::compile_with(&program, &options).unwrap_or_else(|e| panic!("{program}\n{e}"));
+        let event = json!({"n": 5, "k": "a", "i": 3, "w": gives}).to_string();
+        let mut emits = loaded.feed_json("T", event.as_bytes()).unwrap();
+        emits.extend(loaded.feed_json("T", event.as_bytes()).unwrap());
+        assert_eq!(loaded.losses(), Default::default(), "{program}");
+        assert_eq!(&emits[0].to_json()["v"], gives, "{program}");
+    };
+    for (read, gives) in &reads {
+        check(&format!("stream R = T\n    .emit(v: {read})\n"), gives);
+        check(&of_a_function.replace('@', read), gives);
+        check(&of_a_step.replace('@', read), gives);
+    }
+    let sum =
+        "fn sum_of(k: str) -> int:\n    var sum = 0\n    for i in @:\n        sum := sum + i\n    \
+               return sum\nstream R = T\n    .emit(v: sum_of(k))\n";
+    for read in ["NEAR.a", "NEAR[k]", "LISTS[0]", "DEEP.eu.a"] {
+        check(&sum.replace('@', read), &json!(45));
+    }
+}
+
+/// An entry of a constant is found once for each place that reads it, whatever
+/// else the constant holds.
+#[test]
+fn entries_of_a_constant_are_read_in_linear_time() {
+    assert_linear("entries of a constant", 250, 3, |n| {
+        let joined = |write: &dyn Fn(usize) -> String| {
+            let all: Vec<String> = (0..n).map(write).collect();
+            all.join(", ")
+        };
+        let entries = joined(&|i| format!("k{i}: {i}"));
+        let reads = joined(&|i| format!("x{i}: BIG.k{i}"));
+        let src = format!("const BIG = {{{entries}}}\nstream R = T\n    .emit({reads})\n");
+        assert!(fires(&src, "{}"));
+    });
 }

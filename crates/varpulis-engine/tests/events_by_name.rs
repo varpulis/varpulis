@@ -521,6 +521,19 @@ fn an_event_by_its_name_in_one_place_each() {
             Some(vec![order()]),
         ),
         (
+            "beside constants, and by keys that they hold",
+            format!(
+                "const LIMITS = {{low: 5, of: [\"amount\", \"o\"]}}\nconst KEY = LIMITS.of[0]\n{TYPES}\
+                 stream M = {PAIR}\nstream S = M as m\n    .where(is_valid(m.o) and m.o[KEY] > LIMITS.low)\n    \
+                 .emit(x: [m.o, LIMITS.low, get(m.o, KEY), {{of: m.p, low: LIMITS.of[1]}}])\n"
+            ),
+            FED,
+            "",
+            Some(vec![
+                json!([order(), 5, 7.0, { "of": payment(), "low": "o" }]),
+            ]),
+        ),
+        (
             "compared after the last step, it says which event completes the run",
             "event Copy:\n    of: any\n    n: int\nevent Order:\n    id: int\n\
              stream S = Order as o -> Copy as c\n    .within(1m)\n    .where(c.of == o)\n    \
@@ -535,6 +548,16 @@ fn an_event_by_its_name_in_one_place_each() {
             format!(
                 "{TYPES}stream S = Order as o\n    \
                  .emit(x: (0..20000).map(i => o[\"amount\"]).len())\n"
+            ),
+            &[("Order", &wide)],
+            "",
+            Some(vec![json!(20000)]),
+        ),
+        (
+            "the same by a key that a constant holds",
+            format!(
+                "const KEY = \"amount\"\n{TYPES}stream S = Order as o\n    \
+                 .emit(x: (0..20000).map(i => o[KEY]).len())\n"
             ),
             &[("Order", &wide)],
             "",
@@ -1685,9 +1708,10 @@ fn an_event_is_given_by_the_operator_that_gives_other_fields() {
 /// events.
 #[test]
 fn a_field_of_a_step_by_its_key_is_the_one_after_a_dot() {
-    let types = "event A:\n    id: int\nevent B:\n    x: int\n\n";
+    let types = "const KEY = \"x\"\nconst KEYS = {of: [KEY, \"g\"]}\n\n\
+                 event A:\n    id: int\nevent B:\n    x: int\n\n";
     let fed: Events<'_> = &[("A", r#""id": 1"#), ("B", r#""x": 1"#), ("B", r#""x": 2"#)];
-    for read in ["b.x", "b[\"x\"]"] {
+    for read in ["b.x", "b[\"x\"]", "b[KEY]", "b[KEYS.of[0]]"] {
         let program = format!(
             "{types}stream S = A as a -> B as b\n    .within(1h)\n    .where({read} == 2)\n    .emit(x: {read})\n"
         );
@@ -1707,9 +1731,14 @@ fn a_field_of_a_step_by_its_key_is_the_one_after_a_dot() {
         .iter()
         .map(|(ty, fields)| (*ty, fields.as_str()))
         .collect();
-    for same in ["g == first.g", "g == first[\"g\"]", "first[\"g\"] == g"] {
+    for same in [
+        "g == first.g",
+        "g == first[\"g\"]",
+        "first[\"g\"] == g",
+        "g == first[KEY]",
+    ] {
         let program = format!(
-            "event T:\n    g: str\n    v: int\n\nstream S = T as first -> all T where {same} and v > rising.v as rising\n    \
+            "const KEY = \"g\"\n\nevent T:\n    g: str\n    v: int\n\nstream S = T as first -> all T where {same} and v > rising.v as rising\n    \
              .longest()\n    .within(1h)\n    .emit(g: first.g, start: first.v, peak: rising.v)\n"
         );
         let expected = [

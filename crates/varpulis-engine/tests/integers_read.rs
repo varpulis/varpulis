@@ -198,11 +198,11 @@ fn the_refusal_says_the_number_and_what_reads_it() {
         ),
         (
             "xs[N - 1]",
-            "2.5 - 1",
+            "N - 1",
             "an index is an integer, or in a map a text",
         ),
         ("range(0, 5.0 / 2)", "5.0 / 2", "`range` takes an integer"),
-        ("rank.round(N)", "2.5", "`round` takes an integer"),
+        ("rank.round(N)", "N", "`round` takes an integer"),
         (
             "substring(s, 1.5, 2)",
             "1.5",
@@ -211,12 +211,10 @@ fn the_refusal_says_the_number_and_what_reads_it() {
         ("get(xs, 0.5)", "0.5", "`get` takes an integer"),
         ("xs.set(0.5, 1)", "0.5", "`set` takes an integer"),
         ("n & 1.5", "1.5", "`&` takes two integers"),
-        ("N >> n", "2.5", "`>>` takes two integers"),
-        ("~(N + 1)", "2.5 + 1", "`~` takes an integer"),
+        ("N >> n", "N", "`>>` takes two integers"),
+        ("~(N + 1)", "N + 1", "`~` takes an integer"),
     ] {
         let program = format!("{TYPES}const N: float = 2.5\nstream S = E\n    .emit(x: {read})\n");
-        // The value of a constant is in the place of its name.
-        let read = read.replace('N', "2.5");
         let says = format!("`{read}` has no value: `{number}` is no 64-bit integer, and {takes}");
         let hint = "write an integer, here or in the constant that gives this value";
         check_refused(&program, "16:5", "E062", &[&says, hint]);
@@ -295,10 +293,9 @@ fn a_loop_counts_to_an_integer() {
         assert_eq!(passes.collect::<Vec<_>>(), [0, 0], "{to}");
         assert_eq!(losses.statements_without_value, 2, "{to}");
     }
-    for (to, number) in [("2.5", "2.5"), ("N / 4", "2.0 / 4"), ("-0.5", "-0.5")] {
+    for to in ["2.5", "N / 4", "-0.5"] {
         let says = format!(
-            "`for i in {number}` runs no pass: `{number}` is no 64-bit integer, and a loop counts \
-             to one"
+            "`for i in {to}` runs no pass: `{to}` is no 64-bit integer, and a loop counts to one"
         );
         let hint = "write an integer, here or in the constant that gives this value";
         check_refused(&program(to), "4:5", "E062", &[&says, hint]);
@@ -340,7 +337,7 @@ fn a_window_counts_an_integer_of_events() {
         (
             ".window(N / 4)",
             "E061",
-            "`.window(2.0 / 4)`: a number with no unit",
+            "`.window(N / 4)`: a number with no unit",
         ),
         (
             ".window(-N)",

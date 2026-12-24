@@ -1,9 +1,11 @@
 //! Abstract Syntax Tree for VPL
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::constant::Constant;
 use crate::span::{Span, Spanned};
 use crate::types::Type;
 
@@ -88,8 +90,10 @@ impl Program {
                     partition_by,
                     ..
                 } => {
-                    expr.each_filter_mut(&mut each);
-                    within.iter_mut().chain(partition_by).for_each(&mut each);
+                    let filters = expr.items_mut().into_iter();
+                    let filters = filters.filter_map(|i| i.filter.as_mut());
+                    let all = filters.chain(within.as_mut()).chain(partition_by);
+                    all.for_each(&mut each);
                 }
                 _ => node.each_expr_mut(&mut each),
             }
@@ -334,8 +338,9 @@ impl Stmt {
         }
     }
 
-    /// [`Self::each_expr`], to change them.
-    pub(crate) fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+    /// [`Stmt::each_expr`], to change them.
+    #[doc(hidden)]
+    pub fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         fn block(body: &mut [Spanned<Stmt>], f: &mut dyn FnMut(&mut Expr)) {
             for stmt in body {
                 stmt.node.each_expr_mut(f);
@@ -370,7 +375,19 @@ impl Stmt {
                 block(body, f);
             }
             Self::Emit { fields, .. } => fields.iter_mut().for_each(|field| f(&mut field.value)),
-            _ => {}
+            Self::Return(None)
+            | Self::Break
+            | Self::Continue
+            | Self::StreamDecl { .. }
+            | Self::EventDecl { .. }
+            | Self::TypeDecl { .. }
+            | Self::FnDecl { .. }
+            | Self::ConnectorDecl { .. }
+            | Self::Config { .. }
+            | Self::Import { .. }
+            | Self::ImportWasmFn { .. }
+            | Self::PatternDecl { .. }
+            | Self::ContextDecl { .. } => {}
         }
     }
 }
@@ -380,7 +397,8 @@ impl Stmt {
 pub struct ConnectorParam {
     /// Parameter name.
     pub name: String,
-    /// Parameter value.
+    /// Parameter value. Its serialized form is that of [`ConfigValue::held`].
+    #[serde(serialize_with = "ConfigValue::serialize_held")]
     pub value: ConfigValue,
 }
 
@@ -424,18 +442,12 @@ impl SasePatternExpr {
         }
     }
 
-    /// Calls `f` with the condition of each item, in source order, to change
-    /// it.
-    fn each_filter_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+    /// [`SasePatternExpr::items`], to change them.
+    pub fn items_mut(&mut self) -> Vec<&mut SasePatternItem> {
         match self {
-            Self::Seq(items) => items
-                .iter_mut()
-                .filter_map(|i| i.filter.as_mut())
-                .for_each(f),
+            Self::Seq(items) => items.iter_mut().collect(),
             Self::FollowedBy(parts) | Self::And(parts) | Self::Or(parts) => {
-                for part in parts {
-                    part.each_filter_mut(f);
-                }
+                parts.iter_mut().flat_map(Self::items_mut).collect()
             }
         }
     }
@@ -1253,68 +1265,46 @@ pub enum Expr {
         /// Final expression that produces the block's value.
         result: Box<Self>,
     },
+
+    /// A constant of the program, where its name stands, or the path from it to
+    /// an entry: what is written there, and the literal it stands for, which all
+    /// that reads the constant shares. The serialized form is that of the literal.
+    #[serde(untagged, skip_deserializing)]
+    Constant(Arc<Constant>),
 }
 
 impl Expr {
+    /// The literal that the expression is, whichever way the program writes it:
+    /// the expression itself, or what a constant holds, by its name or by the
+    /// path to an entry (`SITES.eu`). The expression itself too where it is no
+    /// literal.
+    ///
+    /// A rule on literals asks it of an expression before it looks at its form,
+    /// and of each item of a list: `[LIMIT, 5]` holds a constant and a number.
+    pub fn literal(&self) -> &Self {
+        match self {
+            Self::Constant(constant) => constant.literal(),
+            other => other,
+        }
+    }
+
     /// Whether the expression reads `name` as a variable: `name`, `name.f`,
     /// `name[0].f`, at any depth. Lambda parameters that shadow it count too;
     /// the answer errs on the side of "it does".
     pub fn mentions_name(&self, name: &str) -> bool {
-        match self {
-            Self::Ident(ident) => {
-                ident == name
-                    || (ident.starts_with(name) && ident.as_bytes().get(name.len()) == Some(&b'.'))
-            }
-            Self::Null
-            | Self::Bool(_)
-            | Self::Int(_)
-            | Self::Float(_)
-            | Self::Str(_)
-            | Self::Duration(_)
-            | Self::Timestamp(_) => false,
-            Self::Array(items) => items.iter().any(|e| e.mentions_name(name)),
-            Self::Map(entries) => entries.iter().any(|(_, e)| e.mentions_name(name)),
-            Self::Binary { left, right, .. } => {
-                left.mentions_name(name) || right.mentions_name(name)
-            }
-            Self::Unary { expr, .. }
-            | Self::Member { expr, .. }
-            | Self::OptionalMember { expr, .. } => expr.mentions_name(name),
-            Self::Index { expr, index } => expr.mentions_name(name) || index.mentions_name(name),
-            Self::Slice { expr, start, end } => {
-                expr.mentions_name(name)
-                    || start.as_ref().is_some_and(|e| e.mentions_name(name))
-                    || end.as_ref().is_some_and(|e| e.mentions_name(name))
-            }
-            Self::Call { func, args } => {
-                func.mentions_name(name)
-                    || args.iter().any(|a| match a {
-                        Arg::Positional(e) | Arg::Named(_, e) => e.mentions_name(name),
-                    })
-            }
-            Self::Lambda { body, .. } => body.mentions_name(name),
-            Self::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                cond.mentions_name(name)
-                    || then_branch.mentions_name(name)
-                    || else_branch.mentions_name(name)
-            }
-            Self::Coalesce { expr, default } => {
-                expr.mentions_name(name) || default.mentions_name(name)
-            }
-            Self::Range { start, end, .. } => start.mentions_name(name) || end.mentions_name(name),
-            Self::Block { stmts, result } => {
-                stmts.iter().any(|(_, _, e, _)| e.mentions_name(name)) || result.mentions_name(name)
-            }
+        if let Self::Ident(ident) = self {
+            return ident == name
+                || (ident.starts_with(name) && ident.as_bytes().get(name.len()) == Some(&b'.'));
         }
+        let mut found = false;
+        self.each_child(&mut |child| found = found || child.mentions_name(name));
+        found
     }
 
     /// Calls `f` with each expression this one holds directly: a call's
     /// function, then its arguments, a lambda's body, the values of a
-    /// block, then its result.
+    /// block, then its result. A constant is one whole: what is written in its
+    /// place is no part of the expression.
     #[doc(hidden)]
     pub fn each_child<'e>(&'e self, f: &mut dyn FnMut(&'e Self)) {
         match self {
@@ -1325,6 +1315,7 @@ impl Expr {
             | Self::Str(_)
             | Self::Duration(_)
             | Self::Timestamp(_)
+            | Self::Constant(_)
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter().for_each(f),
             Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
@@ -1389,6 +1380,7 @@ impl Expr {
             | Self::Str(_)
             | Self::Duration(_)
             | Self::Timestamp(_)
+            | Self::Constant(_)
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter_mut().for_each(f),
             Self::Map(entries) => entries.iter_mut().for_each(|(_, value)| f(value)),
@@ -1471,98 +1463,16 @@ impl Expr {
                     f(Some(field));
                 }
             }
-            Self::Member {
-                expr: object,
-                member,
+            Self::Member { expr, member } | Self::OptionalMember { expr, member }
+                if is_alias(expr) =>
+            {
+                f(Some(member));
             }
-            | Self::OptionalMember {
-                expr: object,
-                member,
-            } => {
-                if is_alias(object) {
-                    f(Some(member));
-                } else {
-                    object.alias_reads(alias, f);
-                }
-            }
-            Self::Index {
-                expr: object,
-                index,
-            } => {
-                if is_alias(object) {
-                    f(None);
-                } else {
-                    object.alias_reads(alias, f);
-                }
+            Self::Index { expr, index } if is_alias(expr) => {
+                f(None);
                 index.alias_reads(alias, f);
             }
-            Self::Null
-            | Self::Bool(_)
-            | Self::Int(_)
-            | Self::Float(_)
-            | Self::Str(_)
-            | Self::Duration(_)
-            | Self::Timestamp(_) => {}
-            Self::Array(items) => {
-                for item in items {
-                    item.alias_reads(alias, f);
-                }
-            }
-            Self::Map(entries) => {
-                for (_, value) in entries {
-                    value.alias_reads(alias, f);
-                }
-            }
-            Self::Binary { left, right, .. } => {
-                left.alias_reads(alias, f);
-                right.alias_reads(alias, f);
-            }
-            Self::Unary { expr: inner, .. } | Self::Lambda { body: inner, .. } => {
-                inner.alias_reads(alias, f);
-            }
-            Self::Slice {
-                expr: object,
-                start,
-                end,
-            } => {
-                object.alias_reads(alias, f);
-                for bound in [start, end].into_iter().flatten() {
-                    bound.alias_reads(alias, f);
-                }
-            }
-            Self::Call { func, args } => {
-                func.alias_reads(alias, f);
-                for arg in args {
-                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                    e.alias_reads(alias, f);
-                }
-            }
-            Self::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                cond.alias_reads(alias, f);
-                then_branch.alias_reads(alias, f);
-                else_branch.alias_reads(alias, f);
-            }
-            Self::Coalesce {
-                expr: inner,
-                default,
-            } => {
-                inner.alias_reads(alias, f);
-                default.alias_reads(alias, f);
-            }
-            Self::Range { start, end, .. } => {
-                start.alias_reads(alias, f);
-                end.alias_reads(alias, f);
-            }
-            Self::Block { stmts, result } => {
-                for (_, _, value, _) in stmts {
-                    value.alias_reads(alias, f);
-                }
-                result.alias_reads(alias, f);
-            }
+            other => other.each_child(&mut |child| child.alias_reads(alias, f)),
         }
     }
 
@@ -1570,46 +1480,9 @@ impl Expr {
     /// call). The pattern engine holds a step's condition that calls one as
     /// a whole expression, for the evaluator.
     pub fn calls_a_function(&self) -> bool {
-        match self {
-            Self::Call { .. } => true,
-            Self::Null
-            | Self::Bool(_)
-            | Self::Int(_)
-            | Self::Float(_)
-            | Self::Str(_)
-            | Self::Duration(_)
-            | Self::Timestamp(_)
-            | Self::Ident(_) => false,
-            Self::Array(items) => items.iter().any(Self::calls_a_function),
-            Self::Map(entries) => entries.iter().any(|(_, e)| e.calls_a_function()),
-            Self::Binary { left, right, .. } => left.calls_a_function() || right.calls_a_function(),
-            Self::Unary { expr, .. }
-            | Self::Member { expr, .. }
-            | Self::OptionalMember { expr, .. } => expr.calls_a_function(),
-            Self::Index { expr, index } => expr.calls_a_function() || index.calls_a_function(),
-            Self::Slice { expr, start, end } => {
-                expr.calls_a_function()
-                    || start.as_deref().is_some_and(Self::calls_a_function)
-                    || end.as_deref().is_some_and(Self::calls_a_function)
-            }
-            Self::Lambda { body, .. } => body.calls_a_function(),
-            Self::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                cond.calls_a_function()
-                    || then_branch.calls_a_function()
-                    || else_branch.calls_a_function()
-            }
-            Self::Coalesce { expr, default } => {
-                expr.calls_a_function() || default.calls_a_function()
-            }
-            Self::Range { start, end, .. } => start.calls_a_function() || end.calls_a_function(),
-            Self::Block { stmts, result } => {
-                stmts.iter().any(|(_, _, e, _)| e.calls_a_function()) || result.calls_a_function()
-            }
-        }
+        let mut found = matches!(self, Self::Call { .. });
+        self.each_child(&mut |child| found = found || child.calls_a_function());
+        found
     }
 
     /// Every name [`Expr::mentions_name`] holds for, found in one walk:
@@ -1617,64 +1490,13 @@ impl Expr {
     /// They are pushed on `names`, a name once for each place that reads
     /// it. Returns the nodes walked, counted without overflow.
     pub fn read_names<'e>(&'e self, names: &mut Vec<&'e str>) -> usize {
-        let walk = |e: &'e Self, names: &mut Vec<&'e str>| e.read_names(names);
-        1usize.saturating_add(match self {
-            Self::Ident(ident) => {
-                names.push(ident);
-                names.extend(ident.match_indices('.').map(|(at, _)| &ident[..at]));
-                0
-            }
-            Self::Null
-            | Self::Bool(_)
-            | Self::Int(_)
-            | Self::Float(_)
-            | Self::Str(_)
-            | Self::Duration(_)
-            | Self::Timestamp(_) => 0,
-            Self::Array(items) => items
-                .iter()
-                .map(|e| walk(e, names))
-                .fold(0, usize::saturating_add),
-            Self::Map(entries) => entries
-                .iter()
-                .map(|(_, e)| walk(e, names))
-                .fold(0, usize::saturating_add),
-            Self::Binary { left, right, .. } => {
-                walk(left, names).saturating_add(walk(right, names))
-            }
-            Self::Unary { expr, .. }
-            | Self::Member { expr, .. }
-            | Self::OptionalMember { expr, .. } => walk(expr, names),
-            Self::Index { expr, index } => walk(expr, names).saturating_add(walk(index, names)),
-            Self::Slice { expr, start, end } => walk(expr, names)
-                .saturating_add(start.as_deref().map_or(0, |e| walk(e, names)))
-                .saturating_add(end.as_deref().map_or(0, |e| walk(e, names))),
-            Self::Call { func, args } => {
-                let func = walk(func, names);
-                args.iter()
-                    .map(|a| match a {
-                        Arg::Positional(e) | Arg::Named(_, e) => walk(e, names),
-                    })
-                    .fold(func, usize::saturating_add)
-            }
-            Self::Lambda { body, .. } => walk(body, names),
-            Self::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => walk(cond, names)
-                .saturating_add(walk(then_branch, names))
-                .saturating_add(walk(else_branch, names)),
-            Self::Coalesce { expr, default } => {
-                walk(expr, names).saturating_add(walk(default, names))
-            }
-            Self::Range { start, end, .. } => walk(start, names).saturating_add(walk(end, names)),
-            Self::Block { stmts, result } => stmts
-                .iter()
-                .map(|(_, _, e, _)| walk(e, names))
-                .fold(0, usize::saturating_add)
-                .saturating_add(walk(result, names)),
-        })
+        if let Self::Ident(ident) = self {
+            names.push(ident);
+            names.extend(ident.match_indices('.').map(|(at, _)| &ident[..at]));
+        }
+        let mut walked = 1_usize;
+        self.each_child(&mut |child| walked = walked.saturating_add(child.read_names(names)));
+        walked
     }
 }
 
@@ -1830,13 +1652,63 @@ pub enum ConfigValue {
     /// Elements are `Str` or `Ident`, or the value of a top-level constant.
     Concat(Vec<Self>),
     /// An expression that is none of the above. The topic of a `.to()` can be
-    /// one: a path, `Order.region`, alone or joined by `+` to strings, names
-    /// and paths. Any other, and one in another parameter, is refused when the
-    /// program loads (E061).
+    /// one: a constant, [`Expr::Constant`], which counts as the value that it
+    /// holds, or a path, `Order.region`, alone or joined by `+` to strings,
+    /// names and paths. Any other, and one in another parameter, is refused
+    /// when the program loads (E061).
     Expr(Box<Expr>),
 }
 
 impl ConfigValue {
+    /// The value of a parameter that holds the literal `e`. `None` for a null,
+    /// a timestamp and a range, and for a list or a map of them, which no
+    /// parameter holds.
+    #[doc(hidden)]
+    pub fn of_literal(e: &Expr) -> Option<Self> {
+        Some(match e.literal() {
+            Expr::Bool(b) => Self::Bool(*b),
+            Expr::Int(n) => Self::Int(*n),
+            Expr::Float(f) => Self::Float(*f),
+            Expr::Str(text) => Self::Str(text.to_string()),
+            Expr::Duration(ns) => Self::Duration(*ns),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => match **expr {
+                Expr::Int(n) => Self::Int(n.checked_neg()?),
+                Expr::Float(f) => Self::Float(-f),
+                _ => return None,
+            },
+            Expr::Array(items) => {
+                Self::Array(items.iter().map(Self::of_literal).collect::<Option<_>>()?)
+            }
+            Expr::Map(entries) => {
+                let entries = entries.iter();
+                let entries = entries.map(|(key, e)| Some((key.clone(), Self::of_literal(e)?)));
+                Self::Map(entries.collect::<Option<_>>()?)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The value, with what each constant that a topic names holds in the place
+    /// of the constant.
+    #[doc(hidden)]
+    pub fn held(&self) -> Cow<'_, Self> {
+        match self {
+            Self::Expr(e) => Self::of_literal(e).map_or(Cow::Borrowed(self), Cow::Owned),
+            Self::Concat(parts) => {
+                let parts = parts.iter().map(|part| part.held().into_owned());
+                Cow::Owned(Self::Concat(parts.collect()))
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    fn serialize_held<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.held().serialize(serializer)
+    }
+
     /// Get value as string (works for Str and Ident)
     pub fn as_string(&self) -> Option<&str> {
         match self {
@@ -1884,9 +1756,9 @@ impl ConfigValue {
             Self::Int(n) => Value::Int(*n),
             Self::Float(f) => Value::Float(*f),
             Self::Duration(ns) => Value::Duration(*ns),
-            Self::Str(_) | Self::Ident(_) | Self::Concat(_) | Self::Expr(_) => {
-                Value::from(self.to_text())
-            }
+            Self::Expr(e) => Self::of_literal(e)
+                .map_or_else(|| Value::from(self.to_text()), |held| held.to_value()),
+            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Value::from(self.to_text()),
             Self::Array(items) => Value::array(items.iter().map(Self::to_value).collect()),
             Self::Map(entries) => {
                 let entries = entries.iter();
@@ -1911,7 +1783,9 @@ impl ConfigValue {
             Self::Float(f) => f.to_string(),
             Self::Str(s) | Self::Ident(s) => s.clone(),
             Self::Concat(parts) => parts.iter().map(Self::to_text).collect(),
-            Self::Duration(_) | Self::Array(_) | Self::Map(_) | Self::Expr(_) => {
+            Self::Expr(e) => Self::of_literal(e)
+                .map_or_else(|| crate::validate::args::render(e), |held| held.to_text()),
+            Self::Duration(_) | Self::Array(_) | Self::Map(_) => {
                 crate::validate::args::render(&self.to_expr())
             }
         }

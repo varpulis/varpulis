@@ -1,13 +1,11 @@
 //! The name of a constant that a result has too: a program reads the constant
 //! there, or it does not load.
 //!
-//! The parser puts the value of a constant in the place of its name, and
-//! leaves the name where the event read may hold a result of that name. The
-//! checker refuses each name that is left (E018). The two are held together
-//! here, by what comes of them: over each way to give a result the name of a
-//! constant, each way to come to read it and each place that reads it, either
-//! every place is refused, or the program gives what it gives once the
-//! constants have names of their own.
+//! The checker refuses the name where the event read holds a result of that
+//! name (E018), and it means the constant everywhere else. Over each way to
+//! give a result the name of a constant, each way to come to read it and each
+//! place that reads it, either every place is refused, or the program gives
+//! what it gives once the constants have names of their own.
 
 mod common;
 
@@ -151,12 +149,9 @@ fn a_program_that_loads_reads_the_constant() {
             streams.reverse();
             let declared = declared.concat();
             let reversed = format!("{declared}{AROUND}{}{}", streams.concat(), next());
-            // The fields of a match are not looked at: a name of a constant is
-            // the constant's in what reads a join.
-            let joined = head.starts_with("join(") || between.iter().any(|s| s.contains("join("));
             for program in [written, reversed] {
                 let read = program.replace('@', "");
-                if joined || (carried && !between.contains(&OTHER)) {
+                if carried && !between.contains(&OTHER) {
                     let meant = program.replace('@', "own_");
                     assert_eq!(gives(&read), gives(&meant), "{read}");
                     continue;

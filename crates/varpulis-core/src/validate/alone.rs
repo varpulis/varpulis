@@ -92,7 +92,7 @@ impl Alone {
         // `o["x"]` is the field `x` of the event, and `o.x` where the step `o`
         // took it. `o.LEN` is how many events it took.
         if let Expr::Index { expr, index } = e {
-            if let (Some(event), Expr::Str(key)) = (an_event(expr), &**index) {
+            if let (Some(event), Expr::Str(key)) = (an_event(expr), index.literal()) {
                 if !is_reserved(key) {
                     let is_a_step = matches!(&**event, Expr::Ident(name)
                         if &**key != "LEN" && self.of(name) == Some(Read::Taken));
