@@ -34,6 +34,7 @@ mod trend_aggregate_tests;
 mod types;
 
 // Re-export public types
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
@@ -1681,42 +1682,48 @@ impl Engine {
                         WindowType::PartitionedTumbling(w) => w.restore(wcp),
                         WindowType::PartitionedSliding(w) => w.restore(wcp),
                     },
-                    // A partition is filed under its key as `Partitioned`
-                    // restores it (`PartitionedWindowCheckpoint::key`), and
-                    // the events of a window that had no key counted. A
-                    // count window reads no time: its events alone, and
-                    // the count since its last result for a sliding one.
+                    // Filed by key as `Partitioned` restores its windows. A
+                    // count window reads no time: its events alone, and the
+                    // count since its last result for a sliding one.
                     RuntimeOp::PartitionedWindow(pw) => {
-                        pw.windows.clear();
-                        pw.without_key += wcp.events.len() as u64;
-                        for (text, pcp) in &wcp.partitions {
-                            let Some(key) = pcp.key(&pw.partition_key, text) else {
-                                pw.without_key += pcp.events.len() as u64;
-                                continue;
-                            };
+                        let (windows, without_key) = wcp.by_key(&pw.partition_key);
+                        pw.without_key += without_key;
+                        let windows = windows.into_iter().map(|(key, held)| {
                             let mut window = CountWindow::new(pw.window_size);
                             window.restore(&crate::persistence::WindowCheckpoint {
-                                events: pcp.events.clone(),
+                                events: held.into_owned().events,
                                 ..Default::default()
                             });
-                            pw.windows.insert(key, window);
-                        }
+                            (key, window)
+                        });
+                        pw.windows = windows.filter(|(_, w)| w.current_count() > 0).collect();
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
-                        pw.windows.clear();
-                        pw.without_key += wcp.events.len() as u64;
-                        for (text, pcp) in &wcp.partitions {
-                            let Some(key) = pcp.key(&pw.partition_key, text) else {
-                                pw.without_key += pcp.events.len() as u64;
-                                continue;
-                            };
+                        let (windows, without_key) = wcp.by_key(&pw.partition_key);
+                        pw.without_key += without_key;
+                        let mut in_no_result = 0;
+                        let windows = windows.into_iter().map(|(key, held)| {
+                            // The next result holds the next event too: it has no
+                            // place for all that two windows can hold together.
+                            if let Cow::Owned(both) = &held {
+                                let more = (both.events.len() + 1).saturating_sub(pw.window_size);
+                                in_no_result += more.min(both.since_emit.unwrap_or(0));
+                            }
                             let mut window = SlidingCountWindow::new(pw.window_size, pw.slide_size);
                             window.restore(&crate::persistence::WindowCheckpoint {
-                                events: pcp.events.clone(),
-                                since_emit: pcp.since_emit,
+                                since_emit: held.since_emit,
+                                events: held.into_owned().events,
                                 ..Default::default()
                             });
-                            pw.windows.insert(key, window);
+                            (key, window)
+                        });
+                        pw.windows = windows.collect();
+                        if in_no_result > 0 {
+                            warn!(
+                                "stream '{name}': the snapshot holds two windows of one key, written \
+                                 in two ways, with enough events for a result between them: at most \
+                                 {in_no_result} of the events are in no result"
+                            );
                         }
                     }
                     _ => {}

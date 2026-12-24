@@ -51,16 +51,15 @@ pub(crate) fn key_of(event: &Event, field: &str) -> Option<PartitionKey> {
     PartitionKey::read_paid(event, field, hashes)
 }
 
-/// How many of `values`, those of one field of `events` events, no other is
-/// equal to: how many hashes they have.
+/// How many distinct values are among `values`, those of one field of `events`
+/// events, as `==` compares them and without the nulls: how many hashes they
+/// have.
 ///
 /// From the first one that takes a walk, one evaluation hashes what is left,
 /// with the steps that the matcher of a `.pattern()` has over as many events.
 /// Cut, the count has no value.
-pub(crate) fn count_distinct<'v>(
-    mut values: impl Iterator<Item = &'v Value>,
-    events: usize,
-) -> Value {
+pub(crate) fn count_distinct<'v>(values: impl Iterator<Item = &'v Value>, events: usize) -> Value {
+    let mut values = values.filter(|value| !matches!(value, Value::Null));
     let mut hashes = FxHashSet::default();
     let mut file = |value: &Value| {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

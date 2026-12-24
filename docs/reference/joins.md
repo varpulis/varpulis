@@ -580,8 +580,9 @@ stream All = full_join(Billed, Shipment)
 
 A join needs a time window, `.window(<duration>)`: two events match when
 they are stamped at most that far apart, either way. Two keys are one when
-`==` calls them equal, as for a partition: `7` and `7.0` join, `7` and `"7"`
-do not. `null` is a key like another: two events whose key is `null` match.
+[`==` calls them equal](../language/operators.md#what-is-equal-is-one-value), as
+for a partition: `7` and `7.0` join, and `[7]` and `[7.0]`; `7` and `"7"` do not.
+`null` is a key like another: two events whose key is `null` match.
 An event without its key field joins nothing, gives nothing in an
 outer join either and moves no clock of the pairs; it counts in
 `filters_without_value`.

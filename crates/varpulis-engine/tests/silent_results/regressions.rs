@@ -545,9 +545,9 @@ fn two_strings_compare_the_same_in_a_filter_and_in_a_step() {
     assert_eq!(filter, step_set);
 }
 
-/// operators.md: comparisons "widen `int` to `float` when the two sides
-/// differ in numeric type", so `x == 3.0` holds for 3; `in` is listed with
-/// them.
+/// operators.md: "An `int` and a `float` are compared as the numbers they
+/// are", so `x == 3.0` holds for 3, and what `==` holds equal is "one value
+/// for `==`, `!=`, `in`, `contains` and a step's condition".
 /// Fixed in PR 5 (M4).
 #[test]
 fn membership_widens_like_equality() {
@@ -875,13 +875,12 @@ fn an_aggregate_named_like_the_key_takes_its_place() {
     );
 }
 
-/// windows-aggregations.md, "Partitioned Windows": `[7]` and `[7.0]` are
-/// two keys, since an array compares element by element without widening.
-/// They print alike, and a snapshot filed each partition under the printed
-/// key: restored, a window, a count window or a pattern kept one of the two
-/// (R3). Each keeps both now, restored after any event.
+/// windows-aggregations.md, "Partitioned Windows": `[7]` and `[7.0]` are one
+/// key, as `==` holds between them, and so are `{"a": [1]}` and
+/// `{"a": [1.0]}`. A window, a count window and a pattern give one result for
+/// it, with the key as the first event holds it, restored after any event.
 #[test]
-fn two_keys_that_print_alike_keep_their_partitions_across_a_restore() {
+fn lists_and_maps_of_equal_numbers_are_one_key_across_a_restore() {
     let events = [
         ("A", 0, r#""k":[7],"x":1"#),
         ("A", 1, r#""k":[7.0],"x":2"#),
@@ -901,34 +900,30 @@ fn two_keys_that_print_alike_keep_their_partitions_across_a_restore() {
     };
     let result = |k: serde_json::Value, n: i64, sx: f64| serde_json::json!({"event_type": "S", "k": k, "n": n, "sx": sx});
     let (seven, seven_f) = (serde_json::json!([7]), serde_json::json!([7.0]));
-    let (one, one_f) = (
-        serde_json::json!({"a": [1]}),
-        serde_json::json!({"a": [1.0]}),
-    );
+    let one = serde_json::json!({"a": [1]});
     let in_one_window = vec![
-        result(seven.clone(), 2, 17.0),
-        result(seven_f.clone(), 2, 34.0),
-        result(one, 1, 4.0),
-        result(one_f, 1, 8.0),
+        result(seven.clone(), 4, 51.0),
+        result(one.clone(), 2, 12.0),
         result(serde_json::json!("z"), 1, 0.0),
     ];
-    let pairs = vec![result(seven, 2, 17.0), result(seven_f, 2, 34.0)];
-    let matched = |ax: i64, bx: i64| serde_json::json!({"event_type": "S", "ax": ax, "bx": bx});
+    let mut pairs = vec![
+        result(seven.clone(), 2, 3.0),
+        result(one, 2, 12.0),
+        result(seven, 2, 48.0),
+    ];
+    let by_two = pairs.clone();
+    pairs.push(result(seven_f, 2, 18.0));
+    let matched = |ax: i64| serde_json::json!({"event_type": "S", "ax": ax, "bx": 64});
     for (vpl, expected) in [
         (windowed("10s"), in_one_window.clone()),
         (windowed("session: 10s"), in_one_window),
-        (windowed("2"), pairs.clone()),
+        (windowed("2"), by_two),
         (windowed("2, sliding: 1"), pairs),
         (
             "stream S = A as a\n    -> B as b\n    .within(1m)\n    .partition_by(k)\n    \
              .emit(ax: a.x, bx: b.x)\n"
                 .to_string(),
-            vec![
-                matched(1, 64),
-                matched(16, 64),
-                matched(2, 128),
-                matched(32, 128),
-            ],
+            [1, 2, 16, 32].map(matched).to_vec(),
         ),
     ] {
         let straight = restoring(&vpl, &events, None);

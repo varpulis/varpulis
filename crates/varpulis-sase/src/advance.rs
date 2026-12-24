@@ -91,7 +91,7 @@ pub(crate) fn read_in_event<'a>(
     path: &[String],
 ) -> Option<Cow<'a, Value>> {
     let value = event.path(path.iter().map(String::as_str))?;
-    (*value != Value::Null).then_some(value)
+    (!matches!(*value, Value::Null)).then_some(value)
 }
 
 /// The value `held`, an event a run holds under an alias, holds at `path`,
@@ -322,7 +322,7 @@ fn first_entry_verdict(
         // has none for an event whose `v` is `null`, whatever the alias
         // holds: `truth` (predicate.rs) gives `Missing` without the field,
         // and `compare` gives it for an ordering with `null`, which
-        // `values_compare` does not order.
+        // `Value::vpl_cmp` does not order.
         Predicate::CompareRef { field, op, .. } => match event.get(field) {
             None => WITHOUT_VALUE,
             Some(Value::Null)

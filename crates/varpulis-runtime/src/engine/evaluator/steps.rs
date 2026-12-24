@@ -289,11 +289,7 @@ fn over_events(
             Some(None)
         }
         "sum" | "avg" | "min" | "max" => of_numbers(name, events, field),
-        "distinct_count" => Some(
-            over_a_window("count_distinct", events, field, rest)
-                // No event has the field.
-                .filter(|count| !matches!(count, Value::Int(0))),
-        ),
+        "distinct_count" => Some(over_a_window("count_distinct", events, field, rest)),
         _ => Some(over_a_window(name, events, field, rest)),
     }
 }
