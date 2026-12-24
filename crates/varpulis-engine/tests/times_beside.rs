@@ -133,7 +133,7 @@ const DECLARED: [Declared; 6] = [
             (2, 2, "t f D D"),
             (0, 3, "f . T ."),
             (1, 3, "f . T ."),
-            (2, 3, "f f T ."),
+            (2, 3, "f . T ."),
         ],
     },
     Declared {
@@ -148,7 +148,7 @@ const DECLARED: [Declared; 6] = [
             (2, 2, "t f D D"),
             (3, 0, "f . T T"),
             (3, 1, "f . T T"),
-            (3, 2, "f t T T"),
+            (3, 2, "f . T T"),
         ],
     },
     Declared {
@@ -161,6 +161,12 @@ const DECLARED: [Declared; 6] = [
             (2, 0, "t f D D"),
             (2, 1, "t f D D"),
             (2, 2, "t f D D"),
+            (0, 3, "f . T ."),
+            (1, 3, "f . T ."),
+            (2, 3, "f . T ."),
+            (3, 0, "f . T T"),
+            (3, 1, "f . T T"),
+            (3, 2, "f . T T"),
         ],
     },
     Declared {
@@ -172,10 +178,10 @@ const DECLARED: [Declared; 6] = [
             (1, 3, "t f . N"),
             (3, 0, "t f T T"),
             (3, 1, "t f T T"),
-            (3, 3, "t f S N"),
+            (3, 3, "t f . N"),
             (0, 2, "f . T T"),
             (1, 2, "f . T T"),
-            (3, 2, "f t T T"),
+            (3, 2, "f . T T"),
         ],
     },
     Declared {
@@ -187,10 +193,10 @@ const DECLARED: [Declared; 6] = [
             (1, 3, "t f T N"),
             (3, 0, "t f . N"),
             (3, 1, "t f . N"),
-            (3, 3, "t f S N"),
+            (3, 3, "t f . N"),
             (2, 0, "f . T ."),
             (2, 1, "f . T ."),
-            (2, 3, "f f T ."),
+            (2, 3, "f . T ."),
         ],
     },
     Declared {
@@ -202,7 +208,13 @@ const DECLARED: [Declared; 6] = [
             (1, 3, "t f . N"),
             (3, 0, "t f . N"),
             (3, 1, "t f . N"),
-            (3, 3, "t f S N"),
+            (3, 3, "t f . N"),
+            (0, 2, "f . T T"),
+            (1, 2, "f . T T"),
+            (3, 2, "f . T T"),
+            (2, 0, "f . T ."),
+            (2, 1, "f . T ."),
+            (2, 3, "f . T ."),
         ],
     },
 ];
@@ -213,14 +225,14 @@ impl Declared {
         let equal = |l, r| says(self.cell(0, &EQUAL, l, r));
         let less = |l, r| says(self.cell(1, &LESS, l, r));
         let at_most = |l, r| Some(less(l, r)? || equal(l, r) == Some(true));
+        let more = |l, r| Some(!at_most(l, r)?);
         match test {
             "l == r" => equal(l, r),
             "l != r" => equal(l, r).map(|equal| !equal),
             "l < r" => less(l, r),
             "l <= r" => at_most(l, r),
-            // The grid of a comparison is one whichever side is declared.
-            "l > r" => less(r, l),
-            "l >= r" => at_most(r, l),
+            "l > r" => more(l, r),
+            "l >= r" => less(l, r).map(|less| !less),
             // An element of a list is the value it is, whatever its field is declared.
             "l in [r]" | "l not in [r]" | "contains([null, r], l)" | "[r, null].contains(l)" => {
                 let is_declared = self.left;
@@ -837,7 +849,7 @@ fn a_key_declared_a_time() {
             &numbers[..],
             &[3][..],
         ),
-        ("timestamp", "duration", two(), &texts, &[1, 2]),
+        ("timestamp", "duration", two(), &texts, &[3]),
         ("timestamp", "timestamp", two(), &texts, &[3]),
         ("any", "timestamp", two(), &texts, &[3]),
         ("timestamp", "any", two(), &texts, &[3]),
@@ -862,6 +874,120 @@ fn a_key_declared_a_time() {
             let (emits, _) = run(&program, ended.collect());
             assert_eq!(passed(&emits), counts, "{program}");
         }
+    }
+}
+
+/// To an operator the text of a declared field is the duration or the date that it writes:
+/// where the two sides have no value, there is none, and their characters are not read
+/// instead. One that writes neither is a text. So in a filter, in a step, beside a field of
+/// an earlier step, and beside the event before it in a closure.
+#[test]
+fn a_declared_text_is_its_time_and_nothing_else() {
+    let events = "event Go:\n    n: int\n\
+                  event E:\n    at: timestamp\n    ring: duration\n    word: any\n";
+    let (day, far) = ("2026-01-01", "2262-01-01");
+    for (test, [at, ring, word], says) in [
+        (
+            "o.at + ring != word",
+            [day, "1d", "2026-01-02"],
+            Some(false),
+        ),
+        ("o.at + ring != word", [far, "365d", "2026-01-02"], None),
+        ("o.at + ring != word", [far, "365d", "soon"], None),
+        (
+            "o.at + ring != word",
+            ["yesterday", "soon", "soon"],
+            Some(true),
+        ),
+        (
+            "o.at < word",
+            [day, "1d", "2026-01-01T00:00:01Z"],
+            Some(true),
+        ),
+        ("o.at < word", [day, "1d", "5s"], None),
+        ("o.at < word", ["yesterday", "1d", "zz"], Some(true)),
+        ("o.at == word", [day, "1d", "5s"], Some(false)),
+        ("o.at != word", [day, "1d", "5s"], Some(true)),
+        ("o.at == word", ["yesterday", "1d", "yesterday"], Some(true)),
+    ] {
+        let here = test.replace("o.", "");
+        let step = "    .within(1h)\n";
+        for (stream, before) in [
+            (format!("E\n    .where({here})\n"), None),
+            (format!("Go\n    -> E where {here}\n{step}"), Some("Go")),
+            (format!("E as o\n    -> E where {test}\n{step}"), Some("E")),
+            (
+                format!("Go\n    -> all E where {test} as o\n{step}"),
+                Some("E"),
+            ),
+        ] {
+            // A trend gives its match at the event that it does not take.
+            let is_a_trend = stream.contains(" all ");
+            let program = format!("{events}stream S = {stream}    .emit(x: 1)");
+            let e = || {
+                let event = Event::new("E").with_field("at", Value::str(at));
+                let event = event.with_field("ring", Value::str(ring));
+                event.with_field("word", Value::str(word))
+            };
+            let mut all = vec![Event::new("Go").with_field("n", 1)];
+            all.extend((before == Some("E")).then(e));
+            all.push(e());
+            let (emits, losses) = run(&program, all);
+            let given = usize::from((says == Some(true)) != is_a_trend);
+            assert_eq!(emits.len(), given, "{program}\n{at} {ring} {word}");
+            let without = u64::from(says.is_none());
+            assert_eq!(
+                losses.filters_without_value, without,
+                "{program}\n{at} {ring} {word}"
+            );
+        }
+    }
+}
+
+/// A date and the part of a millisecond that a float holds: to the nearest nanosecond.
+#[test]
+fn a_date_and_a_part_of_a_millisecond() {
+    let program = "stream S = E\n    .emit(after: to_string(@2026-01-01 + f), \
+                   before: to_string(@2026-01-01 - f))";
+    let (emits, _) = run(program, vec![Event::new("E").with_field("f", 1.15)]);
+    let given = ["after", "before"].map(|name| emits[0].event.get(name).cloned());
+    let dates = ["2026-01-01T00:00:00.001150Z", "2025-12-31T23:59:59.998850Z"];
+    assert_eq!(given, dates.map(|date| Some(Value::str(date))));
+}
+
+/// The keys of a join are values, whatever their fields are declared: one date written in
+/// two ways is two keys.
+#[test]
+fn a_join_on_fields_declared_dates() {
+    let program = "event A:\n    at: timestamp\nevent B:\n    at: timestamp\n    n: int\n\
+         stream S = join(A, B)\n    .on(A.at == B.at)\n    .window(1h)\n    .emit(x: B.n)";
+    let day = |event: &str, at: &str| Event::new(event).with_field("at", Value::str(at));
+    let events = vec![
+        day("A", "2026-01-01"),
+        day("B", "2026-01-01T00:00:00Z").with_field("n", 1),
+        day("B", "2026-01-01").with_field("n", 2),
+    ];
+    assert_eq!(passed(&run(program, events).0), [2]);
+}
+
+/// A step that gives up on a run at its `>` has read the `!=` before it, which has no value
+/// for a duration beside a text that writes none: the program counts the event.
+#[test]
+fn a_duration_that_is_not_equal_to_a_text_is_counted() {
+    let program = "stream Held = A.emit(k: k, wait: 1s * n, n: n)\n\
+         stream S = Held as a\n    -> B where k == a.k and v != a.wait and n > a.n as b\n    \
+         .within(1h)\n    .emit(x: a.n)";
+    let held = |n: i64| Event::new("A").with_field("k", 1).with_field("n", n);
+    let next = |v: &str, n: i64| {
+        let event = Event::new("B").with_field("k", 1).with_field("n", n);
+        event.with_field("v", Value::str(v))
+    };
+    for (v, counted) in [("soon", 1), ("7s", 0)] {
+        let events = (5..10).map(held).chain([next(v, 1)]).collect();
+        let (emits, losses) = run(program, events);
+        let of_the_pattern = emits.iter().filter(|emit| emit.event.get("x").is_some());
+        assert_eq!(of_the_pattern.count(), 0);
+        assert_eq!(losses.filters_without_value, counted, "{v}");
     }
 }
 

@@ -118,13 +118,11 @@ pub struct GroupKey {
 
 impl GroupKey {
     /// What two values that events hold under the alias are read as, to tell whether they
-    /// are of one group. Where the event and the alias's are declared two kinds, an event
-    /// is equal to both where they are the same as they came.
+    /// are of one group: the time that the alias's field is declared to hold, or else the
+    /// one that the event's is.
     pub(crate) fn declared_under_the_alias(&self) -> [Option<Time>; 2] {
-        match self.declared {
-            [Some(own), Some(held)] if own != held => [None, None],
-            [own, held] => [own.or(held); 2],
-        }
+        let [own, held] = self.declared;
+        [held.or(own); 2]
     }
 }
 

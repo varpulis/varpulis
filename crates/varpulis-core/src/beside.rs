@@ -69,9 +69,11 @@ impl Time {
 
 /// The two sides of a comparison of which one is `declared` to hold a time.
 ///
-/// Each text is what it writes, one that is not declared as the other is. `None`
-/// where the comparison reads the two as they came: neither is a text, one writes
-/// no such time, or two are in the order of their dates.
+/// A text declared so is the time that it writes, and the other text is what it writes: the
+/// comparison of the two is final. Beside a number, a text that is not declared is the time
+/// that the number is declared to be. `None` where the comparison reads the two as they
+/// came: neither is a text, one writes neither a duration nor a date, or two are in the
+/// order of their dates.
 pub fn as_declared<'v>(
     [left, right]: [&'v Value; 2],
     declared: [Option<Time>; 2],
@@ -81,32 +83,55 @@ pub fn as_declared<'v>(
         (Value::Str(_), _) | (_, Value::Str(_)) => {}
         _ => return None,
     }
-    let time = declared[0].or(declared[1])?;
-    let read = |value: &'v Value, own: Option<Time>| match value {
-        Value::Str(_) => own.unwrap_or(time).of(value).map(Cow::Owned),
-        _ => Some(Cow::Borrowed(value)),
-    };
-    Some([read(left, declared[0])?, read(right, declared[1])?])
+    let is_text = |value: &Value| matches!(value, Value::Str(_));
+    let own = |value: &Value, time: Option<Time>| time.filter(|_| is_text(value))?.of(value);
+    match [own(left, declared[0]), own(right, declared[1])] {
+        [None, None] => {
+            let beside = |text: &Value, time: Option<Time>| time?.of(text).map(Cow::Owned);
+            match (is_text(left), is_text(right), declared) {
+                (true, false, [None, time]) => Some([beside(left, time)?, Cow::Borrowed(right)]),
+                (false, true, [time, None]) => Some([Cow::Borrowed(left), beside(right, time)?]),
+                _ => None,
+            }
+        }
+        [of_left, of_right] => {
+            let side = |time: Option<Value>, value| time.map(Cow::Owned).or_else(|| read_as(value));
+            Some([side(of_left, left)?, side(of_right, right)?])
+        }
+    }
 }
 
 /// `left op right`, a `+` or a `-` of which a side is `declared` to hold a time.
 ///
-/// Where one is a text, what is declared is the time that it holds. `None` where
-/// the operation has the value that the two have as they came, if they have one.
+/// Where one is a text, what is declared is the time that it holds, and what the operation
+/// gives is final, no value included. `None` where the operation is that of the two as they
+/// came: neither is a text, none is such a time, or one writes neither a duration nor a date.
 pub fn added_as_declared(
     op: BinOp,
     [left, right]: [&Value; 2],
     declared: [Option<Time>; 2],
-) -> Option<Value> {
+) -> Option<Option<Value>> {
     let is_text = |value: &Value| matches!(value, Value::Str(_));
     if !is_text(left) && !is_text(right) {
         return None;
     }
-    let read = |value: &Value, declared: Option<Time>| match declared {
-        Some(time) => time.of(value),
-        None => Some(value.clone()),
-    };
-    added(op, &read(left, declared[0])?, &read(right, declared[1])?)
+    let own = |value: &Value, time: Option<Time>| time?.of(value).map(Cow::Owned);
+    let (of_left, of_right) = (own(left, declared[0]), own(right, declared[1]));
+    if of_left.is_none() && of_right.is_none() {
+        return None;
+    }
+    let left = of_left.or_else(|| read_as(left))?;
+    let right = of_right.or_else(|| read_as(right))?;
+    Some(added(op, &left, &right))
+}
+
+/// `value`, a text as the duration or the date that it writes. `None` for one that writes
+/// neither.
+fn read_as(value: &Value) -> Option<Cow<'_, Value>> {
+    match value {
+        Value::Str(text) => written(text).map(Cow::Owned),
+        _ => Some(Cow::Borrowed(value)),
+    }
 }
 
 /// Whether the order of two texts is that of the dates they write, when they

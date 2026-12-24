@@ -3895,7 +3895,7 @@ fn of_times(
     match op {
         BinOp::Add | BinOp::Sub => {
             if let Some(sum) = beside::added_as_declared(op, sides, declared) {
-                return Some(sum);
+                return sum;
             }
         }
         BinOp::In | BinOp::NotIn => {

@@ -247,8 +247,8 @@ fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Cow<'st
         ArithOp::Mul => BinOp::Mul,
         ArithOp::Div => BinOp::Div,
     };
-    beside::added_as_declared(op, [left, right], arith.declared)
-        .or_else(|| varpulis_core::arith::binary(op, left, right))
+    let sum = beside::added_as_declared(op, [left, right], arith.declared);
+    sum.unwrap_or_else(|| varpulis_core::arith::binary(op, left, right))
         .map(Cow::Owned)
 }
 
@@ -2314,6 +2314,34 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
+    }
+
+    /// An order between two fields declared dates finds the runs by the dates that their
+    /// texts write, whichever way each is written.
+    #[test]
+    fn an_order_of_declared_dates_finds_the_runs_by_their_dates() {
+        let later = Predicate::OfTimes {
+            comparison: Box::new(cref("at", CompareOp::Gt, "a", "at")),
+            declared: [Some(Time::Date); 2],
+        };
+        let nfa = seq(later);
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let dates = [
+            Value::str("2026-01-01T00:00:00Z"),
+            Value::str("2026-01-02"),
+            Value::str("2026-01-03T09:00:00+09:00"),
+            Value::Int(1_767_484_800_000),
+            Value::str("2026-01-05T00:00:00.000Z"),
+            Value::str("2026-01-06"),
+        ];
+        for at in dates {
+            park(&mut index, run_after(&nfa, ev("A", &[("at", at)])));
+        }
+        // The fourth is the date of the event: the bound itself is found, and refused.
+        let fourth = Value::str("2026-01-04T02:00:00+02:00");
+        let hit = candidates(&mut index, &ev("B", &[("at", fourth)]));
+        assert_eq!(hit.len(), 4);
+        assert_eq!(index.len(), 2);
     }
 
     #[test]
