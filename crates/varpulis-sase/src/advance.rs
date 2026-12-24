@@ -674,7 +674,7 @@ pub(crate) fn advance_run(
         run,
         Arc::new(event.clone()),
         limits,
-        Arrival::in_time(),
+        &Arrival::in_time(),
         evaluator,
         &EventParts::default(),
         EmissionMode::Each,
@@ -871,7 +871,7 @@ pub(crate) fn advance_run_shared(
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
-    arrival: Arrival,
+    arrival: &Arrival,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
     mode: EmissionMode,
@@ -924,7 +924,7 @@ fn advance_inner(
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
-    arrival: Arrival,
+    arrival: &Arrival,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
     mode: EmissionMode,
@@ -1118,7 +1118,7 @@ fn advance_in_closure(
             return RunAdvanceResult::Continue;
         }
         // PERF(Opt4): Use push_at_kleene to avoid re-allocating captured key
-        run.push_at_kleene(Arc::clone(event), &closure.alias, ctx.arrival);
+        run.push_at_kleene(Arc::clone(event), &closure.alias, *ctx.arrival);
         return grown(ctx, run, closure);
     }
 
@@ -1225,7 +1225,7 @@ struct Step<'a> {
     nfa: &'a Nfa,
     event: &'a SharedEvent,
     limits: KleeneLimits,
-    arrival: Arrival,
+    arrival: &'a Arrival,
     evaluator: Option<&'a dyn ExprEvaluator>,
     /// The parts of the conditions that read the event alone, read once
     /// for it.
@@ -1954,7 +1954,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         return None;
     }
     run.current_state = next_id;
-    run.push_at(Arc::clone(event), next_state.alias.clone(), arrival);
+    run.push_at(Arc::clone(event), next_state.alias.clone(), *arrival);
 
     if next_state.state_type == StateType::Accept {
         return Some(complete_run(run, limits, evaluator, mode, nfa));
@@ -2023,7 +2023,7 @@ pub(crate) fn offer_to_and(
     run: &mut Run,
     and_id: usize,
     event: &SharedEvent,
-    arrival: Arrival,
+    arrival: &Arrival,
     limits: KleeneLimits,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
@@ -2215,7 +2215,7 @@ impl Operands<'_> {
 
     /// Judge the waiting events whose siblings have now matched, until none
     /// can move. `true` when the event that anchors the run failed.
-    fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, arrival: Arrival) -> bool {
+    fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, arrival: &Arrival) -> bool {
         'again: loop {
             let mut i = 0;
             while let Some(waiting) = and_state.waiting.get(i) {
@@ -2262,10 +2262,10 @@ fn complete_and_branch(
     idx: usize,
     option: &AndOption,
     event: &SharedEvent,
-    arrival: Arrival,
+    arrival: &Arrival,
 ) {
     and_state.complete_branch(idx, Arc::clone(event));
-    run.push_at(Arc::clone(event), option.alias.clone(), arrival);
+    run.push_at(Arc::clone(event), option.alias.clone(), *arrival);
 }
 
 /// Whether `event` fits in the run's event-time WITHIN together with the
