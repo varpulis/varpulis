@@ -244,7 +244,7 @@ pub(super) fn no_entry(v: &mut Validator, e: &Expr, span: Span) {
     }
     let (of, key) = match e {
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (expr, Expr::Str(member.clone()))
+            (expr, Expr::Str(member.as_str().into()))
         }
         Expr::Index { expr, index } => (expr, (**index).clone()),
         _ => return,
@@ -292,7 +292,10 @@ fn as_written(v: &Validator, of: &Expr, e: &Expr, span: Span) -> Option<Expr> {
         let next = |value: &Expr, key: Expr| {
             let expr = Box::new(at.clone());
             let at = match key {
-                Expr::Str(member) => Expr::Member { expr, member },
+                Expr::Str(member) => Expr::Member {
+                    expr,
+                    member: member.to_string(),
+                },
                 index => Expr::Index {
                     expr,
                     index: Box::new(index),
@@ -303,7 +306,7 @@ fn as_written(v: &Validator, of: &Expr, e: &Expr, span: Span) -> Option<Expr> {
         match value {
             Expr::Map(entries) => {
                 let mut entries = entries.iter();
-                entries.find_map(|(key, value)| next(value, Expr::Str(key.clone())))
+                entries.find_map(|(key, value)| next(value, Expr::Str(key.as_str().into())))
             }
             Expr::Array(items) => {
                 let mut items = items.iter().zip(0..);
@@ -718,7 +721,7 @@ pub(super) fn own_text(v: &Validator, name: &str, said: bool) -> (String, String
     names.sort_unstable();
     let near = did_you_mean(name, &names);
     if said {
-        let text = quoted(&Expr::Str(name.to_string()));
+        let text = quoted(&Expr::Str(name.into()));
         return (
             format!("nothing declares `{name}`, and the topic is the text `{name}`"),
             format!("write it between quotes, {text}{near}"),

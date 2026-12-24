@@ -2,6 +2,7 @@
 //!
 //! This module contains all the structs, enums and type definitions used by the engine.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,8 +12,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::ast::{ConfigValue, Expr, SasePatternExpr};
 use varpulis_core::{PartitionKey, Value};
 
+use super::budget::ran_out;
+use super::evaluator::walks::key_of;
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
+use crate::field_names::Prefix;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
@@ -132,7 +136,8 @@ pub struct LossCounters {
     ///
     /// A partitioned window or aggregate, and a join, count here each event
     /// they drop for want of its key field, one that the window of a snapshot
-    /// holds without it included. A join counts too each event a restore
+    /// holds without it included, and one whose key was cut
+    /// ([`LossCounters::calls_cut`]). A join counts too each event a restore
     /// drops as its field gives no key, nor the text the snapshot filed it
     /// under.
     pub filters_without_value: u64,
@@ -152,10 +157,12 @@ pub struct LossCounters {
     /// emitted nothing, a sequence step's condition that matched nothing, an
     /// alert not logged, an event a `.to()` did not give the host as its topic
     /// was cut, a `.print()` value and each after it in its line, or
-    /// a `.log()` text, written as `null`. The whole evaluation fails, not
-    /// only the part that was cut, so no `coalesce` or `is_null` turns it into
-    /// a value. A line in the log says why, at most every ten seconds per
-    /// thread.
+    /// a `.log()` text, written as `null`; an event whose key, a list, a map
+    /// or a long text, took more to hash than there was left, which the
+    /// operator dropped as one without a key; a `count_distinct` left out of
+    /// its result for the same reason. The whole evaluation fails, not only
+    /// the part that was cut, so no `coalesce` or `is_null` turns it into a
+    /// value. A line in the log says why, at most every ten seconds per thread.
     ///
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
@@ -709,6 +716,7 @@ impl SequenceMatchConfig {
     pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
         let step = |alias: &String| NamedStep {
             alias: alias.as_str().into(),
+            fields: Prefix::new(format!("{alias}_")),
             time: format!("{alias}_timestamp").into(),
             ty: format!("{alias}_event_type").into(),
             whole: read_whole.contains(alias.as_str()),
@@ -725,6 +733,8 @@ impl SequenceMatchConfig {
 #[derive(Debug)]
 pub struct NamedStep {
     pub alias: Arc<str>,
+    /// `a_x` for the field `x` of its last event.
+    pub(crate) fields: Prefix,
     /// `a_timestamp`, the field that holds the time of its last event.
     pub time: Arc<str>,
     /// `a_event_type`, the field that holds the type of its last event.
@@ -930,7 +940,7 @@ impl PartitionedWindowState {
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
+        let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
         };
@@ -967,7 +977,7 @@ impl PartitionedSlidingCountWindowState {
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
+        let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
         };
@@ -1061,9 +1071,10 @@ impl PartitionedAggregatorState {
         give: impl Fn(&Aggregator, &[SharedEvent]) -> IndexMap<String, Value>,
     ) -> Vec<(Value, IndexMap<String, Value>)> {
         // The close of a partitioned window gives the events of one key:
-        // nothing to group.
+        // nothing to group. A key that takes a walk is paid for below.
         let field = &self.partition_key;
-        if let Some(first) = events.first().and_then(|e| e.read(field)) {
+        let first = events.first().and_then(|e| e.read(field));
+        if let Some(first) = first.filter(|first| !first.is_walked()) {
             let key = PartitionKey::of(&first);
             if events[1..].iter().all(|e| key.is_read_on(e, field)) {
                 let result = give(&self.aggregator_template, events);
@@ -1074,23 +1085,37 @@ impl PartitionedAggregatorState {
         // Group events by partition key - use Arc::clone to avoid deep clones
         let mut partitions: FxHashMap<PartitionKey, (Value, Vec<SharedEvent>)> =
             FxHashMap::default();
+        let before = ran_out();
 
         for event in events {
-            match event.read(field) {
-                Some(value) => partitions
-                    .entry(PartitionKey::of(&value))
-                    .or_insert_with(|| (value.into_owned(), Vec::new()))
+            match key_of(event, field) {
+                Some(key) => partitions
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let held = event.read(field).map_or(Value::Null, Cow::into_owned);
+                        (held, Vec::new())
+                    })
                     .1
                     .push(Arc::clone(event)),
                 None => self.without_key += 1,
             }
         }
 
+        // A key cut for want of the input event's budget leaves its group
+        // short of an event: no group then has a value.
+        let whole = ran_out() == before;
         let mut partitions: Vec<_> = partitions.into_iter().collect();
         partitions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let result = |events: &[SharedEvent]| {
+            if whole {
+                give(&self.aggregator_template, events)
+            } else {
+                self.aggregator_template.without_value()
+            }
+        };
         partitions
             .into_iter()
-            .map(|(_, (key, events))| (key, give(&self.aggregator_template, &events)))
+            .map(|(_, (key, events))| (key, result(&events)))
             .collect()
     }
 }

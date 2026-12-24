@@ -782,7 +782,7 @@ fn check_types_compared(
         let no_field = || v.declared.contains(ty) && v.declared.field(ty, TYPE_KEY).is_none();
         !v.symbols.streams.contains_key(*ty) && (filters.get(text).is_some() || no_field())
     };
-    if types.is_empty() || types.contains(text.as_str()) || !types.iter().all(is_known) {
+    if types.is_empty() || types.contains(&**text) || !types.iter().all(is_known) {
         return;
     }
     let types = Vec::from_iter(types).join("\" or \"");

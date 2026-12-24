@@ -305,7 +305,7 @@ fn literal(e: &Expr) -> Option<Value> {
     Some(match e {
         Expr::Int(n) => Value::Int(*n),
         Expr::Float(f) => Value::Float(*f),
-        Expr::Str(s) => Value::Str(s.as_str().into()),
+        Expr::Str(s) => Value::Str(s.clone()),
         Expr::Bool(b) => Value::Bool(*b),
         Expr::Null => Value::Null,
         Expr::Duration(ns) => Value::Duration(*ns),

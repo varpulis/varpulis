@@ -380,7 +380,7 @@ fn message(written: &str) -> String {
     else {
         panic!("{args:?}");
     };
-    text.clone()
+    text.to_string()
 }
 
 /// A constant named in braces is its value, written as that of a field is.

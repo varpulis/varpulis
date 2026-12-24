@@ -195,7 +195,7 @@ fn strings(source: &str) -> Vec<(String, String)> {
                 name,
                 value: Expr::Str(value),
                 ..
-            } => Some((name.clone(), value.clone())),
+            } => Some((name.clone(), value.to_string())),
             _ => None,
         })
         .collect()

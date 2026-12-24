@@ -620,7 +620,7 @@ impl<'p> Pattern<'p> {
                     {
                         Some(Expr::Index {
                             expr: expr.clone(),
-                            index: Box::new(Expr::Str(member.clone())),
+                            index: Box::new(Expr::Str(member.as_str().into())),
                         })
                     }
                     _ => None,

@@ -64,6 +64,7 @@ pub mod codec;
 pub mod engine;
 pub mod event;
 pub mod event_file;
+mod field_names;
 pub mod greta;
 pub mod limits;
 pub use varpulis_hamlet as hamlet;

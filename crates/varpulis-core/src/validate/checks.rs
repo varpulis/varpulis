@@ -1963,12 +1963,12 @@ fn entry(e: &Expr) -> Option<Vec<Box<str>>> {
     };
     let mut room = MOST_VALUES;
     let key = match constant::value(index, &mut room) {
-        Ok(Expr::Str(key)) => key,
-        Ok(Expr::Int(place)) => place.to_string(),
+        Ok(Expr::Str(key)) => (*key).into(),
+        Ok(Expr::Int(place)) => place.to_string().into(),
         _ => return None,
     };
     let mut names = entry(expr)?;
-    names.push(key.into());
+    names.push(key);
     Some(names)
 }
 

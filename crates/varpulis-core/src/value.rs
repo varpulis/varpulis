@@ -1,5 +1,6 @@
 //! Runtime values for VPL
 
+use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -16,13 +17,13 @@ pub type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 
 /// Runtime value
 ///
-/// The Array, Map, and Str variants are optimized for memory efficiency:
-/// - Array and Map are boxed to reduce overall enum size
-/// - Str uses `Box<str>` instead of String (16 bytes vs 24 bytes)
-///   since string values are rarely mutated after creation
+/// A text, a list and a map are shared: a clone of one is a count, whatever
+/// its size, and what one holder changes ([`Arc::make_mut`]) no other sees.
+/// [`Value::str`], [`Value::array`] and [`Value::map`] make one; an
+/// `Arc<str>` at hand, a name or the type of an event, is a text by
+/// [`Value::from`], without a copy.
 ///
-/// The Map variant uses FxBuildHasher for faster key lookups since map keys
-/// are typically short strings.
+/// A value takes 24 bytes, beside what it shares.
 ///
 /// Note: PartialEq is implemented manually to ensure consistency with Hash
 /// for Float values (NaN equals NaN, -0.0 equals 0.0).
@@ -39,17 +40,52 @@ pub enum Value {
     Int(i64),
     /// 64-bit floating-point number.
     Float(f64),
-    /// Heap-allocated string (saves 8 bytes vs `String`).
-    Str(Box<str>),
+    /// A text.
+    Str(Arc<str>),
     /// Timestamp as nanoseconds since epoch.
     Timestamp(i64),
     /// Duration in nanoseconds.
     Duration(u64),
-    /// Boxed array of values.
-    Array(Box<Vec<Self>>),
-    /// Boxed ordered map with `Arc<str>` keys.
-    Map(Box<FxIndexMap<Arc<str>, Self>>),
+    /// A list of values.
+    Array(Arc<Vec<Self>>),
+    /// A map, its entries in the order they came in. FxBuildHasher: its keys
+    /// are mostly short.
+    Map(Arc<FxIndexMap<Arc<str>, Self>>),
 }
+
+/// `pieces`, one after another, as one text.
+#[doc(hidden)]
+pub fn joined(pieces: &[&str]) -> Arc<str> {
+    buffered(|buffer| {
+        for piece in pieces {
+            buffer.push_str(piece);
+        }
+        buffer.as_str().into()
+    })
+}
+
+/// What `make` makes of the text it writes in a buffer of the thread, empty
+/// at first: a text made of pieces then takes the one allocation that holds
+/// it. The thread keeps the buffer for the next text, but for one of more
+/// than 64 KiB.
+fn buffered<R>(make: impl FnOnce(&mut String) -> R) -> R {
+    const KEPT: usize = 64 << 10;
+    thread_local! {
+        static BUFFER: Cell<String> = const { Cell::new(String::new()) };
+    }
+    let mut buffer = BUFFER.take();
+    let made = make(&mut buffer);
+    if buffer.capacity() <= KEPT {
+        buffer.clear();
+        BUFFER.set(buffer);
+    }
+    made
+}
+
+/// The bytes of the longest text that is compared, or hashed, at once: a
+/// longer one is walked through ([`Value::is_walked`]).
+#[doc(hidden)]
+pub const LONG_TEXT: usize = 256;
 
 /// Helper function to compare f64 values consistently with Hash impl.
 /// Treats NaN == NaN and -0.0 == 0.0.
@@ -110,24 +146,64 @@ impl Value {
         }
     }
 
+    /// Whether comparing or hashing the value walks through it: it is a list,
+    /// a map, or a text of more than [`LONG_TEXT`] bytes. The engine pays for
+    /// such a walk, off what an evaluation or an input event may spend.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_walked(&self) -> bool {
+        match self {
+            Self::Str(text) => text.len() > LONG_TEXT,
+            Self::Array(_) | Self::Map(_) => true,
+            _ => false,
+        }
+    }
+
+    /// [`Self::vpl_eq`] where no walk decides it ([`Self::is_walked`]).
+    /// `None` for two lists, two maps, and two long texts of one length:
+    /// what compares them pays first.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn vpl_eq_at_once(&self, other: &Self) -> Option<bool> {
+        Some(match (self, other) {
+            (Self::Str(a), Self::Str(b)) => {
+                if a.len() > LONG_TEXT && a.len() == b.len() {
+                    return None;
+                }
+                a == b
+            }
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
+                float_eq(*a as f64, *b)
+            }
+            (Self::Float(a), Self::Float(b)) => float_eq(*a, *b),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Null, Self::Null) => true,
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
+            (Self::Duration(a), Self::Duration(b)) => a == b,
+            (Self::Array(_), Self::Array(_)) | (Self::Map(_), Self::Map(_)) => return None,
+            _ => false,
+        })
+    }
+
     /// Creates a new Array value from a Vec.
     #[inline]
     pub fn array(v: Vec<Self>) -> Self {
-        Self::Array(Box::new(v))
+        Self::Array(Arc::new(v))
     }
 
     /// Creates a new Map value from an IndexMap with `Arc<str>` keys.
     #[inline]
     pub fn map(m: FxIndexMap<Arc<str>, Self>) -> Self {
-        Self::Map(Box::new(m))
+        Self::Map(Arc::new(m))
     }
 
     /// Creates a new Map value from an IndexMap with String keys (converts to `Arc<str>`).
     #[inline]
     pub fn map_from_strings(m: FxIndexMap<String, Self>) -> Self {
-        let converted: FxIndexMap<Arc<str>, Self> =
-            m.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
-        Self::Map(Box::new(converted))
+        Self::map(m.into_iter().map(|(k, v)| (Arc::from(k), v)).collect())
     }
 
     /// Returns the type name as a static string (e.g., `"int"`, `"str"`).
@@ -159,10 +235,18 @@ impl Value {
         }
     }
 
-    /// Creates a Str value from any type that can be converted to a string slice.
+    /// Creates a Str value from any type that can be converted to a string
+    /// slice, which is copied.
     #[inline]
     pub fn str(s: impl AsRef<str>) -> Self {
         Self::Str(s.as_ref().into())
+    }
+
+    /// The text that `write` writes, piece by piece, in a buffer of the
+    /// thread; `None` when it gives `None`.
+    #[doc(hidden)]
+    pub fn written(write: impl FnOnce(&mut String) -> Option<()>) -> Option<Self> {
+        buffered(|buffer| write(buffer).map(|()| Self::str(buffer)))
     }
 
     /// Extracts an integer value. A float gives the integer it truncates
@@ -239,7 +323,7 @@ impl Value {
     pub fn key_text(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
         match self {
-            Self::Str(s) => Some(Cow::Borrowed(&**s)),
+            Self::Str(s) => Some(Cow::Borrowed(s)),
             Self::Int(n) => Some(Cow::Owned(n.to_string())),
             Self::Float(f) => Some(Cow::Owned(f.to_string())),
             Self::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
@@ -257,7 +341,7 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n}"),
-            Self::Str(s) => write!(f, "\"{}\"", &**s),
+            Self::Str(s) => write!(f, "\"{s}\""),
             Self::Timestamp(ts) => {
                 let dt = DateTime::<Utc>::from_timestamp_nanos(*ts);
                 write!(f, "@{}", dt.format("%Y-%m-%dT%H:%M:%SZ"))
@@ -307,7 +391,7 @@ impl From<f64> for Value {
 
 impl From<String> for Value {
     fn from(s: String) -> Self {
-        Self::Str(s.into_boxed_str())
+        Self::Str(s.into())
     }
 }
 
@@ -319,6 +403,13 @@ impl From<&str> for Value {
 
 impl From<Box<str>> for Value {
     fn from(s: Box<str>) -> Self {
+        Self::Str(s.into())
+    }
+}
+
+/// The text itself, shared.
+impl From<Arc<str>> for Value {
+    fn from(s: Arc<str>) -> Self {
         Self::Str(s)
     }
 }
@@ -393,6 +484,17 @@ impl<T: Into<Self>> From<Option<T>> for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread keeps the buffer it writes its texts in, but for one that a
+    /// long text has grown.
+    #[test]
+    fn a_thread_keeps_no_large_buffer() {
+        let kept = |buffer: &mut String| buffer.capacity();
+        for (room, wanted) in [(1 << 10, 1 << 10), (1 << 20, 0)] {
+            buffered(|buffer| buffer.reserve_exact(room));
+            assert_eq!(buffered(kept), wanted);
+        }
+    }
 
     // ==========================================================================
     // Type Name Tests

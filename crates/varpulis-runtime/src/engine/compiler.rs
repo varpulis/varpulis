@@ -45,7 +45,7 @@ fn compile_agg_expr_in(
             let value = match expr {
                 Expr::Int(n) => varpulis_core::Value::Int(*n),
                 Expr::Float(f) => varpulis_core::Value::Float(*f),
-                Expr::Str(s) => varpulis_core::Value::str(s.as_str()),
+                Expr::Str(s) => s.clone().into(),
                 Expr::Bool(b) => varpulis_core::Value::Bool(*b),
                 _ => varpulis_core::Value::Null,
             };
@@ -548,7 +548,10 @@ pub fn expr_to_sase_predicate(expr: &varpulis_core::ast::Expr) -> Option<Predica
 /// is an operand of the top-level `and`: a call cut past the call-depth
 /// limit fails the whole expression it is in, which only the evaluator can
 /// tell, and splitting it under an `or` or a `not` would let the other
-/// operand decide instead.
+/// operand decide instead. A comparison that the engine makes itself through
+/// a list, a map or a long text may be cut too
+/// ([`varpulis_sase::ExprEvaluator::compare`]): it does not hold then, nor
+/// does its `not`, and an `or` goes by its other operand.
 ///
 /// The validator reads a step's condition the same way on the syntax tree
 /// (`condition_reads` in `varpulis_core::validate::session_reads`, E017);
@@ -880,7 +883,7 @@ fn expr_to_value(expr: &varpulis_core::ast::Expr) -> Option<varpulis_core::Value
     match expr {
         Expr::Int(n) => Some(Value::Int(*n)),
         Expr::Float(f) => Some(Value::Float(*f)),
-        Expr::Str(s) => Some(Value::Str(s.clone().into())),
+        Expr::Str(s) => Some(s.clone().into()),
         Expr::Bool(b) => Some(Value::Bool(*b)),
         _ => None,
     }
