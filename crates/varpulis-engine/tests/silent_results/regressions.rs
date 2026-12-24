@@ -545,9 +545,9 @@ fn two_strings_compare_the_same_in_a_filter_and_in_a_step() {
     assert_eq!(filter, step_set);
 }
 
-/// operators.md: comparisons "widen `int` to `float` when the two sides
-/// differ in numeric type", so `x == 3.0` holds for 3; `in` is listed with
-/// them.
+/// operators.md: "An `int` and a `float` are compared as the numbers they
+/// are", so `x == 3.0` holds for 3, and what `==` holds equal is "one value
+/// for `==`, `!=`, `in`, `contains` and a step's condition".
 /// Fixed in PR 5 (M4).
 #[test]
 fn membership_widens_like_equality() {

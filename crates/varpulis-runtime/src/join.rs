@@ -1114,8 +1114,9 @@ impl JoinBuffer {
     /// snapshot wrote, in the order the join took them, each at the time
     /// the event carries. A snapshot that gives a source no clock, as one
     /// written before the join kept them, gives it the latest time of the
-    /// source's events it holds. A snapshot written before keys had a kind
-    /// can file one key under two texts: that key holds its events in time
+    /// source's events it holds. A snapshot of an earlier version can file
+    /// one key under two texts, `[7]` and `[7.0]`, or `7` and `7.0` when it was
+    /// written before keys had a kind: that key holds its events in time
     /// order, those of one time in the order of the texts. The events of a
     /// source the join does not read are left out.
     ///
@@ -1147,7 +1148,8 @@ impl JoinBuffer {
 
         // Each event is filed under the key its own join field gives: a
         // snapshot written before keys had a kind filed `7` and `"7"` under
-        // one text.
+        // one text, and one of an earlier version can file `[7]` and `[7.0]`,
+        // one key, under two.
         for (s, source) in self.sources.iter().enumerate() {
             let field = self.join_keys.get(source).cloned();
             let mut keyed_buffer: KeyedEventBuffer = FxHashMap::default();
@@ -2018,9 +2020,9 @@ mod tests {
     }
 
     /// Key 1 took its events at 10 s then at 5 s: a restore keeps that
-    /// order, and a B joins the one taken last. A snapshot written before
-    /// keys had a kind filed `7` and `7.0`, one key, under two texts: that
-    /// key holds its events in time order.
+    /// order, and a B joins the one taken last. A key that a snapshot of an
+    /// earlier version files under two texts holds its events in time order:
+    /// `[7]` and `[7.0]`, or, as here, `7` and `7.0` before keys had a kind.
     #[test]
     fn a_restore_keeps_the_order_the_join_took_each_keys_events_in() {
         let mut join = keyed_join(1000);

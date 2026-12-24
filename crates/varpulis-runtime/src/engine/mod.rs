@@ -1703,8 +1703,8 @@ impl Engine {
                         pw.without_key += without_key;
                         let mut in_no_result = 0;
                         let windows = windows.into_iter().map(|(key, held)| {
-                            // Two windows brought together can hold more than one
-                            // does with the next event, which fills it.
+                            // The next result holds the next event too: it has no
+                            // place for all that two windows can hold together.
                             if let Cow::Owned(both) = &held {
                                 let more = (both.events.len() + 1).saturating_sub(pw.window_size);
                                 in_no_result += more.min(both.since_emit.unwrap_or(0));
@@ -1720,10 +1720,9 @@ impl Engine {
                         pw.windows = windows.collect();
                         if in_no_result > 0 {
                             warn!(
-                                "stream '{name}': the snapshot holds a key of the window in two \
-                                 writings, with more events than the {} it takes: at most \
-                                 {in_no_result} are in no result",
-                                pw.window_size
+                                "stream '{name}': the snapshot holds two windows of one key, written \
+                                 in two ways, with enough events for a result between them: at most \
+                                 {in_no_result} of the events are in no result"
                             );
                         }
                     }

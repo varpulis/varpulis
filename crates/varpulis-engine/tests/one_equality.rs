@@ -1,6 +1,7 @@
 //! What `==` holds equal is one value for whatever compares, one key for
 //! whatever groups, and one element for whatever counts the distinct, at
-//! every level of a list or a map (`docs/language/operators.md`, Equality).
+//! every level of a list or a map (`docs/language/operators.md`, "What is equal
+//! is one value").
 //!
 //! [`rows`] is the rule, written by hand: a row is one value in each form it
 //! comes in. Every pair of forms goes through every place of the language that
