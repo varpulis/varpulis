@@ -358,7 +358,7 @@ The closure ends at the first event that the step takes for one of its events, a
 
 What asks each event costs by their number: an event of the step's type is compared with each event of each run that waits for one. Give the pattern a key (`partition by`), or write an equality with an earlier step beside the condition: with `user == l.user and order == p.order`, the runs of the other users are passed over before their events are asked.
 
-The matches of one event come in the order their runs started, and so do, for each key, those of [one deadline](#timeout-handling). Of one run, the events that a step took for first come first, then the order is that of the closure.
+The matches of one event come in the order their runs started, and so do, for each key, those of [one deadline](#timeout-handling). Of one run, the events that a step took for first come first, and those that went on together come in the order of the closure.
 
 For one match, by the last event of the closure, write `.longest()`.
 

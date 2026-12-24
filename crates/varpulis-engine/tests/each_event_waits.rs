@@ -404,6 +404,165 @@ fn each_event_of_a_closure_waits_for_its_own() {
     }
 }
 
+/// What a step, an absence or a `.not()` leaves to the events that wait on, and which of
+/// the closure's events a part that reads one alone reads then.
+#[test]
+fn those_that_wait_on_are_asked_as_the_run_was() {
+    let two = "@1s A { n: 0 }; @2s B { n: 1, k: 1 }; @3s B { n: 2, k: 2 }; ";
+    let four = "@1s A { n: 0 }; @2s B { n: 1, k: 1 }; @3s B { n: 2, k: 2 }; \
+         @4s B { n: 3, k: 3 }; @5s B { n: 4, k: 4 }; ";
+    let either = "all B as b -> (C where k == b.k as c or D as d)";
+    let not_theirs = ".not(M where k == b.k)";
+    let apart = "all B as b -> NOT X where k == b.k -> C where k == b.k as c";
+    let held = "all B as b -> NOT D where k == b.k -> (C as c and D where v == c.v as d)";
+    let rising = "all B where v > b.v as b -> D where v > 0 as d";
+    let each_not_theirs = ".each().not(M where k == b.k)";
+    let late = "@1s A { n: 0 }; @2s B { n: 1, k: 1 }; @4s B { n: 2, k: 1 }; @3s X { k: 1 }; \
+         @5s C { k: 1 }";
+    for (what, pattern, operators, lines, matches) in [
+        (
+            "an operand of an `or` reads the last event",
+            either,
+            "",
+            format!("{two}@4s C {{ k: 1 }}; @5s C {{ k: 2 }}"),
+            &["b=1 n=1 @5", "b=2 n=2 @5"][..],
+        ),
+        (
+            "the last of those that wait",
+            either,
+            not_theirs,
+            format!("{two}@4s M {{ k: 2 }}; @5s C {{ k: 2 }}; @6s C {{ k: 1 }}"),
+            &["b=1 n=1 @6"],
+        ),
+        (
+            "of those that a step took",
+            "all B as b -> C where k == b.k as c -> (D where k == b.k as d or E as e)",
+            "",
+            format!(
+                "{two}@4s C {{ k: 1 }}; @5s D {{ k: 2 }}; @6s D {{ k: 1 }}; @7s C {{ k: 2 }}; \
+                 @8s D {{ k: 2 }}"
+            ),
+            &["b=1 n=1 @6", "b=2 n=2 @8"],
+        ),
+        (
+            "of those that a `.not()` leaves past a step",
+            "all B as b -> C as c -> (D where k == b.k as d or E as e)",
+            not_theirs,
+            format!("{two}@4s C {{ k: 0 }}; @5s M {{ k: 2 }}; @6s D {{ k: 2 }}; @7s D {{ k: 1 }}"),
+            &["b=1 n=1 @7"],
+        ),
+        (
+            "no step takes an event while none waits",
+            "all B as b -> C as c",
+            not_theirs,
+            "@1s A { n: 0 }; @2s B { n: 1, k: 1 }; @3s M { k: 1 }; @4s C { k: 0 }; \
+             @5s B { n: 2, k: 2 }; @6s C { k: 0 }"
+                .to_string(),
+            &["b=2 n=2 @6"],
+        ),
+        (
+            "those that wait no more are in the matches of the others",
+            "all B as b -> C as c",
+            not_theirs,
+            format!("{four}@6s M {{ k: 1 }}; @7s M {{ k: 3 }}; @8s C {{ k: 0 }}"),
+            &["b=2 n=2 @8", "b=4 n=4 @8"],
+        ),
+        (
+            "the closure compares its events with the last that it took, whichever wait",
+            rising,
+            each_not_theirs,
+            "@1s A { n: 0 }; @2s B { n: 1, k: 1, v: 1 }; @3s B { n: 2, k: 2, v: 5 }; \
+             @4s M { k: 2 }; @5s D { v: 0 }; @6s B { n: 3, k: 3, v: 3 }; \
+             @7s B { n: 4, k: 4, v: 6 }; @8s D { v: 1 }"
+                .to_string(),
+            &["b=1 n=1 @8", "b=4 n=3 @8"],
+        ),
+        (
+            "and when those that wait are asked again",
+            rising,
+            each_not_theirs,
+            "@1s A { n: 0 }; @2s B { n: 1, k: 1, v: 1 }; @3s B { n: 2, k: 2, v: 5 }; \
+             @4s M { k: 2 }; @5s M { k: 9 }; @6s B { n: 3, k: 3, v: 3 }; \
+             @7s B { n: 4, k: 4, v: 6 }; @8s D { v: 1 }"
+                .to_string(),
+            &["b=1 n=1 @8", "b=4 n=3 @8"],
+        ),
+        (
+            "an absence is asked of those that wait on",
+            apart,
+            "",
+            format!("{four}@6s C {{ k: 1 }}; @7s X {{ k: 2 }}; @8s C {{ k: 2 }}; @9s C {{ k: 3 }}"),
+            &["b=1 n=1 @6", "b=3 n=3 @9"],
+        ),
+        (
+            "one that reads none of the events ends the wait of them all",
+            "all B as b -> NOT C where v > 100 -> C where k == b.k as c",
+            "",
+            format!("{two}@4s C {{ k: 1, v: 200 }}; @5s C {{ k: 2, v: 0 }}"),
+            &["b=1 n=1 @4"],
+        ),
+        (
+            "an event that both name is the step's, then the absence's for the others",
+            "all B as b -> NOT C where v < b.v -> C where k == b.k as c",
+            "",
+            "@1s A { n: 0 }; @2s B { n: 1, k: 1, v: 5 }; @3s B { n: 2, k: 2, v: 0 }; \
+             @4s B { n: 3, k: 3, v: 5 }; @5s C { k: 1, v: 3 }; @6s C { k: 3, v: 9 }; \
+             @7s C { k: 2, v: 9 }"
+                .to_string(),
+            &["b=1 n=1 @5", "b=2 n=2 @7"],
+        ),
+        (
+            "an absence ends with the first event of an `and`, one that waits for the other",
+            "all B as b -> NOT N where k == b.k -> (C as c and D where v == c.v as d)",
+            "",
+            format!("{two}@4s D {{ v: 1 }}; @5s N {{ k: 2 }}; @6s C {{ v: 1 }}"),
+            &["b=1 n=1 @6", "b=2 n=2 @6"],
+        ),
+        (
+            "and not with one that came after what it forbids",
+            "all B as b -> NOT N where k == b.k -> (C as c and D where v == c.v as d)",
+            "",
+            format!("{two}@4s D {{ v: 1 }}; @5s N {{ k: 1 }}; @6s D {{ v: 2 }}; @7s C {{ v: 2 }}"),
+            &["b=2 n=2 @7"],
+        ),
+        (
+            "with the very event that it forbids",
+            held,
+            "",
+            format!("{two}@4s D {{ k: 2, v: 1 }}; @5s D {{ k: 9, v: 2 }}; @6s C {{ v: 1 }}"),
+            &["b=1 n=1 @6", "b=2 n=2 @6"],
+        ),
+        (
+            "and not with a later one",
+            held,
+            "",
+            format!("{two}@4s D {{ k: 2, v: 1 }}; @5s D {{ k: 9, v: 2 }}; @6s C {{ v: 2 }}"),
+            &["b=1 n=1 @6"],
+        ),
+        (
+            "an absence that comes late is for the events before it",
+            apart,
+            "",
+            late.to_string(),
+            &["b=2 n=2 @5"],
+        ),
+        (
+            "and so is a `.not()`",
+            "all B as b -> C where k == b.k as c",
+            ".not(X where k == b.k)",
+            late.to_string(),
+            &["b=2 n=2 @5"],
+        ),
+    ] {
+        let vpl = format!(
+            "pattern P = A as a -> {pattern} within 1h
+             stream S = P{operators}.emit(b: b.n, n: count(b))"
+        );
+        let lines = format!("{lines}; @7200s A {{ n: 9 }}");
+        assert_eq!(given(&vpl, &lines), matches, "{what}\n{vpl}");
+    }
+}
+
 /// The parts of a `.where()` go where they are judged one by one, whatever form each
 /// is written in, whatever stands beside it, and in whatever order.
 #[test]
@@ -743,6 +902,54 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
     let lines = "@1s Login { user: \"x\" }; @2s Fail { user: \"a\" }; @3s Fail { user: \"b\" }; \
          @4s Ok { user: \"c\" }; @5s Ok { user: \"b\" }; @6s Ok { user: \"a\" }";
     assert_eq!(open_runs(own, lines), [1, 1, 1, 1, 1, 0]);
+    // A run is over once none of its events waits and the closure takes no more.
+    for (after, operators, lines, runs) in [
+        (
+            "NOT X where k == b.k -> C where k == b.k as c",
+            "",
+            "@4s X { k: 9 }; @5s C { k: 1 }; @6s X { k: 2 }",
+            [1, 1, 1, 1, 1, 0],
+        ),
+        (
+            "NOT X where k == b.k -> C where k == b.k as c",
+            "",
+            "@4s X { k: 9 }; @5s C { k: 2 }; @2s X { k: 1 }",
+            [1, 1, 1, 1, 1, 0],
+        ),
+        (
+            "C where k == b.k as c",
+            ".not(X where k == b.k)",
+            "@4s X { k: 9 }; @5s C { k: 1 }; @6s X { k: 2 }",
+            [1, 1, 1, 1, 1, 0],
+        ),
+        (
+            "NOT C where v < b.k -> C where k == b.k as c",
+            "",
+            "@4s C { k: 9, v: 9 }; @5s C { k: 1, v: 1 }; @6s C { k: 2, v: 9 }",
+            [1, 1, 1, 1, 0, 0],
+        ),
+    ] {
+        let vpl = format!(
+            "pattern P = A as a -> all B as b -> {after} within 1h
+             stream S = P{operators}.emit(k: b.k)"
+        );
+        let lines = format!("@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; {lines}");
+        assert_eq!(open_runs(&vpl, &lines), runs, "{lines}\n{vpl}");
+    }
+    // An event that comes late for a step counts when it fits one that waits.
+    let vpl = "stream S = A as a -> all B as b -> C where k == b.k as c
+        .within(1h).not(M where k == b.k).emit(k: b.k)";
+    for (k, counted) in [(1, 1), (2, 0), (9, 0)] {
+        let mut program = compile(vpl);
+        let lines = format!(
+            "@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; @5s B {{ k: 3 }}; \
+             @6s M {{ k: 2 }}; @4s C {{ k: {k} }}"
+        );
+        for event in events(&lines) {
+            program.feed(event).unwrap();
+        }
+        assert_eq!(program.losses().sequence_steps_out_of_order, counted, "{k}");
+    }
 }
 
 /// A closure goes on past the twenty events that it lists. While each of those waits,

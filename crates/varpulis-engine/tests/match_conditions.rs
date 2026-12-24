@@ -1085,11 +1085,16 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
         let last = pattern("", "o.user", word);
         assert_eq!(run(&last, &events), Vec::<Value>::new(), "{last}");
         let warned = compile(&last).warnings().join("\n");
-        for says in [
-            "W039",
-            "reads `o.user` of the last event of the closure `o`",
-            "`l.user` there, and `where user == l.user` in the closure",
-        ] {
+        let of = |step: &str| {
+            format!(
+                "warning[W039] `{step}` is in an `{word}`, and its `where` reads `o.user` of the \
+                 last event of the closure `o`: a `Order` before it gives no match where it \
+                 alone fits"
+            )
+        };
+        let hint = "compare with an event before the closure: `l.user` there, and `where user \
+                    == l.user` in the closure, whose events then all fit";
+        for says in [&of("Paid"), &of("Sent"), hint] {
             assert!(warned.contains(says), "{says}\n{last}{warned}");
         }
         for (order, user) in [

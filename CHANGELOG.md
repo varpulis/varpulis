@@ -36,8 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The matches of one event, and those of one deadline for each key, come in the order
   their runs started.
 - Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
-  closure, in a field that does not have one value in all of them, is refused (E056). Write `.each()`, `.longest()`, or the condition in a
-  `.where()` after the last step.
+  closure, in a field that does not have one value in all of them, is refused (E056).
+  Write `.each()`, `.longest()`, or the condition in a `.where()` after the last step.
 - Two closures under one alias are refused (E057). Give each its own.
 - `varpulis check` warns (W039) about an operand of an `and` or an `or` after a closure
   that reads its event: the operand reads the last one.
