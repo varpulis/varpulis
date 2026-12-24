@@ -21,7 +21,9 @@ pub(super) mod regex;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -1402,62 +1404,29 @@ fn mentioned_bindings(
     Some(local)
 }
 
-/// `a == b` as [`Value::vpl_eq`] decides it, paying a step for each element
-/// of a list or map and each 256 bytes of a string it compares.
+/// `a == b` ([`Value::vpl_eq`]), paying a step for each element of a list or
+/// map and each 256 bytes of a string it compares. Two values nested deeper
+/// than any that an evaluation reads cut it.
 fn equal(a: &Value, b: &Value) -> Option<bool> {
-    match (a, b) {
-        (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => Some(a.vpl_eq(b)),
-        _ => same(a, b, MAX_VALUE_DEPTH + 2),
-    }
+    a.vpl_eq_paid(b, 0, &|depth, steps| {
+        if depth > MAX_VALUE_DEPTH + 2 {
+            cut(Cut::Nesting);
+            return None;
+        }
+        pay_steps(steps)
+    })
 }
 
-/// `a == b` as [`PartialEq`] decides it, paid for as [`equal`] is. A value
-/// nested deeper than `levels` cuts the evaluation.
-#[allow(clippy::many_single_char_names)] // two values, element by element
-fn same(a: &Value, b: &Value, levels: usize) -> Option<bool> {
+/// `a < b`, or another order ([`Value::vpl_ordered`]). Two strings pay a step for
+/// each 256 bytes of the shorter.
+fn ordered(a: &Value, b: &Value, takes: impl Fn(Ordering) -> bool) -> Option<Value> {
     match (a, b) {
-        (Value::Str(x), Value::Str(y)) => {
-            if x.len() == y.len() {
-                pay_walk(x.len())?;
-            }
-            Some(x == y)
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            if x.len() != y.len() {
-                return Some(false);
-            }
-            if levels == 0 {
-                cut(Cut::Nesting);
-                return None;
-            }
-            for (p, q) in x.iter().zip(y.iter()) {
-                pay_steps(1)?;
-                if !same(p, q, levels - 1)? {
-                    return Some(false);
-                }
-            }
-            Some(true)
-        }
-        (Value::Map(x), Value::Map(y)) => {
-            if x.len() != y.len() {
-                return Some(false);
-            }
-            if levels == 0 {
-                cut(Cut::Nesting);
-                return None;
-            }
-            for (key, p) in x.iter() {
-                pay_steps(1)?;
-                pay_walk(key.len())?;
-                match y.get(key) {
-                    Some(q) if same(p, q, levels - 1)? => {}
-                    _ => return Some(false),
-                }
-            }
-            Some(true)
-        }
-        _ => Some(a == b),
+        // The pair that most comparisons are between comes first.
+        (Value::Int(a), Value::Int(b)) => return Some(Value::Bool(takes(a.cmp(b)))),
+        (Value::Str(a), Value::Str(b)) => pay_walk(a.len().min(b.len()))?,
+        _ => {}
     }
+    a.vpl_ordered(b, takes).map(Value::Bool)
 }
 
 /// Whether `items` holds `value`, as `==` compares: a step per element.
@@ -2364,29 +2333,6 @@ fn char_slice(s: &str, start: usize, end: usize) -> &str {
     &s[from..to]
 }
 
-/// A hash that two values have whenever `==` holds between them: an
-/// integer hashes as the float it compares equal to.
-fn eq_hash(value: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    // As `Value`'s own hash reads a float: every NaN alike, -0.0 as 0.0.
-    let float_key = |f: f64| {
-        if f.is_nan() {
-            f64::NAN.to_bits()
-        } else if f == 0.0 {
-            0
-        } else {
-            f.to_bits()
-        }
-    };
-    let mut hasher = rustc_hash::FxHasher::default();
-    match value {
-        Value::Int(n) => float_key(*n as f64).hash(&mut hasher),
-        Value::Float(f) => float_key(*f).hash(&mut hasher),
-        other => other.hash(&mut hasher),
-    }
-    hasher.finish()
-}
-
 /// Pay for hashing `value`, as it is walked: a step for each element of a
 /// list or map in it, and for each 256 bytes of a string or a key.
 fn pay_hashed(value: &Value) -> Option<()> {
@@ -2437,7 +2383,7 @@ fn unique(mut list: Value) -> Option<Value> {
     for (i, item) in items.iter().enumerate() {
         pay_steps(1)?;
         pay_hashed(item)?;
-        let hash = eq_hash(item);
+        let hash = FxBuildHasher.hash_one(item);
         let mut at = latest.get(&hash).copied().unwrap_or(NONE);
         let mut seen = false;
         while at != NONE {
@@ -2653,10 +2599,10 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             items.reverse();
             Some(list)
         }
-        // Strings in their order, numbers by value (an integer against a
-        // float as `<` compares them). A list that holds anything else,
-        // mixes strings and numbers, or holds a NaN has no order, and no
-        // value: an order made up for it would pass for a sorted list.
+        // Strings in their order, numbers by value, as `<` compares them. A
+        // list that holds anything else, mixes strings and numbers, or holds a
+        // NaN has no order, and no value: an order made up for it would pass
+        // for a sorted list.
         "sort" => {
             let list = args.into_iter().next()?;
             let Value::Array(items) = &*list else {
@@ -2665,14 +2611,9 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             // A step for each element, paid before the elements are checked.
             let n = items.len() as u64;
             pay_steps(n)?;
-            let number = |x: &Value| match x {
-                Value::Int(n) => Some(*n as f64),
-                Value::Float(f) if !f.is_nan() => Some(*f),
-                _ => None,
-            };
             let strings = items.iter().all(|x| matches!(x, Value::Str(_)));
-            let ints = !strings && items.iter().all(|x| matches!(x, Value::Int(_)));
-            if !strings && !ints && !items.iter().all(|x| number(x).is_some()) {
+            let number = |x: &Value| x.as_float().is_some_and(|x| !x.is_nan());
+            if !strings && !items.iter().all(number) {
                 return None;
             }
             // A step per element on each of the log2(n) levels a sort goes
@@ -2690,27 +2631,11 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             pay_bytes(n.saturating_mul(SLOT).saturating_add(ALLOC))?;
             let mut list = list.into_owned();
             let items = own_items(&mut list, 0)?;
-            if strings {
-                items.sort_by(|a, b| match (a, b) {
-                    (Value::Str(x), Value::Str(y)) => x.cmp(y),
-                    _ => std::cmp::Ordering::Equal,
-                });
-            } else if ints {
-                items.sort_by_key(|x| match x {
-                    Value::Int(n) => *n,
-                    _ => 0,
-                });
-            } else {
-                items.sort_by(|a, b| {
-                    number(a)
-                        .unwrap_or_default()
-                        .total_cmp(&number(b).unwrap_or_default())
-                });
-            }
+            items.sort_by(|a, b| a.vpl_cmp(b).unwrap_or(Ordering::Equal));
             Some(list)
         }
         "contains" if args.len() == 2 => match (a?, b?) {
-            // Widens as `==` does: `contains([3.0], 3)` holds.
+            // As `==` compares: `contains([3.0], 3)` holds.
             (Value::Array(items), val) => Some(Value::Bool(contains_value(items, val)?)),
             (Value::Str(s), Value::Str(sub)) => {
                 pay_walk(s.len().saturating_add(sub.len()))?;
@@ -3977,8 +3902,6 @@ fn entry_alone(
 fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) -> Option<Value> {
     use varpulis_core::ast::BinOp;
 
-    // Two strings ordered compare at most the shorter's bytes.
-    let ordered = |a: &str, b: &str| pay_walk(a.len().min(b.len()));
     match op {
         // One arithmetic for the evaluator, the constant folder and
         // the checks at load: exact on integers, no value where the
@@ -4001,65 +3924,13 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
             }
             varpulis_core::arith::binary(op, left_val, right_val)
         }
-        // `vpl_eq`, not `==`: VPL's equality widens int/float exactly
-        // as `<`/`>`/`<=`/`>=` below already do, and exactly as the
-        // SASE+ predicate evaluator does, so the same predicate means
-        // the same thing in `.where()` and in a `->` sequence step.
         BinOp::Eq => Some(Value::Bool(equal(left_val, right_val)?)),
         BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val)?)),
-        BinOp::Lt => match (left_val, right_val) {
-            (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a < b)),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Bool(a < b)),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Bool((*a as f64) < *b)),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a < *b as f64)),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a < b)),
-            (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a < b)),
-            (Value::Str(a), Value::Str(b)) => {
-                ordered(a, b)?;
-                Some(Value::Bool(a < b))
-            }
-            _ => None,
-        },
-        BinOp::Le => match (left_val, right_val) {
-            (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a <= b)),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Bool(a <= b)),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Bool((*a as f64) <= *b)),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a <= *b as f64)),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a <= b)),
-            (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a <= b)),
-            (Value::Str(a), Value::Str(b)) => {
-                ordered(a, b)?;
-                Some(Value::Bool(a <= b))
-            }
-            _ => None,
-        },
-        BinOp::Gt => match (left_val, right_val) {
-            (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a > b)),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Bool(a > b)),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Bool((*a as f64) > *b)),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a > *b as f64)),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a > b)),
-            (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a > b)),
-            (Value::Str(a), Value::Str(b)) => {
-                ordered(a, b)?;
-                Some(Value::Bool(a > b))
-            }
-            _ => None,
-        },
-        BinOp::Ge => match (left_val, right_val) {
-            (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a >= b)),
-            (Value::Float(a), Value::Float(b)) => Some(Value::Bool(a >= b)),
-            (Value::Int(a), Value::Float(b)) => Some(Value::Bool((*a as f64) >= *b)),
-            (Value::Float(a), Value::Int(b)) => Some(Value::Bool(*a >= *b as f64)),
-            (Value::Timestamp(a), Value::Timestamp(b)) => Some(Value::Bool(a >= b)),
-            (Value::Duration(a), Value::Duration(b)) => Some(Value::Bool(a >= b)),
-            (Value::Str(a), Value::Str(b)) => {
-                ordered(a, b)?;
-                Some(Value::Bool(a >= b))
-            }
-            _ => None,
-        },
-        // Membership widens as `==` does: `3 in [3.0]` holds.
+        BinOp::Lt => ordered(left_val, right_val, Ordering::is_lt),
+        BinOp::Le => ordered(left_val, right_val, Ordering::is_le),
+        BinOp::Gt => ordered(left_val, right_val, Ordering::is_gt),
+        BinOp::Ge => ordered(left_val, right_val, Ordering::is_ge),
+        // As `==` compares: `3 in [3.0]` holds.
         BinOp::In | BinOp::NotIn => {
             let found = match (left_val, right_val) {
                 (val, Value::Array(arr)) => contains_value(arr, val)?,
@@ -4191,7 +4062,9 @@ pub fn pattern_verdict(
     })
 }
 
-/// Evaluate a binary operation
+/// `left op right` for two values at hand, a comparison, an `and` or an `or`:
+/// a side of these two that is no boolean does not hold. `None` for any other
+/// operator.
 pub fn eval_binary_op(
     op: &varpulis_core::ast::BinOp,
     left: &Value,
@@ -4199,60 +4072,12 @@ pub fn eval_binary_op(
 ) -> Option<Value> {
     use varpulis_core::ast::BinOp;
 
+    let holds = |side: &Value| side.as_bool().unwrap_or(false);
     match op {
-        BinOp::Gt => match (left, right) {
-            (Value::Int(l), Value::Int(r)) => Some(Value::Bool(l > r)),
-            (Value::Float(l), Value::Float(r)) => Some(Value::Bool(l > r)),
-            (Value::Int(l), Value::Float(r)) => Some(Value::Bool((*l as f64) > *r)),
-            (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l > (*r as f64))),
-            (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l > r)),
-            (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l > r)),
-            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l > r)),
-            _ => None,
-        },
-        BinOp::Lt => match (left, right) {
-            (Value::Int(l), Value::Int(r)) => Some(Value::Bool(l < r)),
-            (Value::Float(l), Value::Float(r)) => Some(Value::Bool(l < r)),
-            (Value::Int(l), Value::Float(r)) => Some(Value::Bool((*l as f64) < *r)),
-            (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l < (*r as f64))),
-            (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l < r)),
-            (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l < r)),
-            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l < r)),
-            _ => None,
-        },
-        BinOp::Ge => match (left, right) {
-            (Value::Int(l), Value::Int(r)) => Some(Value::Bool(l >= r)),
-            (Value::Float(l), Value::Float(r)) => Some(Value::Bool(l >= r)),
-            (Value::Int(l), Value::Float(r)) => Some(Value::Bool((*l as f64) >= *r)),
-            (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l >= (*r as f64))),
-            (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l >= r)),
-            (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l >= r)),
-            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l >= r)),
-            _ => None,
-        },
-        BinOp::Le => match (left, right) {
-            (Value::Int(l), Value::Int(r)) => Some(Value::Bool(l <= r)),
-            (Value::Float(l), Value::Float(r)) => Some(Value::Bool(l <= r)),
-            (Value::Int(l), Value::Float(r)) => Some(Value::Bool((*l as f64) <= *r)),
-            (Value::Float(l), Value::Int(r)) => Some(Value::Bool(*l <= (*r as f64))),
-            (Value::Timestamp(l), Value::Timestamp(r)) => Some(Value::Bool(l <= r)),
-            (Value::Duration(l), Value::Duration(r)) => Some(Value::Bool(l <= r)),
-            (Value::Str(l), Value::Str(r)) => Some(Value::Bool(l <= r)),
-            _ => None,
-        },
-        // See the note on `Value::vpl_eq`: int/float widen, as they do for
-        // every other comparison in this same match.
-        BinOp::Eq => Some(Value::Bool(left.vpl_eq(right))),
-        BinOp::NotEq => Some(Value::Bool(!left.vpl_eq(right))),
-        BinOp::And => {
-            let l = left.as_bool().unwrap_or(false);
-            let r = right.as_bool().unwrap_or(false);
-            Some(Value::Bool(l && r))
-        }
-        BinOp::Or => {
-            let l = left.as_bool().unwrap_or(false);
-            let r = right.as_bool().unwrap_or(false);
-            Some(Value::Bool(l || r))
+        BinOp::And => Some(Value::Bool(holds(left) && holds(right))),
+        BinOp::Or => Some(Value::Bool(holds(left) || holds(right))),
+        BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            evaluation(None, || binary(*op, left, right))
         }
         _ => None,
     }
@@ -4586,17 +4411,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn values_equal_by_vpl_eq_hash_alike() {
-        for a in &samples() {
-            for b in &samples() {
-                if a.vpl_eq(b) {
-                    assert_eq!(eq_hash(a), eq_hash(b), "{a:?} == {b:?}");
-                }
-            }
-        }
-    }
-
     /// The elements [`unique`] keeps of `items`.
     fn kept_of(items: Vec<Value>) -> Option<Arc<Vec<Value>>> {
         match unique(Value::array(items))? {
@@ -4650,10 +4464,14 @@ mod tests {
     #[test]
     fn unique_pays_a_step_for_each_element_it_compares_with() {
         let _budget = budget::enter(budget::EvalBudget::new(5000, 1 << 20));
-        // Integers past 2^53 that compare equal to one float hash alike:
-        // each is compared with every one kept before it, 20 000 times
-        // for 200 of them.
-        let alike: Vec<Value> = (0..200).map(|k| Value::Int((1 << 62) + k)).collect();
+        // Lists that have one hash, as what the first number adds to it the
+        // second takes off: each is compared with every one kept before it,
+        // 20 000 times for 200 of them.
+        const K: i64 = 0xf135_7aea_2e62_a9c5_u64 as i64; // `FxHasher`'s
+        let off = |n: i64| n.wrapping_mul(K).wrapping_mul(K).wrapping_neg();
+        let alike: Vec<Value> = (0..200).map(|n| vec![n, off(n)].into()).collect();
+        let hashes = alike.iter().map(|list| FxBuildHasher.hash_one(list));
+        assert_eq!(hashes.collect::<rustc_hash::FxHashSet<_>>().len(), 1);
         budget::refill();
         assert!(kept_of(alike).is_none());
         CUT.with(|c| c.set(false));

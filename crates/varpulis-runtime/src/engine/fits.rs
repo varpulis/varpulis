@@ -511,6 +511,10 @@ fn window_fits(
     let Some((most, most_since)) = here.most else {
         return Ok(());
     };
+    // That of a key which an older snapshot held as two can hold more, until
+    // its next events ([`WindowCheckpoint::by_key`]).
+    let by_key = here.key.is_some() && shape.is_some();
+    let most = if by_key { usize::MAX } else { most };
     let each = partitions.values().map(|partition| {
         let PartitionedWindowCheckpoint {
             events,

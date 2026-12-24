@@ -412,9 +412,10 @@ impl SaseCheckpointExt for SaseEngine {
         // the key the partition "": the first two part, and a run an event
         // without the key opened is in no partition now, so it is dropped.
         let field = self.partition_by().map(str::to_string);
-        let mut partitions: FxHashMap<PartitionKey, Vec<Run>> = FxHashMap::default();
+        // The runs of each key, with a text it was under, and whether of another too.
+        let mut partitions: FxHashMap<PartitionKey, (&str, bool, Vec<Run>)> = FxHashMap::default();
         let mut dropped: u64 = 0;
-        for (k, runs) in persistence::in_order(&cp.partitioned_runs) {
+        for (text, runs) in persistence::in_order(&cp.partitioned_runs) {
             let runs = runs.iter().filter(goes_on);
             for run in runs.map(|rc| Run::from_checkpoint(rc, events)) {
                 let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
@@ -428,7 +429,7 @@ impl SaseCheckpointExt for SaseEngine {
                             continue;
                         }
                     },
-                    _ => match persistence::partition_key_from_text(k) {
+                    _ => match persistence::partition_key_from_text(text) {
                         Ok(key) => key,
                         Err(_) => {
                             dropped += 1;
@@ -436,16 +437,26 @@ impl SaseCheckpointExt for SaseEngine {
                         }
                     },
                 };
-                partitions.entry(key).or_default().push(run);
+                let of_the_key = partitions.entry(key);
+                let (one, two_texts, runs) = of_the_key.or_insert((text, false, Vec::new()));
+                *two_texts |= *one != text;
+                runs.push(run);
             }
         }
-        self.partitioned_runs = partitions
+        let partitions = partitions
             .into_iter()
-            .map(|(k, mut runs)| {
-                runs.sort_by_key(|r| r.seq);
-                (k, runs.into())
-            })
-            .collect();
+            .map(|(key, (_, two_texts, mut runs))| {
+                // `[7]` and `[7.0]`, of one key, were two: its runs go on in the order
+                // that they began in, and those that began together in that of the texts.
+                if two_texts {
+                    runs.sort_by_key(|run| run.event_time_started_at);
+                    for run in &mut runs {
+                        run.seq = Run::next_seq();
+                    }
+                }
+                (key, runs.into())
+            });
+        self.partitioned_runs = partitions.collect();
 
         self.watermark = cp
             .watermark_ns
@@ -466,14 +477,14 @@ impl SaseCheckpointExt for SaseEngine {
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();
         // Each index on or off as it was, whatever the number of runs now.
-        let indexed: Option<FxHashSet<&str>> = cp
-            .indexed_partitions
-            .as_ref()
-            .map(|texts| texts.iter().map(String::as_str).collect());
+        let indexed: Option<FxHashSet<_>> = cp.indexed_partitions.as_ref().map(|texts| {
+            let keys = texts
+                .iter()
+                .map(|text| persistence::partition_key_from_text(text));
+            keys.filter_map(Result::ok).collect()
+        });
         self.restore_predicate_indexes(cp.run_index_on, |key| {
-            indexed
-                .as_ref()
-                .map(|texts| texts.contains(key.snapshot_text().as_str()))
+            indexed.as_ref().map(|keys| keys.contains(key))
         });
     }
 }

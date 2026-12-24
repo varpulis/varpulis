@@ -1111,8 +1111,9 @@ impl JoinBuffer {
     /// snapshot wrote, in the order the join took them, each at the time
     /// the event carries. A snapshot that gives a source no clock, as one
     /// written before the join kept them, gives it the latest time of the
-    /// source's events it holds. A snapshot written before keys had a kind
-    /// can file one key under two texts: that key holds its events in time
+    /// source's events it holds. A snapshot of an earlier version can file
+    /// one key under two texts, `[7]` and `[7.0]`, or `7` and `7.0` when it was
+    /// written before keys had a kind: that key holds its events in time
     /// order, those of one time in the order of the texts. The events of a
     /// source the join does not read are left out.
     ///
@@ -1136,7 +1137,8 @@ impl JoinBuffer {
 
         // Each event is filed under the key its own join field gives: a
         // snapshot written before keys had a kind filed `7` and `"7"` under
-        // one text.
+        // one text, and one of an earlier version can file `[7]` and `[7.0]`,
+        // one key, under two.
         for (s, source) in self.sources.iter().enumerate() {
             let field = self.join_keys.get(source).cloned();
             let mut keyed_buffer: KeyedEventBuffer = FxHashMap::default();
@@ -1511,10 +1513,11 @@ mod tests {
         assert_eq!(joined.get("A.k"), Some(&Value::Int(7)));
     }
 
-    /// `[7]` and `[7.0]` are two keys that print alike. A snapshot filed
-    /// each under the printed key, so a restore kept one of them (R3).
+    /// `[7]` and `[7.0]` are one key. A snapshot written when they were two
+    /// holds their events under two texts: a restore files them all under the
+    /// key, in the order of their times.
     #[test]
-    fn a_snapshot_keeps_two_keys_that_print_alike() {
+    fn a_key_that_a_snapshot_holds_under_two_texts_is_one() {
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());
@@ -1522,21 +1525,33 @@ mod tests {
         let mut buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
         let keyed = |ty: &str, seven: Value, x: i64| {
             Event::new(ty)
+                .with_timestamp(DateTime::from_timestamp(1_795_946_401 + x, 0).unwrap())
                 .with_field("k", Value::array(vec![seven]))
                 .with_field("x", x)
         };
-        buffer.add_event("A", keyed("A", Value::Int(7), 1));
+        for x in [1, 3, 4] {
+            buffer.add_event("A", keyed("A", Value::Int(7), x));
+        }
         buffer.add_event("A", keyed("A", Value::Float(7.0), 2));
-        let (cp, events) = saved(&buffer);
-        assert_eq!(cp.buffers["A"].len(), 2, "two keys, two entries");
+        let (mut cp, events) = saved(&buffer);
+        let side = cp.buffers.get_mut("A").unwrap();
+        assert_eq!(side.len(), 1, "one key, one entry");
+        let (text, mut held) = side.drain().next().unwrap();
+        let of_the_floats = held.remove(1);
+        side.insert(text.replace("i7;", "f7.0;"), vec![of_the_floats]);
+        side.insert(text, held);
 
-        let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
-        restored.restore(&cp, &events);
-        for (seven, x) in [(Value::Int(7), 1), (Value::Float(7.0), 2)] {
-            let joined = restored
-                .add_event("B", keyed("B", seven.clone(), 0))
-                .unwrap_or_else(|| panic!("{seven:?} joins"));
-            assert_eq!(joined.get("A.x"), Some(&Value::Int(x)), "{seven:?}");
+        for seven in [Value::Int(7), Value::Float(7.0)] {
+            let mut restored =
+                JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
+            restored.restore(&cp, &events);
+            let (again, listed) = saved(&restored);
+            let xs = again.buffers["A"].values().next().unwrap().iter();
+            let xs = xs.map(|(_, held)| held.of(&listed).get_int("x"));
+            assert_eq!(xs.collect::<Vec<_>>(), [1, 2, 3, 4].map(Some));
+            let joined = restored.add_event("B", keyed("B", seven.clone(), 5));
+            let joined = joined.unwrap_or_else(|| panic!("{seven:?} joins"));
+            assert_eq!(joined.get("A.x"), Some(&Value::Int(4)), "{seven:?}");
         }
     }
 
@@ -1978,9 +1993,9 @@ mod tests {
     }
 
     /// Key 1 took its events at 10 s then at 5 s: a restore keeps that
-    /// order, and a B joins the one taken last. A snapshot written before
-    /// keys had a kind filed `7` and `7.0`, one key, under two texts: that
-    /// key holds its events in time order.
+    /// order, and a B joins the one taken last. A key that a snapshot of an
+    /// earlier version files under two texts holds its events in time order:
+    /// `[7]` and `[7.0]`, or, as here, `7` and `7.0` before keys had a kind.
     #[test]
     fn a_restore_keeps_the_order_the_join_took_each_keys_events_in() {
         let mut join = keyed_join(1000);

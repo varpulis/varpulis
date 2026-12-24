@@ -6,7 +6,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use crate::arith::integral;
+use crate::arith::{integral, order};
 use crate::event::{every_event_has, Event};
 use crate::value::{FxIndexMap, Value, LONG_TEXT};
 
@@ -16,18 +16,10 @@ const TYPED: char = '\u{1}';
 
 /// The value of an event's key field, as the key of its partition.
 ///
-/// Two events share a partition when `==` calls their keys equal. An
-/// integral float is the integer it equals, as `==` compares an `int` with
-/// a `float` by value: `7` and `7.0` are one key. Any other value is kept as
-/// it is: `7` and `"7"` are two keys, as are `true` and `"true"`, or `null`
-/// and `"null"`; the elements of an array or a map compare as `==` compares
-/// them there, without widening, so `[7]` and `[7.0]` are two keys. Every
-/// NaN is one key, as `==` holds between two of them.
-///
-/// One difference with `==`, past 2^53, where a float no longer holds every
-/// integer: `==` rounds an `int` to the nearest `float` before it compares
-/// them, and a key does not. An `int` key and a `float` key are one key only
-/// when they are the same number.
+/// Two events share a partition when `==` holds between their keys
+/// ([`Value::vpl_eq`]): `7` and `7.0` are one key, and so are `[7]` and
+/// `[7.0]`, at any depth; `7` and `"7"` are two, as are `true` and `"true"`, or
+/// `null` and `"null"`. Every NaN is one key.
 ///
 /// Keys are ordered, so that windows closing together give their results in
 /// one order: by kind (null, bool, number, string, timestamp, duration,
@@ -40,7 +32,7 @@ pub struct PartitionKey(Held);
 /// The value of a key. Most are strings or integers, cloned and compared at
 /// each event: a [`PartitionKey`] looks for these two first, one test for
 /// each, and leaves the others to functions out of line.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum Held {
     /// Hashed and compared as it is, each time.
     Plain(Value),
@@ -50,10 +42,22 @@ enum Held {
     Hashed(Box<Hashed>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct Hashed {
     hash: u64,
     value: Value,
+}
+
+/// Two equal keys are both held plain or both with their hash: they have as
+/// many elements.
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Plain(a), Self::Plain(b)) => a.vpl_eq(b),
+            (Self::Hashed(a), Self::Hashed(b)) => a.hash == b.hash && a.value.vpl_eq(&b.value),
+            _ => false,
+        }
+    }
 }
 
 impl Held {
@@ -184,8 +188,7 @@ impl PartitionKey {
         match (value, &self.0) {
             (Value::Str(v), Held::Plain(Value::Str(k))) => v == k,
             (Value::Int(v), Held::Plain(Value::Int(k))) => v == k,
-            (Value::Float(f), _) => *self == Self::from_value(Value::Float(*f)),
-            (v, _) => v == self.value(),
+            (v, _) => v.vpl_eq(self.value()),
         }
     }
 
@@ -205,9 +208,8 @@ impl PartitionKey {
     /// The text a snapshot files the partition under: one per key, and
     /// never the same for two keys. A string is its own text, any other key
     /// a mark, a letter for its kind and the value. A timestamp, a duration,
-    /// an array or a map is written whole, each part with its kind, so that
-    /// `[7]` and `[7.0]`, which print alike, are two texts. A string that
-    /// starts with the mark is written as such a key.
+    /// an array or a map is written whole, each part with its kind. A string
+    /// that starts with the mark is written as such a key.
     pub fn snapshot_text(&self) -> String {
         match self.value() {
             Value::Str(s) if !s.starts_with(TYPED) => s.to_string(),
@@ -291,11 +293,10 @@ enum Unread {
 }
 
 /// Write `value` whole at the end of `text`, each part with a letter for
-/// its kind, so that two values `==` calls different never write the same
-/// text: `i7;` and `f7.0;` are two. A string, and a map's names, go with
-/// their length. Every NaN writes one text, and so do the two zeros, and a
-/// map whatever the order of its entries, as `==` holds between them.
-/// [`read_whole`] reads it back.
+/// its kind, so that two values write one text when `==` holds between them,
+/// and only then: a float that is a whole number is written as the integer it
+/// equals, and a map in the order of its names. A string, and a map's names,
+/// go with their length. [`read_whole`] reads it back.
 fn write_whole(value: &Value, text: &mut String) {
     use std::fmt::Write as _;
     // Writing to a `String` does not fail.
@@ -303,10 +304,12 @@ fn write_whole(value: &Value, text: &mut String) {
         Value::Null => text.write_str("z"),
         Value::Bool(b) => write!(text, "b{};", u8::from(*b)),
         Value::Int(n) => write!(text, "i{n};"),
-        Value::Float(f) if f.is_nan() => text.write_str("fNaN;"),
-        Value::Float(f) if *f == 0.0 => text.write_str("f0;"),
-        // The shortest text that reads back as the same float.
-        Value::Float(f) => write!(text, "f{f:?};"),
+        Value::Float(f) => match integral(*f) {
+            Some(n) => write!(text, "i{n};"),
+            // The shortest text that reads back as the same float, and one
+            // for every NaN.
+            None => write!(text, "f{f:?};"),
+        },
         Value::Str(s) => write!(text, "s{}:{s}", s.len()),
         Value::Timestamp(ns) => write!(text, "t{ns};"),
         Value::Duration(ns) => write!(text, "d{ns};"),
@@ -496,9 +499,9 @@ fn takes_at_most(most: usize, value: &Value) -> Option<usize> {
     }
 }
 
-/// An order on values that agrees with their equality: the values
-/// `PartialEq` calls equal compare equal, and no others do. A list or a map
-/// that both hold is equal at once.
+/// An order on values that agrees with [`Value::vpl_eq`]: the values it holds
+/// equal compare equal, and no others do. A list or a map that both hold is
+/// equal at once.
 fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Array(x), Value::Array(y)) if Arc::ptr_eq(x, y) => Ordering::Equal,
@@ -507,11 +510,9 @@ fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Float(x), Value::Float(y)) => compare_floats(*x, *y),
-        // An int and a float of one value are two values: the int first.
-        (Value::Int(i), Value::Float(f)) => compare_int_float(*i, *f).then(Ordering::Less),
-        (Value::Float(f), Value::Int(i)) => {
-            compare_int_float(*i, *f).reverse().then(Ordering::Greater)
-        }
+        // A NaN comes after every number.
+        (Value::Int(n), Value::Float(f)) => order(*n, *f).unwrap_or(Ordering::Less),
+        (Value::Float(f), Value::Int(n)) => order(*n, *f).unwrap_or(Ordering::Less).reverse(),
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Duration(x), Value::Duration(y)) => x.cmp(y),
@@ -555,8 +556,8 @@ const fn rank(value: &Value) -> u8 {
     }
 }
 
-/// Floats by value, as `PartialEq` compares them: every NaN is one value,
-/// after all the others, and the two zeros are one.
+/// Floats by value: every NaN is one, after all the others, and so are the
+/// two zeros.
 fn compare_floats(x: f64, y: f64) -> Ordering {
     match (x.is_nan(), y.is_nan()) {
         (true, true) => Ordering::Equal,
@@ -564,26 +565,6 @@ fn compare_floats(x: f64, y: f64) -> Ordering {
         (false, true) => Ordering::Less,
         (false, false) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
     }
-}
-
-/// An int against a float by their exact values, with no rounding: a NaN
-/// comes after every number.
-fn compare_int_float(i: i64, f: f64) -> Ordering {
-    if f.is_nan() || f >= 9_223_372_036_854_775_808.0 {
-        return Ordering::Less;
-    }
-    if f < -9_223_372_036_854_775_808.0 {
-        return Ordering::Greater;
-    }
-    let whole = f.trunc();
-    // In range, so the conversion is exact.
-    i.cmp(&(whole as i64)).then(if f > whole {
-        Ordering::Less
-    } else if f < whole {
-        Ordering::Greater
-    } else {
-        Ordering::Equal
-    })
 }
 
 #[cfg(test)]
@@ -628,11 +609,13 @@ mod tests {
             Value::Float(-f64::NAN),
             Value::Float(f64::INFINITY),
             Value::Float(f64::NEG_INFINITY),
-            Value::Int(9_007_199_254_740_992),
-            Value::Float(9_007_199_254_740_992.0),
+            Value::Int(1 << 53),
+            Value::Float((1_i64 << 53) as f64),
+            Value::Int((1 << 53) + 1),
             Value::Int(i64::MIN),
-            Value::Float(-9_223_372_036_854_775_808.0),
-            Value::Float(9_223_372_036_854_775_808.0),
+            Value::Float(i64::MIN as f64),
+            Value::Int(i64::MAX),
+            Value::Float(i64::MAX as f64),
             Value::str(""),
             Value::str("\u{1}n7"),
             Value::Timestamp(7),
@@ -641,6 +624,9 @@ mod tests {
             Value::array(vec![Value::Float(7.0)]),
             Value::array(vec![Value::str("7")]),
             Value::array(vec![Value::Int(7), Value::Int(8)]),
+            Value::array(vec![Value::Float(7.0), Value::Float(8.5)]),
+            Value::array(vec![Value::Int((1 << 53) + 1)]),
+            Value::array(vec![Value::Float((1_i64 << 53) as f64)]),
             map(&[("a", Value::Int(7)), ("b", Value::Int(8))]),
             map(&[("b", Value::Int(8)), ("a", Value::Int(7))]),
             map(&[("a", Value::Float(7.0)), ("b", Value::Int(8))]),
@@ -650,6 +636,8 @@ mod tests {
             long_list(PLAIN, 1),
             long_list(PLAIN + 1, 0),
             long_list(PLAIN + 1, 1),
+            Value::array(vec![Value::Float(7.0); PLAIN + 1]),
+            Value::array(vec![Value::Int(7); PLAIN + 1]),
             Value::array(vec![Value::from("x".repeat(PLAIN * LONG_TEXT))]),
             long_map(0..=PLAIN as i64),
             long_map((0..=PLAIN as i64).rev()),
@@ -710,11 +698,10 @@ mod tests {
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
     }
 
-    /// An int past 2^53 and a float: `==` rounds the int, a key does not.
-    fn past_two_to_the_53(a: &Value, b: &Value) -> bool {
-        let far = |v: &Value| matches!(v, Value::Int(i) if i.unsigned_abs() > 1 << 53);
-        let float = |v: &Value| matches!(v, Value::Float(_));
-        (far(a) && float(b)) || (far(b) && float(a))
+    fn hash_of(value: &impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[test]
@@ -722,14 +709,13 @@ mod tests {
         let values = edges();
         for a in &values {
             for b in &values {
-                if past_two_to_the_53(a, b) {
-                    continue;
+                let keys = [a, b].map(PartitionKey::of);
+                assert_eq!(keys[0] == keys[1], a.vpl_eq(b), "{a:?} and {b:?}");
+                assert_eq!(keys[0].is_key_of(b), a.vpl_eq(b), "{a:?} and {b:?}");
+                if a.vpl_eq(b) {
+                    assert_eq!(hash_of(a), hash_of(b), "{a:?} and {b:?}");
+                    assert_eq!(hash_of(&keys[0]), hash_of(&keys[1]), "{a:?} and {b:?}");
                 }
-                assert_eq!(
-                    PartitionKey::of(a) == PartitionKey::of(b),
-                    a.vpl_eq(b),
-                    "{a:?} and {b:?}"
-                );
             }
         }
     }
@@ -753,18 +739,6 @@ mod tests {
             assert_eq!(read(false).is_none(), a.is_walked(), "{a:?}");
             assert_eq!(PartitionKey::read_paid(&event, "other", |_| true), None);
         }
-    }
-
-    #[test]
-    fn past_two_to_the_53_an_int_and_a_float_are_one_key_only_as_one_number() {
-        let int = Value::Int(9_007_199_254_740_993);
-        let float = Value::Float(9_007_199_254_740_992.0);
-        assert!(int.vpl_eq(&float), "`==` rounds the int");
-        assert_ne!(PartitionKey::of(&int), PartitionKey::of(&float));
-        assert_eq!(
-            PartitionKey::of(&Value::Int(1 << 60)),
-            PartitionKey::of(&Value::Float((1_i64 << 60) as f64))
-        );
     }
 
     #[test]
@@ -823,11 +797,11 @@ mod tests {
         assert_eq!(PartitionKey::of(&Value::str("u")).snapshot_text(), "u");
     }
 
-    /// R3: `[7]` and `[7.0]` are two keys that print alike, and so are two
-    /// timestamps in one second. Each key keeps a text of its own, and
-    /// comes back from it as it was.
+    /// Each key has one text, `[7]` and `[7.0]` that of one key, and no two
+    /// keys have the same, as two timestamps in one second print. It comes
+    /// back from it as it was.
     #[test]
-    fn two_keys_that_print_alike_keep_two_snapshot_texts() {
+    fn each_key_has_one_snapshot_text_of_its_own() {
         let mut values = edges();
         values.extend([
             map(&[("a", Value::array(vec![Value::Int(1)]))]),

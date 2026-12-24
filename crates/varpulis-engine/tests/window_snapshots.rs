@@ -4,6 +4,7 @@
 //! millisecond of a window's edge, which a snapshot keeps to the
 //! nanosecond.
 
+use serde_json::{from_slice, Value as Json};
 use varpulis_engine::{CompileOptions, Program};
 
 const TUMBLING: &str = "event T:\n    k: int\n\n\
@@ -253,4 +254,42 @@ fn restored_partitions_close_their_windows_in_the_same_order() {
     let (never, back) = both(PARTITIONED_SLIDING, &events, 6);
     assert_eq!(never[0], gives(&["k=2 n=2", "k=1 n=2"], 0));
     assert_eq!(back, never);
+}
+
+/// windows-aggregations.md, "Partitioned Windows": "A count window holds a key
+/// while it holds an event of it". So does a program restored from a snapshot
+/// that holds a key without one.
+#[test]
+fn a_count_window_holds_the_keys_of_the_events_it_holds() {
+    let src = "stream W = T\n    .partition_by(k)\n    .window(2)\n    \
+               .aggregate(n: count())\n    .emit(k: k, n: n)\n";
+    let taken = |p: &mut Program| -> Json { from_slice(&p.snapshot().unwrap()).unwrap() };
+    let keys = |snapshot: &Json| -> Vec<String> {
+        let windows = snapshot["window_states"]["W"]["partitions"].as_object();
+        let mut keys: Vec<String> = windows.unwrap().keys().cloned().collect();
+        keys.sort();
+        // The text of a key that is no string starts with a mark.
+        let texts = keys.iter().map(|key| key[1..].to_string());
+        texts.collect()
+    };
+    let mut p = compile(src);
+    let events: [(i64, &[&str], &[&str]); 5] = [
+        (1, &[], &["n1"]),
+        (2, &[], &["n1", "n2"]),
+        (1, &["k=1 n=2"], &["n2"]),
+        (1, &[], &["n1", "n2"]),
+        (2, &["k=2 n=2"], &["n1"]),
+    ];
+    for (k, given, held) in events {
+        assert_eq!(feed(&mut p, k, "00"), gives(given, 0));
+        assert_eq!(keys(&taken(&mut p)), held);
+    }
+
+    let mut emptied = taken(&mut p);
+    let windows = &mut emptied["window_states"]["W"]["partitions"];
+    windows["\u{1}n1"]["events"] = Json::Array(Vec::new());
+    emptied["events"] = Json::Array(Vec::new());
+    let mut back = compile(src);
+    back.restore(emptied.to_string().as_bytes()).unwrap();
+    assert!(keys(&taken(&mut back)).is_empty());
 }
