@@ -3045,6 +3045,26 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
                 .to_string(),
             "`Order` and `A` both read `Order` events",
         ),
+        // Through another stream with no operator: from the type, or from a
+        // stream with one.
+        (
+            "stream A = Order\nstream B = A\nstream J = join(A, B)\n    .on(A.id == B.id)\n    \
+             .window(1m)\n"
+                .to_string(),
+            "`A` and `B` both read `Order` events with no operator",
+        ),
+        (
+            "stream J = join(Order, C)\n    .on(Order.id == C.id)\n    .window(1m)\n\
+             stream C = B\nstream B = A\nstream A = Order\n"
+                .to_string(),
+            "`Order` and `C` both read `Order` events",
+        ),
+        (
+            "stream O = Order.where(n > 0)\nstream A = O\nstream B = A\n\
+             stream J = join(B, A)\n    .on(A.id == B.id)\n    .window(1m)\n"
+                .to_string(),
+            "`B` and `A` both read `O` events with no operator",
+        ),
         // Two sources read `Order`: which one `Order.id` keys is not said.
         (
             "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
@@ -3613,10 +3633,10 @@ fn comparing_with_null_is_refused() {
 #[test]
 fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
     use varpulis_core::ast::{Stmt, StreamSource};
-    use varpulis_core::validate::join::{declared_read, second_names};
+    use varpulis_core::validate::join::{second_names, Reads};
     let names = |vpl: &str| -> Vec<Option<String>> {
         let program = parse(vpl).expect(vpl);
-        let (join, above) = program.statements.split_last().expect(vpl);
+        let join = program.statements.last().expect(vpl);
         let Stmt::StreamDecl {
             source: StreamSource::Join(clauses),
             ..
@@ -3624,7 +3644,8 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
         else {
             panic!("no join last: {vpl}");
         };
-        second_names(clauses, &|name| declared_read(above, name, &|_| false))
+        let reads = Reads::of(&program);
+        second_names(clauses, &|name| reads.get(name))
     };
     let some = |name: &str| Some(name.to_string());
     for (vpl, expected) in [
@@ -3641,6 +3662,12 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
         ),
         (
             "stream P1 = Payment.where(amount > 0)\nstream P2 = P1.where(amount < 9)\n\
+             stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
+            vec![None, some("P1")],
+        ),
+        // Of a chain of streams with no operator, the one it reads itself.
+        (
+            "stream P1 = Payment\nstream P2 = P1\n\
              stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
             vec![None, some("P1")],
         ),
@@ -3856,6 +3883,26 @@ fn a_setting_of_a_join_source_with_no_operator_is_refused() {
                 "`.watermark()` on `O` would not apply to this join: `O` has no operator, so the \
                  join takes `Order` events as they come",
             ),
+        ),
+        (
+            "a lateness on a plain stream that a plain source reads",
+            join(
+                "stream First = Order\n    .allowed_lateness(5s)\nstream O = First\n",
+                "",
+            ),
+            Some(
+                "`.allowed_lateness()` on `First` would not apply to this join: `First` has no \
+                 operator, so the join takes `Order` events as they come",
+            ),
+        ),
+        (
+            "a watermark above a stream with an operator, which a plain source reads",
+            join(
+                "stream First = Order\n    .watermark(out_of_order: 10s)\n\
+                 stream Big = First.where(n > 0)\nstream O = Big\n",
+                "",
+            ),
+            None,
         ),
         (
             "a watermark on a source with an operator",
@@ -4074,12 +4121,12 @@ fn e045_names_the_type_that_a_closure_reads_through_a_filter() {
     }
 }
 
-/// A stream that closes on the clock, a time window or a pattern that time
-/// completes, reads no session window whose events go on, through any chain
-/// of streams (E017). The message names both streams and asks for an
-/// `.aggregate()` after the session window. A session window with one is
-/// read as any window; a join, a count window and a stream that only emits
-/// read one whose events go on.
+/// A stream that closes on the clock, a time window, a pattern that time
+/// completes or an outer join, reads no session window whose events go on,
+/// through any chain of streams (E017). The message names both streams and
+/// asks for an `.aggregate()` after the session window. A session window with
+/// one is read as any window; an inner join, a count window and a stream that
+/// only emits read one whose events go on.
 #[test]
 fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on() {
     const VISITS: &str = "stream Visits = Click\n    .window(session: 5m)\n";
@@ -4103,6 +4150,14 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
                  stream W = C\n    .window(session: 1m)\n    .aggregate(m: count())\n"
             ),
             "W",
+        ),
+        // An outer join, which gives an event alone once nothing can match it.
+        (
+            format!(
+                "{VISITS}stream J = left_join(Buy, Visits)\n    .on(Buy.u == Visits.u)\n    \
+                 .window(1m)\n    .emit(u: Buy.u)\n"
+            ),
+            "J",
         ),
         // Through a join.
         (
@@ -4525,7 +4580,7 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
             }
         }
     }
-    assert_eq!(read, 4 * 2 * 11);
+    assert_eq!(read, 4 * 2 * CLOCK_READERS.len());
 }
 
 /// A stream that reads its own events is refused as a circle (E042), and
@@ -4680,8 +4735,9 @@ fn a_count_window_whose_events_go_on_is_read_through_a_process_by_no_stream_on_t
 /// E017 as the second item: windows of time, by key or not, a session by
 /// key, a window held back by a watermark, through a stream that only
 /// emits and a count window, through a join, through a type a stream emits,
-/// both absences, a trend under `.longest()` and a trend operator.
-const CLOCK_READERS: [(&str, &str); 11] = [
+/// both absences, a trend under `.longest()` and a trend operator, and the
+/// three outer joins, the one that keeps the other side too.
+const CLOCK_READERS: [(&str, &str); 14] = [
     ("stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n", "W"),
     (
         "stream W = Visits\n    .partition_by(u)\n    .window(1m, sliding: 30s)\n    .aggregate(n: count())\n",
@@ -4737,15 +4793,32 @@ const CLOCK_READERS: [(&str, &str); 11] = [
          .within(10m)\n    .emit(u: first.u)\n",
         "R",
     ),
+    // Outer joins, which give an event alone once nothing can match it.
+    (
+        "stream J = left_join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+         .emit(u: Visits.u)\n",
+        "J",
+    ),
+    (
+        "stream J = right_join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+         .emit(u: Buy.u)\n",
+        "J",
+    ),
+    (
+        "stream F = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n\
+         stream J = full_join(Buy, F)\n    .on(Buy.u == F.u)\n    .window(1m)\n    \
+         .emit(u: Buy.u)\n",
+        "J",
+    ),
 ];
 
 /// A count window whose events go on, with no `.aggregate()` after it,
 /// sliding or not, by key or not, is read by no stream that closes on the
-/// clock, a time window or a pattern that time completes, through any chain
-/// of streams (E017), as a session window whose events go on is not. The
-/// message names both streams and the window, and asks for an
-/// `.aggregate()` after it. With one, the window is read as any window; a
-/// join, a pattern that time does not complete, a count window and a
+/// clock, a time window, a pattern that time completes or an outer join,
+/// through any chain of streams (E017), as a session window whose events go
+/// on is not. The message names both streams and the window, and asks for an
+/// `.aggregate()` after it. With one, the window is read as any window; an
+/// inner join, a pattern that time does not complete, a count window and a
 /// stream that only emits read one whose events go on.
 #[test]
 fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() {
@@ -4797,7 +4870,7 @@ fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() 
             }
         }
     }
-    assert_eq!(refused, 88);
+    assert_eq!(refused, 4 * 2 * CLOCK_READERS.len());
     let (count, keyed) = (COUNTS[0].0, COUNTS[2].0);
     let accepted = [
         "stream Visits = Click\n    .window(10)\n    .aggregate(n: count())\n    .emit(n: n)\n\

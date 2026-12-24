@@ -63,6 +63,8 @@ pub(super) struct Around<'p> {
     /// The names each stream's events give fields under, for a join that
     /// reads it ([`varpulis_core::validate::join::carried_names`]).
     pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
+    /// What each stream reads, as a join takes it.
+    pub reads: varpulis_core::validate::join::Reads,
     pub topics: output::DeclaredTopics<'p>,
     /// The names of which the program reads every event a step took
     /// ([`super::sequence_analysis::read_whole`]).
@@ -107,7 +109,7 @@ impl Engine {
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
         // top of the other as on any stream.
-        let mut delay = Duration::zero();
+        let (mut delay, mut late_by) = (Duration::zero(), Duration::zero());
         for op in ops {
             match op {
                 StreamOp::Watermark(args) => {
@@ -147,6 +149,7 @@ impl Engine {
                     // A join judges by itself which events come too late.
                     if matches!(source, StreamSource::Join(_)) {
                         delay += lateness;
+                        late_by += lateness;
                         continue;
                     }
                     self.late_data_configs.insert(
@@ -189,13 +192,7 @@ impl Engine {
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
         // What a source of a join reads, as `check` reads it.
-        let source_of = |source: &str| {
-            varpulis_core::validate::join::declared_read(
-                &around.program.statements,
-                source,
-                &|name| self.patterns.contains_key(name),
-            )
-        };
+        let source_of = |source: &str| around.reads.get(source);
 
         let runtime_source = match source {
             StreamSource::FromConnector {
@@ -269,12 +266,12 @@ impl Engine {
                     name, sources
                 );
                 // A stream with no operator, wherever it is declared, gives
-                // the join the events it reads as they come: the join reads
-                // their type. Any other source gives events of its own name.
+                // the join the events it reads as they come, through others with
+                // none too: the join reads their type. Any other source gives
+                // events of its own name.
                 for source in &sources {
-                    let read = source_of(source)
-                        .filter(|read| read.plain)
-                        .map_or_else(|| source.clone(), |read| read.reads);
+                    let read = source_of(source);
+                    let read = read.map_or_else(|| source.clone(), |read| read.takes);
                     self.router.add_route(&read, name);
                     event_type_to_source.insert(read, source.clone());
                 }
@@ -386,7 +383,8 @@ impl Engine {
                 .with_join_type(join_type)
                 .with_second_names(second_names)
                 .with_carried_names(&carried)
-                .with_delay(delay);
+                .with_delay(delay)
+                .with_lateness(late_by);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,

@@ -2248,12 +2248,15 @@ fn a_source_of_a_join_alone_has_no_value() {
         ));
     }
     check(rows);
-    // The orders that nobody has paid, as the hint writes them.
+    // The orders that nobody has paid, as the hint writes them: that of
+    // `EVENTS` has been, and one of another key has not.
     let unpaid = format!("stream S = left_{OF_TYPES}    .where(B is null)\n    .emit(x: A.v)\n");
     let followed = followed(&unpaid, "B is null");
+    let unmatched = ("A", r#""k": "z", "v": 3.0"#);
+    let events = [&[unmatched], EVENTS].concat();
     assert_eq!(
-        results(&followed, EVENTS),
-        [json!({ "x": 5.0 })],
+        results(&followed, &events),
+        [json!({ "x": 3.0 })],
         "{followed}"
     );
     // `==` and `!=` with `null`, once, and by the same key.

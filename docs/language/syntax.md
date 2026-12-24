@@ -856,8 +856,8 @@ it names that type, and a host finds it in `Emit::event`.
 
 A stream that reads that type is below the stream that emits it, as when
 it reads the stream by its name. Its clock waits for the types feeding the
-stream above, and the windows and the absences above close first, so what
-they give reaches it before its own windows and absences close
+stream above, and the windows, the absences and the outer joins above close
+first, so what they give reaches it before its own windows and absences close
 ([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's
@@ -1088,28 +1088,29 @@ stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 ### Outer Joins
 
 ```vpl
-# LEFT JOIN: every order, at once, and again when its payment arrives
+# LEFT JOIN: every order, with its payment, or alone when none can come any more
 stream WithPayments = left_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: OrderEvent.order_id, paid: PaymentEvent.amount)
 
-# RIGHT JOIN: every payment, at once, and again when its order arrives
+# RIGHT JOIN: every payment, with its order, or alone when none can come any more
 stream AllPayments = right_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: PaymentEvent.order_id, order_amount: OrderEvent.amount)
 
-# FULL JOIN: the events of both sides
+# FULL JOIN: the events of both sides, in pairs or alone
 stream Reconciliation = full_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: OrderEvent.order_id, payment_ref: PaymentEvent.order_id)
 ```
 
-A side with no match gives its key as `null` and none of its other fields:
-test it with `is null`. An outer join has two sources; a third is joined to
-the result.
+An event alone comes out once, when nothing can match it any more, dated at its
+time plus the window. The side with no match gives its key as `null` and none of
+its other fields: test it with `is null`. An outer join has two sources; a
+third is joined to the result.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 
