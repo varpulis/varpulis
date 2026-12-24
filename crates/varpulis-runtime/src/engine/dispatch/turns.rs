@@ -557,6 +557,9 @@ pub(crate) struct Turns {
     /// Where what it gives of the item it read last in this turn comes out
     /// ([`Turn::out`]).
     reached: Option<(DateTime<Utc>, (usize, u64))>,
+    /// What it has read in this turn of the types with a clock of their own
+    /// ([`StepTimes::read_of_own`]).
+    read_of_own: Vec<(Arc<str>, DateTime<Utc>)>,
     /// No more input comes: these are the turns of its end.
     pub(super) end: bool,
     /// At the next event every stream has a turn, whatever its type: one of
@@ -719,6 +722,15 @@ impl Turns {
             let (due, from) = turn.out();
             (given, input, (due, from, Passed::default()))
         }));
+    }
+
+    /// The stream whose turn it is reads an event of the type `ty`, of the time
+    /// `at` ([`Self::read_of_own`]).
+    fn note_read(&mut self, ty: &Arc<str>, at: DateTime<Utc>) {
+        match self.read_of_own.iter_mut().find(|(read, _)| read == ty) {
+            Some((_, last)) => *last = at.max(*last),
+            None => self.read_of_own.push((Arc::clone(ty), at)),
+        }
     }
 
     /// The horizon of the stream in `seat`, once those above it have taken
@@ -1278,6 +1290,7 @@ impl Engine {
             count: 0,
             now: 0,
             reached: None,
+            read_of_own: Vec::new(),
             end: false,
             anew: false,
             inputs: Inputs::default(),
@@ -1472,6 +1485,7 @@ impl Engine {
     ) -> Result<(), EngineError> {
         turns.now = now;
         turns.reached = None;
+        turns.read_of_own.clear();
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
         let by_time = seat.waits || turns.end;
@@ -1709,6 +1723,17 @@ impl Engine {
         // or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
+        // As in a pass, where nothing waits: a close's result finds them no
+        // further than the close, and what an event brings, where they stand.
+        let as_in_a_pass = !turns.end && !turns.seats[turns.now].waits;
+        let closed = (given.turn.from.0 > 0).then_some(given.turn.due);
+        let own = self.step_inputs.as_ref().map(|steps| &steps.own);
+        if as_in_a_pass
+            && own.is_some_and(|own| own.contains(&*given.event.event_type))
+            && !given.event.time_unreadable()
+        {
+            turns.note_read(&given.event.event_type, at);
+        }
         self.through.at_hand(&given.event);
         for &place in given.refused.iter().flat_map(|places| &**places) {
             self.through.refuse(place);
@@ -1722,14 +1747,16 @@ impl Engine {
             seen.through = seen.through.max(at);
         }
         let seen = seat.seen.as_ref();
+        let upto = if as_in_a_pass {
+            closed
+        } else {
+            (seen.is_some() || (result && !turns.end)).then_some(at)
+        };
         let times = StepTimes {
-            upto: if seen.is_some() || (result && !turns.end) {
-                at
-            } else {
-                DateTime::<Utc>::MAX_UTC
-            },
+            upto: upto.unwrap_or(DateTime::<Utc>::MAX_UTC),
             from: turns.end.then_some(at),
             seen,
+            read_of_own: as_in_a_pass.then_some(&*turns.read_of_own),
             ..step_times!(self)
         };
         let routed = output_routed(&self.router, stream);

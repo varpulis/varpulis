@@ -438,6 +438,59 @@ fn at_the_end_the_events_of_sessions_are_read_in_time_order() {
     }
 }
 
+/// A sequence finds the same runs with a stream beside it that waits and
+/// without one. The clock of what a count window or a session passes on moves
+/// with each event that the sequence reads of it: three runs find their event in
+/// one call, and a run is over once an event past its end has come, as here the
+/// run of 73 s, whose session closes after that of 75 and 77 s.
+#[test]
+fn a_sequence_finds_the_same_runs_whatever_stands_beside_it() {
+    let follows = |first: &str| {
+        format!(
+            "stream J = {first} as l -> Q as m\n    .where(l.k == m.k)\n    .within(2s)\n    \
+             .emit(l: l.n, m: m.n)\n"
+        )
+    };
+    let by_three = "stream P = B\n    .window(3)\nstream Q = B\n    .window(3)\n";
+    let by_two = "stream Q = B\n    .window(2)\n";
+    let session = "stream Q = B\n    .partition_by(k)\n    .window(session: 10s)\n";
+    let streams = [
+        (
+            by_three.to_string() + &follows("P"),
+            "1 B k=1 n=1\n25 B k=2 n=2\n70 B k=3 n=3",
+            vec!["J@1 l=1 m=1", "J@25 l=2 m=2", "J@70 l=3 m=3"],
+        ),
+        (
+            by_two.to_string() + &follows("B"),
+            "46 B k=3 n=1\n22 B k=1 n=2",
+            vec!["J@46 l=1 m=1"],
+        ),
+        (
+            session.to_string() + &follows("B"),
+            "73 B k=2 n=1\n75 B k=1 n=2\n77 B k=1 n=3\n82 B k=2 n=4\n107 B k=3 n=5",
+            vec![
+                "J@75 l=2 m=2",
+                "J@77 l=3 m=3",
+                "J@82 l=4 m=4",
+                "J@107 l=5 m=5",
+            ],
+        ),
+    ];
+    let quiet = "pattern Quiet = C as c -> NOT D where k == c.k within 3s\n\
+                 stream Alert = Quiet\n    .emit(k: c.k)\n";
+    let others = |of: &str| {
+        format!(
+            "{quiet}stream Low = {of} as a -> Alert as b\n    .within(20s)\n    .emit(b: b.k)\n"
+        )
+    };
+    for (stream, events, gives) in &streams {
+        for others in ["", &others("J"), &others("Q")] {
+            let program = format!("{stream}{others}");
+            assert_eq!(given(&program, events, &["J"]), *gives, "{program}");
+        }
+    }
+}
+
 /// Past the number of events that may wait, a stream reads them all, then
 /// each as it comes, until the clock of the type it waits for moves. Each event
 /// read before what was due before it counts.

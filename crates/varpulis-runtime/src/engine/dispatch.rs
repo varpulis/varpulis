@@ -343,6 +343,10 @@ pub(super) struct StepTimes<'a> {
     /// stood before the call counts only as far as the stream has read since
     /// that began.
     seen: Option<&'a turns::Seen>,
+    /// For a stream that reads as things come, in its turn: the latest time it
+    /// has read in this call of each type with a clock of its own. A pass moves
+    /// such a clock as the event is read, and the turns as it is given.
+    read_of_own: Option<&'a [(Arc<str>, DateTime<Utc>)]>,
 }
 
 /// The clocks as they stand, for the steps of the patterns of `$engine`,
@@ -358,6 +362,7 @@ macro_rules! step_times {
             upto: DateTime::<Utc>::MAX_UTC,
             from: None,
             seen: None,
+            read_of_own: None,
         }
     };
 }
@@ -371,7 +376,13 @@ impl StepTimes<'_> {
             StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
             StepClock::Own(ty, behind) => {
                 let made = *self.made.get(ty.as_str())?;
-                let made = self.come_to(made, || Moved::first(&self.moved.made, ty));
+                let was = || Moved::first(&self.moved.made, ty);
+                let made = match self.read_of_own {
+                    Some(read) => was().map_or(made, |was| {
+                        Moved::first(read, ty).map_or(was, |read| read.max(was))
+                    }),
+                    None => self.come_to(made, was),
+                };
                 Some(before(made, *behind))
             }
         };
