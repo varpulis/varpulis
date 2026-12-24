@@ -3,6 +3,7 @@
 //! This module contains all the structs, enums and type definitions used by the engine.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -974,7 +975,8 @@ impl StreamProcessResult {
 
 /// A count window per value of a key field, `.partition_by(<field>)`.
 /// Two events share a key when `==` calls their values equal; an event
-/// without the field joins no window, and is counted in `without_key`.
+/// without the field joins no window, and is counted in `without_key`. A key
+/// is held while its window holds an event.
 pub struct PartitionedWindowState {
     pub partition_key: String,
     pub window_size: usize, // For count-based windows
@@ -999,12 +1001,16 @@ impl PartitionedWindowState {
             return None;
         };
 
-        let window = self
-            .windows
-            .entry(key)
-            .or_insert_with(|| CountWindow::new(self.window_size));
-
-        window.add_shared(event)
+        let mut window = match self.windows.entry(key) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(entry) => entry.insert_entry(CountWindow::new(self.window_size)),
+        };
+        let given = window.get_mut().add_shared(event);
+        // A key whose window holds nothing is forgotten.
+        if window.get().current_count() == 0 {
+            window.remove();
+        }
+        given
     }
 }
 

@@ -1694,7 +1694,7 @@ impl Engine {
                             });
                             (key, window)
                         });
-                        pw.windows = windows.collect();
+                        pw.windows = windows.filter(|(_, w)| w.current_count() > 0).collect();
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
                         let (windows, without_key) = wcp.by_key(&pw.partition_key);

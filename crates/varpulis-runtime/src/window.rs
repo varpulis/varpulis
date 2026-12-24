@@ -1405,10 +1405,10 @@ pub struct CountWindow {
 }
 
 impl CountWindow {
-    pub fn new(count: usize) -> Self {
+    pub const fn new(count: usize) -> Self {
         Self {
             count,
-            events: Vec::with_capacity(count),
+            events: Vec::new(),
         }
     }
 
@@ -1498,7 +1498,7 @@ impl SlidingCountWindow {
         Self {
             window_size,
             slide_size,
-            events: VecDeque::with_capacity(window_size),
+            events: VecDeque::new(),
             events_since_emit: 0,
         }
     }
