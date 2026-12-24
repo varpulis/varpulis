@@ -321,13 +321,12 @@ fn fold_arg(arg: Arg) -> Arg {
 const LONGEST_TEXT: usize = 64 * 1024;
 
 /// Try to fold a binary operation on two (possibly constant) operands.
-fn fold_binary(op: BinOp, mut left: Expr, right: Expr) -> Expr {
+fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
     // Two texts that the program writes are one: `P + "[0-9]+"` is a pattern,
     // checked as one when the program loads.
-    if let (BinOp::Add, Expr::Str(a), Expr::Str(b)) = (op, &mut left, &right) {
+    if let (BinOp::Add, Expr::Str(a), Expr::Str(b)) = (op, &left, &right) {
         if a.len() + b.len() <= LONGEST_TEXT {
-            a.push_str(b);
-            return left;
+            return Expr::Str([&**a, b].concat().into());
         }
     }
     // First: try full constant folding (both operands are literals)
@@ -421,7 +420,7 @@ mod tests {
     /// Two texts side by side are one, wherever they stand, up to a length.
     #[test]
     fn texts_are_joined() {
-        let text = |text: &str| Expr::Str(text.to_string());
+        let text = |text: &str| Expr::Str(text.into());
         let join = |left: Expr, right: Expr| fold_expr(bin(BinOp::Add, left, right));
         assert_eq!(join(text("a"), text("b")), text("ab"));
         assert_eq!(join(text(""), text("")), text(""));

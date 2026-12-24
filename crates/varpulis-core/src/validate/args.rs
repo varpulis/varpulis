@@ -247,7 +247,7 @@ fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
             joined(left, parts)?;
             return joined(right, parts);
         }
-        Expr::Str(text) => TopicPart::Text(text.as_str().into()),
+        Expr::Str(text) => TopicPart::Text((**text).into()),
         Expr::Ident(name) => TopicPart::Name(name.as_str().into()),
         e if is_literal(e) => return Err(no_string(&render(e))),
         e => {
@@ -1155,10 +1155,10 @@ mod tests {
                 Expr::Array(vec![Expr::Int(1), Expr::Float(2.5)]),
                 "[1, 2.5]",
             ),
-            (Expr::Str("ab".to_string()), "\"ab\""),
+            (Expr::Str("ab".into()), "\"ab\""),
             // A quote alone, or a backslash at the end, needs single quotes.
-            (Expr::Str("a\"b".to_string()), "'a\"b'"),
-            (Expr::Str("it's\\".to_string()), "'it''s\\'"),
+            (Expr::Str("a\"b".into()), "'a\"b'"),
+            (Expr::Str("it's\\".into()), "'it''s\\'"),
             // A name that is not an identifier, or that the grammar reads
             // as something else, is between backticks; one that is an
             // identifier is as it is.

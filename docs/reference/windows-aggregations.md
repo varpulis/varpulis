@@ -645,7 +645,8 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 - Each key has its own windows, opened by its own events; the stream's
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
-  the other kinds
+  the other kinds. A list or a map of more than 256 elements comes after the
+  shorter ones, and among its like in an order that is the same at each run
 - Each result of `.aggregate()` carries the last instant of its window,
   so the results leave in time order: the earliest last instant first,
   and by key when two windows end together. A join of them judges each at

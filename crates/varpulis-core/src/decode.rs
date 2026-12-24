@@ -11,8 +11,10 @@
 //! - Field names and event types are interned in per-decoder caches, so a
 //!   steady-state stream (same schema on every record) performs zero key
 //!   allocations — each key is an `Arc<str>` clone of the cached entry.
-//! - String values are copied once, straight from the deserializer's borrowed
-//!   slice into the `Box<str>` the [`Value`] keeps.
+//! - A string value is copied once, straight from the deserializer's borrowed
+//!   slice into the `Arc<str>` the [`Value`] shares. The decoder keeps a few
+//!   short ones that come again and again, a status or a host, and shares
+//!   them.
 //! - The resource limits are enforced as it reads
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and
@@ -30,6 +32,7 @@
 //! each source and reuse it for every record.
 
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -48,6 +51,35 @@ const MAX_INTERNED_ENTRIES: usize = 4_096;
 
 /// Keys longer than this are never interned (unlikely to repeat).
 const MAX_INTERNED_KEY_LEN: usize = 128;
+
+/// How many string values a decoder keeps to share: few, for a look at one to
+/// take no longer than the copy it spares.
+const TEXTS_KEPT: usize = 128;
+
+/// A string value longer than this is not kept.
+const MAX_KEPT_TEXT_LEN: usize = 64;
+
+/// How many other values come to the place of a kept one before it gives it up.
+const STAYS: u32 = 16;
+
+/// A field name whose values were not among the kept ones this many times more
+/// than they were has one value in [`TURNS`] looked for.
+const MISSES: u8 = 64;
+const TURNS: u8 = 16;
+
+/// The entries that an object inside an event, or a list, is given room for
+/// before they are read, when it is the first or stands inside another. Any
+/// other is given the room that the last one took, up to the most: a payload
+/// has to fill that room to have it given again. One that fills less than
+/// half of its room gives the rest back once it is read ([`is_too_wide`]): an
+/// event may be held for long.
+const ROOM_GIVEN: usize = 4;
+const MOST_ROOM_GIVEN: usize = 64;
+
+/// Whether `filled` entries leave more than half of a `room` empty.
+const fn is_too_wide(room: usize, filled: usize) -> bool {
+    2 * filled < room
+}
 
 /// The type of an event whose payload names none, up to where
 /// [`EventDecoder::decode_typed_by`] gives it one.
@@ -129,18 +161,50 @@ impl fmt::Display for Cut {
     }
 }
 
+/// A field name that came.
+#[derive(Debug)]
+struct Name {
+    text: Arc<str>,
+    tag: KeyTag,
+    /// The place of the name that came after it last.
+    next: usize,
+    /// How many times more its string values were not among the kept ones than
+    /// they were, up to [`MISSES`]; past it, the turns since the last look.
+    missed: u8,
+}
+
+/// A place for a string value that a decoder shares.
+#[derive(Debug, Default)]
+struct Kept {
+    /// A part of the hash of the value kept, or of the last one that came
+    /// here when none is: one is kept when it comes twice.
+    hash: u32,
+    stays: u32,
+    text: Option<Arc<str>>,
+}
+
 /// Reusable JSON → [`Event`] decoder. One instance for each source; the
 /// interning caches make steady-state decoding key-allocation-free.
 #[derive(Debug)]
 pub struct EventDecoder {
-    /// Field-name cache (all nesting levels share it).
-    keys: FxHashMap<Box<str>, (Arc<str>, KeyTag)>,
+    /// The field names that came, at every nesting level, and the place of
+    /// each among them.
+    names: Vec<Name>,
+    places: FxHashMap<Arc<str>, usize>,
+    /// The place of the last one that came.
+    last: usize,
     /// Event-type cache (`event_type` payload values and the default types
     /// the host gives).
     types: FxHashMap<Box<str>, Arc<str>>,
+    /// The string values it shares, each at the place its hash gives. Empty
+    /// for the first payload: a decoder that reads one keeps none.
+    texts: Vec<Kept>,
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
     capacity_hint: usize,
+    /// The same for the next object inside an event, and for the next list.
+    nested_hint: usize,
+    list_hint: usize,
     /// The first thing a limit cut from the payload being read.
     cut: Option<Cut>,
     /// Whether the payload being read holds a number that may be an integer
@@ -160,9 +224,14 @@ impl EventDecoder {
     /// Create an empty decoder.
     pub const fn new() -> Self {
         Self {
-            keys: FxHashMap::with_hasher(FxBuildHasher),
+            names: Vec::new(),
+            places: FxHashMap::with_hasher(FxBuildHasher),
+            last: 0,
             types: FxHashMap::with_hasher(FxBuildHasher),
+            texts: Vec::new(),
             capacity_hint: 8,
+            nested_hint: ROOM_GIVEN,
+            list_hint: ROOM_GIVEN,
             cut: None,
             past_u64: false,
             inputs_cut: 0,
@@ -244,6 +313,10 @@ impl EventDecoder {
         payload: &[u8],
         hint: TimeHint,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        // The first payload leaves the type of its event.
+        if self.texts.is_empty() && !self.types.is_empty() {
+            self.texts.resize_with(TEXTS_KEPT, Kept::default);
+        }
         let mut decoded = self.read(default_event_type, payload, hint);
         // The JSON reader gives an integer that no `u64` holds as a float,
         // which has lost its last digits, and refuses one past the floats.
@@ -294,16 +367,45 @@ impl EventDecoder {
         self.cut.get_or_insert(cut);
     }
 
+    /// The field name `raw`, shared with the payloads that had it. Names
+    /// mostly come in the order of the payload before: the one that came after
+    /// the last name is looked at first.
     fn intern_key(&mut self, raw: &str) -> (Arc<str>, KeyTag) {
-        if let Some(entry) = self.keys.get(raw) {
-            return entry.clone();
+        let next = self.names.get(self.last).map_or(0, |last| last.next);
+        let place = match self.names.get(next) {
+            Some(name) if *name.text == *raw => next,
+            _ => {
+                let Some(place) = self.place_of(raw) else {
+                    return (Arc::from(raw), classify_key(raw));
+                };
+                self.names[self.last].next = place;
+                place
+            }
+        };
+        self.last = place;
+        let name = &self.names[place];
+        (Arc::clone(&name.text), name.tag)
+    }
+
+    /// The place of the field name `raw`, a new one when it had none. `None`
+    /// for a name that is not interned.
+    fn place_of(&mut self, raw: &str) -> Option<usize> {
+        if let Some(&place) = self.places.get(raw) {
+            return Some(place);
         }
-        let tag = classify_key(raw);
-        let arc: Arc<str> = Arc::from(raw);
-        if raw.len() <= MAX_INTERNED_KEY_LEN && self.keys.len() < MAX_INTERNED_ENTRIES {
-            self.keys.insert(Box::from(raw), (arc.clone(), tag));
+        let place = self.names.len();
+        if raw.len() > MAX_INTERNED_KEY_LEN || place >= MAX_INTERNED_ENTRIES {
+            return None;
         }
-        (arc, tag)
+        let text: Arc<str> = Arc::from(raw);
+        self.names.push(Name {
+            text: Arc::clone(&text),
+            tag: classify_key(raw),
+            next: 0,
+            missed: 0,
+        });
+        self.places.insert(text, place);
+        Some(place)
     }
 
     fn intern_type(&mut self, raw: &str) -> Arc<str> {
@@ -315,6 +417,50 @@ impl EventDecoder {
             self.types.insert(Box::from(raw), arc.clone());
         }
         arc
+    }
+
+    /// The text of a string value of the last field name: the one kept, when
+    /// it is the same. The values of a name that are seldom kept ones, an id
+    /// or a message, are seldom looked for.
+    fn share_text(&mut self, raw: &str) -> Arc<str> {
+        let name = self.names.get_mut(self.last);
+        let Some(name) = name.filter(|_| raw.len() <= MAX_KEPT_TEXT_LEN) else {
+            return Arc::from(raw);
+        };
+        let missed = name.missed;
+        name.missed = if missed == MISSES + TURNS - 1 {
+            MISSES
+        } else {
+            missed + 1
+        };
+        if missed > MISSES || self.texts.is_empty() {
+            return Arc::from(raw);
+        }
+        let hash = FxBuildHasher.hash_one(raw);
+        let kept = &mut self.texts[hash as usize % TEXTS_KEPT];
+        let hash = (hash >> 32) as u32;
+        if kept.hash != hash {
+            if kept.stays > 0 {
+                kept.stays -= 1;
+            } else {
+                (kept.hash, kept.text) = (hash, None);
+            }
+            return Arc::from(raw);
+        }
+        match &kept.text {
+            // Two texts may have one hash: without this comparison, an event
+            // would hold the text of another.
+            Some(text) if **text == *raw => {
+                name.missed = missed.saturating_sub(1);
+                kept.stays = STAYS;
+                Arc::clone(text)
+            }
+            Some(_) => Arc::from(raw),
+            None => {
+                kept.stays = STAYS;
+                Arc::clone(kept.text.insert(Arc::from(raw)))
+            }
+        }
     }
 }
 
@@ -710,7 +856,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
             let truncated = &v[..v.floor_char_boundary(limits::MAX_STRING_VALUE_BYTES)];
             Ok(Some(Value::Str(truncated.into())))
         } else {
-            Ok(Some(Value::Str(v.into())))
+            Ok(Some(Value::Str(self.decoder.share_text(v))))
         }
     }
 
@@ -722,7 +868,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     where
         A: SeqAccess<'de>,
     {
-        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(4).min(64));
+        let room = std::mem::replace(&mut self.decoder.list_hint, ROOM_GIVEN);
+        let mut values = Vec::with_capacity(room);
         let mut seen = 0usize;
         loop {
             if seen >= limits::MAX_ARRAY_ELEMENTS {
@@ -743,6 +890,10 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
                 values.push(v);
             }
         }
+        self.decoder.list_hint = values.len().min(MOST_ROOM_GIVEN);
+        if is_too_wide(values.capacity(), values.len()) {
+            values.shrink_to_fit();
+        }
         Ok(Some(Value::array(values)))
     }
 
@@ -750,8 +901,9 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     where
         A: MapAccess<'de>,
     {
+        let room = std::mem::replace(&mut self.decoder.nested_hint, ROOM_GIVEN);
         let mut nested: IndexMap<Arc<str>, Value, FxBuildHasher> =
-            IndexMap::with_capacity_and_hasher(map.size_hint().unwrap_or(4).min(64), FxBuildHasher);
+            IndexMap::with_capacity_and_hasher(room, FxBuildHasher);
         while let Some((key, _)) = map.next_key_seed(KeySeed {
             decoder: self.decoder,
         })? {
@@ -767,6 +919,10 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
                 nested.insert(key, v);
             }
         }
+        self.decoder.nested_hint = nested.len().min(MOST_ROOM_GIVEN);
+        if is_too_wide(nested.capacity(), nested.len()) {
+            nested.shrink_to_fit();
+        }
         Ok(Some(Value::map(nested)))
     }
 }
@@ -780,6 +936,110 @@ mod tests {
         EventDecoder::new()
             .decode("KafkaEvent", payload.as_bytes())
             .unwrap()
+    }
+
+    /// A list or an object is given the room of the one before it, and keeps
+    /// at most twice what it fills of it.
+    #[test]
+    fn a_short_list_after_a_long_one_gives_its_room_back() {
+        fn widest(value: &Value) -> (usize, usize) {
+            let (room, filled, inside) = match value {
+                Value::Array(items) => {
+                    let inside = items.iter().map(widest).max();
+                    (items.capacity(), items.len(), inside)
+                }
+                Value::Map(entries) => {
+                    let inside = entries.values().map(widest).max();
+                    (entries.capacity(), entries.len(), inside)
+                }
+                _ => return (0, 0),
+            };
+            assert!(room <= 2 * filled, "{filled} in {room}: {value:?}");
+            inside.unwrap_or_default().max((room, filled))
+        }
+        let list = format!("[{}1]", "1, ".repeat(63));
+        let fields: Vec<_> = (0..64).map(|i| format!("\"f{i}\": {i}")).collect();
+        let object = format!("{{{}}}", fields.join(", "));
+        let payload = format!(
+            r#"{{"a": {list}, "b": [1], "c": {list}, "d": [], "e": {object}, "f": {{"x": 1}}, "g": {object}, "h": {{}}, "i": [[1], {{"y": [2, 3]}}], "j": {{"z": {{"y": 1}}}}}}"#
+        );
+        let mut decoder = EventDecoder::new();
+        for _ in 0..3 {
+            let event = decoder.decode("E", payload.as_bytes()).unwrap();
+            let widest = event.data.values().map(widest).max();
+            assert_eq!(widest.unwrap().1, 64);
+        }
+    }
+
+    /// A short text that comes again is shared, in one event and from one to
+    /// the next. What an event nests has the room that the same took in the
+    /// event before it, but for what stands inside it.
+    #[test]
+    fn a_text_that_comes_again_is_shared() {
+        let mut decoder = EventDecoder::new();
+        let long = "x".repeat(MAX_KEPT_TEXT_LEN + 1);
+        let payload = format!(
+            r#"{{"host": "srv-1.example.org", "long": "{long}", "in": {{"a": 1, "host": "srv-1.example.org"}}, "l": [1, 2, 3, 4, 5]}}"#
+        );
+        let mut read = || decoder.decode("E", payload.as_bytes()).unwrap();
+        // It is kept in the second payload, where it comes twice.
+        let events = [read(), read(), read(), read()];
+        let [_, _, first, second] = &events;
+        assert_eq!(first.data, second.data);
+        let text = |value: Option<&Value>| match value {
+            Some(Value::Str(text)) => Arc::clone(text),
+            other => panic!("{other:?}"),
+        };
+        let host = text(first.get("host"));
+        let Some(Value::Map(inside)) = second.get("in") else {
+            panic!("{second:?}");
+        };
+        assert!(Arc::ptr_eq(&host, &text(second.get("host"))));
+        assert!(Arc::ptr_eq(&host, &text(inside.get("host"))));
+        assert!(!Arc::ptr_eq(
+            &text(first.get("long")),
+            &text(second.get("long"))
+        ));
+        assert!(inside.capacity() < 4, "{}", inside.capacity());
+        let Some(Value::Array(items)) = second.get("l") else {
+            panic!("{second:?}");
+        };
+        assert_eq!(items.capacity(), 5);
+        // The first list inside another is given the room of any first one,
+        // which it fills by more than half, and keeps it.
+        let payload = format!(
+            r#"{{"l": [{}1], "deep": [[[1, 2, 3], 2, 3], 2, 3]}}"#,
+            "1, ".repeat(63)
+        );
+        let event = decoder.decode("E", payload.as_bytes()).unwrap();
+        let mut rooms = Vec::new();
+        let mut at = event.get("deep");
+        while let Some(Value::Array(items)) = at {
+            rooms.push(items.capacity());
+            at = items.first();
+        }
+        assert_eq!(rooms, [3, ROOM_GIVEN, ROOM_GIVEN]);
+    }
+
+    /// An id that comes once does not take the place of a status that comes in
+    /// every event.
+    #[test]
+    fn a_text_kept_outlasts_those_that_come_once() {
+        let mut decoder = EventDecoder::new();
+        let mut kept: Option<Arc<str>> = None;
+        for id in 0..1_000 {
+            let payload = format!(r#"{{"id": "event-{id:06}", "status": "not found"}}"#);
+            let event = decoder.decode("E", payload.as_bytes()).unwrap();
+            let want = Value::from(format!("event-{id:06}"));
+            assert_eq!(event.get("id"), Some(&want));
+            let Some(Value::Str(status)) = event.get("status") else {
+                panic!("{event:?}");
+            };
+            assert_eq!(**status, *"not found");
+            let shared = kept.as_ref().map(|kept| Arc::ptr_eq(kept, status));
+            assert!(id < 3 || shared == Some(true), "{id}");
+            kept = Some(Arc::clone(status));
+        }
     }
 
     /// `@timestamp`, then `timestamp` in either form, then `ts`, whatever
@@ -1122,6 +1382,42 @@ mod tests {
         let (ka, _) = a.data.get_key_value("price").unwrap();
         let (kb, _) = b.data.get_key_value("price").unwrap();
         assert!(Arc::ptr_eq(ka, kb));
+    }
+
+    /// Whatever the order its field names and its strings come in, a payload
+    /// is read by a decoder that read others as by one that read none, and
+    /// each name is one text in all of the events.
+    #[test]
+    fn a_decoder_reads_a_payload_as_a_new_one_does() {
+        let mut decoder = EventDecoder::new();
+        let long = "n".repeat(MAX_INTERNED_KEY_LEN + 1);
+        let mut names: FxHashMap<String, Arc<str>> = FxHashMap::default();
+        let mut turn = 7_u32;
+        let mut next = |below: u32| {
+            turn = turn.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (turn >> 16) % below
+        };
+        for id in 0..2_000 {
+            let mut field = || match next(9) {
+                0 => format!(r#""id": "id-{id}""#),
+                1 => format!(r#""{long}": "{long}""#),
+                2 => format!(r#""in": {{"s{}": "value-{:03}"}}"#, next(6), next(3)),
+                3 => format!(r#""l": ["value-{:03}", "v{}"]"#, next(3), next(300)),
+                _ => format!(r#""s{}": "value-{:03}""#, next(6), next(300)),
+            };
+            let fields = [field(), field(), field(), field(), field()].join(", ");
+            let payload = format!("{{{fields}}}");
+            let event = decoder.decode("E", payload.as_bytes()).unwrap();
+            let alone = decode(&payload);
+            assert_eq!(event.data, alone.data, "{payload}");
+            assert_eq!(keys(&event), keys(&alone), "{payload}");
+            for name in event.data.keys().filter(|name| ***name != *long) {
+                let first = names
+                    .entry(name.to_string())
+                    .or_insert_with(|| name.clone());
+                assert!(Arc::ptr_eq(first, name), "{payload}");
+            }
+        }
     }
 
     #[test]

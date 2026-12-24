@@ -973,9 +973,10 @@ impl Trends {
         event: &varpulis_core::Event,
         mode: EmissionMode,
         strategy: SelectionStrategy,
+        evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
         self.site(run.current_state)
-            .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event))
+            .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event, evaluator))
             && self.ends_by(nfa, run, &event.event_type, mode, strategy)
     }
 
@@ -1145,7 +1146,7 @@ impl Offered {
         parts: &EventParts,
     ) {
         let trend = &nfa.states[site.trend];
-        if !of_the_group(trend, run, event) {
+        if !of_the_group(trend, run, event, evaluator) {
             return;
         }
         let base_only = site.waiting || (site.first_is_base && run.took_one_event());
@@ -1183,9 +1184,16 @@ impl Offered {
 
     /// `run` hides `event`, stamped before its latest event: a run of the
     /// event's group at a trend, or waiting for it, keeps its group.
-    fn hidden(&mut self, trends: &Trends, nfa: &Nfa, run: &Run, event: &varpulis_core::Event) {
+    fn hidden(
+        &mut self,
+        trends: &Trends,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) {
         if let Some(site) = trends.site(run.current_state) {
-            if site.first && of_the_group(&nfa.states[site.trend], run, event) {
+            if site.first && of_the_group(&nfa.states[site.trend], run, event, evaluator) {
                 self.group_holds = true;
             }
         }
@@ -2299,7 +2307,7 @@ impl SaseEngine {
             return;
         }
         let key = match &self.partition_by {
-            Some(field) => match PartitionKey::read(event, field) {
+            Some(field) => match key_of(event, field, self.evaluator.as_deref()) {
                 Some(key) => Some(key),
                 // It is of no partition.
                 None => return,
@@ -3089,7 +3097,9 @@ impl SaseEngine {
 
         // Process runs
         if let Some(ref partition_field) = self.partition_by.clone() {
-            let Some(partition_key) = partition_of(&shared_event, partition_field) else {
+            let Some(partition_key) =
+                partition_of(&shared_event, partition_field, self.evaluator.as_deref())
+            else {
                 self.total_runs_completed += completed.len() as u64;
                 self.metrics.record_event_latency(start.elapsed());
                 return completed;
@@ -3201,7 +3211,9 @@ impl SaseEngine {
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
-            let Some(partition_key) = partition_of(&event, partition_field) else {
+            let Some(partition_key) =
+                partition_of(&event, partition_field, self.evaluator.as_deref())
+            else {
                 stats.runs_completed = completed.len();
                 self.total_runs_completed += completed.len() as u64;
                 stats.active_runs = self.total_run_count();
@@ -3328,7 +3340,9 @@ impl SaseEngine {
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
-            let Some(partition_key) = partition_of(&event, partition_field) else {
+            let Some(partition_key) =
+                partition_of(&event, partition_field, self.evaluator.as_deref())
+            else {
                 self.total_runs_completed += completed.len() as u64;
                 return completed;
             };
@@ -3586,7 +3600,7 @@ impl SaseEngine {
             let trend = &self.nfa.states[site.trend];
             let group = |run: &Run| {
                 at(run).is_some_and(|s| s.trend == site.trend)
-                    && same_group(trend, arrivals[one], run)
+                    && same_group(trend, arrivals[one], run, self.evaluator.as_deref())
             };
             let mut mine = Vec::new();
             for other in one..arrivals.len() {
@@ -4386,7 +4400,7 @@ impl SaseEngine {
                 // thing that can promise no such event is coming.
                 if run.event_time_excludes(event.timestamp) {
                     // One run per trend, as in `process_runs_shared`.
-                    if trend && trends.ends_at(nfa, run, &event, mode, strategy) {
+                    if trend && trends.ends_at(nfa, run, &event, mode, strategy, evaluator) {
                         if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                             offered.aside.push(run.seq);
                             continue;
@@ -4410,7 +4424,7 @@ impl SaseEngine {
                 if passes_over(nfa, strategy, run, &event) {
                     if let Some(site) = trends.site(run.current_state) {
                         if ordered && run.hides(event.timestamp) {
-                            offered.hidden(trends, nfa, run, &event);
+                            offered.hidden(trends, nfa, run, &event, evaluator);
                         } else {
                             offered.not_taken(trends, site, nfa, run, &event, evaluator, parts);
                         }
@@ -4432,7 +4446,7 @@ impl SaseEngine {
                         continue;
                     }
                     if trend {
-                        offered.hidden(trends, nfa, run, &event);
+                        offered.hidden(trends, nfa, run, &event, evaluator);
                     }
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
@@ -4774,9 +4788,14 @@ impl SaseEngine {
             // the step it waits for (`keep_aside`).
             if run.event_time_excludes(event.timestamp) {
                 if trend
-                    && self
-                        .trends
-                        .ends_at(&self.nfa, run, &event, mode, self.strategy)
+                    && self.trends.ends_at(
+                        &self.nfa,
+                        run,
+                        &event,
+                        mode,
+                        self.strategy,
+                        self.evaluator.as_deref(),
+                    )
                 {
                     let steps = self.steps.as_ref();
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
@@ -4807,7 +4826,13 @@ impl SaseEngine {
             if passes_over(&self.nfa, self.strategy, run, &event) {
                 if let Some(site) = self.trends.site(run.current_state) {
                     if event_time && run.hides(event.timestamp) {
-                        offered.hidden(&self.trends, &self.nfa, run, &event);
+                        offered.hidden(
+                            &self.trends,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                        );
                     } else {
                         offered.not_taken(
                             &self.trends,
@@ -4840,7 +4865,13 @@ impl SaseEngine {
                     continue;
                 }
                 if trend {
-                    offered.hidden(&self.trends, &self.nfa, run, &event);
+                    offered.hidden(
+                        &self.trends,
+                        &self.nfa,
+                        run,
+                        &event,
+                        self.evaluator.as_deref(),
+                    );
                 }
                 hidden = hidden
                     || could_take(
@@ -5601,7 +5632,7 @@ impl SaseEngine {
             let key = self
                 .partition_by
                 .as_ref()
-                .map(|field| PartitionKey::read(event, field));
+                .map(|field| key_of(event, field, evaluator));
             let judged = !self.runs.is_empty()
                 || match &key {
                     None => self.partitioned_runs.values().any(|p| !p.runs.is_empty()),
@@ -5700,12 +5731,29 @@ impl SaseEngine {
 /// carry has no value, so the event joins no partition. It opens no run and
 /// no run takes it, and it counts among the events a condition could not
 /// judge ([`SaseEngine::total_events_without_value`]).
-fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKey> {
-    let key = PartitionKey::read(event, field);
+fn partition_of(
+    event: &varpulis_core::Event,
+    field: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<PartitionKey> {
+    let key = key_of(event, field, evaluator);
     if key.is_none() {
         crate::predicate::note_without_value();
     }
     key
+}
+
+/// The key `event` has under `partition by field`. A long one is `evaluator`'s
+/// to pay for ([`ExprEvaluator::hashes`]).
+#[inline]
+fn key_of(
+    event: &varpulis_core::Event,
+    field: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<PartitionKey> {
+    PartitionKey::read_paid(event, field, |key| {
+        evaluator.is_none_or(|eval| eval.hashes(key))
+    })
 }
 
 /// Judge `event`, of the type a `.not()` clause forbids, for `run`: cancel

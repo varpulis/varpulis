@@ -94,14 +94,57 @@ fn a_list_or_a_map_nests_64_levels_at_most() {
         assert_eq!(emitted(&mut program, 100), None);
         assert_eq!(program.losses().calls_cut, 1);
 
-        // `push` and `set` hold what they are given one level down.
-        let pushed = emitting(
-            "    var x = []\n    for i in 0..n:\n        x := push([], x)\n    return 1\n",
+        // `push`, `set` and `map` hold what they are given one level down.
+        for wrapped in ["push([], x)", "set([0], 0, x)", "[0].map(j => x)"] {
+            let body = format!(
+                "    var x: any = []\n    for i in 0..n:\n        x := {wrapped}\n    return 1\n"
+            );
+            let mut program = compile(&emitting(&body));
+            assert_eq!(emitted(&mut program, 63), Some(Value::Int(1)), "{wrapped}");
+            assert_eq!(emitted(&mut program, 100), None, "{wrapped}");
+            assert_eq!(program.losses().calls_cut, 1, "{wrapped}");
+        }
+    });
+}
+
+/// What a function builds is paid for, and what it shares is not. A row is an
+/// expression, what an evaluation of it may spend, and what it gives then,
+/// `None` when it is cut. By default, each gives something.
+#[test]
+fn a_function_pays_for_what_it_builds_and_not_for_what_it_shares() {
+    on_stack(2, || {
+        let text = "t".repeat(100_000);
+        let list: Vec<usize> = (0..5_000).rev().collect();
+        let json = format!(
+            r#"{{"n": 1, "s": "{text}", "xs": {list:?}, "a": {{"{text}": 1}}, "b": {{"{text}": 1}}}}"#
         );
-        let mut program = compile(&pushed);
-        assert_eq!(emitted(&mut program, 63), Some(Value::Int(1)));
-        assert_eq!(emitted(&mut program, 100), None);
-        assert_eq!(program.losses().calls_cut, 1);
+        for (expression, budget, wanted) in [
+            // The whole of a text is that text.
+            ("len(substring(s, 0, 100000))", bytes(50_000), Some(100_000)),
+            ("len(to_string(s))", bytes(50_000), Some(100_000)),
+            ("len(substring(s, 0, 90000))", bytes(50_000), None),
+            // 5 000 slots take 120 000 bytes.
+            ("len(xs.filter(x => x >= 0))", bytes(100_000), None),
+            ("len(xs.map(x => 1))", bytes(100_000), None),
+            ("len(pop(xs))", bytes(100_000), None),
+            ("len(sort(xs))", bytes(130_000), None),
+            ("len(flatten([xs, xs]))", bytes(200_000), None),
+            ("len(sliding_pairs(xs))", bytes(300_000), None),
+            // The name in each map is read, and each number emitted.
+            ("a == b", steps(300), None),
+            ("xs", steps(1_000), None),
+        ] {
+            let source = format!("stream S = T\n    .emit(v: {expression}, w: n + 1)\n");
+            let given = |budget| {
+                let mut program = compile_with(&source, budget);
+                let given = emitted_for(&mut program, &json);
+                let cut = u64::from(given.is_none());
+                assert_eq!(program.losses().calls_cut, cut, "{expression}");
+                given
+            };
+            assert!(given(EvalBudget::DEFAULT).is_some(), "{expression}");
+            assert_eq!(given(budget), wanted.map(Value::Int), "{expression}");
+        }
     });
 }
 
@@ -257,6 +300,9 @@ fn a_top_level_variable_whose_value_is_cut_refuses_the_program() {
         // Under the default budget, it loads.
         let mut program = compile(&source);
         assert_eq!(emitted(&mut program, 1), Some(Value::Int(1)));
+        // A list takes a step for each of its numbers once, those that it
+        // took to build.
+        compile(&source.replace("len(range(0, 1000))", "range(0, 600000)"));
         // Past the bytes or the steps of a smaller one, it is refused.
         for (budget, why) in [(bytes(1 << 10), "bytes"), (steps(100), "steps")] {
             let options = CompileOptions::new().eval_budget(budget);
@@ -270,6 +316,67 @@ fn a_top_level_variable_whose_value_is_cut_refuses_the_program() {
                 assert!(message.contains(why), "{message}");
             }
         }
+    });
+}
+
+/// A variable or an aggregate holds a list for the bytes it was built with,
+/// and goes whole into a snapshot or an output: written out in full, it is no
+/// larger than the bytes of an evaluation.
+#[test]
+fn a_value_an_evaluation_gives_is_no_larger_than_its_bytes_written_out_in_full() {
+    on_stack(2, || {
+        let text = "x".repeat(1000);
+        let options = CompileOptions::new().eval_budget(bytes(1 << 20));
+        // A string of 1 000 bytes, and a map whose one name takes them: `most`
+        // places of it fit.
+        for (first, item, most) in [
+            (format!("\"{text}\""), "s", 1000),
+            (format!("set({{}}, \"{text}\", 1)"), "set({}, s, 1)", 800),
+        ] {
+            // Each variable is a list of the one before, twice.
+            let variables = |turns: usize| {
+                let twice = |k| format!("var v{k} = [v{}, v{}]\n", k - 1, k - 1);
+                let twice: String = (1..=turns).map(twice).collect();
+                format!("{HEAD}var v0 = {first}\n{twice}\nstream S = T\n    .emit(v: n)\n")
+            };
+            // 512 places of it, then 1 024.
+            assert!(Program::compile_with(&variables(9), &options).is_ok());
+            let refused = Program::compile_with(&variables(10), &options).err();
+            let message = refused.expect("refused").to_string();
+            assert!(message.contains("'v10'"), "{message}");
+            assert!(message.contains("bytes"), "{message}");
+
+            // A list of it, for a window of one event.
+            let source = format!("event T:\n    n: int\n    s: str\n\nstream S = T\n    .window(1)\n    .aggregate(v: last(range(0, n).map(i => {item})))\n    .emit(v: len(v))\n");
+            let mut program = compile_with(&source, bytes(1 << 20));
+            let t = |n: usize| format!(r#"{{"n": {n}, "s": "{text}"}}"#);
+            let fits = Some(Value::Int(most as i64));
+            assert_eq!(emitted_for(&mut program, &t(most)), fits);
+            assert_eq!(program.losses().calls_cut, 0);
+            program.feed_json("T", t(most + 100).as_bytes()).unwrap();
+            assert_eq!(program.losses().calls_cut, 1);
+            assert_eq!(emitted_for(&mut program, &t(most)), fits);
+            assert_eq!(program.losses().calls_cut, 1);
+        }
+    });
+}
+
+/// The events of one evaluation share a string that each of them holds, and
+/// take at most the bytes of an evaluation all together, each written out in
+/// full: about 1 700 bytes for one of these.
+#[test]
+fn an_evaluation_emits_at_most_its_bytes_written_out_in_full() {
+    on_stack(2, || {
+        let source = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn each(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(each(n, s))\n";
+        let mut program = compile_with(source, bytes(1 << 20));
+        let mut given = |n: usize| {
+            let json = format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
+            let events = program.feed_json("T", json.as_bytes()).unwrap().len();
+            (events, program.losses().calls_cut)
+        };
+        assert_eq!(given(600), (600, 0));
+        assert_eq!(given(700), (0, 1));
+        assert_eq!(given(600), (600, 1));
     });
 }
 

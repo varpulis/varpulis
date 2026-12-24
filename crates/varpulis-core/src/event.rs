@@ -78,31 +78,19 @@ impl Event {
     /// What a program reads under `name`: for `timestamp`, the event's time
     /// in epoch milliseconds, whatever field has that name, and nothing when
     /// it has no usable time; else the field; else, for `event_type`, the
-    /// event's type.
+    /// event's type, whose text the value shares.
     ///
     /// The one reader of a name of an event, for an expression, a condition
     /// and a key alike.
     #[doc(hidden)]
     #[inline]
     pub fn read(&self, name: &str) -> Option<Cow<'_, Value>> {
-        self.read_with(name, |ty| Some(Value::str(ty)))
-    }
-
-    /// [`Self::read`], the text of the event's type built by `text`: called
-    /// for `event_type` alone, on an event that has no such field.
-    #[doc(hidden)]
-    #[inline]
-    pub fn read_with(
-        &self,
-        name: &str,
-        text: impl FnOnce(&str) -> Option<Value>,
-    ) -> Option<Cow<'_, Value>> {
         if name == TIME_KEY {
             return self.time_millis().map(|ms| Cow::Owned(Value::Int(ms)));
         }
         match self.data.get(name) {
             Some(value) => Some(Cow::Borrowed(value)),
-            None if name == TYPE_KEY => text(&self.event_type).map(Cow::Owned),
+            None if name == TYPE_KEY => Some(Cow::Owned(Arc::clone(&self.event_type).into())),
             None => None,
         }
     }
