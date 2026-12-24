@@ -254,6 +254,18 @@ impl Awaited {
         Some(event.timestamp) > passed && self.ty == event.event_type
     }
 
+    /// Whether it holds `event`, then: its condition does not refuse it
+    /// (`may_take`, by state). It holds none placed at a guessed time, as what
+    /// comes before that one is not known.
+    fn holds(
+        &self,
+        event: &SharedEvent,
+        passed: Option<DateTime<Utc>>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) -> bool {
+        self.waits_for(event, passed) && !event.time_unreadable() && may_take(self.step, event)
+    }
+
     /// What it would hold, and its [`cut`](Self::cut), were the clocks asked and
     /// the `recent` events sorted now.
     fn held<'a>(
@@ -269,7 +281,7 @@ impl Awaited {
         let held = self.events.range(first..);
         let mut held: Vec<_> = held.map(|(when, event)| (*when, event)).collect();
         for (place, event) in recent {
-            if self.waits_for(event, passed) && may_take(self.step, event) {
+            if self.holds(event, passed, may_take) {
                 held.push(((event.timestamp, *place), event));
             }
         }
@@ -281,8 +293,13 @@ impl Awaited {
     }
 
     /// Let go of the events that every clock of the steps before has passed.
-    fn let_go(&mut self, clocks: &StepClocks<'_>) {
-        self.passed = self.passed_by(clocks);
+    /// Whether the slowest has moved since it was last asked: else there is none.
+    fn let_go(&mut self, clocks: &StepClocks<'_>) -> bool {
+        let passed = self.passed_by(clocks);
+        if passed == self.passed {
+            return false;
+        }
+        self.passed = passed;
         while let Some((when, _)) = self.events.front() {
             if Some(when.0) > self.passed {
                 break;
@@ -301,6 +318,7 @@ impl Awaited {
                 self.events = VecDeque::new();
             }
         }
+        true
     }
 
     /// The time of the latest that it holds.
@@ -468,7 +486,7 @@ impl Ahead {
         may_take: impl Fn(usize, &SharedEvent) -> bool,
     ) {
         let taken = |(ty, step): &(_, usize)| *ty == event.event_type && may_take(*step, event);
-        if event.time_unreadable() || !self.takes.iter().any(taken) {
+        if !self.takes.iter().any(taken) || event.time_unreadable() {
             return;
         }
         let at = Some(event.timestamp);
@@ -486,12 +504,22 @@ impl Ahead {
     }
 
     /// The pattern has read `event`: hold it while one of an earlier step can come
-    /// before it. Whether it is time to ask the clocks which can
-    /// ([`Self::sort_out`]). One placed at a guessed time is not held: what comes
-    /// before it is not known.
+    /// before it, unless its runs have asked already and each step that it could
+    /// be for refuses it (`has_refused`, by state). Whether it is time to ask the
+    /// clocks which can ([`Self::sort_out`]).
     #[inline]
-    pub(crate) fn note(&mut self, event: &SharedEvent) -> bool {
-        if event.time_unreadable() {
+    pub(crate) fn note(
+        &mut self,
+        event: &SharedEvent,
+        has_refused: impl Fn(usize) -> bool,
+    ) -> bool {
+        let steps = &self.steps;
+        let refuses = |step: &Awaited| has_refused(step.step);
+        if steps.iter().any(refuses)
+            && steps
+                .iter()
+                .all(|step| refuses(step) || step.ty != event.event_type)
+        {
             return false;
         }
         self.recent.push((self.read, Arc::clone(event)));
@@ -519,8 +547,12 @@ impl Ahead {
     /// Let go of the events that every clock of the steps before theirs has
     /// passed, and of those that are for no step. To do before a clock goes back.
     pub(crate) fn let_go(&mut self, clocks: &StepClocks<'_>) {
+        let mut moved = false;
         for step in &mut self.steps {
-            step.let_go(clocks);
+            moved |= step.let_go(clocks);
+        }
+        if !moved {
+            return;
         }
         let mut latest = self.steps.iter().filter_map(Awaited::latest).max();
         self.recent.retain(|(_, event)| {
@@ -548,7 +580,7 @@ impl Ahead {
                 return true;
             }
             for step in &mut self.steps {
-                if step.waits_for(event, step.passed) && may_take(step.step, event) {
+                if step.holds(event, step.passed, &may_take) {
                     step.hold((at, *place), Arc::clone(event), &self.room);
                 }
             }
@@ -658,7 +690,8 @@ pub(crate) struct Offering<'a> {
     pub(crate) evaluator: Option<&'a dyn ExprEvaluator>,
     pub(crate) parts: &'a EventParts,
     pub(crate) mode: EmissionMode,
-    /// What it holds, when some of it is after the event ([`Ahead::meet`]).
+    /// What the pattern holds, when some of it is after the event
+    /// ([`Ahead::meet`]).
     pub(crate) ahead: Option<&'a Ahead>,
     /// The partition of the runs.
     pub(crate) key: Option<&'a PartitionKey>,
@@ -829,7 +862,7 @@ mod tests {
         if ahead.goes_past(event.timestamp) {
             ahead.meet(event, &clocks, nfa, field, None, may_take);
         }
-        if ahead.note(event) {
+        if ahead.note(event, |_| false) {
             ahead.sort_out(&clocks, may_take);
         }
     }
@@ -882,7 +915,7 @@ mod tests {
         for secs in 0..1_000 {
             let clocks = [Some(2_000), None];
             read(&mut ahead, (&nfa, None), &event("B", 0, secs), clocks);
-            assert!(ahead.recent.len() < OFTEN);
+            assert!(ahead.recent.len() < RECENT);
         }
         assert!(ahead.steps[0].events.is_empty());
     }

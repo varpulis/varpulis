@@ -3623,7 +3623,7 @@ impl SaseEngine {
         }
 
         if let Some(ahead) = &mut self.ahead {
-            if ahead.note(&event) {
+            if ahead.note(&event, |step| self.parts.has_refused(step)) {
                 let evaluator = self.evaluator.as_deref();
                 ahead.sort_out(clocks, |step, event| {
                     self.parts.may_take(step, event, evaluator)
@@ -4627,7 +4627,7 @@ impl SaseEngine {
                 }
             }
 
-            let offering = Offering {
+            let offering = || Offering {
                 nfa,
                 strategy,
                 limits,
@@ -4650,7 +4650,7 @@ impl SaseEngine {
                                offered: &mut Offered|
              -> Visit {
                 let was = run.held();
-                let advanced = offering.offer(run, &event, &mut effects);
+                let advanced = offering().offer(run, &event, &mut effects);
                 if effects.are_to_settle() {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
@@ -5058,7 +5058,7 @@ impl SaseEngine {
             index.candidates(&event, refuses, before.as_ref(), &mut woken);
         }
         wake_late(&late, refuses, &mut woken);
-        let offering = Offering {
+        let offering = || Offering {
             nfa,
             strategy: self.strategy,
             limits,
@@ -5205,7 +5205,7 @@ impl SaseEngine {
 
             let seq = run.seq;
             let was = run.held();
-            let advanced = offering.offer(run, &event, &mut effects);
+            let advanced = offering().offer(run, &event, &mut effects);
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
@@ -5288,7 +5288,7 @@ impl SaseEngine {
                 continue;
             }
             let before = run.current_state;
-            let advanced = offering.offer(run, &event, &mut effects);
+            let advanced = offering().offer(run, &event, &mut effects);
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);

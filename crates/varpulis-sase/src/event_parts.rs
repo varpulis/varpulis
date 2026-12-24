@@ -285,6 +285,14 @@ impl EventParts {
             self.verdicts[site] = self.generation << 1 | 1;
         }
     }
+
+    /// Whether the step at `state` has refused the event being processed, on the
+    /// parts of its condition that read the event alone. One that no run waited
+    /// at has refused none.
+    #[inline]
+    pub(crate) fn has_refused(&self, state: usize) -> bool {
+        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
+    }
 }
 
 impl SiteMap {
