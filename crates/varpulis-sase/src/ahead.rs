@@ -42,9 +42,9 @@ const MOST: usize = 10_000;
 /// A list with more room than this gives it back once it is empty.
 const ROOM: usize = 64;
 
-/// How many events a step holds before the clocks of those before it are asked
-/// again: one can move without an event that the pattern reads.
-const OFTEN: usize = 32;
+/// The clocks are asked before a run reads on, and at every so many events that
+/// a step holds: what they have passed goes then.
+const OFTEN: usize = 16;
 
 /// The time of an event ([`instant`]), then its place among those the pattern
 /// has held: the order in which a run reads them.
@@ -186,6 +186,11 @@ impl Awaited {
         self.unasked += 1;
     }
 
+    /// Whether a step before takes events of type `ty`.
+    fn follows(&self, ty: &str) -> bool {
+        self.before.iter().any(|(_, before)| **before == *ty)
+    }
+
     /// Whether something is held after the time `at`.
     #[inline]
     fn goes_past(&self, at: u64) -> bool {
@@ -282,10 +287,9 @@ impl Ahead {
         })
     }
 
-    /// The pattern is to read `event`. Where an earlier step takes its type, let
-    /// go of what no event of an earlier step can come before any more: a run
-    /// that takes it reads on when something is held after it, which is filed
-    /// then.
+    /// The pattern is to read `event`. Where a step holds something after its
+    /// time, and one before takes its type, a run that takes it reads on: what
+    /// the clocks have passed goes, and the rest is filed.
     #[inline]
     pub(crate) fn meet(
         &mut self,
@@ -295,14 +299,15 @@ impl Ahead {
         field: Option<&str>,
         evaluator: Option<&dyn ExprEvaluator>,
     ) {
+        let at = instant(event.timestamp);
         self.reads_on = false;
         for step in &mut self.steps {
-            let takes = |(_, ty): &(usize, Arc<str>)| **ty == *event.event_type;
-            if step.events.is_empty() || !step.before.iter().any(takes) {
+            // In time order, nothing is.
+            if !step.goes_past(at) || event.time_unreadable() || !step.follows(&event.event_type) {
                 continue;
             }
             step.let_go(clocks);
-            if step.goes_past(instant(event.timestamp)) && !event.time_unreadable() {
+            if step.goes_past(at) {
                 self.reads_on = true;
                 if step.filed.is_none() {
                     let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
@@ -323,17 +328,14 @@ impl Ahead {
     ) {
         self.held += 1;
         for step in &mut self.steps {
-            let at = instant(event.timestamp);
-            if *step.ty != *event.event_type || step.passed >= Some(at) || event.time_unreadable() {
+            if *step.ty != *event.event_type || event.time_unreadable() {
                 continue;
             }
-            if step.events.is_empty() || step.unasked >= OFTEN {
+            let at = instant(event.timestamp);
+            if step.unasked >= OFTEN {
                 step.let_go(clocks);
-                if step.passed >= Some(at) {
-                    continue;
-                }
             }
-            if may_take(step.step) {
+            if step.passed < Some(at) && may_take(step.step) {
                 step.hold((at, self.held), event);
             }
         }
@@ -501,31 +503,57 @@ mod tests {
         ahead.note(event, &clocks, |_| true);
     }
 
-    /// An event stays for as long as one of an earlier step can come before
-    /// it: until the clocks of all of them have come to its time.
+    /// A run reads on what the clocks of all the earlier steps have not come to:
+    /// an event of theirs can still come before it.
     #[test]
-    fn an_event_stays_until_every_earlier_clock_has_come_to_its_time() {
+    fn a_run_reads_on_what_an_earlier_clock_has_not_come_to() {
         let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
         let mut types = Vec::new();
         let mut ahead = Ahead::new(&nfa, &mut types).unwrap();
         assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
-        let mut held_after = |ty, secs, clocks| {
+        let mut reads_on = |ty, secs, clocks| {
             read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
-            held(&ahead)
+            (ahead.reads_on, held(&ahead))
         };
-        // Neither clock is there yet.
-        assert_eq!(held_after("C", 5, [None; 2]), [vec![], vec![(5, 0)]]);
+        let clocks = [None, None];
+        assert_eq!(
+            reads_on("C", 5, clocks),
+            (false, vec![vec![], vec![(5, 0)]])
+        );
+        reads_on("C", 7, clocks);
+        // The `A`s have no clock yet: one can come before both.
+        let both = vec![(5, 0), (7, 0)];
         let clocks = [None, Some(3)];
-        assert_eq!(held_after("B", 3, clocks), [vec![(3, 0)], vec![(5, 0)]]);
-        // An `A` at 4 can no longer come before the `B`.
-        let clocks = [Some(4), Some(3)];
-        assert_eq!(held_after("A", 4, clocks), [vec![], vec![(5, 0)]]);
-        let clocks = [Some(9), Some(3)];
-        assert_eq!(held_after("A", 9, clocks), [vec![], vec![(5, 0)]]);
-        let clocks = [Some(9), Some(5)];
-        assert_eq!(held_after("B", 5, clocks), [vec![], vec![]]);
-        // Those clocks are past it: nothing is held between two calls.
-        assert_eq!(held_after("C", 5, clocks), [vec![], vec![]]);
+        assert_eq!(
+            reads_on("B", 3, clocks),
+            (true, vec![vec![(3, 0)], both.clone()])
+        );
+        // The clock of the `B`s is behind that of the `A`s.
+        let clocks = [Some(6), Some(3)];
+        assert_eq!(reads_on("A", 6, clocks), (true, vec![vec![(3, 0)], both]));
+        // Both have come to 6, and a `B` comes late.
+        let clocks = [Some(6), Some(6)];
+        assert_eq!(
+            reads_on("B", 4, clocks),
+            (true, vec![vec![(3, 0), (4, 0)], vec![(7, 0)]])
+        );
+        // Nothing is held after this one.
+        assert!(!reads_on("A", 8, [Some(8), Some(6)]).0);
+    }
+
+    /// Where the sources of the earlier steps do not lag, a step holds a few
+    /// events at most, whatever the number it reads.
+    #[test]
+    fn what_the_clocks_have_passed_does_not_pile_up() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let mut ahead = Ahead::new(&nfa, &mut Vec::new()).unwrap();
+        for secs in 0..1_000 {
+            let clocks = [Some(2_000), None];
+            read(&mut ahead, (&nfa, None), &event("B", 0, secs), clocks);
+            assert!(ahead.steps[0].events.len() <= OFTEN);
+        }
+        // The clock is known by then.
+        assert!(ahead.steps[0].events.is_empty());
     }
 
     /// A run finds its next event by the values that its step compares, among
@@ -563,7 +591,7 @@ mod tests {
             read(&mut ahead, "A", 3, 7, Some(7));
             assert_eq!(held(&ahead), [[(9, 1)]]);
             assert_eq!(ahead.steps[0].filed.as_ref().unwrap().places.len(), 1);
-            read(&mut ahead, "A", 3, 9, Some(9));
+            read(&mut ahead, "A", 3, 8, Some(9));
             assert!(!ahead.reads_on && ahead.steps[0].filed.is_none());
         }
     }
