@@ -1980,16 +1980,22 @@ impl SaseEngine {
     /// ([`Self::earliest_deadline`], [`Self::complete_through`]).
     ///
     /// So are some of those that it finds past their deadline alone, where they
-    /// are more than one run cap in all: the earliest deadlines first. Under
-    /// `partition by`, where each key has a cap of its own, no other cap holds
-    /// them, as [`Self::open_kept`] holds those that wait for a step.
+    /// are more than one run cap in all, the earliest deadlines first: under
+    /// `partition by`, each key has a cap of its own, and no other cap holds
+    /// them.
     ///
     /// A host whose clock goes through several times in one go, each a close,
     /// calls it first: a late run can be over by the last of them and due at
-    /// one of the first.
+    /// one of the first. The closes leave that cap to it.
     pub fn end_lateness(&mut self, clock: DateTime<Utc>) {
+        self.end_lateness_by(clock, Some(self.max_runs));
+    }
+
+    /// [`Self::end_lateness`], `most` waits past their deadline alone being
+    /// left, or however many there are.
+    fn end_lateness_by(&mut self, clock: DateTime<Utc>, most: Option<usize>) {
         let mut due = None;
-        while let Some(those) = self.partition_deadlines.no_more_late(clock, self.max_runs) {
+        while let Some(those) = self.partition_deadlines.no_more_late(clock, most) {
             let key = those.key.as_ref();
             let partition = key.and_then(|key| self.partitioned_runs.get_mut(key));
             let runs = partition.into_iter().flat_map(|of| of.runs.iter_mut());
@@ -1998,7 +2004,7 @@ impl SaseEngine {
             let first = no_longer_late(runs, those.held, found);
             due = due.into_iter().chain(first).min();
         }
-        while let Some(those) = self.listed_deadlines.no_more_late(clock, self.max_runs) {
+        while let Some(those) = self.listed_deadlines.no_more_late(clock, most) {
             let deadlines = &mut self.listed_deadlines;
             let runs = self.runs.iter_mut();
             let found = |run: &mut Run| deadlines.no_longer_late(run, &those);
@@ -2085,7 +2091,7 @@ impl SaseEngine {
     #[must_use = "completing what time has passed can complete a negated pattern; \
                   dropping the result loses those matches"]
     pub fn complete_through(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
-        self.end_lateness(at);
+        self.end_lateness_by(at, None);
         match self.watermark {
             Some(own) if own >= at => {
                 if self.behind_from.is_none_or(|from| from >= at) {
@@ -2096,7 +2102,11 @@ impl SaseEngine {
                 self.behind_from = (at < own).then_some(at);
                 completed
             }
-            _ => self.advance_watermark(at),
+            _ => {
+                self.watermark = Some(at);
+                self.behind_from = None;
+                self.end_runs_passed_by(at, None)
+            }
         }
     }
 
