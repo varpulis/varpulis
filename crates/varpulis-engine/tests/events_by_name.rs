@@ -1489,9 +1489,9 @@ fn a_field_by_two_names_is_of_its_kind() {
     }
 }
 
-/// The event of a source is one, whose number `sum()` and the others give, and a time
-/// and a duration are numbers, declared or not. A field declared with another type has
-/// none: it is refused by the two names.
+/// The event of a source is one, whose number `sum()` and the others give: its time, and
+/// a field that holds a number, a time or a duration, declared or not. A field declared
+/// with another type has none: it is refused by the two names.
 #[test]
 fn the_sum_of_a_source_is_the_number_of_its_event() {
     let types = "event Order:\n    id: int\n    amount: float?\n    at: timestamp\n    \
@@ -1524,9 +1524,15 @@ fn the_sum_of_a_source_is_the_number_of_its_event() {
                     ("amount", json!(7.5)),
                     ("at", json!(1797933601000.0)),
                     ("took", json!(5000.0)),
+                    ("timestamp", json!(1797933600000.0)),
                 ] {
                     let program = program(types, &format!("{name}({of}.{field})"));
-                    assert_eq!(x(&program, fed), gives, "{program}");
+                    let said = Program::check_with_warnings(&program)
+                        .unwrap_or_else(|e| panic!("{e}\n{program}"));
+                    assert!(said.is_empty(), "{said:?}\n{program}");
+                    let given = results(&program, fed);
+                    let given: Vec<_> = given.iter().map(|result| &result["x"]).collect();
+                    assert_eq!(given, [&gives], "{program}");
                 }
             }
         }

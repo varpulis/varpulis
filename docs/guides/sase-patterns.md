@@ -143,9 +143,9 @@ fields bare, and the aliases of the steps before it, as the step's own
 `where` does: `Login as l -> Transfer as t .where(user_id == l.user_id)` is
 `Login as l -> Transfer where user_id == l.user_id as t`. Both read the event
 that they judge by its type too, `Transfer.amount`, as the `.where()` of a stream
-on `Transfer` does, unless another step has that name for its alias. One that
-reads the type of the event of another step is refused (E039): that event is read
-by the alias of its step. One that reads the
+on `Transfer` does, unless another step has that name for its alias. In a
+sequence, one that reads the type of the event of another step is refused (E039):
+that event is read by the alias of its step. One that reads the
 step's own alias, or a later step's, is refused (E022): the step is judged
 before its event is bound to its alias, and before a later step binds its
 event. A condition on a later step goes in that step's `where` or in a

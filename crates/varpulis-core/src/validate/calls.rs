@@ -1648,7 +1648,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             };
             return self.refuse(NOT_AGGREGATED, message, hint);
         }
-        // The event of a source of a join is one, as that of a step: `m.Order.x`.
+        // The event of a source of a join is one, as that of a step may be: `Order.x`.
         if matches!(name, "sum" | "avg" | "min" | "max")
             && given::a_number_of_a_source(self.v, of, self.at)
         {

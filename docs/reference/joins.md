@@ -158,7 +158,8 @@ fields, `m.Payment.amount`, or in one name between backquotes
 of their own.
 
 A source gives one event: `sum(Payment.amount)`, `avg()`, `min()` and `max()` of
-a number of it are that number, as they are of a step that takes one event.
+a number of it, or of its time, are that number, as they are of a step that takes
+one event.
 
 ### Names a Match Does Not Hold
 

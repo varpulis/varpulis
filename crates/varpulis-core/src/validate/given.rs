@@ -1095,15 +1095,20 @@ pub(super) fn field_by_two_names<'e, 'a, 'p>(
     member_of_one(v, e, at).map(|(_, field, of)| (of.event, field))
 }
 
-/// Whether `e` is `m.o.x`, a field of the one event of a source `o` of the join
-/// whose match `m` is, declared with a type whose values are numbers.
+/// Whether `e` is a number of the one event of a source `o` of a join, `o.x` or, `m`
+/// a match of that join, `m.o.x`: its time, or a field declared with a type whose
+/// values are numbers.
 pub(super) fn a_number_of_a_source(v: &Validator, e: &Expr, at: At<'_, '_>) -> bool {
     let (Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }) = e else {
         return false;
     };
-    of_a_match(v, of, at).is_some_and(|(_, _, stood)| {
-        let declared = stood.one().fields.declared_as(member, is_a_number);
-        stood.source.is_some() && declared.is_some()
+    let stood = match &**of {
+        Expr::Ident(name) => stands_for(at, name),
+        of => of_a_match(v, of, at).map(|(_, _, stood)| stood),
+    };
+    stood.is_some_and(|stood| {
+        let declared = || stood.one().fields.declared_as(member, is_a_number);
+        stood.source.is_some() && (member == TIME_KEY || declared().is_some())
     })
 }
 

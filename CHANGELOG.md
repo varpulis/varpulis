@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is in a `.not()`, in an `and` and an `or`, in a closure and in a `.where()` after a
   step. A step on a stream that only filters reads its event by the name of the
   stream and by the type at its source. Where another step has that name for its
-  alias, the name is the event of that step.
+  alias, the name is the event of that step. `Transfer.event_type` compared with a
+  type that this event never has is warned of (W065), as `event_type` is.
 - The `where` of a step on the matches of a join reads the event of a source by the
   name of that source, `J where Payment.id == 1 as m`, whatever the types of the
   other steps are.
@@ -30,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source of a join, or that of a stream by its name, `Matches.b`, as it was already
   by the alias of a source, `Matches as m`.
 - `sum(Payment.amount)`, `avg()`, `min()` and `max()` of a number of a source of a
-  join are that number, `sum(m.Payment.amount)` too.
+  join, or of its time, are that number, `sum(m.Payment.amount)` too.
 
 ### Changed (breaking): a constant is held once, and names no result
 
