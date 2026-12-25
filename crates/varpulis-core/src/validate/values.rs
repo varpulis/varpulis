@@ -588,7 +588,8 @@ fn operation(
 /// [`on_times`] of each equality of `on`, the condition of a join, read on its
 /// match.
 fn on_keys(v: &mut Validator, on: &Expr, matched: At<'_, '_>) {
-    let Expr::Binary { op, left, right } = on else {
+    // As written: a program checked a second time has its marks.
+    let Expr::Binary { op, left, right } = on.as_written() else {
         return;
     };
     if *op == BinOp::And {

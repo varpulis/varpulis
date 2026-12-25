@@ -977,8 +977,7 @@ fn a_date_and_a_part_of_a_millisecond() {
     assert_eq!(given, dates.map(|date| Some(Value::str(date))));
 }
 
-/// The keys of a join are values, whatever their fields are declared: one date written in
-/// two ways is two keys.
+/// The keys of a join declared a date are dates: one written in two ways is one key.
 #[test]
 fn a_join_on_fields_declared_dates() {
     let program = "event A:\n    at: timestamp\nevent B:\n    at: timestamp\n    n: int\n\
@@ -989,7 +988,7 @@ fn a_join_on_fields_declared_dates() {
         day("B", "2026-01-01T00:00:00Z").with_field("n", 1),
         day("B", "2026-01-01").with_field("n", 2),
     ];
-    assert_eq!(passed(&run(program, events).0), [2]);
+    assert_eq!(passed(&run(program, events).0), [1, 2]);
 }
 
 /// A step that gives up on a run at its `>` has read the `!=` before it, which has no value
