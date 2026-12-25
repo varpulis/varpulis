@@ -356,7 +356,7 @@ stream Refunded = Login as l
 
 The closure ends at the first event that the step takes for one of its events, and the others wait on for theirs, until the `within`: with purchases of orders 1 and 2, a refund of order 2 gives the match of the second purchase, and a later refund of order 1 that of the first. It is the same whether the condition stands in the step or in a `.where()` after the pattern (`.where(r.order == p.order)`).
 
-- An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`. An event that both the absence and the closure name is asked of the absence first, for the events before it, then the closure takes it.
+- An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`. Before the closure has its first event, a `.not()` that reads `p` matches nothing: what comes then cancels nothing, and counts in `filters_without_value`. An event that both the absence and the closure name is asked of the absence first, for the events before it, then the closure takes it.
 - An absence, or a `.not()`, that says the same of all the events of the closure ends the run, closure included. It reads none of them, or a field that has one value in all of them. The key of `partition by` has one. So has a field that an `==` holds equal to a constant, to a value of an earlier step or to itself in the event before, alone or joined by `and`, in the closure's own `where` or in the filter of the stream that it names. With `user in ["ann"]`, `not (user != l.user)` or a function, each event is asked. `Login as l -> all Fail where user == l.user as f -> NOT Ok where user == f.user` gives nothing once that user has an `Ok`.
 - A field that an `==` holds to one time says the same of all the events too, however each writes that time, to a comparison that reads it alone: `start == f.start`. Declare the field `timestamp` or `duration` in each type that has it. Where the type of `f` does not declare it, and in a sum or a function, each event is asked by what it wrote.
 - A `.not()` that fits whatever the closure takes ends the run too: `.not(Cancel where kind == "all" or order == p.order)`, at a `Cancel` of kind `all`, ends the purchases to come with those that wait, since it comes between their start and their end. An absence begins after the purchase: there the purchases to come go on.
@@ -656,6 +656,9 @@ stream BruteForceAlerts = LoginFailed as first
     .longest()
     .emit(user: first.user_id, failures: count(fails) + 1)
 ```
+
+The first source of a stream takes `all X` or a `where`, not both: for
+`all X where ... as a` there, name a `pattern`.
 
 A closure that another step follows produces its matches when that step
 arrives, and none if it never does: failed logins that no success follows raise

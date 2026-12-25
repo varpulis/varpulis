@@ -88,7 +88,7 @@ event. A constant that is computed, `const SITE = upper("eu")`, has no value to
 give and is refused where it is declared (E055). A topic that has no text is
 refused too (E061). A topic is a string, strings joined by `+`
 (`topic: "in." + REGION`), or a number or a boolean, whose text is the one
-`to_string` writes; in a `.to()` it may read the event too, by the names an
+`to_string` writes (2.0 gives `2`); in a `.to()` it may read the event too, by the names an
 `.emit()` reads it by: `topic: region`, `topic: "eu." + Order.region`
 ([The topic of a `.to()`](syntax.md#the-topic-of-a-to)).
 

@@ -420,6 +420,10 @@ orders wait until an idle grace ends it or 10,000 events wait ([What a stream
 reads first](windows-aggregations.md#what-a-stream-reads-first)). The lag gives
 up the payments that have not come, and no others.
 
+Orders that come out at one instant, as the matches of one deadline of a pattern
+do, come in an order that is the same at every run of a program, and is not
+promised.
+
 It comes out in time order among the closes of windows and the ends of
 absences. A stream below the join reads it in its place, as it reads the
 result of a window ([What a stream reads

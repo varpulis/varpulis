@@ -89,7 +89,7 @@ it. After the closing brace comes a comment or nothing.
 |-----------------|------------|
 | `true`, `false` | a boolean |
 | `null`, `nil` | null |
-| `42`, `-7` | an integer |
+| `42`, `+42`, `-7` | an integer, so `+33612345678` is a number, a text only between quotes; `-0` is 0 |
 | `2.5`, `1e3` | a float |
 | `"..."`, `'...'` | the string a program reads between the same quotes ([Strings](../language/types.md#strings)): a backslash is a backslash, and between single quotes `''` stands for one |
 | `[1, "a"]` | a list |

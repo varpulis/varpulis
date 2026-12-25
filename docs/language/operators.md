@@ -117,6 +117,9 @@ refused (E064). Write `y is null` and `y is not null`.
 Each operand is a condition: `status == "failed" or "denied"` is refused
 (E060), and `status in ["failed", "denied"]` is what it means.
 
+`not x` is true when `x` is null, as when the event lacks it. `not not x` does
+not parse: write `not (not x)`.
+
 ## Bitwise Operators
 
 | Operator | Description | Example |
