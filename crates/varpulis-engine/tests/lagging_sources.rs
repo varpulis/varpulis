@@ -1148,6 +1148,132 @@ fn an_absence_from_before_what_had_to_go_is_counted() {
     }
 }
 
+/// A machine seen by either of two probes: what `merge()` gives comes behind its
+/// own clock, which is that of the slower probe.
+const PROBES: &str = "stream Seen = merge(ProbeA, ProbeB)\n\n";
+
+/// Each event as `(type, second, host)`, numbered by its second unless `n` says.
+fn seen(read: &[(&str, i64, &str)]) -> String {
+    let line = |(ty, at, host): &(&str, i64, &str)| {
+        format!("@{at}s {ty} {{ host: \"{host}\", n: {at} }}\n")
+    };
+    read.iter().map(line).collect()
+}
+
+/// What `vpl` alerts on, without the call that gives each, in no particular
+/// order: the same as its events are read and in time order.
+fn alerts_in_either_order(vpl: &str, read: &[(&str, i64, &str)]) -> Vec<String> {
+    let alerts = |read: &[(&str, i64, &str)]| {
+        let mut alerts: Vec<String> = given(vpl, &seen(read), "Alerts")
+            .iter()
+            .map(|alert| alert.split_once(": Alerts ").unwrap().1.to_string())
+            .collect();
+        alerts.sort();
+        alerts
+    };
+    let mut in_time_order = read.to_vec();
+    in_time_order.sort_by_key(|(_, at, _)| *at);
+    let as_read = alerts(read);
+    assert_eq!(alerts(&in_time_order), as_read, "in order\n{vpl}");
+    as_read
+}
+
+/// An absence that forbids what a `merge()` gives finds it, whichever source it
+/// came from and however far behind the other is read: after a step of another
+/// type, and after one of its own.
+#[test]
+fn an_absence_of_what_a_merge_gives_is_found_though_it_was_read_first() {
+    let never_back = |mode: &str| {
+        format!(
+            "{PROBES}pattern NeverBack = Seen as s\n    -> Restart where host == s.host as r\n    \
+             -> NOT Seen where host == s.host\n    within 60s\n\n\
+             stream Alerts = NeverBack{mode}\n    .emit(host: s.host, seen: s.n, restart: r.n)\n"
+        )
+    };
+    // The second probe is read behind. `h1` is seen again after its restart, `h2`
+    // is restarted before it is seen, `h3` is not seen again.
+    let restarts = [
+        ("Restart", 10, "h1"),
+        ("ProbeA", 20, "h1"),
+        ("Restart", 25, "h2"),
+        ("ProbeB", 0, "h1"),
+        ("ProbeB", 30, "h2"),
+        ("ProbeA", 35, "h3"),
+        ("Restart", 36, "h3"),
+        ("ProbeA", 200, "h9"),
+        ("ProbeB", 200, "h9"),
+        ("Restart", 200, "h9"),
+    ];
+    for mode in ["", "\n    .stnm()"] {
+        assert_eq!(
+            alerts_in_either_order(&never_back(mode), &restarts),
+            ["host=\"h3\" restart=36 seen=35 @95"],
+            "{mode}"
+        );
+    }
+    let silent = |mode: &str| {
+        format!(
+            "{PROBES}pattern Silent = Seen as s\n    -> NOT Seen where host == s.host\n    \
+             within 60s\n\nstream Alerts = Silent{mode}\n    .emit(host: s.host, seen: s.n)\n"
+        )
+    };
+    // Both probes see `h1`, until 80 s. `h2` is seen once.
+    let beats = [
+        ("ProbeA", 30, "h1"),
+        ("ProbeA", 31, "h2"),
+        ("ProbeB", 0, "h1"),
+        ("ProbeA", 80, "h1"),
+        ("ProbeB", 50, "h1"),
+        ("ProbeA", 200, "h9"),
+        ("ProbeB", 200, "h8"),
+    ];
+    for mode in ["", "\n    .stnm()"] {
+        assert_eq!(
+            alerts_in_either_order(&silent(mode), &beats),
+            ["host=\"h1\" seen=80 @140", "host=\"h2\" seen=31 @91"],
+            "{mode}"
+        );
+    }
+    // Two sightings of one instant: the one read first is answered by the other.
+    for (first, second) in [("ProbeA", "ProbeB"), ("ProbeB", "ProbeA")] {
+        let lines = format!(
+            "@10s {first} {{ host: \"h1\", n: 1 }}\n@10s {second} {{ host: \"h1\", n: 2 }}\n\
+             @200s {first} {{ host: \"h9\", n: 9 }}\n@200s {second} {{ host: \"h8\", n: 8 }}\n"
+        );
+        assert_eq!(
+            given(&silent(""), &lines, "Alerts"),
+            ["200: Alerts host=\"h1\" seen=2 @70"],
+            "{first} first"
+        );
+    }
+}
+
+/// Under the `.watermark()` of the rule's stream, a source comes out of its own
+/// order: what an absence forbids can be read before what it follows.
+#[test]
+fn an_absence_finds_what_its_watermark_lets_come_out_of_order() {
+    let silent = |of: &str| {
+        format!(
+            "{PROBES}pattern Silent = {of} as s\n    -> NOT {of} where host == s.host\n    \
+             within 60s\n\nstream Alerts = Silent\n    .watermark(out_of_order: 30s)\n    \
+             .emit(host: s.host, seen: s.n)\n"
+        )
+    };
+    let beats = [
+        ("ProbeA", 50, "h1"),
+        ("ProbeA", 30, "h1"),
+        ("ProbeA", 300, "h9"),
+        ("ProbeB", 300, "h8"),
+    ];
+    for of in ["ProbeA", "Seen"] {
+        assert_eq!(
+            alerts_in_either_order(&silent(of), &beats),
+            ["host=\"h1\" seen=50 @110"],
+            "{of}"
+        );
+    }
+}
+
 /// A run takes its events in the order they are read. So a lag changes what
 /// these forms find, as the guide to sequences lists them under "Timeout
 /// Handling": the second log is read behind the first.

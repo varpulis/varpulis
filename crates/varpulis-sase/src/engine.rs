@@ -1830,7 +1830,10 @@ impl SaseEngine {
     /// A pattern that is a sequence of steps, each of one event, with absences at
     /// its end or none, holds what it has read for a step, or that such an absence
     /// forbids, while an event of an earlier step can still come before it, in the
-    /// `room` that it shares with the host's other patterns.
+    /// `room` that it shares with the host's other patterns. An absence waits for
+    /// the type that it forbids too, where a step takes it. Where the steps take no
+    /// other, the host says whether that type can come behind its own events
+    /// ([`Self::follow_types_that_lag`]).
     pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
@@ -1839,18 +1842,37 @@ impl SaseEngine {
             let takes_starts =
                 self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
             self.steps = Steps::new(&self.nfa, closure_waits, takes_starts);
-            let mut asked = self.step_types().to_vec();
-            let alone = self.steps_decide_alone() && !self.trends.any();
-            let ahead = alone.then(|| Ahead::new(&self.nfa, takes_starts, &mut asked, room));
-            self.ahead = ahead.flatten();
-            if let Some(steps) = &mut self.steps {
-                steps.holds = self.ahead.is_some();
-            }
-            self.asked = asked.into_boxed_slice();
+            self.hold_ahead(room, |_| false);
             let states = self.wait_states();
             self.partition_deadlines.time_completes(Arc::clone(&states));
             self.listed_deadlines.time_completes(states);
         }
+    }
+
+    /// Say which of the types that the pattern reads can come behind their own
+    /// events (`lags`): the clock of what two sources give is that of the slower
+    /// one. The host knows it once it has all of its streams, and says it before
+    /// any event, after [`Self::follow_step_clocks`], with the same `room`.
+    pub fn follow_types_that_lag(&mut self, room: &HeldAhead, lags: impl Fn(&str) -> bool) {
+        if self.time_semantics == TimeSemantics::EventTime {
+            self.hold_ahead(room, lags);
+        }
+    }
+
+    /// What the pattern holds of what it reads ([`Ahead`]), and the types whose
+    /// clock it asks for that and for its steps.
+    fn hold_ahead(&mut self, room: &HeldAhead, lags: impl Fn(&str) -> bool) {
+        // A trend ends by group ([`Trends`]).
+        let takes_starts =
+            self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
+        let mut asked = self.step_types().to_vec();
+        let alone = self.steps_decide_alone() && !self.trends.any();
+        let ahead = alone.then(|| Ahead::new(&self.nfa, takes_starts, &mut asked, room, lags));
+        self.ahead = ahead.flatten();
+        if let Some(steps) = &mut self.steps {
+            steps.holds = self.ahead.is_some();
+        }
+        self.asked = asked.into_boxed_slice();
     }
 
     /// Have a restore ask each of `conditions` of the runs it brings back that took

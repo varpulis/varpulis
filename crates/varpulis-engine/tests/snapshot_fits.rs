@@ -953,6 +953,25 @@ fn what_a_rule_had_read_ahead_goes_on_under_the_rule_as_it_is_now() {
     assert_eq!(read(&another)["sase_states"], json!({}));
 }
 
+/// The first event that a restored program reads can be a late one: it finds
+/// what was read before the snapshot, for an absence as for a step.
+#[test]
+fn a_late_first_event_after_a_restore_finds_what_was_read_ahead() {
+    let rows = [
+        ("-> NOT B where n == a.n", 0),
+        ("-> B where n == a.n as b", 1),
+    ];
+    for (then, expected) in rows {
+        let vpl =
+            format!("pattern P = A as a {then} within 10s\n\nstream S = P\n    .emit(a: a.n)\n");
+        // The second `B` passes the deadline of the `A` to come.
+        let snapshot = taken_after(&vpl, &[("B", 15, 1), ("B", 100, 9)]);
+        let mut program = restored(&vpl, &snapshot);
+        let given = feed_each(&mut program, &[("A", 10, 1)]);
+        assert_eq!(given.len(), expected, "{vpl}{given:?}");
+    }
+}
+
 /// Each absence at the end of a sequence has what it forbids in a snapshot, in the
 /// order of the pattern, but for what it refuses by itself. A snapshot with nothing
 /// for them is taken as it is: what was read before it cancels nothing.

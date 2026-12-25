@@ -2,10 +2,12 @@
 //!
 //! Each source is read in its own order, and one can be read behind another:
 //! the event of a later step then comes before that of the earlier step it
-//! follows in time. So the pattern holds it, until the clock of every type
-//! that a step before it takes has come to its time: no event of theirs can
+//! follows in time. So the pattern holds it, until the clock of every other
+//! type that a step before it takes has come to its time: no event of theirs can
 //! come before it any more. It holds the events that an absence at its end
-//! forbids in the same way.
+//! forbids in the same way, and waits for their own type too: the clock of one
+//! that comes behind its own events, as that of what a `merge()` gives, has not
+//! come to the time of an event as that is read.
 //!
 //! A run that such an earlier step opens or moves on, at an event stamped
 //! before some of those held, *reads on* ([`ReadingOn`]): it is offered those
@@ -237,8 +239,11 @@ struct Awaited {
     step: usize,
     ty: Arc<str>,
     /// The types that the steps before it take, by position in those that the
-    /// pattern asks the clock of ([`Ahead::new`]). Its own is not among them: its
-    /// clock has come to the time of an event as that is read.
+    /// pattern asks the clock of ([`Ahead::new`]). Its own is not among them for
+    /// a step, which takes the earliest event that it can as that comes. An
+    /// absence waits for its own type too where a step takes it: what it forbids
+    /// counts wherever it was read, and the clock of its type can stand behind
+    /// its events.
     before: Box<[usize]>,
     /// How far the slowest clock of these had come when it was last asked.
     passed: Option<DateTime<Utc>>,
@@ -500,11 +505,17 @@ impl Ahead {
     /// of the first one's type where an event that a run takes opens none
     /// (`takes_starts`, `.stnm()`). What such an event does depends on the runs
     /// that it finds. One that an absence forbids opens its run whatever it ends.
+    ///
+    /// Where no step before an absence takes another type than the one that it
+    /// forbids, as in `A -> NOT A`, it holds only if that type can come behind
+    /// its own events (`lags`): a clock that has come to each of them as it is
+    /// read has nothing to wait for.
     pub(crate) fn new(
         nfa: &Nfa,
         takes_starts: bool,
         types: &mut Vec<Arc<str>>,
         room: &HeldAhead,
+        lags: impl Fn(&str) -> bool,
     ) -> Option<Self> {
         let [first] = nfa.states[nfa.start_state].transitions[..] else {
             return None;
@@ -537,6 +548,12 @@ impl Ahead {
             let ty = type_of(step)?;
             let others = takes[..n].iter().filter(|(other, _)| *other != ty);
             let mut before: Vec<_> = others.map(|(other, _)| position(types, other)).collect();
+            // Only an absence comes after all the steps.
+            let is_absence = n == steps.len();
+            let is_taken = is_absence && takes.iter().any(|(taken, _)| *taken == ty);
+            if is_taken && (!before.is_empty() || lags(&ty)) {
+                before.push(position(types, &ty));
+            }
             before.sort_unstable();
             before.dedup();
             if !before.is_empty() {
@@ -970,6 +987,9 @@ mod tests {
     use super::*;
     use crate::nfa::NfaCompiler;
     use crate::types::{CompareOp, Predicate, SasePattern};
+    use crate::SaseEngine;
+    use rustc_hash::FxHashMap;
+    use varpulis_core::ast::Expr;
 
     fn step(ty: &str, of: Option<&str>) -> SasePattern {
         let same_key = |of: &str| Predicate::CompareRef {
@@ -999,7 +1019,10 @@ mod tests {
 
     /// What a pattern of `nfa` holds, alone in its engine.
     fn ahead_of(nfa: &Nfa) -> Ahead {
-        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default()).unwrap()
+        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default(), |_| {
+            false
+        })
+        .unwrap()
     }
 
     fn event(ty: &str, k: i64, secs: i64) -> SharedEvent {
@@ -1056,7 +1079,8 @@ mod tests {
     fn a_run_reads_on_what_an_earlier_clock_has_not_come_to() {
         let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
         let mut types = Vec::new();
-        let mut ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default()).unwrap();
+        let mut ahead =
+            Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), |_| false).unwrap();
         assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
         let mut reads_on = |ty, secs, clocks| {
             read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
@@ -1238,7 +1262,14 @@ mod tests {
     fn a_step_that_takes_the_first_type_again_holds_nothing_under_stnm() {
         let holds = |types: &[&str], takes_starts| {
             let nfa = sequence(types.iter().map(|ty| of_type(ty)).collect());
-            Ahead::new(&nfa, takes_starts, &mut Vec::new(), &HeldAhead::default()).is_some()
+            Ahead::new(
+                &nfa,
+                takes_starts,
+                &mut Vec::new(),
+                &HeldAhead::default(),
+                |_| false,
+            )
+            .is_some()
         };
         for again in [&["A", "B", "A"][..], &["A", "A", "B"], &["A", "A", "!B"]] {
             assert!(holds(again, false) && !holds(again, true), "{again:?}");
@@ -1247,27 +1278,30 @@ mod tests {
     }
 
     /// Each absence that ends the pattern holds what it forbids, as long as an event
-    /// of any step before it, but for its own type, has not come. One that a step
-    /// follows holds nothing, nor does its pattern, nor one with a closure, an `and`
+    /// of any step before it has not come, its own type included where a step takes
+    /// it. Where no step takes another, it holds only if that type can come behind
+    /// its own events. One that a step follows holds nothing, nor does its pattern, nor one with a closure, an `and`
     /// or an `or` anywhere.
     #[test]
     fn the_absences_at_the_end_hold_what_they_forbid() {
-        let holds = |steps: Vec<SasePattern>| {
+        let holds_if = |steps: Vec<SasePattern>, lags: &[&str]| {
             let (nfa, mut types) = (sequence(steps), Vec::new());
-            let ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default());
+            let lags = |ty: &str| lags.contains(&ty);
+            let ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), lags);
             let of = |step: &Awaited| {
                 let before = step.before.iter().map(|&ty| &*types[ty]);
                 format!("{} after {}", step.ty, before.collect::<Vec<_>>().join(" "))
             };
             ahead.map_or_else(Vec::new, |ahead| ahead.steps.iter().map(of).collect())
         };
+        let holds = |steps| holds_if(steps, &[]);
         let rows: [(&[&str], &[&str]); 9] = [
             (&["A", "!B"], &["B after A"]),
             (&["A", "B", "!C"], &["B after A", "C after A B"]),
             (&["A", "!B", "!C"], &["B after A", "C after A"]),
             (
                 &["A", "B", "!A", "!C"],
-                &["B after A", "A after B", "C after A B"],
+                &["B after A", "A after A B", "C after A B"],
             ),
             (&["A", "A", "!A", "!B"], &["B after A"]),
             (&["A", "!A"], &[]),
@@ -1275,9 +1309,18 @@ mod tests {
             (&["A", "B", "!C", "D", "!C"], &[]),
             (&["A"], &[]),
         ];
+        let steps_of = |types: &[&str]| types.iter().map(|ty| of_type(ty)).collect();
         for (types, held) in rows {
-            let steps = types.iter().map(|ty| of_type(ty)).collect();
-            assert_eq!(holds(steps), held, "{types:?}");
+            assert_eq!(holds(steps_of(types)), held, "{types:?}");
+        }
+        // Where the host says that `A` comes behind its own events.
+        let rows: [(&[&str], &[&str]); 3] = [
+            (&["A", "!A"], &["A after A"]),
+            (&["A", "A", "!A", "!B"], &["A after A", "B after A"]),
+            (&["A", "!B"], &["B after A"]),
+        ];
+        for (types, held) in rows {
+            assert_eq!(holds_if(steps_of(types), &["A"]), held, "{types:?}");
         }
         let two = || (Box::new(of_type("B")), Box::new(of_type("C")));
         let all = SasePattern::KleenePlus(Box::new(of_type("B")));
@@ -1298,7 +1341,7 @@ mod tests {
     fn the_steps_of_an_engine_share_the_room_once_it_is_full() {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         let room = HeldAhead::default();
-        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
         let mut patterns: Vec<Ahead> = (0..25).map(pattern).collect();
         let mut secs = 0;
         // Read so many `B`s, a second apart: how many the step holds once asked.
@@ -1346,7 +1389,7 @@ mod tests {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         for (many, part) in [(2_000, 50), (10_000, 16)] {
             let room = HeldAhead::default();
-            let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+            let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
             let mut patterns: Vec<Ahead> = (0..many).map(pattern).collect();
             // Those that hold a few take no part, and nor does what they keep unasked.
             let most = SHARED.max(many * 2 * FEW);
@@ -1383,7 +1426,7 @@ mod tests {
     fn the_patterns_of_an_engine_ask_in_turn() {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         let room = HeldAhead::default();
-        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
         let mut patterns: Vec<Ahead> = (0..128).map(pattern).collect();
         let asked = Cell::new(0);
         let may_take = |_, _: &SharedEvent| {
@@ -1490,5 +1533,67 @@ mod tests {
             read(&mut ahead, "A", 3, 8, Some(9));
             assert!(ahead.steps[0].events.is_empty() && ahead.steps[0].filed.is_none());
         }
+    }
+
+    /// Counts what it is asked with the events that a run has taken, and lets
+    /// every event through.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl ExprEvaluator for Counting {
+        fn eval(
+            &self,
+            _: &Expr,
+            _: &Event,
+            captured: &FxHashMap<String, SharedEvent>,
+        ) -> Option<Value> {
+            self.0
+                .fetch_add(usize::from(!captured.is_empty()), Ordering::Relaxed);
+            Some(Value::Bool(true))
+        }
+    }
+
+    /// A late run of an absence asks the condition of the events held that carry
+    /// its value, and of no other.
+    #[test]
+    fn a_late_run_of_an_absence_asks_the_events_of_its_value_alone() {
+        let SasePattern::Event {
+            event_type,
+            predicate: Some(same_key),
+            alias,
+        } = step("B", Some("a"))
+        else {
+            unreachable!("a step with a condition");
+        };
+        // Read with what the run took, so that it is asked of each event that
+        // the run is offered.
+        let counted = Predicate::Expr(Box::new(Expr::Member {
+            expr: Box::new(Expr::Ident("a".into())),
+            member: "k".into(),
+        }));
+        let ack = SasePattern::Event {
+            event_type,
+            predicate: Some(Predicate::And(Box::new(counted), Box::new(same_key))),
+            alias,
+        };
+        let absence = SasePattern::Seq(vec![of_type("A"), SasePattern::Not(Box::new(ack))]);
+        let within = Duration::from_secs(3600);
+        let mut engine = SaseEngine::new(SasePattern::Within(Box::new(absence), within));
+        let asked = Arc::new(Counting::default());
+        engine.set_evaluator(Arc::clone(&asked) as Arc<dyn ExprEvaluator>);
+        engine.follow_step_clocks(&HeldAhead::default());
+        // No clock of the `A`s yet: each `B` is held.
+        let none = |_: usize| None;
+        let mut read = |event| {
+            let matches = engine.process_shared_by(event, &StepClocks::new(&none));
+            assert_eq!(matches.count(), 0);
+        };
+        for k in 1..=1000 {
+            read(event("B", k, k));
+        }
+        asked.0.store(0, Ordering::Relaxed);
+        read(event("A", 500, 0));
+        let times = asked.0.load(Ordering::Relaxed);
+        assert!((1..10).contains(&times), "{times}");
     }
 }

@@ -360,13 +360,35 @@ impl<'a> Model<'a> {
     }
 
     /// Whether what the absence `stream` read before a start can cancel it. Not
-    /// with a `.not()` clause, nor where it forbids the type that starts it: the
-    /// events of a type are taken to come in their order.
+    /// with a `.not()` clause. Where it forbids the type that starts it, only if
+    /// that type can come behind its own events.
     fn looks_back(&self, stream: &Stream) -> bool {
         match stream.op {
-            Op::Absence(other, _, None) => self.read_as(other).0 != self.read_as(stream.from).0,
+            Op::Absence(other, _, None) => {
+                self.read_as(other).0 != self.read_as(stream.from).0
+                    || stream.tolerance > 0
+                    || self.can_lag(other)
+                    || self.can_lag(stream.from)
+            }
             _ => false,
         }
+    }
+
+    /// Whether what `i` gives goes by several raw types, or is held back.
+    fn can_lag(&self, i: usize) -> bool {
+        let Some(stream) = self.stream(i) else {
+            return false;
+        };
+        let mut sources = self.sources(i);
+        sources.sort_unstable();
+        sources.dedup();
+        sources.len() > 1
+            || stream.tolerance > 0
+            || matches!(stream.op, Op::Window(_) | Op::Aggregate(_))
+            || self
+                .reads(stream)
+                .into_iter()
+                .any(|read| self.can_lag(read))
     }
 
     /// What an absence of `stream` makes of `item`, the waits `open` as it
