@@ -1580,7 +1580,7 @@ mod tests {
             alias: None,
         };
         let absence = SasePattern::Seq(vec![of_type("A"), SasePattern::Not(Box::new(ack))]);
-        let within = Duration::from_secs(3600);
+        let within = Duration::from_hours(1);
         let mut engine = SaseEngine::new(SasePattern::Within(Box::new(absence), within));
         let asked = Arc::new(Counting::default());
         engine.set_evaluator(Arc::clone(&asked) as Arc<dyn ExprEvaluator>);
