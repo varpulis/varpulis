@@ -987,8 +987,10 @@ stream S = P
         given.map(of).collect::<Vec<_>>()
     };
     assert_eq!(gives(&snapshot), [3]);
+    // One without an event is of version 2.
     snapshot["sase_states"]["S"]["read_ahead"].take();
     snapshot["events"] = json!([]);
+    snapshot["version"] = json!(2);
     assert_eq!(gives(&snapshot), [1, 4, 3]);
 }
 

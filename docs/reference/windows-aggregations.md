@@ -382,7 +382,7 @@ they came in.
   comes behind what the stream has read is read as it comes. So are the events of
   a session window without an `.aggregate()`, since nothing bounds how far back
   they lie. A sequence whose steps each take one event then finds the steps that
-  it read before ([Timeout
+  it read before, and what an absence at its end forbids ([Timeout
   Handling](../guides/sase-patterns.md#timeout-handling)).
 - Where events also come from outside under the name of a stream, declare that
   name with an `event`: they are then put in time order among what the stream

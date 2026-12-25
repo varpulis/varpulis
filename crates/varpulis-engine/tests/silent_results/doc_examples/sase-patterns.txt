@@ -1274,6 +1274,34 @@ events:
 end
 losses: none
 
+statement: an absence after a query that came late, read before its login or after
+program:
+pattern Kept = Login as l
+    -> Query where user == l.user as q
+    -> NOT Upload where user == l.user
+    within 10m
+stream Idle = Kept
+    .emit(user: l.user)
+says: Timeout Handling: "A late event makes its run wait longer for what an absence
+  forbids (Absence), but not one that was read before the run began." The query of
+  ana comes 3 minutes late, before her login: the upload of 12 minutes ends her
+  wait. That of cy comes 3 minutes late, after his: his wait ends past 23 minutes
+  and a half.
+events:
+@5m Query { user: "bo" }
+@2m Query { user: "ana" }
+@12m Upload { user: "dan" }
+@0s Login { user: "ana" }
+=> Idle { user: "ana" }
+@630s Login { user: "cy" }
+@15m Query { user: "bo" }
+@12m Query { user: "cy" }
+@21m Upload { user: "dan" }
+@20m Upload { user: "cy" }
+@40m Upload { user: "dan" }
+end
+losses: none
+
 statement: an absence after a closure, the closure read behind
 program:
 pattern Kept = Login as l

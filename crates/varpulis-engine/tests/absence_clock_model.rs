@@ -5,8 +5,9 @@
 //!
 //! The model takes what each absence read from the results of the streams
 //! above it, in the order of the docs: what the clocks have ended comes
-//! before the event that moved them. A forbidden event of the key, read
-//! after the start and stamped inside the `within`, cancels the wait. What
+//! before the event that moved them. A forbidden event of the key, stamped
+//! after the start and inside the `within`, cancels the wait, read before the
+//! start or after; after it alone where [`Model::looks_back`] says so. What
 //! only filters is read at its source, so an event that both starts a wait and
 //! is forbidden starts it, and cancels those before it. A wait
 //! left completes in the first call after which nothing that would cancel it
@@ -14,9 +15,9 @@
 //! few lines with no engine in it.
 //!
 //! An absence below a window or another absence reads in time order: an event
-//! waits for the results due before it. So over sources in step, it gives in
-//! all the alerts of one reading of the whole in time order; and over any
-//! sources, none before the docs' clock has passed its deadline.
+//! waits for the results due before it. So over sources in step, or over any where
+//! it looks back, it gives in all the alerts of one reading of the whole in time
+//! order; and over any sources, none before the docs' clock has passed its deadline.
 
 use std::collections::BTreeMap;
 
@@ -358,26 +359,43 @@ impl<'a> Model<'a> {
         reads.flat_map(|i| self.sources(i)).collect()
     }
 
+    /// Whether what the absence `stream` read before a start can cancel it. Not
+    /// with a `.not()` clause, nor where it forbids the type that starts it: the
+    /// events of a type are taken to come in their order.
+    fn looks_back(&self, stream: &Stream) -> bool {
+        match stream.op {
+            Op::Absence(other, _, None) => self.read_as(other).0 != self.read_as(stream.from).0,
+            _ => false,
+        }
+    }
+
     /// What an absence of `stream` makes of `item`, the waits `open` as it
-    /// reads it.
-    fn read(&self, stream: &Stream, open: &mut Vec<Wait>, item: &Item) {
+    /// reads it, after those of `before`.
+    fn read(&self, stream: &Stream, open: &mut Vec<Wait>, item: &Item, before: &[&Item]) {
         let Op::Absence(other, secs, clause) = stream.op else {
             return;
         };
-        let takes = |i: usize| {
+        let takes = |i: usize, item: &Item| {
             let (of, filters) = self.read_as(i);
             item.of == of && !(filters && item.n % 3 == 0)
         };
         // An event that starts a wait does not cancel it.
-        if takes(other) || clause.is_some_and(takes) {
+        if takes(other, item) || clause.is_some_and(|i| takes(i, item)) {
             open.retain(|wait| wait.k != item.k || item.at < wait.since || item.at > wait.deadline);
         }
-        if takes(stream.from) {
+        if takes(stream.from, item) {
+            let (since, deadline) = (item.at, item.at + secs * SECOND);
+            let cancels = |read: &&Item| {
+                takes(other, read) && read.k == item.k && since < read.at && read.at <= deadline
+            };
+            if self.looks_back(stream) && before.iter().any(cancels) {
+                return;
+            }
             open.push(Wait {
                 k: item.k.clone(),
                 n: item.n,
-                since: item.at,
-                deadline: item.at + secs * SECOND,
+                since,
+                deadline,
             });
         }
     }
@@ -434,11 +452,14 @@ impl<'a> Model<'a> {
             }
             let mut open = std::mem::take(&mut self.open[i]);
             let waits = self.waits(stream);
-            let read = came.iter().filter(|item| self.is_read(stream, item));
-            for item in read.collect::<Vec<_>>() {
+            let is_read = |item: &&Item| self.is_read(stream, item);
+            let mut read: Vec<&Item> = self.came.iter().filter(is_read).collect();
+            let already = read.len();
+            read.extend(came.iter().filter(is_read));
+            for (nth, item) in read.iter().enumerate().skip(already) {
                 self.read[i] = self.read[i].max(Some(item.at));
                 if !waits {
-                    self.read(stream, &mut open, item);
+                    self.read(stream, &mut open, item, &read[..nth]);
                 }
             }
             let clock = self.clock(i, event.is_none());
@@ -464,10 +485,12 @@ impl<'a> Model<'a> {
     /// Once the input has ended: the alerts of each absence that reads in
     /// time order, and those of one reading of all that came to it in that
     /// order. An absence that a tie decides, two events of one key at one
-    /// instant, is left out.
-    fn in_time_order(&self) -> Vec<(Vec<Item>, Vec<Item>)> {
+    /// instant, is left out, and one that does not look back unless the sources
+    /// are `in_step`.
+    fn in_time_order(&self, in_step: bool) -> Vec<(Vec<Item>, Vec<Item>)> {
         let absences = self.streams.iter().enumerate();
         let absences = absences.filter(|(_, stream)| matches!(stream.op, Op::Absence(..)));
+        let absences = absences.filter(|(_, stream)| in_step || self.looks_back(stream));
         let waits = absences.filter(|(_, stream)| self.waits(stream));
         let alerts = waits.filter_map(|(i, stream)| {
             let mut read: Vec<&Item> = self.came.iter().collect();
@@ -478,8 +501,8 @@ impl<'a> Model<'a> {
                 return None;
             }
             let mut open = Vec::new();
-            for item in read {
-                self.read(stream, &mut open, item);
+            for (nth, item) in read.iter().enumerate() {
+                self.read(stream, &mut open, item, &read[..nth]);
             }
             let mut wanted = Self::done(i, &mut open, self.clock(i, true));
             let given = self.given.iter().filter(|item| item.of == RAW.len() + i);
@@ -565,16 +588,14 @@ fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
                 at_the_end += wanted.len();
             }
         }
-        if lags == [0; 3] {
-            for (given, wanted) in model.in_time_order() {
-                in_order += wanted.len();
-                assert_eq!(
-                    given,
-                    wanted,
-                    "seed {seed}, in time order\n{src}{}",
-                    log(&events, &one_by_one)
-                );
-            }
+        for (given, wanted) in model.in_time_order(lags == [0; 3]) {
+            in_order += wanted.len();
+            assert_eq!(
+                given,
+                wanted,
+                "seed {seed}, lags {lags:?}, in time order\n{src}{}",
+                log(&events, &one_by_one)
+            );
         }
         on_an_absence += streams
             .iter()

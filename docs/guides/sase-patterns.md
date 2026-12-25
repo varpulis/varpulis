@@ -587,9 +587,10 @@ judges it, in the order it arrives.
 
 An input event is read as it comes. Where the source of an earlier step lags, a
 sequence whose steps each take one event finds the steps that arrived before the
-run that needs them ([Timeout Handling](#timeout-handling)). In any other form,
-a step that arrives before that run is opened is not matched, and an absence the
-run has already passed is not cancelled by an event that arrives after. The
+run that needs them, and the events that an absence at its end forbids ([Timeout
+Handling](#timeout-handling)). In any other form, what arrives before that run is
+opened is neither matched nor forbidden, and an absence the run has already passed
+is not cancelled by an event that arrives after. The
 results of a window, of an absence or of an outer join above the pattern take
 their place among the events by their time: an event waits for the results due
 before it, and what waits is read in time order, whatever order it came in
@@ -1221,7 +1222,10 @@ it if its deadline has passed.
   than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
   the stream of the sequence or on the one that the step reads, keeps the right
   one for it. A run takes the first event after its last among those read, and
-  does not go back for one that comes behind it.
+  does not go back for one that comes behind it. A late event makes its run wait
+  longer for what an absence forbids
+  ([Absence](../language/operators.md#absence-not-b)), but not one that was read
+  before the run began.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
   the type of the first, nor in a pattern with a `.not()`, an absence that a step
   follows, an `and`, an `or` or a closure. There only what is read after the event

@@ -273,7 +273,7 @@ fn live_gives_what_the_end_of_the_input_gives() {
 #[test]
 fn what_a_stream_reads_before_its_time_is_counted() {
     let (mut early, mut changed) = (0, 0);
-    for seed in 0..200 {
+    for seed in 0..300 {
         let mut random = Random(seed);
         let vpl = program(&mut random, 0);
         let events = events(&mut random);

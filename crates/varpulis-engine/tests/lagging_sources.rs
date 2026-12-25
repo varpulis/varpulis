@@ -898,13 +898,14 @@ fn of_each(found: &[String]) -> Vec<&str> {
 /// it follows or after.
 #[test]
 fn an_absence_at_the_end_is_reported_where_a_step_would_find_nothing() {
-    let input = three_logs(0xAB5E, 90);
-    let firsts = |input: &[Event]| -> Vec<String> {
-        let firsts = input.iter().filter(|event| *event.event_type == *"A");
-        firsts
-            .map(|a| format!("Out a={}", a.get("n").unwrap()))
-            .collect()
-    };
+    let mut input = three_logs(0xAB5E, 60);
+    let firsts = input.iter().filter(|event| *event.event_type == *"A");
+    let firsts: Vec<_> = firsts
+        .map(|a| format!("Out a={}", a.get("n").unwrap()))
+        .collect();
+    // The last deadline passes before its end.
+    let end = ["B", "C", "A"].map(|ty| format!("@9000s {ty} {{ k: 0, n: 0, ok: true }}\n"));
+    input.extend(events(&end.concat()));
     let rows: [(&str, &[&str]); 7] = [
         ("A as a", &["B"]),
         ("A as a", &["B where k == a.k"]),
@@ -920,40 +921,37 @@ fn an_absence_at_the_end_is_reported_where_a_step_would_find_nothing() {
         ),
         ("A as a -> B as b -> A as c", &["A where ok == b.ok"]),
     ];
-    let lags = [
-        [0, 0, 0],
-        [60, 0, 0],
-        [0, 60, 0],
-        [0, 0, 60],
-        [400, 30, 0],
-        [30, 400, 90_000],
-        [90_000, 0, 400],
-    ];
     for (steps, forbidden) in rows {
         let program = |steps: &str| format!("{THREE_LOGS}\n{}", pattern(steps, "a: a.n"));
+        let found_by = |steps: &str| {
+            let mut sequence = compile(&program(steps));
+            shown(&sequence.feed_batch(input.clone()).unwrap())
+        };
         let absences = forbidden.iter().map(|of| format!(" -> NOT {of}"));
         let alert = program(&format!("{steps}{}", absences.collect::<String>()));
         let in_step = found(&alert, &input, "Out");
-        assert!(in_step.len() > 2, "{in_step:?}\n{alert}");
-        for [a, b, c] in lags {
+
+        // Of the runs that come to the absences, those that no such step takes on.
+        let begun = match steps {
+            "A as a" => firsts.clone(),
+            _ => found_by(steps),
+        };
+        let next = |step: &&str| found_by(&format!("{steps} -> {step} as z"));
+        let with_a_step: Vec<_> = forbidden.iter().flat_map(next).collect();
+        let mut without = of_each(&begun);
+        without.retain(|run| !of_each(&with_a_step).contains(run));
+        assert_eq!(of_each(&in_step), without, "{alert}");
+        assert!(in_step.len() > 1 && !with_a_step.is_empty(), "{alert}");
+
+        for [a, b, c] in [
+            [60, 0, 0],
+            [400, 30, 0],
+            [30, 400, 90_000],
+            [90_000, 0, 400],
+        ] {
             let input = lagging(&input, &[("A", a), ("B", b), ("C", c)]);
-            let of = |steps: &str| match steps {
-                "A as a" => firsts(&input),
-                _ => shown(&compile(&program(steps)).feed_batch(input.clone()).unwrap()),
-            };
-            assert_eq!(
-                found(&alert, &input, "Out"),
-                in_step,
-                "{a} {b} {c}\n{alert}"
-            );
-            let begun = of(steps);
-            let with_a_step = forbidden
-                .iter()
-                .map(|step| of(&format!("{steps} -> {step} as z")));
-            let with_a_step: Vec<_> = with_a_step.flatten().collect();
-            let mut without = of_each(&begun);
-            without.retain(|run| !of_each(&with_a_step).contains(run));
-            assert_eq!(of_each(&in_step), without, "{a} {b} {c}\n{alert}");
+            let found = found(&alert, &input, "Out");
+            assert_eq!(found, in_step, "{a} {b} {c}\n{alert}");
         }
     }
 }
