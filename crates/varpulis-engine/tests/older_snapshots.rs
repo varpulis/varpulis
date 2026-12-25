@@ -13,6 +13,8 @@
 //! that a `.where()` refuses ([`JUDGED`]).
 
 use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_runtime::codec::deserialize;
+use varpulis_runtime::persistence::EngineCheckpoint;
 
 /// The programs the snapshots were taken from: name, source, and whether
 /// the timers run on event time.
@@ -133,6 +135,12 @@ fn compile(source: &str, event_time: bool) -> Program {
         CompileOptions::new()
     };
     Program::compile_with(source, &options).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The snapshot of `program` as JSON, whatever codec wrote it.
+fn read(program: &Program) -> serde_json::Value {
+    let checkpoint: EngineCheckpoint = deserialize(&program.snapshot().unwrap()).unwrap();
+    serde_json::to_value(&checkpoint).unwrap()
 }
 
 fn at(h: u32, m: u32, s: u32, k: &str) -> String {
@@ -473,7 +481,7 @@ fn a_session_window_restored_without_a_clock_goes_on_at_those_of_its_types() {
         for (event_type, event) in &fed[..cut] {
             own.feed_json(event_type, event.as_bytes()).unwrap();
         }
-        let mut own: serde_json::Value = serde_json::from_slice(&own.snapshot().unwrap()).unwrap();
+        let mut own = read(&own);
         let window = &mut own["window_states"]["S"];
         assert!(window["shape"].is_string() && window["clock_ms"].is_i64());
         window["clock_ms"] = serde_json::Value::Null;
@@ -564,7 +572,7 @@ fn a_run_past_a_closure_before_an_absence_is_over() {
     let whole = run(&mut never, &fed);
     let last = whole[7..].iter().flatten().map(|(of, ..)| of.as_str());
     assert_eq!(last.collect::<Vec<_>>(), ["Ends", "After"]);
-    let own: serde_json::Value = serde_json::from_slice(&never.snapshot().unwrap()).unwrap();
+    let own = read(&never);
 
     let fixture = include_str!("fixtures/closures_before_an_absence_at_1cb201b6.txt");
     let mut cuts = Vec::new();
