@@ -4535,17 +4535,22 @@ impl SaseEngine {
         } else {
             self.wake_kept(&event, Some(partition_key), clocks)
         };
-        if !late.is_empty() && !self.partitioned_runs.contains_key(partition_key) {
-            let partition = Partition::default();
-            self.partitioned_runs
-                .insert(partition_key.clone(), partition);
-        }
-        let usable = self.index_usable();
-        let past = self.past_end(clocks);
         let mut offered = Offered {
             late: clocks.late(),
             ..Offered::default()
         };
+        if !self.partitioned_runs.contains_key(partition_key) {
+            // No run is open for the key, nor kept for the event: it can only
+            // open some.
+            if late.is_empty() {
+                self.parts.pass_without_runs();
+                return (Vec::new(), offered);
+            }
+            self.partitioned_runs
+                .insert(partition_key.clone(), Partition::default());
+        }
+        let usable = self.index_usable();
+        let past = self.past_end(clocks);
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
         let trend = self.trends.any();
@@ -4864,11 +4869,6 @@ impl SaseEngine {
             if partition.is_empty() && pass.forks.is_empty() {
                 self.partitioned_runs.remove(partition_key);
             }
-        } else if parts.waits() {
-            // No run waits in this partition: nothing is read before the
-            // runs. The call opens this event's pass, so that a start finds
-            // no verdict of an earlier event.
-            parts.read_before_runs(nfa, &[], None, &[], None, &event, now, evaluator);
         }
         self.parts.end_pass();
         if !pass.forks.is_empty() {
