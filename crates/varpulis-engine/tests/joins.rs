@@ -1983,3 +1983,92 @@ fn small_programs_of_outer_joins() {
         assert_eq!(given, at_calls(expected), "{shows}\n{vpl}");
     }
 }
+
+/// The ids of each match of `vpl` over `lines`, `a` and `b` of its two first sources.
+fn pairs_of(vpl: &str, lines: &str) -> Vec<String> {
+    let (out, _) = run(vpl, lines);
+    out.iter()
+        .map(|line| {
+            line.split_once(' ')
+                .unwrap()
+                .1
+                .split_once(' ')
+                .unwrap()
+                .1
+                .to_string()
+        })
+        .collect()
+}
+
+/// A join keyed on two durations, or two dates, that the program makes. Two keys
+/// are one when they are one value: a number, or a text that writes the time, is
+/// another key.
+#[test]
+fn a_join_on_two_times_that_the_program_makes() {
+    for (time, as_number, as_text) in [
+        ("5s", "5000", "\"5s\""),
+        ("@2026-01-01", "1767225600000", "\"2026-01-01\""),
+    ] {
+        for join in ["join", "left_join"] {
+            let vpl = format!(
+                "stream P1 = A\n    .select(id: id, v: x ?? {time})\n\
+                 stream P2 = B\n    .select(id: id, v: x ?? {time})\n\
+                 stream J = {join}(P1, P2)\n    .on(P1.v == P2.v)\n    .window(10s)\n    \
+                 .emit(a: P1.id, b: P2.id)\n"
+            );
+            // A 1 and B 3 have the time that the program makes, A 2 and B 1 a number
+            // of its milliseconds, A 4 and B 4 a text that writes it.
+            let lines = format!(
+                "@1s A {{ id: 1 }}\n@1s B {{ id: 1, x: {as_number} }}\n\
+                 @1s A {{ id: 2, x: {as_number} }}\n@1s B {{ id: 3 }}\n\
+                 @1s B {{ id: 4, x: {as_text} }}\n@1s A {{ id: 4, x: {as_text} }}\n"
+            );
+            let mut pairs = pairs_of(&vpl, &lines);
+            pairs.sort();
+            assert_eq!(pairs, ["a=1 b=3", "a=2 b=1", "a=4 b=4"], "{vpl}");
+        }
+    }
+}
+
+/// A key declared `timestamp` or `duration`, by both sources, is the value that
+/// came: two texts that write one time in two ways are two keys.
+#[test]
+fn a_join_on_two_fields_declared_a_time() {
+    for (declared, one, other) in [
+        (
+            "timestamp",
+            "\"2026-01-01T00:00:00Z\"",
+            "\"2026-01-01T01:00:00+01:00\"",
+        ),
+        ("duration", "\"5s\"", "\"5000ms\""),
+    ] {
+        let events = format!(
+        "event A:\n    id: int\n    at: {declared}\nevent B:\n    id: int\n    at: {declared}\n"
+        );
+        let vpl = format!(
+            "{events}stream J = join(A, B)\n    .on(A.at == B.at)\n    .window(10s)\n    \
+             .emit(a: A.id, b: B.id)\n"
+        );
+        let lines = format!(
+            "@1s A {{ id: 1, at: {one} }}\n@1s B {{ id: 2, at: {other} }}\n\
+             @1s B {{ id: 3, at: {one} }}\n"
+        );
+        assert_eq!(pairs_of(&vpl, &lines), ["a=1 b=3"], "{vpl}");
+
+        // An outer join: the event that matches nothing comes out alone.
+        let outer = vpl.replace("= join(", "= left_join(");
+        let lines = format!("@1s A {{ id: 1, at: {one} }}\n@1s B {{ id: 2, at: {other} }}\n");
+        assert_eq!(pairs_of(&outer, &lines), ["a=1"], "{outer}");
+    }
+}
+
+#[test]
+fn a_join_of_three_on_times() {
+    let vpl = "stream P1 = A\n    .select(id: id, v: x ?? 5s)\n\
+               stream P2 = B\n    .select(id: id, v: x ?? 5s)\n\
+               stream P3 = C\n    .select(id: id, v: x ?? 5s)\n\
+               stream J = join(P1, P2, P3)\n    .on(P1.v == P2.v and P2.v == P3.v)\n    \
+               .window(10s)\n    .emit(a: P1.id, b: P2.id, c: P3.id)\n";
+    let lines = "@1s A { id: 1 }\n@1s B { id: 2 }\n@1s C { id: 3, x: 5000 }\n@1s C { id: 4 }\n";
+    assert_eq!(pairs_of(vpl, lines), ["a=1 b=2 c=4"]);
+}

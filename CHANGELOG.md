@@ -49,7 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`(b.timestamp - a.timestamp) / 1000 < 5s`).
 - As values, a duration, a date, a number and a text stay four: `[2s] == [2000]` is false,
   and they are four keys of a `.partition_by()` or of a join, and four elements of a
-  `unique()`.
+  `unique()`. So `.on()` compares its two keys as values, two durations or two dates
+  included: it reads neither a text nor a number there as a duration or a date.
 
 ### Fixed: `substring`, `range`, `split` and `to_float` read their arguments as the rest of the language does
 

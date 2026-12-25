@@ -374,6 +374,9 @@ pub(super) fn keys_or_hint(
     // Each source's group, as a union-find over the clauses.
     let mut group: Vec<usize> = (0..clauses.len()).collect();
     for term in terms {
+        // A key is compared as the value it is: of an equality that the checks
+        // wrote as one on times, the engine reads the equality.
+        let term = term.as_written();
         let (left, right) = match term {
             Expr::Binary {
                 op: BinOp::Eq,
