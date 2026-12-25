@@ -4,7 +4,7 @@
 
 Varpulis is a next-generation streaming analytics engine combining:
 - An intuitive, event-oriented syntax (VPL)
-- Hypertree efficiency for pattern detection
+- SASE+ pattern matching, Kleene closures included
 - A unified approach to streams and patterns that simplifies development
 
 ## Project Name
@@ -26,7 +26,7 @@ Varpulis is a next-generation streaming analytics engine combining:
 
 1. **Compiler** - VPL → Optimized IR compilation
 2. **Runtime Engine** - Processing graph execution
-3. **Pattern Matcher** - Pattern detection via hypertrees
+3. **Pattern Matcher** - Pattern detection with SASE+
 4. **Hamlet Engine** - Multi-query trend aggregation, refused at load until it is rewritten (E090)
 5. **State** - In memory, given to the host as a snapshot and restored from one
 6. **Loss counters** - What the engine dropped, which the host reads (`Program::losses`)

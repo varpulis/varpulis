@@ -455,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_deeper_than_the_deepest_checkpoint_is_refused() {
+    fn a_json_document_deeper_than_the_deepest_checkpoint_is_refused() {
         on_small_stack(|| {
             let doc = deepest_document(MAX_VALUE_DEPTH + 1);
             let err = deserialize::<EngineCheckpoint>(doc.as_bytes()).unwrap_err();

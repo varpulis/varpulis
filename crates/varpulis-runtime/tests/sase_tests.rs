@@ -1446,9 +1446,7 @@ fn test_within_timeout_exact_boundary() {
     let results = engine.process(&event_b);
 
     // The WITHIN boundary is inclusive: an event landing exactly on the
-    // deadline is still inside the window. This used to assert nothing at all
-    // (`let _matched = results.len() == 1;`), so it passed whichever way the
-    // engine behaved — and whether or not the bound was enforced.
+    // deadline is still inside the window.
     assert_eq!(
         results.len(),
         1,

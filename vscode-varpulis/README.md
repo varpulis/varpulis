@@ -76,7 +76,7 @@ npm run compile
 
 ### Syntax Highlighting
 
-```varpulis
+```vpl
 stream HighValueTrades = Trades
     .where(price > 10000)
     .window(5m)

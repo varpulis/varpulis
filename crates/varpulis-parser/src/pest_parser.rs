@@ -2076,7 +2076,7 @@ fn parse_timer_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<TimerDecl>
     let interval = parse_expr(inner.expect_next("timer interval")?)?;
 
     // Optional second argument is initial_delay (named argument). Any
-    // other name used to be dropped, and the timer fired with no delay.
+    // other name is refused.
     let mut initial_delay = None;
     for p in inner {
         if p.as_rule() == Rule::named_arg {
@@ -3929,8 +3929,7 @@ fn parse_bitwise_and_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr
     parse_binary_chain(pair, BinOp::BitAnd)
 }
 
-/// `a << b >> c`: the grammar's `shift_op` names each operator. It used to
-/// be silent, so every shift was read as `<<`.
+/// `a << b >> c`: the grammar's `shift_op` names each operator.
 fn parse_shift_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     let mut inner = pair.into_inner();
     let mut left = parse_expr_inner(inner.expect_next("shift expression operand")?)?;

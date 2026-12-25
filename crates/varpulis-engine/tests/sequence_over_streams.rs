@@ -136,7 +136,7 @@ stream UploadThenLogout = Uploads as a
 #[test]
 fn a_first_step_filter_adds_to_the_filter_of_the_stream_it_names() {
     // `Uploads where host == "a"` is an upload from host a, not any event
-    // from host a: the step's own filter used to replace the stream's.
+    // from host a: the step's own filter adds to the stream's.
     let mut program = Program::compile(
         r#"
 stream Uploads = Web

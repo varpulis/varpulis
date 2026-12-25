@@ -1043,10 +1043,8 @@ fn e091_concurrent_unknown_param() {
 
 #[test]
 fn e090_concurrent_not_implemented() {
-    // `.concurrent()` used to validate clean and then load into the engine as a
-    // no-op that still built a thread pool per stream. The engine now refuses
-    // it, so `varpulis check` must refuse it too — a program that passes check
-    // and then fails to load is worse than either.
+    // The engine refuses `.concurrent()`, so `varpulis check` refuses it too:
+    // a program that passes check and then fails to load is worse than either.
     let diags = validate_vpl(
         "event A:\n    x: int\n\nstream S = A\n    .concurrent(workers: 4)\n    .where(x > 0)",
     );
@@ -1062,12 +1060,8 @@ fn e090_concurrent_not_implemented() {
     );
 }
 
-/// `varpulis check` and the engine now agree about `.filter()`.
-///
-/// They did not: the validator emitted E090 "not implemented — use .where()
-/// instead" while the engine compiled `.filter(expr)` as an alias for
-/// `.where(expr)`. The disagreement ran the wrong way — `varpulis check`
-/// rejected programs the engine would have run correctly.
+/// `varpulis check` and the engine both refuse `.filter()`: the operator is
+/// `.where()`.
 #[test]
 fn e090_filter_is_not_a_stream_operation() {
     let diags = validate_vpl("event A:\n    x: int\n\nstream S = A\n    .filter(x > 0)");
@@ -1079,8 +1073,7 @@ fn e090_filter_is_not_a_stream_operation() {
 
 #[test]
 fn e092_partition_by_computed_expression() {
-    // `.partition_by(<computed>)` used to be dropped on the floor: a global
-    // window and an unpartitioned pattern engine, silently.
+    // A computed partition key is refused: the key is a field name.
     let diags = validate_vpl(
         "event A:\n    a: str\n    b: str\n\nstream S = A\n    .partition_by(a + b)\n    \
          .window(2)\n    .aggregate(n: count())",
@@ -2327,7 +2320,7 @@ fn a_backticked_field_name_is_a_field_like_any_other() {
 #[test]
 fn e050_an_unknown_function_is_reported_where_rules_are_written() {
     // A misspelled function answers nothing at run time: the rule loads,
-    // runs and never fires. The check used to look only at `let` values.
+    // runs and never fires. The check reads every expression of a rule.
     for src in [
         "stream R = T\n    .where(ends_wiht(lower(Image), '\\\\x.exe'))\n    .emit(i: Image)\n",
         "stream R = T\n    .where(Image == 'x')\n    .emit(i: to_lower(Image))\n",
@@ -2603,8 +2596,8 @@ fn an_operation_on_literals_without_value_is_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The review of #332, A8: a refusal quotes the expression as it reads,
-/// and gives the cause that applies.
+/// A refusal quotes the expression as it reads, and gives the cause that
+/// applies.
 #[test]
 fn a_refusal_quotes_the_expression_as_it_reads() {
     // Every case runs, and every failing one is listed.

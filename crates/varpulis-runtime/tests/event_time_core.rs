@@ -1,20 +1,11 @@
 //! Audit C2b — core event-time windowing semantics.
 //!
-//! Before C2b, time windows fired on EVENT ARRIVAL (`add_shared` emitted the
-//! moment an event's timestamp crossed the window boundary), so
-//! `.watermark(out_of_order: D)` was inert for windowing: an out-of-order
-//! event whose window had "closed" one event ago was silently folded into
-//! the WRONG window, corrupting aggregates. With C2b, a `.watermark()`
-//! stream files events into bins by their own timestamp and a window closes
-//! only when the watermark (`max_seen − out_of_order`) passes its end.
+//! A `.watermark()` stream files events into bins by their own timestamp and
+//! a window closes only when the watermark (`max_seen − out_of_order`) passes
+//! its end.
 //!
-//! This file intentionally uses only APIs that exist pre-C2b (engine load,
-//! batch dispatch, output channel) so it can be run against the old code to
-//! demonstrate fail-before/pass-after: the `oo_*` and `closes_on_watermark_*`
-//! tests FAIL on pre-C2b code.
-//!
-//! Since then every time window is an event-time window, with or without
-//! `.watermark()`: the `no_watermark_*` tests pin that.
+//! Every time window is an event-time window, with or without `.watermark()`:
+//! the `no_watermark_*` tests pin that.
 
 mod common;
 
@@ -80,8 +71,7 @@ const WM_TUMBLING: &str = r"
 /// ts=2s event arrives AFTER ts=3s crossed its boundary, but the watermark
 /// (max−2s) has not passed 3s yet, so it must land in window [2s,3s).
 /// A trailing ts=10s event pushes the watermark to 8s, graduating all four
-/// windows. Pre-C2b the window fired on arrival: ts=2s was folded in with
-/// ts=3s and the output was (1,1),(1,2),(2,7).
+/// windows: each event is counted in its own.
 #[test]
 fn oo_event_lands_in_correct_window_sync() {
     let (mut engine, rx) = engine_with(WM_TUMBLING);
@@ -109,7 +99,6 @@ fn oo_event_lands_in_correct_window_sync() {
 
 /// With out_of_order=2s, an event at ts=2.9s must NOT close window [0s,1s)
 /// (watermark = 0.9s < 1s). Only an event at ts=3.1s (watermark 1.1s) may.
-/// Pre-C2b the window fired the moment ts=2.9s crossed the 1s boundary.
 #[test]
 fn closes_on_watermark_not_arrival_sync() {
     let (mut engine, rx) = engine_with(WM_TUMBLING);

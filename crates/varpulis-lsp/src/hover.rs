@@ -1,10 +1,7 @@
 //! Hover documentation provider
 //!
 //! Each example a hover shows is a program the editor accepts: a test
-//! checks every ```vpl block below with the editor's own diagnostics. Some
-//! used to show forms the parser or the engine refuses (`.select({ ... })`,
-//! `.window(tumbling(5m))`, `.aggregate({ ... })`, `|x| => x`, `match`,
-//! `now()`, an event declared with braces, a function body in braces).
+//! checks every ```vpl block below with the editor's own diagnostics.
 
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
 use varpulis_parser::opaque::code_only;
@@ -923,9 +920,7 @@ mod tests {
 
     /// Every example a hover shows is a program the editor accepts: it
     /// parses, and neither the validator nor the engine's support check
-    /// refuses it. They used to show `.select({ ... })`, `.aggregate({ ... })`,
-    /// `.window(tumbling(5m))`, `|x| => x`, `now()`, `match`, and functions
-    /// and events written with braces, which do not parse or are refused.
+    /// refuses it.
     #[test]
     fn every_example_is_accepted_by_the_editor() {
         let mut checked = 0;
@@ -946,7 +941,7 @@ mod tests {
         assert!(checked > 50, "{checked} examples");
     }
 
-    /// The forms the hovers no longer show.
+    /// Forms that do not parse or are refused, which no hover shows.
     #[test]
     fn no_hover_shows_a_refused_form() {
         for (word, doc) in DOCS {

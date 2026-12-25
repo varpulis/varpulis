@@ -86,10 +86,9 @@ fn a_predicate_means_the_same_in_where_and_in_a_sequence_step() {
     }
 }
 
-/// A missing field passed to a function is `null`, in its own position. It
-/// used to be dropped from the argument list, so `is_null(b)` saw no argument
-/// at all and answered nothing, `not is_null(b)` then held for an event
-/// without `b`, and a user function received its arguments shifted.
+/// A missing field passed to a function is `null`, in its own position: of an
+/// event without `b`, `is_null(b)` is true and a user function receives each
+/// argument at its place.
 #[test]
 fn a_missing_field_is_null_when_passed_to_a_function() {
     assert!(where_fires("is_null(b)"));

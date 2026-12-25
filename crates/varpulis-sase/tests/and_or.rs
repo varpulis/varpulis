@@ -510,7 +510,7 @@ fn an_and_after_a_closure_completes() {
 
 #[test]
 fn an_and_after_a_closure_takes_only_its_own_events() {
-    // The second A is no operand of the `and`; it used to land on the stack.
+    // The second A is no operand of the `and`: it is not on the stack.
     let mut e = SaseEngine::new(closure_then_and());
     let got: Vec<MatchResult> = [ev("A", 1), ev("B", 2), ev("A", 3), ev("C", 4), ev("D", 5)]
         .iter()
@@ -814,9 +814,7 @@ fn a_fork_past_the_run_cap_keeps_its_deadline_in_a_partition() {
     // that starts the pattern come in any order. B@12 completes the `and`
     // in the copy that replaces its parent at the cap. The absence must be
     // confirmed once the watermark passes 15, where the F of another key
-    // takes it, which only a filed deadline makes the sweep visit. (The
-    // window used to move with a C@5 after A@10, which a step after A no
-    // longer takes: H45.)
+    // takes it, which only a filed deadline makes the sweep visit.
     let p = within(
         SasePattern::Seq(vec![
             and(step("A", "a"), step("E", "e")),

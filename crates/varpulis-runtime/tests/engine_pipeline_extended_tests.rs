@@ -788,14 +788,9 @@ fn emit_simple_fields_only() {
 
 #[test]
 fn emit_missing_field_is_omitted_not_fabricated() {
-    // This test used to assert the opposite — that a field reference which
-    // resolves to nothing is emitted as its own *name*, as a string. That is
-    // how `.emit(k: k)` after `.partition_by(k)` came to emit the literal "k",
-    // and how a quoted `.emit(severity: "critical")` came to be replaced by the
-    // value of a field called `critical`. A quoted literal is now always a
-    // literal, and an unresolved field reference emits nothing at all —
-    // matching `.emit()`'s expression path, which already skipped what it could
-    // not evaluate.
+    // A quoted literal is always a literal, and a field reference that
+    // resolves to nothing emits nothing at all, not its own name: as
+    // `.emit()`'s expression path skips what it cannot evaluate.
     let code = r#"
         stream S = Tick
             .emit(status: "active", missing: nonexistent_field)

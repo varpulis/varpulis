@@ -163,7 +163,7 @@ impl AggregateFunc for Count {
 /// `count(x)`: the events in which `x` has a value, as SQL's `COUNT(x)`.
 ///
 /// An event without the field, or with it null, is not counted; `count()`
-/// counts the events. `count(x)` used to count every event.
+/// counts the events.
 #[derive(Debug)]
 pub struct CountValues;
 
@@ -193,8 +193,7 @@ impl AggregateFunc for CountValues {
 /// field, or with it null, has none to give and is passed over, as
 /// `count(x)` passes it over. One where the field holds something other
 /// than a number (a string, a bool, NaN) is skipped, and counts in
-/// `values_left_out`: the numeric aggregates skipped it without a word
-/// (M22).
+/// `values_left_out` (M22).
 fn numbers(events: &[&Event], field: &str) -> Vec<f64> {
     let mut skipped = 0;
     let values = events
@@ -346,9 +345,7 @@ fn value_of<'e>(event: &'e Event, field: &str) -> Option<&'e Value> {
 
 /// `first(x)`: the value of `x` in the first event that has one.
 ///
-/// An event without `x`, or with it null, is skipped, as `count(x)` skips it;
-/// it used to make the result null whenever the window's first event lacked
-/// `x`.
+/// An event without `x`, or with it null, is skipped, as `count(x)` skips it.
 #[derive(Debug)]
 pub struct First;
 
@@ -469,12 +466,6 @@ const PROJECTION_FIELD: &str = "__vpl_projection";
 
 /// An aggregate over a computed per-event expression: `sum(price * quantity)`,
 /// `avg(bytes_in + bytes_out)`, `max(x * 1.1)`, `count_distinct(lower(user))`.
-///
-/// Before this existed, `compile_agg_expr` yielded `None` for the field name
-/// whenever the argument was anything but a bare identifier, and every
-/// aggregate then fell back to a field literally named `"value"` — so
-/// `sum(price * quantity)` summed a field that does not exist and returned
-/// `0.0`. A rule shaped `sum(bytes_in + bytes_out) > threshold` never fired.
 ///
 /// The expression is evaluated once per event into a synthetic single-field
 /// event, which the wrapped aggregate then consumes exactly as it would a real

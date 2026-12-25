@@ -1,10 +1,7 @@
 //! Array methods that take a lambda, in the expressions a stream evaluates.
 //!
-//! `arr.filter(x => cond)` and `arr.map(x => expr)` are documented, and any
-//! program using one aborted the process with a stack overflow: the lambda,
-//! evaluated as an ordinary argument, fell to the evaluator's fallback arm,
-//! which called the evaluator again with the same expression. An abort is not
-//! a panic, so a host (Vejas) went down with every unit it was running.
+//! `arr.filter(x => cond)` and `arr.map(x => expr)` run the lambda on each
+//! element, beside the event's fields.
 
 use varpulis_engine::Program;
 
@@ -28,7 +25,7 @@ fn filter_and_map_take_their_lambda() {
     assert_eq!(emit_of("len([1, 2, 3].filter(x => x > n))"), 1);
 }
 
-/// The same fallback took `a?.b` and timestamp literals down with it.
+/// `a?.b` and timestamp literals are values in an `.emit()`.
 #[test]
 fn optional_member_access_and_timestamp_literals_evaluate() {
     let src = "stream R = T\n    .where(n > 1)\n    .emit(a: shipping?.country, t: @2026-09-22T10:00:00Z, gone: missing?.field)\n";

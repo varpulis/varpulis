@@ -143,8 +143,8 @@ fn within_expired() {
     let results = run_scenario(program, events);
     // The BATCH directives put 10s of EVENT time between the two events, and
     // `.within(5s)` is a bound on event time — not on how fast the test happens
-    // to feed the engine. `<= 1` used to pass here by abstaining: it held
-    // whether or not the bound was enforced at all.
+    // to feed the engine. The count is exact: `<= 1` would hold whether or
+    // not the bound were enforced.
     assert_eq!(
         results.len(),
         0,

@@ -1,16 +1,11 @@
 //! `.within()` is a bound on event time, not on arrival time.
 //!
-//! Before this fix `SaseEngine` defaulted to `TimeSemantics::ProcessingTime`
-//! and nothing in the VPL compiler ever selected the event-time branch, so a
-//! run's WITHIN deadline was `Timestamp::now() + timeout` and expiry was
-//! decided by `Timestamp::now()`. Replaying a log therefore satisfied every
-//! temporal bound trivially — the whole file arrives inside a millisecond —
-//! which is both a false-positive source (a two-hour gap matches `.within(1h)`)
-//! and, for a slow live reader, a false-negative source.
+//! A run's WITHIN deadline is counted from the time of its events, so a
+//! replayed log, which arrives inside a millisecond, is judged as the live
+//! stream: a two-hour gap does not match `.within(1h)`.
 //!
-//! Every test here fails on the pre-fix engine and passes after; none of them
-//! depends on anything outside the repository, so a missing fixture panics
-//! rather than quietly skipping.
+//! None of these tests depends on anything outside the repository, so a
+//! missing fixture panics rather than quietly skipping.
 
 mod common;
 
@@ -315,9 +310,8 @@ fn without_watermark_the_bound_has_no_out_of_order_tolerance() {
 #[test]
 fn within_applies_to_a_pattern_that_starts_with_and() {
     // `WITHIN(AND(A, B))` puts the timeout on the AND state, which is reached
-    // through the AND branch of `try_start_run_shared`. That branch used to
-    // build the run without ever consulting `state.timeout`, so the bound was
-    // dropped on the floor regardless of time semantics.
+    // through the AND branch of `try_start_run_shared`: that branch reads
+    // `state.timeout` too.
     let pattern = SasePattern::Within(
         Box::new(SasePattern::And(
             Box::new(PatternBuilder::event("A")),
@@ -368,9 +362,8 @@ fn event_time_deadline_survives_checkpoint_restore() {
 #[test]
 fn processing_time_deadline_survives_checkpoint_restore() {
     // Under processing time the deadline is a wall-clock instant, so it is
-    // serializable. `from_checkpoint` used to hard-code `deadline: None`,
-    // which made every restored partial match immortal: a restart silently
-    // erased the WITHIN bound instead of preserving it.
+    // serializable, and a restored partial match keeps it: the WITHIN bound
+    // holds past a restart.
     let mut engine = SaseEngine::new(login_then_transaction(Duration::from_secs(5)))
         .with_emission_mode(EmissionMode::Longest)
         .with_processing_time();

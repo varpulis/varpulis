@@ -2,8 +2,7 @@
 //!
 //! Modelled on `security_demo_e2e.rs`: load the file we actually ship, feed it
 //! the data we actually ship, and assert on the output. `varpulis check` only
-//! *parses* — it cannot tell a working example from one that emits nothing, and
-//! three shipped examples were silently emitting nothing.
+//! *parses* — it cannot tell a working example from one that emits nothing.
 //!
 //! Three layers, all mandatory:
 //!
@@ -137,8 +136,8 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
         "examples/vpl-by-example/05_tumbling_window.vpl",
         "examples/vpl-by-example/05_tumbling_window.evt",
         // Three, as its own .evt documents: "Window 1 (0s-5s) ... Window 2
-        // (5s-10s) ... Window 3 (10s-15s)". It was recorded as 2 because the
-        // final window was dropped at end of input until #218.
+        // (5s-10s) ... Window 3 (10s-15s)". The last one closes at the end of
+        // the input.
         3,
     ),
     (
@@ -497,12 +496,11 @@ fn every_datafree_vpl_loads() {
 }
 
 // ===========================================================================
-// Content assertions for two examples that used to emit nothing
+// Content assertions for two examples
 // ===========================================================================
 
 #[test]
 fn negation_example_cancels_the_run_the_cancellation_touched() {
-    // Was: `-> Payment ... .not(Payment ...)`, self-contradictory, 0 outputs.
     let out = run_example(
         "examples/vpl-by-example/14_negation.vpl",
         "examples/vpl-by-example/14_negation.evt",

@@ -1,18 +1,8 @@
 //! `.concurrent()` is refused at compile time.
 //!
-//! This file used to assert that `.concurrent()` "worked": it partitioned
-//! events across a rayon thread pool and merged the results. It passed, and it
-//! proved nothing — the operator was a no-op. The pipeline arm returned
-//! immediately for `len() <= 1`, the dispatcher never routed a `Concurrent`
-//! stream to the only path that passes more than one event at a time, and the
-//! "parallel" body was `.into_par_iter().map(|p| p)`. Every assertion here was
-//! satisfied by the sequential path it was meant to be compared against, while
-//! each stream still paid for a thread pool at load time.
-//!
-//! So the operator is now rejected the way the other unimplemented operators
-//! are, and this file asserts the rejection — in every shape the old tests
-//! used, so the day someone implements it these go red and force the record to
-//! be updated rather than quietly passing again.
+//! The operator is rejected the way the other unimplemented operators are,
+//! and this file asserts the rejection, in several shapes: the day someone
+//! implements it these go red and force the record to be updated.
 
 mod common;
 

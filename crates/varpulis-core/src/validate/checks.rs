@@ -964,11 +964,8 @@ fn check_stream_ops<'p>(
                 }
                 // A partition key is resolved per *incoming* event, so only a
                 // field name — or the same field written with the step alias
-                // that binds it — has a meaning the engine can honour. Anything
-                // else used to be silently dropped, leaving a global window and
-                // an unpartitioned pattern engine; the engine now refuses it, so
-                // `varpulis check` must say so too rather than passing a program
-                // that will not load.
+                // that binds it — is a key. Anything else is refused, as the
+                // engine refuses it at load.
                 let is_a_step = |name: &str| alias_to_event.contains_key(name);
                 if let Some((why, hint)) =
                     super::given::not_one_name(expr, in_sequence, is_a_step)

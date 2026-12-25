@@ -21,7 +21,7 @@ Events are the fundamental unit of data in Varpulis. Each event has:
 - A **timestamp** (automatically assigned or from data)
 - **Fields** (key-value data)
 
-Events arrive from sources like MQTT, files, or the WebSocket API:
+A program's events come from its host, which reads them from a source such as MQTT, or from a file with `varpulis simulate`:
 
 ```json
 {
