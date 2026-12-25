@@ -8,9 +8,9 @@
 //!
 //! `fixtures/snapshot_with_run_at_1245d83d.msgpack` was written by
 //! `Program::snapshot` at 1245d83d, with `--features
-//! varpulis-runtime/binary-codec`, from [`PROGRAM`] after [`first`]. A
-//! build without that feature restores JSON only: there the snapshot is
-//! read as the binary codec reads it.
+//! varpulis-runtime/binary-codec`, from [`PROGRAM`] after [`a`] at second
+//! 0. A build without that feature restores JSON only: there the snapshot
+//! is read as the binary codec reads it.
 
 use chrono::{TimeZone, Utc};
 use varpulis_engine::{Event, Program};
@@ -32,11 +32,13 @@ stream Pair = A as a
     .emit(k: a.k, from: a.v, to: b.v)
 ";
 
-/// The event the snapshot was written after.
-fn first() -> Event {
-    Event::new_at("A", Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, 0).unwrap())
-        .with_field("k", "x")
-        .with_field("v", 1i64)
+fn a(second: u32) -> Event {
+    Event::new_at(
+        "A",
+        Utc.with_ymd_and_hms(2026, 11, 29, 10, 0, second).unwrap(),
+    )
+    .with_field("k", "x")
+    .with_field("v", 1i64)
 }
 
 fn b(second: u32) -> Event {
@@ -79,13 +81,13 @@ fn a_run_in_the_layout_no_release_wrote_is_refused() {
         "{err}"
     );
     // Fed the events, it gives what a program never given the snapshot
-    // gives: one pair, as the run the snapshot held would have taken the
-    // first B.
-    let events = [b(1), first(), b(2)];
+    // gives: one pair. The run that the snapshot held would have taken the
+    // first B, and given another.
+    let events = [b(1), a(3), b(4)];
     let mut never_given = Program::compile(PROGRAM).unwrap();
     let expected = payloads(&mut never_given, &events);
     assert_eq!(expected.len(), 1, "{expected:?}");
-    assert!(expected[0].contains(r#""timestamp":"2026-11-29T10:00:02Z""#));
+    assert!(expected[0].contains(r#""timestamp":"2026-11-29T10:00:04Z""#));
     assert_eq!(payloads(&mut refused, &events), expected);
     assert_eq!(
         format!("{:?}", refused.losses()),
