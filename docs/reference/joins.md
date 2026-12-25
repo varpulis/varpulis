@@ -116,8 +116,8 @@ stream Passed = join(Planned, Seen)
 ```
 
 A train planned at `"2025-12-01T10:00:00Z"` and seen at
-`"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key. So are `"5s"`, `"5000ms"` and `5000` in a
-field declared `duration`.
+`"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key. So are
+`"5s"`, `"5000ms"` and `5000` in a field declared `duration`.
 
 - The join has one key for all its sources: one equality that declares a time
   has every source read by it, one that declares nothing included.
