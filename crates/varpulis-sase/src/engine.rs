@@ -2668,7 +2668,7 @@ impl SaseEngine {
         self.let_go.add(unsure.into_iter().filter_map(|run| {
             let end = run.event_time_deadline?;
             let over = varpulis_core::time_range::add_std(end, run.late);
-            Some((run.current_state, over))
+            Some((run.current_state, run.takes_from(), over))
         }));
     }
 
@@ -2684,7 +2684,8 @@ impl SaseEngine {
             let over = |state, to| steps.over_by(state, to, clocks);
             self.let_go.sort_out(over);
             let waits = |state| steps.waits_for(state, &event.event_type);
-            self.total_runs_dropped += self.let_go.lost(event.timestamp, waits);
+            let timed = !event.time_unreadable();
+            self.total_runs_dropped += self.let_go.lost(event.timestamp, timed, waits);
         }
     }
 
