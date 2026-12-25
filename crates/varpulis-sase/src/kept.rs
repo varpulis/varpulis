@@ -1079,7 +1079,7 @@ mod tests {
     fn what_made_room_counts_when_its_event_comes() {
         let mut gone = LetGo::default();
         gone.add([(2, at(5)), (1, at(9)), (2, at(7)), (1, at(3))].into_iter());
-        gone.add([(1, at(20))].into_iter());
+        gone.add(std::iter::once((1, at(20))));
         assert_eq!(
             gone.lost(at(10), |state| state == 2),
             0,
