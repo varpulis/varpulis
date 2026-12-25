@@ -501,7 +501,7 @@ aggregates has no value there (`max(x ** 2)` skips an `x` whose square is
 past the integers, and says so). An aggregate of a bare field (`sum(x)`)
 reads the events that carry it with a value other than null, and counts
 each one it skips because that value is not a number (a string, a bool,
-NaN); it skipped those without a word. An aggregate whose value is an
+NaN). An aggregate whose value is an
 operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
 `1.0 / sum(x)` with it), is left out of the result and counted. After a

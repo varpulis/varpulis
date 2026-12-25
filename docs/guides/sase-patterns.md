@@ -373,7 +373,7 @@ The matches of one event come in the order their runs started, and so do, for ea
 
 For one match, by the last event of the closure, write `.longest()`.
 
-#### `.longest()` — Emit Once at Completion
+#### `.longest()`: Emit Once at Completion
 
 Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, when the deadline of an absence after it passes, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
 
@@ -1046,8 +1046,7 @@ under the same alias is no such case:
 alias, which then stands for the event of the one that came: in
 `(Card as p or Transfer as p)`, `p.x` is read where either has an `x`. In a
 stream, a closure is a step of a sequence: `all A as b` on a stream with no
-`->` is refused (E020), where it ran as a plain stream and `count(b)` and
-`b.x` had no value. A closure on its own is a named pattern, which a stream
+`->` is refused (E020). A closure on its own is a named pattern, which a stream
 reads:
 
 ```vpl
@@ -1264,7 +1263,7 @@ Two runs are matches when their `within` passes:
 
 - a run in a closure that ends the pattern. Under `.each()` it has already
   emitted one match per event it took; under `.longest()` and `.subsets()`
-  its match comes out now (see [`.longest()`](#longest--emit-once-at-completion));
+  its match comes out now (see [`.longest()`](#longest-emit-once-at-completion));
 - a run waiting out an absence (`-> NOT B`), which the deadline completes. A run
   that holds a closure gives the matches of its emission mode, as at a step after
   the closure.

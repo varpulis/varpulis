@@ -682,8 +682,7 @@ such a step in its `where` instead. An event whose key is `null` does carry
 one: `null` is a key of its own.
 
 A computed key (`.partition_by(a + b)`, `.partition_by(lower(host))`) is
-**refused at compile time**. It used to be dropped on the floor, leaving a global
-window and an unpartitioned pattern engine. Derive the value into a field with
+**refused at compile time**.  Derive the value into a field with
 `.select()` or `.emit()` first, then partition on that field.
 
 **Behavior:**
@@ -763,9 +762,7 @@ passed over, as `count(x)` passes it over. An event where the field holds
 something other than a number (a string, a bool, NaN) is skipped, and
 counted in `values_left_out`, once by each aggregate that skips it. Each
 gives `null` when no event of the window holds a number, `stddev` with
-fewer than two. `sum` gave 0.0 there, so `.where(s < 1)` held for a window
-with nothing to sum; the strings were skipped without a word, and a NaN
-made `stddev` and `ema` NaN.
+fewer than two. 
 
 An aggregate is computed in an `.aggregate()`, under a name that the
 operators after it read. Written elsewhere it has nothing to compute from,
@@ -815,8 +812,7 @@ The argument may be a field name or an expression evaluated per event, so
 column. The same holds for `avg`, `min`, `max`, `stddev`, the percentiles, and
 `count_distinct`. The expression may call the program's functions, declared
 above or below the stream: with `fn sq(v: int) -> int`, `max(sq(x))` is the
-greatest square. It was `null` on every window, the expression evaluated
-with no function. An event where the expression has no value is skipped and
+greatest square.  An event where the expression has no value is skipped and
 counted in `values_left_out`; one where its evaluation is cut (a call nested
 too deep, its [budget](../language/syntax.md#what-an-evaluation-may-spend)
 spent) is skipped and counted in `calls_cut`. Once what the closing of the
@@ -832,8 +828,7 @@ Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 1.67). A division by zero, an integer past 64 bits, a `null` side or a
 side past the floats (`1.0 / sum(x)` over two readings of 1.0e308) has no
 value: the field is left out of the result and counted in
-`values_left_out`. A division by an integer zero was 0, and by a float
-zero NaN. A division by a literal zero, `sum(x) / 0`, is refused when the
+`values_left_out`.  A division by a literal zero, `sum(x) / 0`, is refused when the
 program loads (E062).
 
 **Example:**

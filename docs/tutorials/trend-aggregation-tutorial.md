@@ -7,18 +7,7 @@ Learn how to compute statistics over event trends without enumerating every matc
 > below show what the definitions mean; none of them runs today. For a count
 > or a sum over one run, emit the match: `count(rising)`, `sum(rising.price)`
 > and the other aggregates of a closure read it.
->
-> Why: what `.trend_aggregate()` computed was not what this tutorial
-> describes. Running its examples on the engine (September 2026) showed that
-> the count ignores the closure's predicate, the stream's start condition and
-> its `partition_by`. On four falling prices, where `price > first.price` never
-> holds, `count_trends()` still reaches 7; two streams that differ only in their
-> start condition (`price < 50`, `price >= 50`) report the same counts, and a
-> second symbol continues the first one's count. The count comes out after
-> every event as a running total, `min(field)` and `max(field)` return the trend
-> count, `count_events()` returns the number of events, and the emitted event
-> carries no `symbol`. Detection mode, without `.trend_aggregate()`, is not
-> affected.
+> Detection mode, without `.trend_aggregate()`, is not affected.
 
 ## Table of Contents
 

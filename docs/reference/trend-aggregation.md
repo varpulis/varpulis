@@ -3,13 +3,8 @@
 Reference for `.trend_aggregate()`, the stream operation that computes aggregations over matching event trends without constructing them individually.
 
 > **`varpulis check` and the load refuse `.trend_aggregate()` (E090) until
-> it is rewritten to compute what this page describes.** What it computed
-> was not: the count ignored the closure's predicate, the stream's start
-> condition and its `partition_by`, and came out after every event as a
-> running total; `min`/`max` returned the trend count. See the
-> [tutorial's warning](../tutorials/trend-aggregation-tutorial.md) for the
-> cases that show it. Detection mode, without `.trend_aggregate()`, is not
-> affected.
+> it is rewritten to compute what this page describes.** Detection mode,
+> without `.trend_aggregate()`, is not affected.
 
 ## Overview
 
