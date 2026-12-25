@@ -985,14 +985,14 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use chrono::DateTime;
+    use rustc_hash::FxHashMap;
+    use varpulis_core::ast::{BinOp, Expr};
     use varpulis_core::{Event, Value};
 
     use super::*;
     use crate::nfa::NfaCompiler;
     use crate::types::{CompareOp, Predicate, SasePattern};
     use crate::SaseEngine;
-    use rustc_hash::FxHashMap;
-    use varpulis_core::ast::{BinOp, Expr};
 
     fn step(ty: &str, of: Option<&str>) -> SasePattern {
         let same_key = |of: &str| Predicate::CompareRef {
