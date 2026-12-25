@@ -22,6 +22,7 @@
 
 // Module declarations
 mod advance;
+mod ahead;
 mod and_op;
 mod backpressure;
 mod builder;
@@ -51,6 +52,7 @@ mod trend_differential;
 mod types;
 
 // Re-export all public types to maintain API compatibility
+pub use ahead::{HeldAhead, ReadAhead};
 pub use and_op::{AndBranch, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 pub use backpressure::{
     BackpressureError, BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning,
@@ -159,6 +161,14 @@ pub trait ExprEvaluator: Send + Sync {
     fn lets_through(&self, stream: usize, event: &Event) -> bool {
         let _ = (stream, event);
         false
+    }
+
+    /// Run `ask`, which reads conditions of events that an engine has kept since
+    /// they came. An evaluator that bounds what an event may spend takes nothing
+    /// there from the one at hand: each reading has all that one may take, so its
+    /// answer is the same whenever it is asked. The default runs it.
+    fn apart(&self, ask: &mut dyn FnMut()) {
+        ask();
     }
 
     /// Whether the expression this evaluator has just read, which had no

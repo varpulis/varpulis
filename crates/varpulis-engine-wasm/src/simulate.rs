@@ -107,6 +107,9 @@ pub struct Losses {
     /// Events that a closure took past the twenty it lists, where what comes after it
     /// asks each: such an event waits for nothing. Once per event at each stream.
     pub closure_events_unasked: u64,
+    /// Runs opened or moved on by an event so far behind that some of what their
+    /// sequence had read after it is gone. Once per run for each such event.
+    pub late_runs_cut: u64,
 }
 
 impl From<LossCounters> for Losses {
@@ -128,6 +131,7 @@ impl From<LossCounters> for Losses {
             events_read_early: l.events_read_early,
             inputs_cut: l.inputs_cut,
             closure_events_unasked: l.closure_events_unasked,
+            late_runs_cut: l.late_runs_cut,
         }
     }
 }

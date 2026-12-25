@@ -261,6 +261,14 @@ read in its call, up to `Program::max_waiting` events for each stream, 10,000
 unless the host sets another number, each under its own budget. A host whose
 calls must stay short sets a lower number, or an idle grace.
 
+**What a sequence has read ahead is asked at the price of no input event.** A
+condition asked of an event that a sequence keeps for a source that lags
+([Timeout Handling](../guides/sase-patterns.md#timeout-handling)) has the budget
+of one evaluation, and takes nothing from the event at hand, so that its answer
+is the same whenever it is asked: at the longest, the call of an event that comes
+behind the others asks the last 319 events of each pattern, and offers each run
+that it moves those kept after it, as so many events read one by one would have.
+
 **The events a window gives bring their own budget.** They came one at a time,
 and what reads them once the window gives them was counted when none of them
 came: the operators between the window and its aggregate, the arguments of the

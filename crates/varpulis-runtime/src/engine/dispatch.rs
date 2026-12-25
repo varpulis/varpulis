@@ -35,7 +35,7 @@ use super::types::{
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
 use crate::join::JoinBuffer;
-use crate::sase::{Matches, StepClocks};
+use crate::sase::{Matches, SaseEngine, StepClocks};
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
 
@@ -272,8 +272,8 @@ fn earliest_deadline(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 /// What the runs of each pattern wait for at a step.
 #[derive(Default)]
 pub(crate) struct StepInputs {
-    /// By stream, the clock of each type its pattern's steps take, in the
-    /// order of [`crate::sase::SaseEngine::step_types`].
+    /// By stream, the clock of each type its pattern asks for, in the order of
+    /// [`crate::sase::SaseEngine::asked_types`].
     by_stream: FxHashMap<String, Box<[StepClock]>>,
     /// The types that a pattern reads and that have a clock of their own
     /// ([`StepClock::Own`]): what comes late of them does by that clock.
@@ -417,8 +417,8 @@ impl StepTimes<'_> {
         held.map_or(self.late, |held| self.late.saturating_sub(*held))
     }
 
-    /// The clock of the `step`th type the runs of the pattern of `stream`
-    /// wait for. `None` while a type feeding it has none: it ends no run.
+    /// The clock of the `step`th type the pattern of `stream` asks for.
+    /// `None` while a type feeding it has none: it ends no run.
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
         let clock = || match self.steps?.by_stream.get(stream)?.get(step)? {
             StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
@@ -1294,11 +1294,12 @@ impl Engine {
             let Some(sase) = &stream.sase_engine else {
                 continue;
             };
-            let steps = sase.step_types().iter();
-            let of: Box<[_]> = steps.map(|ty| graph.step_clock(name, ty)).collect();
+            let asked = sase.asked_types().iter();
+            let of: Box<[_]> = asked.map(|ty| graph.step_clock(name, ty)).collect();
             inputs.own.extend(graph.undated_input(name));
             let waits = graph.pattern_input(name).unwrap_or_default();
-            let steps = of.iter().flat_map(StepClock::held_back);
+            let steps = &of[..sase.step_types().len()];
+            let steps = steps.iter().flat_map(StepClock::held_back);
             let held = steps.chain(waits.iter().map(|(_, behind)| *behind)).min();
             let held = held.and_then(|held| held.to_std().ok());
             if let Some(held) = held.filter(|held| !held.is_zero()) {
@@ -1774,6 +1775,24 @@ impl Engine {
     /// complete any more, by the clocks as they stand
     /// ([`crate::sase::SaseEngine::end_runs_over`]).
     fn end_runs_over(&mut self) {
+        self.each_pattern(SaseEngine::end_runs_over);
+        if let Some(turns) = &mut self.turns {
+            turns.let_clocks_go_back();
+        }
+    }
+
+    /// Have each pattern let go of what it has read ahead of the sources whose
+    /// clocks have come to it, as they stand once time alone has moved one.
+    pub(super) fn let_go_of_the_passed(&mut self) {
+        if self.step_inputs.is_none() {
+            self.work_out_step_inputs();
+        }
+        self.each_pattern(SaseEngine::let_go_of_the_passed);
+    }
+
+    /// Call `follow` for each pattern, with the clocks of the types that it asks
+    /// for, as they stand between two calls.
+    fn each_pattern(&mut self, follow: impl Fn(&mut SaseEngine, &StepClocks<'_>)) {
         let seen_by = self
             .turns
             .as_deref()
@@ -1787,11 +1806,26 @@ impl Engine {
                     ..step_times!(self)
                 };
                 let clock_of = |step| times.of(name, step);
-                sase.end_runs_over(&StepClocks::new(&clock_of));
+                follow(sase, &StepClocks::new(&clock_of));
             }
         }
-        if let Some(turns) = &mut self.turns {
-            turns.let_clocks_go_back();
+    }
+
+    /// The clock of each type that the pattern of a stream asks for, by the name
+    /// of the stream and the place of the type
+    /// ([`crate::sase::SaseEngine::asked_types`]), as they stand between two
+    /// calls.
+    pub(super) fn step_clocks(&self) -> impl Fn(&str, usize) -> Option<DateTime<Utc>> + '_ {
+        let turns = self.turns.as_deref();
+        let seen_by = turns.map_or_else(FxHashMap::default, Turns::seen);
+        move |name, step| {
+            let seen = seen_by.get(name).copied();
+            let times = StepTimes {
+                upto: seen.map_or(DateTime::<Utc>::MAX_UTC, turns::Seen::through),
+                seen,
+                ..step_times!(self)
+            };
+            times.of(name, step)
         }
     }
 

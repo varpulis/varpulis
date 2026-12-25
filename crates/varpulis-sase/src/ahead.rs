@@ -1,0 +1,1411 @@
+//! What a pattern has read ahead of a source that lags.
+//!
+//! Each source is read in its own order, and one can be read behind another:
+//! the event of a later step then comes before that of the earlier step it
+//! follows in time. So the pattern holds it, until the clock of every type
+//! that a step before it takes has come to its time: no event of theirs can
+//! come before it any more.
+//!
+//! A run that such an earlier step opens or moves on, at an event stamped
+//! before some of those held, *reads on* ([`ReadingOn`]): it is offered those
+//! stamped after it, in time order, as if they came then. So what a rule finds
+//! does not depend on how far behind one another its sources are read.
+//!
+//! An event in time order finds nothing held after it, and no run reads on.
+//! An event is shared by all that hold it ([`SharedEvent`]). The patterns of an
+//! engine have room for so many events between them ([`HeldAhead`]), and hold
+//! none for a step that refuses it for what it carries alone.
+//!
+//! What an event is for is asked once the answer is needed, and not as it is
+//! read: where the sources are in step, the clocks pass it before, and a rule
+//! that waits for nothing reads no condition. What an event carries does not
+//! change, so the answer is the same whenever it is asked, and the event keeps
+//! its place among those read. Those that nothing has asked about take room as
+//! the others do.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rustc_hash::FxHasher;
+use varpulis_core::PartitionKey;
+
+use super::advance::{advance_run_shared, Effects, RunAdvanceResult};
+use super::event_parts::EventParts;
+use super::kleene::KleeneLimits;
+use super::nfa::{aliases_before, Nfa};
+use super::run::{Arrival, Run};
+use super::run_index::{plain_step, Equal, Lookup};
+use super::steps::{position, StepClocks};
+use super::types::{EmissionMode, SelectionStrategy, SharedEvent};
+use crate::ExprEvaluator;
+
+/// How many events a pattern holds for one step, at most: past that, the
+/// earliest goes.
+const MOST: usize = 10_000;
+
+/// How many the patterns of an engine hold between them, but for the
+/// [few](FEW) of each list and of each pattern.
+const SHARED: usize = 100_000;
+
+/// A list with no more than these takes no part of the room, and a pattern can
+/// keep fewer than these without having asked what they are for.
+const FEW: usize = 16;
+
+/// A list with more room than this gives it back once it is empty.
+const ROOM: usize = 64;
+
+/// A pattern keeps fewer events than this without having asked which steps take
+/// them, or than an equal part of [`SHARED`] where its engine has more patterns
+/// than there is room for ([`HeldAhead::asks`]).
+///
+/// It asks the clocks before a run reads on, and each time it has read a fifth of
+/// that number: what they have passed goes then. So it can keep that many of no
+/// more use, which costs less than to ask at each event. The patterns of an engine
+/// do so in turn, and not all at one event.
+///
+/// It asks what those that they have not passed are for once the next question
+/// would come too late: with 256 of them. Each condition then has the budget of
+/// one evaluation, and takes nothing from the event at hand ([`apart`]): at the
+/// longest, the call of an event that comes behind them asks 319 events of each
+/// pattern, which would have paid for it one by one as they came.
+const UNASKED: usize = 320;
+
+/// What a pattern holds for the steps after its first, as a snapshot has it.
+#[derive(Clone, Debug)]
+pub struct ReadAhead<E> {
+    /// Each event once, in the order that a run reads them.
+    pub events: Vec<E>,
+    /// For each step that can hold some, those that it does, by their places in
+    /// `events`, and the latest time of an event that it let go for want of room.
+    pub steps: Vec<(Vec<usize>, Option<DateTime<Utc>>)>,
+}
+
+/// The room that the patterns of one engine share for what they have read ahead
+/// of a source that lags: 100,000 events between them, whether a step is known to
+/// take them or not, and 10,000 for a step.
+///
+/// Once they hold more, a step that has more than an equal part of it, one for each
+/// step of a pattern that holds more than a few, lets its earliest events go when
+/// it next holds one.
+#[derive(Clone, Debug, Default)]
+pub struct HeldAhead(Arc<Room>);
+
+#[derive(Debug, Default)]
+struct Room {
+    /// How many events the patterns hold, as each of them last [said](Share::has).
+    held: AtomicUsize,
+    /// How many steps hold more than [`FEW`].
+    parts: AtomicUsize,
+    /// How many patterns share it.
+    patterns: AtomicUsize,
+}
+
+impl HeldAhead {
+    /// How many events a step holds at most.
+    pub const A_STEP: usize = MOST;
+
+    /// One more pattern shares it. It holds nothing.
+    fn share(&self) -> Share {
+        self.0.patterns.fetch_add(1, Ordering::Relaxed);
+        Share {
+            room: self.clone(),
+            has: 0,
+        }
+    }
+
+    /// How often a pattern asks the clocks, in events, and how many events it can
+    /// keep without having asked what they are for: fewer than the second of these
+    /// ([`UNASKED`]).
+    fn asks(&self) -> (usize, usize) {
+        let patterns = self.0.patterns.load(Ordering::Relaxed);
+        let unasked = (SHARED / patterns.max(1)).clamp(FEW, UNASKED);
+        (unasked / 5, unasked)
+    }
+
+    fn is_full(&self) -> bool {
+        self.0.held.load(Ordering::Relaxed) > SHARED
+    }
+
+    /// How many events a step holds at most, that takes one now: a part that is
+    /// equal for all once the room is full, with what its pattern keeps until it
+    /// asks again.
+    fn of_a_step(&self) -> usize {
+        if !self.is_full() {
+            return MOST;
+        }
+        let parts = self.0.parts.load(Ordering::Relaxed);
+        let part = SHARED / parts.max(1);
+        part.saturating_sub(self.asks().0).clamp(FEW, MOST)
+    }
+
+    fn part(&self) -> Part {
+        self.0.parts.fetch_add(1, Ordering::Relaxed);
+        Part(self.clone())
+    }
+}
+
+/// What a pattern takes of that room, given back when it is dropped.
+#[derive(Debug)]
+struct Share {
+    room: HeldAhead,
+    has: usize,
+}
+
+impl Share {
+    /// The pattern holds `events` events.
+    fn has(&mut self, events: usize) {
+        let held = &self.room.0.held;
+        if events > self.has {
+            held.fetch_add(events - self.has, Ordering::Relaxed);
+        } else {
+            held.fetch_sub(self.has - events, Ordering::Relaxed);
+        }
+        self.has = events;
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.has(0);
+        self.room.0.patterns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// That a step of a pattern holds more than a few, until it is dropped.
+#[derive(Debug)]
+struct Part(HeldAhead);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.0 .0.parts.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The time of an event, then its place among those the pattern has read: the
+/// order in which a run reads on.
+type When = (DateTime<Utc>, u64);
+
+/// What the pattern holds for the steps after its first.
+#[derive(Debug)]
+pub(crate) struct Ahead {
+    /// The type that each step but the last takes, and its state, in their order.
+    takes: Box<[(Arc<str>, usize)]>,
+    /// In the order of the steps.
+    steps: Box<[Awaited]>,
+    /// What it takes of the room that it shares with the other patterns.
+    share: Share,
+    /// The latest events read, in the order they were, each with its place among
+    /// all of them, as long as nothing has asked which steps take it
+    /// ([`UNASKED`]).
+    recent: Vec<(u64, SharedEvent)>,
+    /// How many events it has read, with the one at hand.
+    read: u64,
+    /// It asks the clocks before it reads one more than so many.
+    asks_at: u64,
+    /// How many patterns shared the room before it: each asks an event before the
+    /// next one does.
+    turn: u64,
+    /// No event that it holds is after this time: that of the latest that it held
+    /// when a clock last moved, or has read since.
+    latest: Option<DateTime<Utc>>,
+    /// Whether some of it is after the event at hand: a run that takes that one
+    /// reads on.
+    reads_on: bool,
+    /// How many times a run has read on that may miss an event
+    /// ([`Awaited::cut`]), and whether the log says so.
+    runs_cut: AtomicU64,
+    told: Once,
+}
+
+/// What it holds for one of them.
+#[derive(Debug)]
+struct Awaited {
+    /// The state whose runs wait for the step.
+    from: usize,
+    /// The state of the step, and the type that it takes.
+    step: usize,
+    ty: Arc<str>,
+    /// The types that the steps before it take, by position in those that the
+    /// pattern asks the clock of ([`Ahead::new`]). Its own is not among them: its
+    /// clock has come to the time of an event as that is read.
+    before: Box<[usize]>,
+    /// How far the slowest clock of these had come when it was last asked.
+    passed: Option<DateTime<Utc>>,
+    /// In the order a run reads them.
+    events: VecDeque<(When, SharedEvent)>,
+    /// While it holds more than [`FEW`].
+    part: Option<Part>,
+    /// The latest time of an event that it let go for want of room, until these
+    /// clocks have come to it: a run that reads on from before it may miss one.
+    cut: Option<DateTime<Utc>>,
+    /// How a run finds its next one. `None` until one reads on, and again once
+    /// nothing is held.
+    filed: Option<Filed>,
+}
+
+/// The events held for a step, by what its equalities compare, under the hash
+/// of that and of the key of `partition by`. Those that would be under one hash
+/// all alike are not filed.
+#[derive(Debug)]
+struct Filed {
+    by: Lookup,
+    /// The field of `partition by`.
+    field: Option<String>,
+    places: BTreeSet<(u64, When)>,
+}
+
+impl Filed {
+    /// Where `event` is. `None` when no run can find it: it is not filed.
+    fn place(&self, event: &SharedEvent) -> Option<u64> {
+        let mut hasher = self.start(self.key_of(event)?.as_ref());
+        match self.by.hash_event(event, &mut hasher) {
+            Equal::Hashed => Some(hasher.finish()),
+            Equal::ToNone => None,
+            Equal::ToEach => Some(self.for_each(self.key_of(event)?.as_ref())),
+        }
+    }
+
+    /// Where the events are that every run of the partition `key` reads.
+    fn for_each(&self, key: Option<&PartitionKey>) -> u64 {
+        let mut hasher = self.start(key);
+        usize::MAX.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn start(&self, key: Option<&PartitionKey>) -> FxHasher {
+        let mut hasher = FxHasher::default();
+        key.hash(&mut hasher);
+        hasher
+    }
+
+    /// The key of `event`, `None` when it is of no partition.
+    #[allow(clippy::option_option)] // of no partition, or there is none
+    fn key_of(&self, event: &SharedEvent) -> Option<Option<PartitionKey>> {
+        match &self.field {
+            Some(field) => PartitionKey::read(event, field).map(Some),
+            None => Some(None),
+        }
+    }
+
+    /// The first event after `after` that is at `place`.
+    fn next_at(&self, place: u64, after: When) -> Option<When> {
+        let from = (Excluded((place, after)), Unbounded);
+        let next = self.places.range(from).next();
+        next.filter(|(at, _)| *at == place).map(|&(_, when)| when)
+    }
+}
+
+impl Awaited {
+    /// What the step at `step`, which takes events of type `ty`, holds at first:
+    /// nothing.
+    fn new((from, step): (usize, usize), ty: Arc<str>, before: Box<[usize]>) -> Self {
+        Self {
+            from,
+            step,
+            ty,
+            before,
+            passed: None,
+            events: VecDeque::new(),
+            part: None,
+            cut: None,
+            filed: None,
+        }
+    }
+
+    /// How far the slowest clock of the steps before has come. A type with no
+    /// clock yet has passed nothing.
+    fn passed_by(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
+        self.before.iter().map(|&ty| clocks.of(ty)).min().flatten()
+    }
+
+    /// Whether `event` is of its type, and after `passed`.
+    fn waits_for(&self, event: &SharedEvent, passed: Option<DateTime<Utc>>) -> bool {
+        Some(event.timestamp) > passed && self.ty == event.event_type
+    }
+
+    /// Whether it holds `event`, then: its condition does not refuse it
+    /// (`may_take`, by state). It holds none placed at a guessed time, as what
+    /// comes before that one is not known.
+    fn holds(
+        &self,
+        event: &SharedEvent,
+        passed: Option<DateTime<Utc>>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) -> bool {
+        self.waits_for(event, passed) && may_take(self.step, event) && !event.time_unreadable()
+    }
+
+    /// What it would hold, and its [`cut`](Self::cut), were the clocks asked and
+    /// the `recent` events sorted now. An equal part of a full room is not asked
+    /// for here: the step gives way when it next holds an event.
+    fn held<'a>(
+        &'a self,
+        recent: &'a [(u64, SharedEvent)],
+        clocks: &StepClocks<'_>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) -> (Vec<(When, &'a SharedEvent)>, Option<DateTime<Utc>>) {
+        let passed = self.passed_by(clocks);
+        let first = self
+            .events
+            .partition_point(|(when, _)| Some(when.0) <= passed);
+        let held = self.events.range(first..);
+        let mut held: Vec<_> = held.map(|(when, event)| (*when, event)).collect();
+        for (place, event) in recent {
+            if self.holds(event, passed, may_take) {
+                held.push(((event.timestamp, *place), event));
+            }
+        }
+        held.sort_by_key(|(when, _)| *when);
+        let gone = held.drain(..held.len().saturating_sub(MOST)).next_back();
+        let cut = self.cut.max(gone.map(|(when, _)| when.0));
+        (held, cut.filter(|cut| Some(*cut) > passed))
+    }
+
+    /// Let go of the events that every clock of the steps before has passed.
+    /// Whether the slowest has moved since it was last asked: else there is none.
+    fn let_go(&mut self, clocks: &StepClocks<'_>) -> bool {
+        let passed = self.passed_by(clocks);
+        if passed == self.passed {
+            return false;
+        }
+        self.passed = passed;
+        while let Some((when, _)) = self.events.front() {
+            if Some(when.0) > self.passed {
+                break;
+            }
+            self.let_first_go();
+        }
+        if self.events.len() <= FEW {
+            self.part = None;
+        }
+        if self.cut <= self.passed {
+            self.cut = None;
+        }
+        if self.events.is_empty() {
+            self.filed = None;
+            if self.events.capacity() > ROOM {
+                self.events = VecDeque::new();
+            }
+        }
+        true
+    }
+
+    /// The time of the latest that it holds.
+    fn latest(&self) -> Option<DateTime<Utc>> {
+        self.events.back().map(|(when, _)| when.0)
+    }
+
+    fn let_first_go(&mut self) {
+        if let Some((when, event)) = self.events.pop_front() {
+            if let Some(filed) = &mut self.filed {
+                if let Some(place) = filed.place(&event) {
+                    filed.places.remove(&(place, when));
+                }
+            }
+        }
+    }
+
+    /// Hold `event`, and no more than `most` of them.
+    fn hold(&mut self, when: When, event: SharedEvent, most: usize, room: &HeldAhead) {
+        if let Some(filed) = &mut self.filed {
+            if let Some(place) = filed.place(&event) {
+                filed.places.insert((place, when));
+            }
+        }
+        if self.events.back().is_none_or(|(last, _)| *last < when) {
+            self.events.push_back((when, event));
+        } else {
+            // It comes behind others of its type.
+            let at = self.events.partition_point(|(w, _)| *w < when);
+            self.events.insert(at, (when, event));
+        }
+        while self.events.len() > most {
+            self.cut = self.cut.max(self.events.front().map(|(when, _)| when.0));
+            self.let_first_go();
+        }
+        if self.events.len() > FEW {
+            self.part.get_or_insert_with(|| room.part());
+        } else {
+            self.part = None;
+        }
+    }
+
+    /// File what is held, for runs to find their next event.
+    fn file(&mut self, nfa: &Nfa, field: Option<&str>, expressions: bool) {
+        let by = Lookup::of(nfa, self.from, expressions, &aliases_before(nfa));
+        let Some(by) = by.filter(|by| field.is_some() || !by.is_empty()) else {
+            return;
+        };
+        let mut filed = Filed {
+            by,
+            field: field.map(str::to_string),
+            places: BTreeSet::new(),
+        };
+        let places = self.events.iter();
+        let places = places.filter_map(|(when, event)| Some((filed.place(event)?, *when)));
+        filed.places = places.collect();
+        self.filed = Some(filed);
+    }
+
+    /// The next event that `run`, of the partition `key`, reads after `after`.
+    fn next(
+        &self,
+        run: &Run,
+        key: Option<&PartitionKey>,
+        mut after: When,
+    ) -> Option<&(When, SharedEvent)> {
+        let first = self.events.partition_point(|(when, _)| *when <= after);
+        let Some(filed) = &self.filed else {
+            return self.events.get(first);
+        };
+        let of_its_key = |(_, event): &&(When, SharedEvent)| {
+            let of = filed.key_of(event);
+            of.is_some_and(|of| of.as_ref() == key)
+        };
+        let mut hasher = filed.start(key);
+        if !filed.by.hash_run(run, &mut hasher) {
+            // What it compares with has no value: it reads each.
+            return self.events.range(first..).find(of_its_key);
+        }
+        let places = [hasher.finish(), filed.for_each(key)];
+        loop {
+            let next = places.iter().filter_map(|&at| filed.next_at(at, after));
+            after = next.min()?;
+            let at = self.events.binary_search_by_key(&after, |(when, _)| *when);
+            // Two keys can have one hash.
+            let event = self.events.get(at.ok()?).filter(of_its_key);
+            if event.is_some() {
+                return event;
+            }
+        }
+    }
+}
+
+impl Ahead {
+    /// What a pattern of `nfa` is to hold, in the `room` it shares: for a
+    /// sequence of steps that each take one event. The types whose clocks say how
+    /// long go to `types`, where those of its runs are. `None` when it holds
+    /// nothing: for any other form, and for a later step of the first one's type
+    /// where an event that a run takes opens none (`takes_starts`, `.stnm()`).
+    /// What such an event does depends on the runs that it finds.
+    pub(crate) fn new(
+        nfa: &Nfa,
+        takes_starts: bool,
+        types: &mut Vec<Arc<str>>,
+        room: &HeldAhead,
+    ) -> Option<Self> {
+        let [first] = nfa.states[nfa.start_state].transitions[..] else {
+            return None;
+        };
+        let mut from = first;
+        let mut takes: Vec<(Arc<str>, usize)> = Vec::new();
+        let mut steps = Vec::new();
+        while let Some(step) = plain_step(nfa, from) {
+            takes.push((nfa.states[from].event_type.as_deref()?.into(), from));
+            let ty: Arc<str> = nfa.states[step].event_type.as_deref()?.into();
+            if takes_starts && nfa.opens_on(&ty) {
+                return None;
+            }
+            let others = takes.iter().filter(|(other, _)| *other != ty);
+            let mut before: Vec<_> = others.map(|(other, _)| position(types, other)).collect();
+            before.sort_unstable();
+            before.dedup();
+            if !before.is_empty() {
+                steps.push(Awaited::new((from, step), ty, before.into_boxed_slice()));
+            }
+            from = step;
+        }
+        // The start and the last step are not among them.
+        let whole = nfa.states[from].transitions.is_empty() && takes.len() + 2 == nfa.states.len();
+        if !whole || steps.is_empty() {
+            return None;
+        }
+        Some(Self {
+            takes: takes.into_boxed_slice(),
+            steps: steps.into_boxed_slice(),
+            turn: room.0.patterns.load(Ordering::Relaxed) as u64,
+            share: room.share(),
+            recent: Vec::new(),
+            read: 0,
+            asks_at: 0,
+            latest: None,
+            reads_on: false,
+            runs_cut: AtomicU64::new(0),
+            told: Once::new(),
+        })
+    }
+
+    /// The pattern is to read `event`, which no run reads on from as yet. Whether it
+    /// asks something before ([`Self::ask`]): it can hold some after that one, as it
+    /// does not in time order, for a run that takes it, or it has read as many as it
+    /// does between two questions.
+    #[inline]
+    pub(crate) fn has_to_ask(&mut self, event: &SharedEvent) -> bool {
+        self.reads_on = false;
+        self.read += 1;
+        let is_time = self.read > self.asks_at;
+        let at = Some(event.timestamp);
+        if self.latest > at {
+            // A run reads on from an event of a step but the last.
+            return is_time || self.takes.iter().any(|(ty, _)| *ty == event.event_type);
+        }
+        self.latest = at;
+        is_time
+    }
+
+    /// The pattern is to read `event`. Let go of what `clocks` have passed, and ask
+    /// which steps take the others (`may_take`, by state), where it is time to
+    /// ([`UNASKED`]), and those that a run which takes `event` reads on.
+    pub(crate) fn ask(
+        &mut self,
+        event: &SharedEvent,
+        clocks: &StepClocks<'_>,
+        nfa: &Nfa,
+        field: Option<&str>,
+        evaluator: Option<&dyn ExprEvaluator>,
+        may_take: impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let at = Some(event.timestamp);
+        if self.read > self.asks_at {
+            self.sort_out(clocks, &may_take);
+            self.latest = self.latest.max(at);
+        }
+        if self.latest > at {
+            self.meet(event, clocks, nfa, field, evaluator, &may_take);
+        }
+    }
+
+    /// The pattern is to read `event`, which comes behind some that it holds. A run
+    /// that takes it for a step but the last (`may_take`, by state) reads on: what
+    /// the clocks have passed goes, and what is after the event is sorted by step
+    /// and filed.
+    fn meet(
+        &mut self,
+        event: &SharedEvent,
+        clocks: &StepClocks<'_>,
+        nfa: &Nfa,
+        field: Option<&str>,
+        evaluator: Option<&dyn ExprEvaluator>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let taken = |(ty, step): &(_, usize)| *ty == event.event_type && may_take(*step, event);
+        if !self.takes.iter().any(taken) || event.time_unreadable() {
+            return;
+        }
+        let at = Some(event.timestamp);
+        let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
+        self.let_go(clocks);
+        // It is not held yet, and can be after all that is.
+        self.latest = self.latest.max(at);
+        self.sort(at, may_take);
+        for step in &mut self.steps {
+            if step.latest() > at {
+                self.reads_on = true;
+                if step.filed.is_none() {
+                    step.file(nfa, field, expressions);
+                }
+            }
+        }
+    }
+
+    /// Whether each step that `event` could be for has refused it already
+    /// (`has_refused`, by state), as runs waited there.
+    pub(crate) fn is_refused(
+        &self,
+        event: &SharedEvent,
+        has_refused: impl Fn(usize) -> bool,
+    ) -> bool {
+        let mut steps = self.steps.iter();
+        steps.all(|step| has_refused(step.step) || step.ty != event.event_type)
+    }
+
+    /// The pattern has read `event`: keep it while one of an earlier step can come
+    /// before it.
+    #[inline]
+    pub(crate) fn note(&mut self, event: &SharedEvent) {
+        debug_assert!(self.latest >= Some(event.timestamp));
+        self.recent.push((self.read, Arc::clone(event)));
+    }
+
+    /// Let go of what `clocks` have passed, and ask which steps take the others
+    /// (`may_take`, by state) where they would be too many before it asks again, or
+    /// have no room as they are.
+    fn sort_out(
+        &mut self,
+        clocks: &StepClocks<'_>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let (often, unasked) = self.share.room.asks();
+        // Those before the one at hand.
+        let read = self.read - 1;
+        self.asks_at = read + often as u64 - (read + self.turn) % often as u64;
+        self.let_go(clocks);
+        self.share.has(self.len() + often);
+        let recent = self.recent.len();
+        if recent + often >= unasked || (recent > 0 && self.share.room.is_full()) {
+            self.sort(None, may_take);
+            self.share.has(self.len() + often);
+        }
+    }
+
+    /// How many events it holds, each once for each step that does.
+    fn len(&self) -> usize {
+        let steps = self.steps.iter().map(|step| step.events.len());
+        self.recent.len() + steps.sum::<usize>()
+    }
+
+    /// Let go of what `clocks` have passed, between two events.
+    pub(crate) fn follow(&mut self, clocks: &StepClocks<'_>) {
+        self.let_go(clocks);
+        self.share.has(self.len() + self.share.room.asks().0);
+    }
+
+    /// Let go of the events that every clock of the steps before theirs has
+    /// passed, and of those that are for no step. To do before a clock goes back.
+    fn let_go(&mut self, clocks: &StepClocks<'_>) {
+        if self.len() == 0 {
+            self.latest = None;
+            return;
+        }
+        let mut moved = false;
+        for step in &mut self.steps {
+            moved |= step.let_go(clocks);
+        }
+        if !moved {
+            return;
+        }
+        let mut latest = self.steps.iter().filter_map(Awaited::latest).max();
+        self.recent.retain(|(_, event)| {
+            let waits = self
+                .steps
+                .iter()
+                .any(|step| step.waits_for(event, step.passed));
+            if waits {
+                latest = latest.max(Some(event.timestamp));
+            }
+            waits
+        });
+        self.latest = latest;
+    }
+
+    /// Hold each recent event after `after` for the steps that take it.
+    fn sort(
+        &mut self,
+        after: Option<DateTime<Utc>>,
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let room = &self.share.room;
+        let most = room.of_a_step();
+        self.recent.retain(|(place, event)| {
+            let at = event.timestamp;
+            if Some(at) <= after {
+                return true;
+            }
+            for step in &mut self.steps {
+                if step.holds(event, step.passed, may_take) {
+                    step.hold((at, *place), Arc::clone(event), most, room);
+                }
+            }
+            false
+        });
+    }
+
+    /// The type of each step that can hold events, in their order.
+    pub(crate) fn types(&self) -> impl Iterator<Item = &str> {
+        self.steps.iter().map(|step| &*step.ty)
+    }
+
+    /// What it holds, but for what `clocks` have passed and what a step refuses
+    /// (`may_take`), whether it had asked them or not. `None` when that is
+    /// nothing.
+    pub(crate) fn held(
+        &self,
+        clocks: &StepClocks<'_>,
+        may_take: impl Fn(usize, &SharedEvent) -> bool,
+    ) -> Option<ReadAhead<&SharedEvent>> {
+        let steps = self.steps.iter();
+        let steps: Vec<_> = steps
+            .map(|step| step.held(&self.recent, clocks, &may_take))
+            .collect();
+        // One that two steps hold has the same place in both.
+        let mut events: Vec<_> = steps.iter().flat_map(|(held, _)| held).copied().collect();
+        events.sort_by_key(|(when, _)| *when);
+        events.dedup_by_key(|(when, _)| *when);
+        if events.is_empty() {
+            return None;
+        }
+        let place = |held: &(When, _)| events.partition_point(|(when, _)| *when < held.0);
+        let steps = steps.iter();
+        let steps = steps.map(|(held, cut)| (held.iter().map(place).collect(), *cut));
+        Some(ReadAhead {
+            steps: steps.collect(),
+            events: events.iter().map(|(_, event)| *event).collect(),
+        })
+    }
+
+    /// Hold what a snapshot has, and nothing else, but for what a step refuses, by
+    /// its type and by `may_take`: its condition may not be the one it had.
+    pub(crate) fn hold_again(
+        &mut self,
+        held: Option<ReadAhead<SharedEvent>>,
+        may_take: impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let held = held.map(|held| (held.events, held.steps));
+        let (events, steps) = held.unwrap_or_default();
+        self.recent.clear();
+        self.read = events.len() as u64;
+        self.asks_at = self.read;
+        self.reads_on = false;
+        let mut steps = steps.into_iter();
+        for step in &mut self.steps {
+            let (before, ty) = (std::mem::take(&mut step.before), Arc::clone(&step.ty));
+            *step = Awaited::new((step.from, step.step), ty, before);
+            let (places, cut) = steps.next().unwrap_or_default();
+            step.cut = cut;
+            for place in places {
+                let event = &events[place];
+                if *event.event_type == *step.ty && may_take(step.step, event) {
+                    let when = (event.timestamp, place as u64);
+                    step.events.push_back((when, Arc::clone(event)));
+                }
+            }
+            step.part = (step.events.len() > FEW).then(|| self.share.room.part());
+        }
+        self.latest = self.steps.iter().filter_map(Awaited::latest).max();
+        self.share.has(self.len() + self.share.room.asks().0);
+    }
+
+    /// What the runs that take the event at hand read on.
+    #[inline]
+    pub(crate) fn after_the_event(ahead: &Option<Self>) -> Option<&Self> {
+        ahead.as_ref().filter(|ahead| ahead.reads_on)
+    }
+
+    /// How many times a run has read on from before what had gone for want of
+    /// room.
+    pub(crate) fn runs_cut(&self) -> u64 {
+        self.runs_cut.load(Ordering::Relaxed)
+    }
+
+    /// Count one, and say it once in the log.
+    fn note_cut(&self) {
+        self.runs_cut.fetch_add(1, Ordering::Relaxed);
+        self.told.call_once(|| {
+            tracing::warn!(
+                step = MOST,
+                program = SHARED,
+                "a run comes further behind than what its pattern has room to keep for it: at \
+                 most this many events for a step and for a program. Past them the earliest \
+                 leave: such a run counts in `late_runs_cut`, and may miss its match"
+            );
+        });
+    }
+}
+
+/// Run `ask`, which reads conditions of events that a pattern has kept, at the
+/// price of no event ([`ExprEvaluator::apart`]).
+pub(crate) fn apart(evaluator: Option<&dyn ExprEvaluator>, ask: &mut dyn FnMut()) {
+    match evaluator {
+        Some(evaluator) => evaluator.apart(ask),
+        None => ask(),
+    }
+}
+
+/// Offer `event` to `run` ([`advance_run_shared`]), which reads on when it has
+/// taken it and `ahead` has some that comes after ([`Ahead::meet`]). `key` is the
+/// partition of the run.
+#[allow(clippy::inline_always)] // an event in time order costs no other call
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn offer(
+    nfa: &Nfa,
+    strategy: SelectionStrategy,
+    run: &mut Run,
+    event: SharedEvent,
+    limits: KleeneLimits,
+    arrival: &Arrival,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+    mode: EmissionMode,
+    effects: &mut Effects,
+    ahead: Option<&Ahead>,
+    key: Option<&PartitionKey>,
+) -> RunAdvanceResult {
+    let advanced = advance_run_shared(
+        nfa, strategy, run, event, limits, arrival, evaluator, parts, mode, effects,
+    );
+    match ahead {
+        Some(ahead) if matches!(advanced, RunAdvanceResult::Continue) => ReadingOn {
+            nfa,
+            strategy,
+            limits,
+            arrival: Arrival {
+                late: Duration::ZERO,
+                ..*arrival
+            },
+            evaluator,
+            parts,
+            mode,
+            ahead,
+            key,
+        }
+        .read_on(run, effects),
+        _ => advanced,
+    }
+}
+
+/// What a run that has just taken an event reads what `ahead` holds after it with.
+pub(crate) struct ReadingOn<'a> {
+    pub(crate) nfa: &'a Nfa,
+    pub(crate) strategy: SelectionStrategy,
+    pub(crate) limits: KleeneLimits,
+    /// None of these events comes behind another.
+    pub(crate) arrival: Arrival,
+    pub(crate) evaluator: Option<&'a dyn ExprEvaluator>,
+    pub(crate) parts: &'a EventParts,
+    pub(crate) mode: EmissionMode,
+    pub(crate) ahead: &'a Ahead,
+    /// The partition of the run.
+    pub(crate) key: Option<&'a PartitionKey>,
+}
+
+impl ReadingOn<'_> {
+    /// Offer `run` these events, in time order, until it has ended or there is no
+    /// more. The event that it has just taken pays for none of them ([`apart`]).
+    pub(crate) fn read_on(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
+        let mut advanced = RunAdvanceResult::Continue;
+        apart(self.evaluator, &mut || {
+            advanced = self.read_each(run, effects);
+        });
+        advanced
+    }
+
+    fn read_each(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
+        let goes_on = RunAdvanceResult::Continue;
+        let Some(at) = run.latest_event_time else {
+            return goes_on;
+        };
+        // One read before it at the same time is before it.
+        let mut after = (at, u64::MAX);
+        let mut parts = self.parts.for_held();
+        let mut cut = false;
+        let steps = &self.ahead.steps;
+        while let Some(step) = steps.iter().find(|s| s.from == run.current_state) {
+            if !cut && step.cut > Some(after.0) {
+                cut = true;
+                self.ahead.note_cut();
+            }
+            let Some((when, event)) = step.next(run, self.key, after) else {
+                break;
+            };
+            if run.event_time_excludes(event.timestamp) {
+                break;
+            }
+            after = *when;
+            parts.hold(step.step);
+            let advanced = advance_run_shared(
+                self.nfa,
+                self.strategy,
+                run,
+                Arc::clone(event),
+                self.limits,
+                &self.arrival,
+                self.evaluator,
+                &parts,
+                self.mode,
+                effects,
+            );
+            if !matches!(
+                advanced,
+                RunAdvanceResult::Continue | RunAdvanceResult::NoMatch
+            ) {
+                return advanced;
+            }
+        }
+        goes_on
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use chrono::DateTime;
+    use varpulis_core::{Event, Value};
+
+    use super::*;
+    use crate::nfa::NfaCompiler;
+    use crate::types::{CompareOp, Predicate, SasePattern};
+
+    fn step(ty: &str, of: Option<&str>) -> SasePattern {
+        let same_key = |of: &str| Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: of.into(),
+            ref_field: "k".into(),
+        };
+        SasePattern::Event {
+            event_type: ty.into(),
+            predicate: of.map(same_key),
+            alias: Some(ty.to_lowercase()),
+        }
+    }
+
+    fn sequence(steps: Vec<SasePattern>) -> Nfa {
+        NfaCompiler::new().compile(&SasePattern::Seq(steps))
+    }
+
+    /// What a pattern of `nfa` holds, alone in its engine.
+    fn ahead_of(nfa: &Nfa) -> Ahead {
+        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default()).unwrap()
+    }
+
+    fn event(ty: &str, k: i64, secs: i64) -> SharedEvent {
+        let mut event = Event::new(ty).with_field("k", Value::Int(k));
+        event.timestamp = DateTime::from_timestamp(secs, 0).unwrap();
+        Arc::new(event)
+    }
+
+    fn key(event: &Event) -> i64 {
+        event.get("k").and_then(Value::as_int).unwrap()
+    }
+
+    /// What the pattern would hold for each of its steps, by time and key, were
+    /// the clocks of `A` and `B` these.
+    fn held(ahead: &Ahead, clocks: [Option<i64>; 2]) -> Vec<Vec<(i64, i64)>> {
+        let of = |ty: usize| clocks[ty].map(|secs| DateTime::from_timestamp(secs, 0).unwrap());
+        let clocks = StepClocks::new(&of);
+        let of = |step: &Awaited| {
+            let (held, _) = step.held(&ahead.recent, &clocks, &|_, _| true);
+            let shown = |(when, event): &(When, &SharedEvent)| (when.0.timestamp(), key(event));
+            held.iter().map(shown).collect()
+        };
+        ahead.steps.iter().map(of).collect()
+    }
+
+    /// Read `event` with the clocks of `A` and `B`.
+    fn read(
+        ahead: &mut Ahead,
+        pattern: (&Nfa, Option<&str>),
+        event: &SharedEvent,
+        clocks: [Option<i64>; 2],
+    ) {
+        read_if(ahead, pattern, event, clocks, &|_, _| true);
+    }
+
+    /// The same, where a step may refuse an event.
+    fn read_if(
+        ahead: &mut Ahead,
+        (nfa, field): (&Nfa, Option<&str>),
+        event: &SharedEvent,
+        clocks: [Option<i64>; 2],
+        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+    ) {
+        let of = |ty: usize| DateTime::from_timestamp((*clocks.get(ty)?)?, 0);
+        if ahead.has_to_ask(event) {
+            ahead.ask(event, &StepClocks::new(&of), nfa, field, None, may_take);
+        }
+        ahead.note(event);
+    }
+
+    /// A run reads on what the clocks of all the earlier steps have not come to:
+    /// an event of theirs can still come before it.
+    #[test]
+    fn a_run_reads_on_what_an_earlier_clock_has_not_come_to() {
+        let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
+        let mut types = Vec::new();
+        let mut ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default()).unwrap();
+        assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
+        let mut reads_on = |ty, secs, clocks| {
+            read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
+            (ahead.reads_on, held(&ahead, clocks))
+        };
+        let clocks = [None, None];
+        assert_eq!(
+            reads_on("C", 5, clocks),
+            (false, vec![vec![], vec![(5, 0)]])
+        );
+        reads_on("C", 7, clocks);
+        // The `A`s have no clock yet: one can come before both.
+        let both = vec![(5, 0), (7, 0)];
+        let clocks = [None, Some(3)];
+        assert_eq!(
+            reads_on("B", 3, clocks),
+            (true, vec![vec![(3, 0)], both.clone()])
+        );
+        // No `A` can come before that `B`. The clock of the `B`s is behind.
+        let clocks = [Some(6), Some(3)];
+        assert_eq!(reads_on("A", 6, clocks), (true, vec![vec![], both]));
+        // Both have come to 6, and a `B` comes late.
+        let clocks = [Some(6), Some(6)];
+        assert_eq!(reads_on("B", 4, clocks), (true, vec![vec![], vec![(7, 0)]]));
+        // Nothing is held after this one.
+        let clocks = [Some(8), Some(6)];
+        assert_eq!(
+            reads_on("A", 8, clocks),
+            (false, vec![vec![], vec![(7, 0)]])
+        );
+    }
+
+    /// An event that comes behind others, all of them over, is held as any other: a
+    /// run that comes behind it reads on.
+    #[test]
+    fn an_event_behind_others_that_have_gone_is_found() {
+        let types = ["A", "B", "C", "D"];
+        let nfa = sequence(types.map(|ty| step(ty, None)).to_vec());
+        let mut ahead = ahead_of(&nfa);
+        let of_a = Some(7);
+        read(&mut ahead, (&nfa, None), &event("A", 0, 7), [of_a, None]);
+        read(&mut ahead, (&nfa, None), &event("C", 0, 4), [of_a, None]);
+        assert!(!ahead.reads_on);
+        read(&mut ahead, (&nfa, None), &event("B", 0, 3), [of_a, Some(3)]);
+        assert!(ahead.reads_on);
+        let of_the_third = ahead.steps[1].events.iter().map(|(when, _)| when.0);
+        assert_eq!(
+            of_the_third.map(|at| at.timestamp()).collect::<Vec<_>>(),
+            [4]
+        );
+    }
+
+    /// Where the sources of the earlier steps do not lag, a pattern holds a few
+    /// events at most, whatever the number it reads.
+    #[test]
+    fn what_the_clocks_have_passed_does_not_pile_up() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let mut ahead = ahead_of(&nfa);
+        for secs in 0..1_000 {
+            let clocks = [Some(2_000), None];
+            read(&mut ahead, (&nfa, None), &event("B", 0, secs), clocks);
+            assert!(ahead.recent.len() < UNASKED);
+        }
+        assert!(ahead.steps[0].events.is_empty());
+    }
+
+    /// The clocks are asked as the pattern reads, whether what it reads is for a
+    /// later step or not.
+    #[test]
+    fn events_for_no_later_step_let_go_of_what_the_clocks_have_passed() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let mut ahead = ahead_of(&nfa);
+        for secs in 0..500 {
+            read(&mut ahead, (&nfa, None), &event("B", 0, secs), [None, None]);
+        }
+        assert_eq!(ahead.len(), 500);
+        // None of these is kept: a run that waits has refused them.
+        for secs in 1_000..1_064 {
+            let event = event("A", 0, secs);
+            let clock = |_| Some(event.timestamp);
+            if ahead.has_to_ask(&event) {
+                let clocks = StepClocks::new(&clock);
+                ahead.ask(&event, &clocks, &nfa, None, None, |_, _| true);
+            }
+        }
+        assert_eq!(ahead.len(), 0);
+    }
+
+    /// A step is asked whether it takes an event when the answer is needed: not
+    /// for one that the clocks pass before. The events it lets through are the
+    /// same, in the same order, whether it is asked at the event that makes too
+    /// many of them, at one that a run may read on from, for those after it, or
+    /// for a snapshot, which leaves what is held as it was.
+    #[test]
+    fn a_step_is_asked_for_an_event_when_the_answer_is_needed() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let asked = RefCell::new(Vec::new());
+        // It refuses the odd ones.
+        let may_take = |_, event: &SharedEvent| {
+            asked.borrow_mut().push(key(event));
+            key(event) % 2 == 0
+        };
+        let read = |ahead: &mut Ahead, ty, k, secs, clock| {
+            let event = event(ty, k, secs);
+            read_if(ahead, (&nfa, None), &event, [clock, None], &may_take);
+        };
+
+        // The clock of the `A`s goes on every two hundred events.
+        let mut in_step = ahead_of(&nfa);
+        for secs in 0..2_000 {
+            let of_a = secs - secs % 200;
+            let ty = if secs == of_a { "A" } else { "B" };
+            read(&mut in_step, ty, secs, secs, Some(of_a));
+        }
+        assert!(asked.take().is_empty());
+
+        // Two at one time, and some behind the one before them.
+        let times = [1, 5, 3, 7, 3, 9, 8];
+        let few = || {
+            let mut ahead = ahead_of(&nfa);
+            for (k, secs) in (0..).zip(times) {
+                read(&mut ahead, "B", k, secs, None);
+            }
+            ahead
+        };
+        let let_through = vec![(1, 0), (3, 2), (3, 4), (8, 6)];
+        let shown = |ahead: &Ahead| {
+            let of = ahead.held(&StepClocks::new(&|_| None), may_take).unwrap();
+            let at = |event: &&SharedEvent| (event.timestamp.timestamp(), key(event));
+            assert_eq!(of.steps, [((0..of.events.len()).collect(), None)]);
+            of.events.iter().map(at).collect::<Vec<_>>()
+        };
+        let (snapshot, mut read_on, mut too_many) = (few(), few(), few());
+        assert!(asked.take().is_empty());
+        assert_eq!(shown(&snapshot), let_through);
+        assert_eq!(asked.take(), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(snapshot.recent.len(), times.len());
+
+        // An `A` that the first step refuses, one that comes after four of them,
+        // and one before them all.
+        read(&mut read_on, "A", 1, 4, None);
+        assert_eq!(asked.take(), [1]);
+        read(&mut read_on, "A", 0, 4, None);
+        assert_eq!(asked.take(), [0, 1, 3, 5, 6]);
+        assert_eq!(shown(&read_on), let_through);
+        assert_eq!(asked.take(), [0, 2, 4]);
+        read(&mut read_on, "A", 0, 0, None);
+        assert_eq!(asked.take(), [0, 0, 2, 4]);
+        assert_eq!(shown(&read_on), let_through);
+        assert!(asked.take().is_empty());
+
+        for k in times.len()..=256 {
+            assert!(asked.take().is_empty());
+            read(&mut too_many, "B", 2 * k as i64 + 1, 20, None);
+        }
+        assert_eq!(asked.take().len(), 256);
+        assert_eq!(shown(&too_many), let_through);
+        assert_eq!(asked.take(), [513]);
+    }
+
+    /// What a run has asked of an event is not asked again: the event is kept
+    /// unless each step that it could be for has refused it.
+    #[test]
+    fn an_event_is_kept_unless_each_of_its_steps_has_refused_it() {
+        let types = ["A", "B", "C", "B"];
+        let ahead = ahead_of(&sequence(types.map(|ty| step(ty, None)).to_vec()));
+        let [b, c, last] = [0, 1, 2].map(|at| ahead.steps[at].step);
+        let is_refused =
+            |ty, by: &[usize]| ahead.is_refused(&event(ty, 0, 1), |step| by.contains(&step));
+        assert!(!is_refused("B", &[]) && !is_refused("B", &[b, c]) && is_refused("B", &[b, last]));
+        assert!(!is_refused("C", &[b, last]) && is_refused("C", &[c]));
+        assert!(is_refused("A", &[]));
+    }
+
+    /// Where a run takes what would open another, a later step that takes the
+    /// type of the first is read as it comes: the pattern holds nothing.
+    #[test]
+    fn a_step_that_takes_the_first_type_again_holds_nothing_under_stnm() {
+        let holds = |types: &[&str], takes_starts| {
+            let nfa = sequence(types.iter().map(|ty| step(ty, None)).collect());
+            Ahead::new(&nfa, takes_starts, &mut Vec::new(), &HeldAhead::default()).is_some()
+        };
+        for again in [&["A", "B", "A"][..], &["A", "A", "B"]] {
+            assert!(holds(again, false) && !holds(again, true), "{again:?}");
+        }
+        assert!(holds(&["A", "B", "B"], true));
+    }
+
+    /// A step holds 10,000 events while the patterns of its engine hold 100,000 in
+    /// all. Once they hold more, one that has more than an equal part lets the
+    /// earliest go as it holds its next.
+    #[test]
+    fn the_steps_of_an_engine_share_the_room_once_it_is_full() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let room = HeldAhead::default();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let mut patterns: Vec<Ahead> = (0..25).map(pattern).collect();
+        let mut secs = 0;
+        // Read so many `B`s, a second apart: how many the step holds once asked.
+        let mut hold = |ahead: &mut Ahead, events: usize| {
+            for _ in 0..events {
+                secs += 1;
+                read(ahead, (&nfa, None), &event("B", 0, secs), [None, None]);
+            }
+            ahead.sort(None, &|_, _| true);
+            ahead.steps[0].events.len()
+        };
+        assert_eq!(hold(&mut patterns[0], 10_100), 10_000);
+        for ahead in &mut patterns[1..] {
+            assert_eq!(hold(ahead, 3_900), 3_900);
+        }
+        // 103,600 of them: a part is 4,000, with those that a pattern keeps until it
+        // asks.
+        assert!(room.is_full());
+        // A snapshot has all that the step still holds.
+        let (keys, _) = snapshot(&patterns[0], 0).unwrap();
+        assert_eq!(keys.len(), 10_000);
+        assert!((4_000 - 64..=4_000).contains(&hold(&mut patterns[0], 65)));
+        assert!(!room.is_full());
+        // A pattern that goes gives its room back, and so does what the clocks have
+        // passed.
+        patterns.truncate(20);
+        assert_eq!(hold(&mut patterns[0], 11_000), 10_000);
+        let all = |_| DateTime::from_timestamp(1_000_000, 0);
+        for ahead in &mut patterns[1..] {
+            ahead.follow(&StepClocks::new(&all));
+        }
+        assert_eq!(room.0.parts.load(Ordering::Relaxed), 1);
+        assert!(room.0.held.load(Ordering::Relaxed) <= 10_000 + UNASKED + 19 * 64);
+        drop(patterns);
+        for left in [&room.0.held, &room.0.parts, &room.0.patterns] {
+            assert_eq!(left.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// Where an engine has more patterns than there is room for what each may keep
+    /// unasked, each keeps an equal part of the events in all, whether it has asked
+    /// what they are for or not, and asks the clocks the more often.
+    #[test]
+    fn the_events_that_nothing_has_asked_about_take_room_as_the_others_do() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        for (many, part) in [(2_000, 50), (10_000, 16)] {
+            let room = HeldAhead::default();
+            let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+            let mut patterns: Vec<Ahead> = (0..many).map(pattern).collect();
+            // Those that hold a few take no part, and nor does what they keep unasked.
+            let most = SHARED.max(many * 2 * FEW);
+            for secs in 0..150 {
+                let event = event("B", 0, secs);
+                for ahead in &mut patterns {
+                    read(ahead, (&nfa, None), &event, [None, None]);
+                    assert!(ahead.recent.len() < part);
+                }
+                let all: usize = patterns.iter().map(Ahead::len).sum();
+                assert!(all <= most, "{all} at {secs}");
+            }
+            // Each has the latest that it read.
+            for ahead in &patterns {
+                let has = held(ahead, [None, None]).remove(0);
+                assert!(has.len() >= part * 4 / 5, "{}", has.len());
+                let latest = 150 - has.len() as i64..150;
+                assert!(has.into_iter().eq(latest.map(|secs| (secs, 0))));
+            }
+            // In step, a fifth of its part at most.
+            for secs in 150..200 {
+                let event = event("B", 0, secs);
+                for ahead in &mut patterns {
+                    read(ahead, (&nfa, None), &event, [Some(secs), None]);
+                }
+            }
+            assert!(patterns.iter().all(|ahead| ahead.len() <= part / 5));
+        }
+    }
+
+    /// No more than two of a hundred and twenty-eight patterns ask at one event
+    /// what the events they have kept are for.
+    #[test]
+    fn the_patterns_of_an_engine_ask_in_turn() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let room = HeldAhead::default();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let mut patterns: Vec<Ahead> = (0..128).map(pattern).collect();
+        let asked = Cell::new(0);
+        let may_take = |_, _: &SharedEvent| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut all = 0;
+        for secs in 0..700 {
+            let event = event("B", 0, secs);
+            for ahead in &mut patterns {
+                read_if(ahead, (&nfa, None), &event, [None, None], &may_take);
+            }
+            assert!(asked.get() < 2 * UNASKED);
+            all += asked.take();
+        }
+        assert!(all > patterns.len() * (700 - UNASKED));
+    }
+
+    /// The keys of the events that a snapshot of `ahead` has, and the snapshot, the
+    /// clock of the first step's type being at `clock`.
+    fn snapshot(ahead: &Ahead, clock: i64) -> Option<(Vec<i64>, ReadAhead<SharedEvent>)> {
+        let clock = |_| DateTime::from_timestamp(clock, 0);
+        let ReadAhead { events, steps } = ahead.held(&StepClocks::new(&clock), |_, _| true)?;
+        let keys = events.iter().map(|event| key(event)).collect();
+        let events = events.into_iter().cloned().collect();
+        Some((keys, ReadAhead { events, steps }))
+    }
+
+    /// A snapshot has each event once, whatever the number of steps that hold it,
+    /// but for what the clocks have passed. What is put back is read in the same
+    /// order, those of one time in the order they came, before what comes next.
+    #[test]
+    fn a_snapshot_has_each_event_once_in_the_order_it_is_read() {
+        let nfa = sequence(vec![step("A", None), step("B", None), step("B", None)]);
+        let mut ahead = ahead_of(&nfa);
+        for (k, secs) in [(1, 9), (2, 4), (3, 9), (4, 2)] {
+            read(&mut ahead, (&nfa, None), &event("B", k, secs), [None; 2]);
+        }
+        let of_each_step = |has: &ReadAhead<_>| -> Vec<Vec<usize>> {
+            let steps = has.steps.iter();
+            steps.map(|(places, _)| places.clone()).collect()
+        };
+        let (keys, all) = snapshot(&ahead, 1).unwrap();
+        assert_eq!(keys, [4, 2, 1, 3]);
+        assert_eq!(of_each_step(&all), [[0, 1, 2, 3], [0, 1, 2, 3]]);
+        let (keys, since) = snapshot(&ahead, 2).unwrap();
+        assert_eq!(keys, [2, 1, 3]);
+        assert_eq!(of_each_step(&since), [[0, 1, 2], [0, 1, 2]]);
+        assert!(snapshot(&ahead, 9).is_none());
+
+        // The second step refuses one of them now.
+        let mut back = ahead_of(&nfa);
+        read(&mut back, (&nfa, None), &event("B", 8, 5), [None; 2]);
+        let first = back.steps[0].step;
+        let may_take =
+            |step, event: &SharedEvent| step == first || event.get("k") != Some(&Value::Int(1));
+        back.hold_again(Some(since), may_take);
+        read(&mut back, (&nfa, None), &event("B", 5, 9), [None; 2]);
+        let all = vec![(4, 2), (9, 1), (9, 3), (9, 5)];
+        let of_the_second = vec![(4, 2), (9, 3), (9, 5)];
+        assert_eq!(held(&back, [None; 2]), [all, of_the_second]);
+        back.hold_again(None, |_, _| true);
+        assert_eq!(held(&back, [None; 2]), [vec![], vec![]]);
+    }
+
+    /// A run finds its next event by the values that its step compares, among
+    /// those held before it read on and since, in time order whatever the order
+    /// they came in, and among those of its partition alone.
+    #[test]
+    fn a_run_finds_its_next_event_by_its_values_in_time_order() {
+        for (of, field) in [(Some("a"), None), (None, Some("k")), (Some("a"), Some("k"))] {
+            let nfa = sequence(vec![step("A", None), step("B", of)]);
+            let mut ahead = ahead_of(&nfa);
+            let read = |ahead: &mut Ahead, ty, k, secs, clock| {
+                let event = event(ty, k, secs);
+                read(ahead, (&nfa, field), &event, [clock, None]);
+                event
+            };
+            for (k, secs) in [(1, 5), (2, 6), (1, 9)] {
+                read(&mut ahead, "B", k, secs, None);
+            }
+            read(&mut ahead, "A", 1, 5, None);
+            assert!(ahead.reads_on);
+            read(&mut ahead, "B", 1, 7, None);
+            read(&mut ahead, "B", 2, 7, None);
+            assert!(!ahead.reads_on);
+            let a = read(&mut ahead, "A", 1, 5, None);
+            let of_b = [(5, 1), (6, 2), (7, 1), (7, 2), (9, 1)];
+            assert_eq!(held(&ahead, [None; 2]), [of_b]);
+            let mut run = Run::new(ahead.steps[0].from);
+            run.push(Arc::clone(&a), Some("a".into()));
+            let key = field.and_then(|field| PartitionKey::read(&a, field));
+            let mut after = (a.timestamp, u64::MAX);
+            let mut found = Vec::new();
+            while let Some((when, event)) = ahead.steps[0].next(&run, key.as_ref(), after) {
+                found.push(event.timestamp.timestamp());
+                after = *when;
+            }
+            assert_eq!(found, [7, 9], "{of:?} {field:?}");
+            // What the clock of `A` passes leaves both the list and its index.
+            read(&mut ahead, "A", 3, 7, Some(7));
+            assert_eq!(held(&ahead, [Some(7), None]), [[(9, 1)]]);
+            assert_eq!(ahead.steps[0].filed.as_ref().unwrap().places.len(), 1);
+            read(&mut ahead, "A", 3, 8, Some(9));
+            assert!(ahead.steps[0].events.is_empty() && ahead.steps[0].filed.is_none());
+        }
+    }
+}

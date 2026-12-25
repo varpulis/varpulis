@@ -223,6 +223,9 @@ pub struct Engine {
     /// restore, and once a type that streams make gets a clock
     /// (`made_unclocked`).
     pub(super) step_inputs: Option<dispatch::StepInputs>,
+    /// The room its patterns share for what they read ahead of a source that
+    /// lags.
+    pub(super) held_ahead: crate::sase::HeldAhead,
     /// The latest time of an event of each type that a step takes and that
     /// streams make with nothing to bound how far back they date it: its
     /// clock for that step (`dispatch::StepClock`).
@@ -328,6 +331,7 @@ impl Engine {
             pass_clocks: Vec::new(),
             lateness_sources: None,
             step_inputs: None,
+            held_ahead: crate::sase::HeldAhead::default(),
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
             late_waits: false,
@@ -1172,6 +1176,7 @@ impl Engine {
                 c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
                 c.closure_events_unasked += sase.total_closure_events_unasked;
+                c.late_runs_cut += sase.late_runs_cut();
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
             for op in &stream.operations {
@@ -1462,6 +1467,11 @@ impl Engine {
         let mut window_states = std::collections::HashMap::new();
         let mut sase_states = std::collections::HashMap::new();
         let mut join_states = std::collections::HashMap::new();
+        let clock_of = self.step_clocks();
+        // What a sequence has read ahead and has not judged yet, it judges as it
+        // would at the next event, at the price of none.
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
 
         let streams: std::collections::BTreeMap<_, _> = self.streams.iter().collect();
         for (name, stream) in streams {
@@ -1503,7 +1513,9 @@ impl Engine {
             }
 
             if let Some(ref sase) = stream.sase_engine {
-                sase_states.insert(name.clone(), sase.checkpoint(&mut list));
+                let clock_of = |step| clock_of(name, step);
+                let clocks = crate::sase::StepClocks::new(&clock_of);
+                sase_states.insert(name.clone(), sase.checkpoint(&mut list, &clocks));
             }
 
             if let Some(ref jb) = stream.join_buffer {
@@ -1587,7 +1599,9 @@ impl Engine {
     /// whatever it did since: from there on, an engine that ran gives the
     /// same results, and adds the same to each count, as an engine just
     /// loaded and restored. A stream the checkpoint holds nothing of starts
-    /// afresh. The checkpoint's variables replace those of the same name;
+    /// afresh. Of what a sequence has read ahead of a source that is behind,
+    /// each step keeps what it lets through now.
+    /// The checkpoint's variables replace those of the same name;
     /// the program changes none as it runs. What the host set stays: the
     /// budgets, the functions, the outputs not yet taken, the idle grace
     /// and the side outputs of late events. A pattern's counts of runs dropped

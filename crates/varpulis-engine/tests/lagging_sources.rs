@@ -14,7 +14,8 @@
 
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::json;
 use varpulis_engine::{Emit, LossCounters, Program};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{codec, Event, StreamingEventReader};
@@ -344,24 +345,535 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
     }
 }
 
+/// The type, the second and the key of each event, as they are read.
+type Read = &'static [(&'static str, i64, i64)];
+type Found = &'static [&'static str];
+
+/// The stream `Out` of the pattern `steps`, within a minute.
+fn pattern(steps: &str, emit: &str) -> String {
+    format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
+}
+
+/// Each program, its events, what they give as they are read, and what they give
+/// in time order.
+fn give(rows: impl IntoIterator<Item = (String, Read, Found, Found)>) {
+    for (program, read, as_read, in_time_order) in rows {
+        let vpl = format!("{THREE_LOGS}\n{program}");
+        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
+        let lines: Vec<String> = read.iter().map(line).collect();
+        let mut input = events(&lines.concat());
+        assert_eq!(found(&vpl, &input, "Out"), as_read, "as read\n{vpl}");
+        input.sort_by_key(|event| event.timestamp);
+        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
+    }
+}
+
+/// A sequence of steps that each take one event finds what it finds in time
+/// order when the log of its first step is read behind the others. Every other
+/// form takes what is read after the event that opens its run, and no more.
+#[test]
+fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
+    let of_two = |after: &str| {
+        pattern("A as a -> B as b", "a: a.n, b: b.n").replace(" P\n", &format!(" P\n{after}"))
+    };
+    let then = |steps: &str| pattern(&format!("A as a -> {steps}"), "a: a.n");
+    let of_two_found: Found = &["Out a=10 b=20 @20"];
+    let rows: [(String, Read, Found, Found); 12] = [
+        (
+            of_two(""),
+            &[("B", 20, 1), ("A", 10, 1)],
+            of_two_found,
+            of_two_found,
+        ),
+        (
+            of_two("    .stnm()\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            of_two_found,
+            of_two_found,
+        ),
+        // Whether an `A` opens a run or moves one on is what was read before it.
+        (
+            then("B as b -> A as c").replace(" P\n", " P\n    .stnm()\n"),
+            &[("B", 20, 1), ("A", 10, 1), ("A", 30, 1)],
+            &[],
+            &["Out a=10 @30"],
+        ),
+        (
+            of_two("    .strict()\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            of_two_found,
+        ),
+        (
+            of_two("    .not(C)\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            of_two_found,
+        ),
+        // The `C` cancels, whenever it is read.
+        (
+            of_two("    .not(C)\n"),
+            &[("C", 15, 1), ("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &[],
+        ),
+        (
+            then("B as b -> NOT C"),
+            &[("B", 20, 1), ("A", 10, 1), ("C", 90, 1)],
+            &[],
+            &["Out a=10 @70"],
+        ),
+        (
+            then("NOT C -> B as b"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @20"],
+        ),
+        (
+            then("(B as b and C as c)"),
+            &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @25"],
+        ),
+        (
+            then("(B as b or C as c)"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @20"],
+        ),
+        (
+            then("all B as b -> C as c"),
+            &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @25"],
+        ),
+        (
+            pattern("all A as a -> B as b", "a: count(a)"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=1 @20"],
+        ),
+    ];
+    give(rows);
+}
+
+/// What the condition of a step reads of an event alone is asked once the answer
+/// is needed: when many events wait for it, when a run reads on, or for a
+/// snapshot. It says then what it says to a stream that reads it at each event,
+/// of a declared field, a constant or a function as well.
+#[test]
+fn a_condition_asked_later_says_what_it_says_at_each_event() {
+    const DECLARED: &str = "
+const LIMIT = 3
+const TOWNS = ['Paris', 'Lyon']
+
+event A:
+    k: int
+    n: int
+
+event B:
+    k: int
+    n: int
+    v: int
+    load: float
+    day: timestamp
+    ring: duration
+    city: str
+    geo: {str: str}
+    gone: int
+
+fn heavy(v: int) -> bool:
+    return v > LIMIT
+";
+    let b = |n: i64| {
+        let i = n as usize;
+        let city = ["Paris", "paris", "Lyon", "Rome"][i % 4];
+        let ring = [json!(1500), json!("2500ms"), json!("3s")][i % 3].clone();
+        let mut fields = json!({
+            "k": 1, "n": n, "v": n % 7, "load": n % 5, "ring": ring, "city": city,
+            "day": format!("2026-01-01T0{}:00:00+0{}:00", n % 6, n % 4),
+            "geo": { "city": city },
+        });
+        if n % 4 == 1 {
+            fields["gone"] = json!(n % 3);
+        }
+        fields
+    };
+    let event = |ty: &str, millis: i64, fields: serde_json::Value| {
+        let mut line = json!({ "event_type": ty, "timestamp": millis });
+        let fields = fields.as_object().unwrap().clone();
+        line.as_object_mut().unwrap().extend(fields);
+        events(&line.to_string()).remove(0)
+    };
+    // Past the number that makes a step ask, and few enough to restart after each.
+    for many in [300, 8] {
+        let later = (0..many).map(|n| event("B", 1_000 * n + 1_000, b(n)));
+        let late = (0..many).step_by(3);
+        let late = late.map(|n| event("A", 1_000 * n + 500, json!({ "k": 1, "n": n })));
+        let input: Vec<Event> = later.chain(late).collect();
+        for condition in [
+            "v > 2",
+            "v * 2 + 1 == 7",
+            "not (v > 2)",
+            "v > 5 or city == 'Lyon'",
+            "v in [1, 2, 5]",
+            "v > LIMIT",
+            "city in TOWNS",
+            "load / 2 > 1",
+            "city == 'Paris'",
+            "lower(city) == 'paris'",
+            "len(city) > 4",
+            "regex_match(city, '(?i)^p.*s$')",
+            "geo.city == 'Rome'",
+            "ring > 2s",
+            "day >= '2026-01-01T02:00:00Z'",
+            "gone > 1",
+            "gone is null",
+            "coalesce(gone, 9) > 1",
+            "heavy(v)",
+        ] {
+            let rule = format!(
+                "{DECLARED}
+stream Out = A as a -> B where {condition} and k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+"
+            );
+            let at_each_event = format!(
+                "{DECLARED}
+stream Kept = B
+    .where({condition})
+
+stream Seen = Kept
+    .emit(n: n)
+
+stream Out = A as a -> Kept where k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+"
+            );
+            let given = compile(&at_each_event).feed_batch(input.clone()).unwrap();
+            let (expected, kept): (Vec<_>, Vec<_>) = shown(&given)
+                .into_iter()
+                .partition(|result| result.starts_with("Out "));
+            assert!((1..many as usize).contains(&kept.len()), "{condition}");
+            let given = if many < 10 {
+                calls(&rule, &input).concat()
+            } else {
+                shown(&compile(&rule).feed_batch(input.clone()).unwrap())
+            };
+            assert_eq!(given, expected, "{condition}");
+        }
+    }
+}
+
+/// An event that a condition cannot judge counts where a run waits for it, and
+/// nowhere else: not where the step is asked of it later, nor at a snapshot.
+#[test]
+fn an_event_judged_later_counts_nothing() {
+    let vpl = "
+stream Out = A as a -> B where gone > 1 and k == a.k as b
+    .within(1h)
+    .emit(a: a.n, b: b.n)
+";
+    let line = |ty: &str, at: i64| format!("@{at}s {ty} {{ k: 1, n: {at} }}\n");
+    let without: Vec<String> = (10..310).map(|at| line("B", at)).collect();
+    let without = without.concat();
+    let (first, after) = (line("A", 1), line("B", 310));
+    for (input, counted) in [
+        (format!("{first}{without}"), 300),
+        (without.clone(), 0),
+        (format!("{without}{first}"), 0),
+        (format!("{without}{first}{after}"), 1),
+    ] {
+        let mut alone = compile(vpl);
+        let mut beside_snapshots = compile(vpl);
+        for event in events(&input) {
+            for program in [&mut alone, &mut beside_snapshots] {
+                assert!(program.feed(event.clone()).unwrap().is_empty());
+            }
+            beside_snapshots.snapshot().unwrap();
+            assert_eq!(alone.losses(), beside_snapshots.losses(), "{event:?}");
+        }
+        let mut expected = LossCounters::default();
+        expected.filters_without_value = counted;
+        assert_eq!(alone.losses(), expected);
+    }
+}
+
+/// A sequence keeps 10,000 events for a step. A run that starts before the last
+/// of those that left counts in `late_runs_cut`: it takes the first of the rest.
+/// Once the source of the step before has come to that time, none does.
+#[test]
+fn a_run_further_behind_than_what_its_sequence_keeps_is_counted() {
+    let vpl = format!(
+        "{THREE_LOGS}\n{}",
+        pattern("A as a -> B as b", "a: a.n, b: b.n").replace("60s", "1h")
+    );
+    let event = |ty: &str, n: i64| {
+        let mut event = Event::new(ty).with_field("n", n);
+        event.timestamp = DateTime::from_timestamp(n, 0).unwrap();
+        event
+    };
+    let mut program = compile(&vpl);
+    let read_ahead = (0..10_050).map(|n| event("B", n)).collect();
+    assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    assert_eq!(program.losses(), LossCounters::default());
+    // The second of an `A`, that of the `B` it takes, and whether the run counts.
+    for (a, b, counts) in [(20, 50, 1), (48, 50, 1), (49, 50, 0), (20, 50, 0)] {
+        let mut restarted = compile(&vpl);
+        restarted.restore(&program.snapshot().unwrap()).unwrap();
+        let before = program.losses().late_runs_cut;
+        for (program, before) in [(&mut program, before), (&mut restarted, 0)] {
+            let given = shown(&program.feed(event("A", a)).unwrap());
+            assert_eq!(given, [format!("Out a={a} b={b} @{b}")]);
+            assert_eq!(program.losses().late_runs_cut - before, counts, "A @{a}");
+        }
+    }
+}
+
+/// The rules of a program make room for one another once they hold 100,000 events
+/// between them, and not before. So one that holds as many as a step can finds what
+/// it read first, beside ten that hold a few hundred each, restarted or not.
+#[test]
+fn what_other_rules_hold_takes_no_room_from_one_while_there_is_some() {
+    let rule = |i: usize| {
+        format!("stream S{i} = A{i} as a -> B{i} where k == a.k as b\n    .within(10h)\n    .emit(b: b.k)\n\n")
+    };
+    let vpl: String = (0..11).map(rule).collect();
+    let event = |ty: &str, at: i64, k: i64| {
+        let mut event = Event::new(ty).with_field("k", k);
+        event.timestamp = DateTime::from_timestamp(at, 0).unwrap();
+        event
+    };
+    // For the others, so many that they have asked what they are for, or have not.
+    for of_the_others in [400, 100] {
+        let mut program = compile(&vpl);
+        let read_ahead = (0..10_240).map(|k| event("B0", k, k)).collect();
+        assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+        for i in 1..11 {
+            let others = (0..of_the_others).map(|k| event(&format!("B{i}"), 20_000 + k, k));
+            assert!(program.feed_batch(others.collect()).unwrap().is_empty());
+        }
+        let mut restarted = compile(&vpl);
+        restarted.restore(&program.snapshot().unwrap()).unwrap();
+        for program in [&mut program, &mut restarted] {
+            assert!(program.feed(event("B0", 30_000, -1)).unwrap().is_empty());
+            for (k, found) in [(100, None), (300, Some(300)), (900, Some(900))] {
+                let given = shown(&program.feed(event("A0", 0, k)).unwrap());
+                let found = found.map(|k| format!("S0 b={k} @{k}"));
+                assert_eq!(
+                    given,
+                    Vec::from_iter(found),
+                    "{of_the_others} of the others"
+                );
+            }
+            assert_eq!(program.losses().late_runs_cut, 3);
+        }
+    }
+}
+
+/// What one step of a pattern refuses, another of the same type can take: the
+/// event is kept for that one.
+#[test]
+fn an_event_that_one_step_refuses_is_kept_for_another_of_its_type() {
+    let vpl = "
+stream Out = A as a -> B where v < 2 as b -> C as c -> B where v > 2 as d
+    .within(10s)
+    .emit(a: a.v, d: d.v)
+";
+    let lines = "
+@1000 A { v: 1 }
+@2000 B { v: 0 }
+@3000 C { v: 0 }
+@4000 B { v: 0 }
+@20000 A { v: 2 }
+@21000 B { v: 0 }
+@22000 A { v: 3 }
+@25000 B { v: 9 }
+@23000 C { v: 0 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=2 d=9 @25"]);
+}
+
+/// A run that compares a key reads first the earliest of the events held that
+/// have it, before one with no such field.
+#[test]
+fn a_run_reads_the_earliest_of_the_events_of_its_key() {
+    let vpl = "
+stream Out = A as a -> B where k == a.k as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = "
+@9000 B { k: 1, v: 1 }
+@9500 B { v: 2 }
+@9600 B { k: 2, v: 0 }
+@1000 A { k: 1, v: 3 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=3 b=1 @9"]);
+}
+
+/// Under `partition_by`, a run whose key is null takes no event of another key.
+#[test]
+fn a_run_reads_the_events_of_its_partition_alone() {
+    let vpl = "
+stream Out = A as a -> B as b
+    .within(10m)
+    .partition_by(k)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = "
+@9000 B { k: 0, v: 1 }
+@9500 B { k: null, v: 2 }
+@1000 A { k: null, v: 3 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=3 b=2 @9.5"]);
+}
+
+/// An event stamped at the time of one that a run takes, and read before it,
+/// is not after it: the run takes the next.
+#[test]
+fn a_run_takes_nothing_that_was_read_before_at_the_time_of_the_event_it_took() {
+    let vpl = "
+stream Out = A as a -> B where k == a.k as b -> C as c
+    .within(10m)
+    .emit(a: a.v, c: c.v)
+";
+    let lines = "
+@5000 A { k: 1, v: 1 }
+@5001 A { k: 2, v: 2 }
+@10000 C { k: 1, v: 1 }
+@12000 C { k: 1, v: 3 }
+@9000 B { k: 1, v: 0 }
+@10000 B { k: 2, v: 0 }
+";
+    assert_eq!(
+        found(vpl, &events(lines), "Out"),
+        ["Out a=1 c=1 @10", "Out a=2 c=3 @12"]
+    );
+}
+
+/// An event whose time could not be read is kept for no later step: what comes
+/// before it is not known.
+#[test]
+fn an_event_with_no_usable_time_is_kept_for_no_step() {
+    let vpl = "
+stream Out = A as a -> B where v > 5 as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = r#"
+@4000 B { v: 1 }
+{"event_type": "B", "timestamp": "not a time", "v": 7}
+@3000 A { v: 2 }
+@20000 B { v: 9 }
+"#;
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=2 b=9 @20"]);
+}
+
+/// `count` events of type `ty`, a millisecond apart from `from`, numbered from 0.
+fn numbered(ty: &str, from: i64, count: i64) -> Vec<Event> {
+    let event = |n: i64| {
+        let mut event = Event::new(ty).with_field("v", n);
+        event.timestamp = DateTime::from_timestamp_millis(from + n).unwrap();
+        event
+    };
+    (0..count).map(event).collect()
+}
+
+/// An event of type `ty` at `millis`, with `v` of -1.
+fn below_each(ty: &str, millis: i64) -> Event {
+    let mut event = numbered(ty, millis, 1).remove(0);
+    event.data.insert("v".into(), (-1).into());
+    event
+}
+
+/// A run that reads on from before what two steps have let go of counts once.
+#[test]
+fn a_run_behind_what_two_steps_let_go_of_counts_once() {
+    let vpl = "
+stream Out = A as a -> B as b -> C where v < b.v as c
+    .within(10h)
+    .emit(a: a.v, b: b.v, c: c.v)
+";
+    let mut program = compile(vpl);
+    for read_ahead in [numbered("B", 1_000, 15_000), numbered("C", 51_000, 15_000)] {
+        assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    }
+    assert_eq!(program.losses(), LossCounters::default());
+    assert!(program.feed(below_each("A", 0)).unwrap().is_empty());
+    assert_eq!(program.losses().late_runs_cut, 1);
+}
+
+/// A run that moves on at the time of the last event that a step let go of has
+/// lost none: the step takes what is after it.
+#[test]
+fn a_run_at_the_time_of_the_last_that_went_is_not_counted() {
+    let vpl = "
+stream Out = A as a -> B as b -> C where v < b.v as c
+    .within(10m)
+    .emit(a: a.v, b: b.v, c: c.v)
+";
+    let mut program = compile(vpl);
+    let read_ahead = numbered("C", 1_000, 15_000);
+    assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    // The `C`s of the first 5 s have gone, the last of them at 5999.
+    for event in [below_each("A", 500), below_each("B", 5_999)] {
+        assert!(program.feed(event).unwrap().is_empty());
+    }
+    assert_eq!(program.losses(), LossCounters::default());
+}
+
+/// Once a source has been silent for the idle grace, an event of its own can
+/// come before none of what was read since: what a sequence held for it goes.
+/// The source then starts behind, and finds what was read after that alone,
+/// restarted or not.
+#[test]
+fn a_silence_past_the_idle_grace_lets_go_of_what_waits_for_its_source() {
+    let vpl = format!(
+        "{THREE_LOGS}\n{}",
+        pattern("A as a -> B as b", "a: a.n, b: b.n")
+    );
+    let load = || {
+        let mut program = compile(&vpl);
+        program.set_idle_grace(Some(Duration::from_secs(10)));
+        program
+    };
+    let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+    let event = |ty: &str, n: i64| {
+        let mut event = Event::new(ty).with_field("n", n);
+        event.timestamp = at(n);
+        event
+    };
+    let mut program = load();
+    let mut restarted = load();
+    let mut given = Vec::new();
+    // What comes, by its time and that of its arrival. The last `B` that the
+    // silence of the `A`s has passed is that of 21 s.
+    let seconds = (0..=30).map(|n| ("B", n, n));
+    for (ty, n, arrival) in seconds.chain([("A", 5, 31), ("A", 22, 31)]) {
+        let results = shown(&program.feed_at(event(ty, n), at(arrival)).unwrap());
+        let snapshot = restarted.snapshot().unwrap();
+        restarted = load();
+        restarted.restore(&snapshot).unwrap();
+        let after_a_restore = restarted.feed_at(event(ty, n), at(arrival)).unwrap();
+        assert_eq!(shown(&after_a_restore), results, "{ty} @{n}");
+        given.extend(results);
+    }
+    assert_eq!(given, ["Out a=5 b=22 @22", "Out a=22 b=23 @23"]);
+    assert_eq!(program.losses(), LossCounters::default());
+}
+
 /// A run takes its events in the order they are read. So a lag changes what
 /// these forms find, as the guide to sequences lists them under "Timeout
 /// Handling": the second log is read behind the first.
 #[test]
 fn the_forms_where_a_lag_changes_what_is_found() {
-    /// The type, the second and the key of each event, as they are read.
-    type Read = &'static [(&'static str, i64, i64)];
-    type Found = &'static [&'static str];
-
-    let pattern = |steps: &str, emit: &str| {
-        format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
-    };
     let trend = pattern(
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    // The program, its events, what they give, and what they give in time
-    // order.
     let rows: [(String, Read, Found, Found); 7] = [
         (
             pattern(
@@ -435,15 +947,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &["Out a=1 c=20 @20"],
         ),
     ];
-    for (program, read, as_read, in_time_order) in rows {
-        let vpl = format!("{THREE_LOGS}\n{program}");
-        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
-        let lines: Vec<String> = read.iter().map(line).collect();
-        let mut input = events(&lines.concat());
-        assert_eq!(found(&vpl, &input, "Out"), as_read, "as read\n{vpl}");
-        input.sort_by_key(|event| event.timestamp);
-        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
-    }
+    give(rows);
 }
 
 /// The clock of an absence does not end a run that still waits for the step

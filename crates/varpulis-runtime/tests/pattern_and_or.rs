@@ -7,7 +7,7 @@ use varpulis_parser::parse;
 use varpulis_runtime::engine::compiler::compile_sase_pattern_expr;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::persistence::{shared_events, EventList, SaseCheckpoint, SerializableEvent};
-use varpulis_runtime::sase::{MatchResult, SaseEngine, SasePattern};
+use varpulis_runtime::sase::{MatchResult, SaseEngine, SasePattern, StepClocks};
 use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
 fn pattern_of(src: &str) -> SasePatternExpr {
@@ -154,7 +154,7 @@ fn engine_for(src: &str) -> SaseEngine {
 /// events of it.
 fn saved(engine: &SaseEngine) -> serde_json::Value {
     let mut list = EventList::default();
-    let checkpoint = engine.checkpoint(&mut list);
+    let checkpoint = engine.checkpoint(&mut list, &StepClocks::own());
     serde_json::to_value((checkpoint, list.into_events())).expect("serializes")
 }
 

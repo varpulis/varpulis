@@ -135,7 +135,10 @@ also tries a rule from a script, in any language.
   before what was due before them, once as many as may were waiting
   (`events_read_early`), events that a closure took past the twenty that it
   lists, where what comes after it asks each of its events
-  (`closure_events_unasked`), and JSON payloads
+  (`closure_events_unasked`), runs opened or moved on by an event so far behind
+  that some of what their sequence had read after it is gone (`late_runs_cut`: a
+  program keeps about 100,000 events, and 10,000 for a step, several times the
+  first where the types are read one after another), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was

@@ -59,6 +59,17 @@ events:
 @40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
 expect: nothing
 
+example: stream LateralMovement = Smb as smb
+says: Three tests: "Where the connections are the ones read ten minutes behind,
+  the sequence still has the process starts that it read, and the match comes
+  with the connection."
+events:
+@40s ProcessCreation { host: "srv-db-02", image: "PSEXESVC.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+@610s ProcessCreation { host: "srv-files-01", image: "spoolhelper.exe", parent_image: "C:\Windows\System32\services.exe", command_line: "spoolhelper.exe -service", user: "SYSTEM" }
+@10s NetworkConnection { host: "ws-07", dst_host: "srv-db-02", dst_ip: "10.1.2.20", dst_port: 445 }
+=> LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
+end
+
 statement: LateralMovement with `.watermark(out_of_order: 10m)` under `.within(2m)`, one host's process starts behind another's
 program:
 connector Bus = nats (

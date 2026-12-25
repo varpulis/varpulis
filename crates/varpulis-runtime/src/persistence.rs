@@ -1612,12 +1612,15 @@ impl EngineCheckpoint {
                 type_clocks_ns: _,
                 total_and_events_evicted: _,
                 layout: _,
+                read_ahead,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
                 .iter()
                 .chain(partitioned)
                 .try_for_each(|run| run_within(name, run, &mut listed))?;
+            let ahead = read_ahead.iter().flat_map(|ahead| &ahead.events);
+            listed.hold_each(name, ahead)?;
         }
         for (name, join) in in_order(join_states) {
             let JoinCheckpoint {
@@ -1937,21 +1940,52 @@ pub struct SaseCheckpoint {
     /// are judged one by one, as those of every checkpoint are.
     #[serde(default)]
     pub layout: Option<u64>,
+    /// What it had read ahead of a source that lags. Left out when it held
+    /// nothing.
+    // A field that comes after this one has it written always: a positional
+    // array leaves out no place but the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_ahead: Option<ReadAheadCheckpoint>,
+}
+
+/// What a pattern holds for its later steps, while the source of an earlier one
+/// has not come as far ([`varpulis_sase::ReadAhead`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReadAheadCheckpoint {
+    /// Each event once, in time order, those of one time in the order they came.
+    pub events: Vec<HeldEvent>,
+    /// What each step that can hold some does, in the order of the pattern.
+    pub steps: Vec<StepAheadCheckpoint>,
+}
+
+/// What a pattern holds for one step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StepAheadCheckpoint {
+    /// Its events, by their places in [`ReadAheadCheckpoint::events`], in order.
+    pub holds: Vec<usize>,
+    /// The latest time, in nanoseconds since 1970, of an event that it let go for
+    /// want of room, while one of an earlier step can still come before it.
+    pub cut_ns: Option<i64>,
 }
 
 impl SaseCheckpoint {
-    /// Whether no match had begun.
+    /// Whether no match had begun. What the pattern had read ahead is none: where
+    /// it has no place in the program, it is left out.
     pub(crate) fn holds_nothing(&self) -> bool {
         let mut partitioned = self.partitioned_runs.values();
         self.active_runs.is_empty() && partitioned.all(Vec::is_empty)
     }
 
-    /// The events that its runs hold: taken, the last of a step, listed by a
-    /// closure or waiting in an `and`.
+    /// The events that it holds: those of its runs, taken, the last of a step,
+    /// listed by a closure or waiting in an `and`, and those it had read ahead.
     pub(crate) fn held_mut(&mut self) -> impl Iterator<Item = &mut HeldEvent> {
         let partitioned = self.partitioned_runs.values_mut().flatten();
         let runs = self.active_runs.iter_mut().chain(partitioned);
-        runs.flat_map(|run| {
+        let read_ahead = self.read_ahead.iter_mut();
+        let read_ahead = read_ahead.flat_map(|ahead| &mut ahead.events);
+        let of_runs = runs.flat_map(|run| {
             let closures = run.closures.iter_mut();
             let stacked = run.stack.iter_mut().map(|entry| &mut entry.event);
             stacked
@@ -1959,7 +1993,8 @@ impl SaseCheckpoint {
                 .chain(run.kleene_events.iter_mut().flatten())
                 .chain(closures.flat_map(|closure| &mut closure.events))
                 .chain(&mut run.and_waiting)
-        })
+        });
+        of_runs.chain(read_ahead)
     }
 }
 

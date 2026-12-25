@@ -12,7 +12,7 @@ use varpulis_runtime::sase_persistence::{RunCheckpointExt, SaseCheckpointExt};
 /// What `engine` holds as a checkpoint has it, and the events of its list.
 fn saved(engine: &SaseEngine) -> (SaseCheckpoint, Vec<SerializableEvent>) {
     let mut list = EventList::default();
-    let checkpoint = engine.checkpoint(&mut list);
+    let checkpoint = engine.checkpoint(&mut list, &StepClocks::own());
     (checkpoint, list.into_events())
 }
 

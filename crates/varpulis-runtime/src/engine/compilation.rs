@@ -172,7 +172,7 @@ impl Engine {
         // (`dispatch::StepTimes`).
         if let Some(sase) = &mut sase_engine {
             sase.follow_host_clock();
-            sase.follow_step_clocks();
+            sase.follow_step_clocks(&self.held_ahead);
             sase.judge_restored_runs(settled.judged);
         }
 

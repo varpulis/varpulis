@@ -450,7 +450,7 @@ pub(super) struct Seen {
 }
 
 impl Seen {
-    /// The clock of the `step`th type the pattern waits for, at the least.
+    /// The clock of the `step`th type the pattern asks for, at the least.
     pub(super) fn of(&self, step: usize) -> Option<DateTime<Utc>> {
         self.steps.get(step).copied().flatten()
     }
@@ -862,7 +862,7 @@ impl Turns {
                 }
             });
             let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
-            let types = sase.map_or(&[][..], crate::sase::SaseEngine::step_types);
+            let types = sase.map_or(&[][..], crate::sase::SaseEngine::asked_types);
             let steps = seat
                 .seen
                 .iter()
@@ -921,7 +921,7 @@ impl Turns {
                 continue;
             };
             let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
-            let types = sase.map_or(&[][..], crate::sase::SaseEngine::step_types);
+            let types = sase.map_or(&[][..], crate::sase::SaseEngine::asked_types);
             let clock_of = |ty: &Arc<str>| saved.step_clocks_ns.get(&**ty).copied().map(time);
             seat.seen = saved.read_through_ns.map(|through| Seen {
                 steps: types.iter().map(clock_of).collect(),
@@ -1922,7 +1922,7 @@ impl Engine {
             let steps = stream
                 .sase_engine
                 .as_ref()
-                .map_or(0, |s| s.step_types().len());
+                .map_or(0, |s| s.asked_types().len());
             Seen {
                 steps: (0..steps).map(|step| times.of(&seat.name, step)).collect(),
                 through: DateTime::<Utc>::MIN_UTC,

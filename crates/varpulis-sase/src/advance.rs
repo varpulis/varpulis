@@ -1824,6 +1824,10 @@ impl ExprEvaluator for Uncounted<'_> {
         self.0.lets_through(stream, event)
     }
 
+    fn apart(&self, ask: &mut dyn FnMut()) {
+        self.0.apart(ask);
+    }
+
     fn was_cut(&self) -> bool {
         self.0.was_cut()
     }

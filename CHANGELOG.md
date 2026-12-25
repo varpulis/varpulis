@@ -438,6 +438,45 @@ The name that a message suggests in the place of an unknown one is the closest
 by the number of characters that change, whatever bytes they take: `duree`
 suggests `durée`.
 
+### Changed (breaking): what a sequence has read is still there for a source that lags
+
+A sequence whose steps each take one event gives the matches of time order whichever
+of its sources lags, where each source comes in its own order ([Timeout
+Handling](docs/guides/sase-patterns.md#timeout-handling)). In `Login as l -> Upload where
+user == l.user as u`, an upload read before the login that it follows is found once
+that login comes, and the alert comes with the login. A rule whose first source lags
+gives more alerts. An input in time order gives the same results at the same calls.
+
+- What such a sequence reads for a step stays until the clocks of the steps before have
+  passed it: about 100,000 events for a program, and 10,000 for a step. The bound is
+  counted as each step takes an event, so where the types are read one after another a
+  program can hold several times that. A small event takes about
+  1 KB of memory, and 200 bytes of a snapshot: where the first sources are not read yet,
+  100,000 events held are 100 MB more, and 20 MB of a snapshot. On a live stream, an idle
+  grace (`Program::set_idle_grace`) lets go of what waits for a quiet type.
+- A pattern whose first type is rare, or never comes, reads the condition of each later
+  step for each event of that step, as a partial match that waits there does.
+- Past those numbers, the earliest go. A run that comes from before one that has gone
+  takes a later event, or finds none, and counts in `late_runs_cut`, a new count of
+  `LossCounters`.
+- In `A -> B -> C`, a partial match that waits for its B ends once the clock of B has
+  passed its deadline, whatever has been read of C.
+- Each source is taken to be in its own order. Where one is not, a match can have
+  another event than it had, or be missing: a run takes the first event after its last
+  among those read by then. For an event that comes behind a later one of its own type,
+  `.watermark(out_of_order: ...)`, as long as its delay, keeps those that follow it.
+- An event that a stream has read early, past the number that may wait
+  (`Program::set_max_waiting`), is found too.
+- Nothing changes for a pattern with a `.not()`, an absence, an `and`, an `or` or a
+  closure, nor under `.strict()`, nor under `.stnm()` where a later step takes the type of
+  the first.
+- A snapshot has what stays so, and one that was saved before is restored. In a rule that
+  was edited since, a step takes back what its condition lets through now.
+- `SaseCheckpoint` has a field `read_ahead`, and `SaseCheckpointExt::checkpoint` takes the
+  clocks of the pattern's steps. In `varpulis-sase`, `SaseEngine::follow_step_clocks` takes
+  a `HeldAhead`, the room that the patterns of one engine share, and `StepClocks` answer by
+  the place of a type in `SaseEngine::asked_types`.
+
 ### Changed (breaking): what starts behind the clock waits as long as what starts in time
 
 A partial match that an event of a slow key opens, behind the latest of its type,

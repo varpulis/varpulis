@@ -442,14 +442,19 @@ impl Engine {
     pub fn tick_sync_at(&mut self, now: DateTime<Utc>) -> Result<(), EngineError> {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
-        if time_range::holds(now) {
+        let unread = self.unread_clock;
+        let moved = time_range::holds(now) && {
             let told = Arrival {
                 at: now,
                 given: true,
             };
-            self.advance_quiet_sources(told);
+            self.advance_quiet_sources(told) || self.unread_clock > unread
+        };
+        self.close_windows_sync()?;
+        if moved {
+            self.let_go_of_the_passed();
         }
-        self.close_windows_sync()
+        Ok(())
     }
 
     /// The silence as it stands, for a snapshot: `None` without an idle grace,
@@ -502,6 +507,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sase::StepClocks;
 
     const GRACE: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -659,6 +665,42 @@ stream Read = E
             engine.process_batch_sync_at(event("E"), out).unwrap();
             assert_eq!(given(&mut engine, from), [("Read".to_string(), 0)]);
             assert_eq!(engine.loss_counters().times_ahead, 0);
+        }
+    }
+
+    /// What a sequence has read ahead of the sources before goes at the tick that
+    /// moves their clocks past it, whether they have sent something or nothing.
+    #[test]
+    fn a_tick_lets_go_of_what_its_silent_sources_have_passed() {
+        let program = varpulis_parser::parse(
+            "stream Paired = A as a -> B as b
+    .within(1h)
+    .emit(b: b.n)
+",
+        )
+        .unwrap();
+        let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        for first_read in [true, false] {
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            engine.set_idle_grace(Some(GRACE));
+            let first = first_read.then_some(("A", 0));
+            let read = first.into_iter().chain((1..=10).map(|secs| ("B", secs)));
+            for (ty, secs) in read {
+                let mut event = Event::new(ty);
+                event.timestamp = at(secs);
+                engine.process_batch_sync_at(vec![event], at(secs)).unwrap();
+            }
+            let held = |engine: &Engine| {
+                let sase = engine.streams["Paired"].sase_engine.as_ref().unwrap();
+                let held = sase.read_ahead(&StepClocks::new(&|_| None));
+                held.map_or(0, |held| held.events.len())
+            };
+            assert_eq!(held(&engine), 10);
+            for (tick, left) in [(60, 10), (65, 5), (65, 5), (70, 0)] {
+                engine.tick_sync_at(at(tick)).unwrap();
+                assert_eq!(held(&engine), left, "at {tick}, {first_read}");
+            }
         }
     }
 }

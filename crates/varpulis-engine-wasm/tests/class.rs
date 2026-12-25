@@ -380,6 +380,7 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         &mut counters.events_read_early,
         &mut counters.inputs_cut,
         &mut counters.closure_events_unasked,
+        &mut counters.late_runs_cut,
     ];
     for (counter, n) in each.into_iter().zip(1..) {
         *counter = n;

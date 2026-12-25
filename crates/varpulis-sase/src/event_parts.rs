@@ -25,6 +25,8 @@
 //! [`in_reading_order`]: crate::run_index::in_reading_order
 
 use std::cell::Cell;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
@@ -64,10 +66,9 @@ struct Site {
     rest: Option<Predicate>,
 }
 
-/// The conditions of an engine that have parts reading the event alone, and
-/// what those parts gave the event being processed.
+/// The conditions of an engine that have parts reading the event alone.
 #[derive(Debug, Default)]
-pub(crate) struct EventParts {
+pub(crate) struct SiteMap {
     sites: Vec<Site>,
     /// By site: whether a run can wait on it. A step that only the start
     /// state leads to is read when a run starts, afresh.
@@ -86,6 +87,9 @@ pub(crate) struct EventParts {
     sited: bool,
     /// By state: the site of the state's own condition.
     step: Vec<Option<usize>>,
+    /// By state: that condition, where it reads the event alone and has no site,
+    /// as only a start reads it.
+    of_a_start: Vec<Option<Predicate>>,
     /// By the state an absence confirms the run to
     /// (`NegationInfo::continue_state`, `NegationConstraint::next_state`):
     /// the site of the negated step's condition.
@@ -99,8 +103,18 @@ pub(crate) struct EventParts {
     equal: Vec<EqualFields>,
     /// By `.not()` clause, in the order they were added.
     clauses: Vec<Option<usize>>,
+}
+
+/// Those conditions, and what their parts that read the event alone gave the
+/// event being processed.
+#[derive(Debug, Default)]
+pub(crate) struct EventParts {
+    of: Arc<SiteMap>,
     /// The event being processed, counted from 1; 0 never matches.
     generation: u64,
+    /// An event that the pattern has held is offered: the parts that no
+    /// verdict says to hold refuse it ([`EventParts::for_held`]).
+    held: bool,
     /// By site: `generation << 1`, and whether the parts held, for the
     /// event they were last read for.
     verdicts: Vec<u64>,
@@ -122,6 +136,14 @@ pub(crate) struct EventParts {
     pass: bool,
 }
 
+impl Deref for EventParts {
+    type Target = SiteMap;
+
+    fn deref(&self) -> &SiteMap {
+        &self.of
+    }
+}
+
 impl EventParts {
     /// The sites of `nfa`'s conditions and of the `.not()` clauses, each
     /// read with `evaluator`: what it may call decides which parts read the
@@ -133,15 +155,14 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> Self {
         let states = nfa.states.len();
-        let mut parts = Self {
+        let mut parts = SiteMap {
             step: vec![None; states],
+            of_a_start: vec![None; states],
             absence: vec![None; states],
             options: vec![Vec::new(); states],
             conditions: vec![Vec::new(); states],
             equal: vec![EqualFields::default(); states],
-            walked: vec![0; states],
-            generation: 1,
-            ..Self::default()
+            ..SiteMap::default()
         };
         let before = aliases_before(nfa);
         let waited = waited_steps(nfa);
@@ -159,6 +180,8 @@ impl EventParts {
                         Some(state.event_type.as_deref()),
                         waited[id],
                     );
+                } else {
+                    parts.of_a_start[id] = Some(predicate.clone());
                 }
             }
             if let Some(info) = &state.negation_info {
@@ -224,9 +247,6 @@ impl EventParts {
                     .and_then(|predicate| parts.site(predicate, &all, evaluator, None, false))
             })
             .collect();
-        parts.verdicts = vec![0; parts.sites.len()];
-        parts.marks = vec![0; parts.sites.len()];
-        parts.plain = vec![None; states * parts.types.len()];
         parts.waits = parts.every_type > 0 || parts.types.iter().any(|&(_, count)| count > 0);
         parts.sited = parts.step.iter().chain(&parts.absence).any(Option::is_some)
             || parts
@@ -235,9 +255,54 @@ impl EventParts {
                 .flatten()
                 .flatten()
                 .any(Option::is_some);
-        parts
+        Self {
+            generation: 1,
+            verdicts: vec![0; parts.sites.len()],
+            marks: vec![0; parts.sites.len()],
+            walked: vec![0; states],
+            plain: vec![None; states * parts.types.len()],
+            of: Arc::new(parts),
+            ..Self::default()
+        }
     }
 
+    /// Those that judge the events the pattern has held, for a run that reads on
+    /// ([`Self::hold`]).
+    pub(crate) fn for_held(&self) -> Self {
+        Self {
+            of: Arc::clone(&self.of),
+            held: true,
+            verdicts: vec![0; self.verdicts.len()],
+            ..Self::default()
+        }
+    }
+
+    /// The next event is held for the step at `state`: what its condition reads
+    /// of the event alone lets it pass ([`SiteMap::may_take`]).
+    pub(crate) fn hold(&mut self, state: usize) {
+        self.generation += 1;
+        if let Some(site) = self.step[state] {
+            self.verdicts[site] = self.generation << 1 | 1;
+        }
+    }
+
+    /// Whether some condition may have been read before the runs for the event
+    /// being processed ([`Self::read_before_runs`]).
+    #[inline]
+    pub(crate) fn has_read_some(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    /// Whether the step at `state` has refused the event being processed, on the
+    /// parts of its condition that read the event alone. One that no run waited
+    /// at has refused none.
+    #[inline]
+    pub(crate) fn has_refused(&self, state: usize) -> bool {
+        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
+    }
+}
+
+impl SiteMap {
     /// The site of `predicate`, read by a condition that finds earlier
     /// events under `names`, if some of its parts read the event alone.
     /// `read_for`: when the engine reads it before the runs, the event type
@@ -278,7 +343,9 @@ impl EventParts {
         self.waited.push(waited);
         Some(self.sites.len() - 1)
     }
+}
 
+impl EventParts {
     /// Read, once for `event`, the parts that read the event alone of each
     /// condition a run waits on: a run of `runs` the event visits (hidden
     /// or not), one `index` files, or one of `late`, kept past its end. Of
@@ -340,11 +407,7 @@ impl EventParts {
         let generation = self.generation;
         let stride = self.types.len();
         let Self {
-            sites,
-            waited: can_wait,
-            step,
-            absence,
-            options,
+            of,
             verdicts,
             marks,
             walked,
@@ -352,6 +415,14 @@ impl EventParts {
             marked,
             ..
         } = self;
+        let SiteMap {
+            sites,
+            waited: can_wait,
+            step,
+            absence,
+            options,
+            ..
+        } = &**of;
         marked.clear();
         let site_of = |waiting: Waiting| match waiting {
             Waiting::Step(state) => step.get(state).copied().flatten(),
@@ -438,7 +509,7 @@ impl EventParts {
     /// at: the engine calls neither [`EventParts::read_before_runs`] nor
     /// [`EventParts::refuses_step`].
     #[inline]
-    pub(crate) const fn waits(&self) -> bool {
+    pub(crate) fn waits(&self) -> bool {
         self.waits
     }
 
@@ -497,6 +568,7 @@ impl EventParts {
     ) -> Reading<'_> {
         let holds = match self.verdict(site) {
             Some(holds) => holds,
+            None if self.held => false,
             None => {
                 #[cfg(debug_assertions)]
                 assert!(
@@ -553,7 +625,9 @@ impl EventParts {
         let site = self.site_of_option(state, branch, option);
         self.reading(site, whole, event, evaluator, checked)
     }
+}
 
+impl SiteMap {
     fn site_of_option(&self, state: usize, branch: usize, option: usize) -> Option<usize> {
         let options = self.options.get(state)?.get(branch)?;
         options.get(option).copied().flatten()
@@ -574,10 +648,33 @@ impl EventParts {
             None => whole,
         }
     }
+}
+
+/// Whether the `parts` of a condition that read the event alone, if it has some,
+/// do not refuse `event`. They are read now, and count nothing.
+fn lets(parts: Option<&Predicate>, event: &Event, evaluator: Option<&dyn ExprEvaluator>) -> bool {
+    parts.is_none_or(|parts| {
+        let evaluator = evaluator.map(Uncounted);
+        let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+        quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
+    })
+}
+
+impl SiteMap {
+    /// Whether the step at `state` does not refuse `event`, on the parts of its
+    /// condition that read the event alone. They are read now, and count nothing.
+    pub(crate) fn may_take(
+        &self,
+        state: usize,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        let parts = self.step[state].map(|site| &self.sites[site].event);
+        lets(parts.or(self.of_a_start[state].as_ref()), event, evaluator)
+    }
 
     /// Whether an option does not refuse `event`, which a snapshot holds
-    /// waiting, on the parts of its `where` that read the event alone. They
-    /// are read now, and count nothing.
+    /// waiting, on the parts of its `where` that read the event alone.
     pub(crate) fn option_may_take(
         &self,
         state: usize,
@@ -587,12 +684,7 @@ impl EventParts {
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
         let site = self.site_of_option(state, branch, option);
-        site.is_none_or(|site| {
-            let evaluator = evaluator.map(Uncounted);
-            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-            let parts = &self.sites[site].event;
-            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
-        })
+        lets(site.map(|site| &self.sites[site].event), event, evaluator)
     }
 
     /// What is left to read of the `where` of `option`, the one at `(state,
@@ -633,7 +725,9 @@ impl EventParts {
     pub(crate) fn equal(&self, state: usize) -> &EqualFields {
         &self.equal[state]
     }
+}
 
+impl EventParts {
     /// [`EventParts::reading`] of the condition of the negated step whose
     /// absence confirms a run to `next`, `whole`.
     #[inline]

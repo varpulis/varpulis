@@ -3,7 +3,7 @@
 //! handed it. What a changed program can use is put back.
 
 use serde_json::{json, Value};
-use varpulis_engine::{CompileOptions, Error, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Error, EvalBudget, Program, TimerClock};
 use varpulis_runtime::codec::deserialize;
 use varpulis_runtime::persistence::EngineCheckpoint;
 
@@ -876,6 +876,143 @@ stream S = P
     );
 }
 
+/// What a sequence has read for a later step, ahead of the source of an earlier
+/// one, goes on under the rule as it is now: a step takes what its condition
+/// lets through now, and a rule that does not keep such events any more, or is
+/// another one, starts without them.
+#[test]
+fn what_a_rule_had_read_ahead_goes_on_under_the_rule_as_it_is_now() {
+    let read_ahead: &[(&str, i64, i64)] = &[
+        ("B", 2, 2),
+        ("B", 6, 6),
+        ("C", 8, 8),
+        ("C", 8, 9),
+        ("B", 7, 1),
+    ];
+    let snapshot = taken_after(SEQUENCE, read_ahead);
+    let held = &snapshot["sase_states"]["S"];
+    assert_eq!(held["active_runs"], json!([]));
+    let of = |held: &Value| {
+        let events = held["events"].as_array().unwrap().iter();
+        let events = events.map(|at| &snapshot["events"][at.as_u64().unwrap() as usize]);
+        let events =
+            events.map(|event| (event["event_type"].clone(), event["fields"]["n"].clone()));
+        json!(events.collect::<Vec<_>>())
+    };
+    // In time order, those of one time in the order they came.
+    assert_eq!(
+        of(&held["read_ahead"]),
+        json!([
+            ["B", { "Int": 2 }],
+            ["B", { "Int": 6 }],
+            ["B", { "Int": 1 }],
+            ["C", { "Int": 8 }],
+            ["C", { "Int": 9 }]
+        ])
+    );
+    assert_eq!(
+        held["read_ahead"]["steps"],
+        json!([
+            { "holds": [0, 1, 2], "cut_ns": null },
+            { "holds": [3, 4], "cut_ns": null }
+        ])
+    );
+
+    let late: &[(&str, i64, i64)] = &[("A", 1, 0), ("A", 5, 5)];
+    let gives = |edited: &str, edit: &str| {
+        let emits = "    .emit(a: a.n, b: b.n, c: c.n)";
+        let vpl = SEQUENCE.replace("    .emit(a: a.n)", emits);
+        assert!(vpl.contains(edited), "{edited}");
+        let mut program = restored(&vpl.replace(edited, edit), &snapshot);
+        let given = feed_each(&mut program, late).into_iter();
+        let of = |text: String| {
+            let one: Value = serde_json::from_str(&text).unwrap();
+            ["a", "b", "c"].map(|name| one[name].as_i64().unwrap())
+        };
+        given.map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(gives("B as b", "B as b"), [[0, 2, 8], [5, 6, 8]]);
+    // Another condition, and another key.
+    assert_eq!(
+        gives("B as b", "B where n < 6 as b"),
+        [[0, 2, 8], [5, 1, 8]]
+    );
+    assert_eq!(
+        gives("C as c", "C where n > 8 as c"),
+        [[0, 2, 9], [5, 6, 9]]
+    );
+    assert_eq!(gives("C as c", "C where n == b.n + 3 as c"), [[5, 6, 9]]);
+    assert_eq!(gives("C as c", "C where n > 9 as c").len(), 0);
+    // One that keeps no such event.
+    for kept_nowhere in ["    .not(D)\n    .within", "    .strict()\n    .within"] {
+        assert_eq!(gives("    .within", kept_nowhere).len(), 0);
+    }
+    // Another rule: no match of it had begun.
+    assert_eq!(gives("-> B as b", "-> D as b").len(), 0);
+    let another = restored("stream S = B\n    .emit(n: n)\n", &snapshot);
+    assert_eq!(read(&another)["sase_states"], json!({}));
+}
+
+/// A snapshot has the events that a step's condition lets through, and says the
+/// same whether the step had been asked of them or not.
+#[test]
+fn a_snapshot_says_the_same_whatever_had_been_asked_before() {
+    let vpl = "\
+stream S = A where n > 0 as a
+    -> B where n > 2 as b
+    .within(20s)
+    .emit(a: a.n)
+";
+    // The number of `B`s, before an `A` that comes behind most of them: the first
+    // step refuses it, or it finds its `B`, and the match is over.
+    for many in [30, 300] {
+        let of = |n: i64| {
+            let read = (0..many).map(|i| ("B", 10 + i / 7 - i % 3, i % 5));
+            let read: Vec<_> = read.chain([("A", 11, n)]).collect();
+            let mut snapshot = taken_after(vpl, &read);
+            let after = read.iter().filter(|(_, at, n)| *at > 11 && *n > 2);
+            let held = &mut snapshot["sase_states"]["S"];
+            assert_eq!(
+                held["read_ahead"]["events"].as_array().unwrap().len(),
+                after.count()
+            );
+            assert_eq!(held["active_runs"], json!([]));
+            let counts = ["total_runs_created", "total_runs_completed"];
+            let counts = counts.map(|name| held[name].take());
+            let given = snapshot["output_events_emitted"].take();
+            (snapshot, counts, given)
+        };
+        let ((refused, none, _), (found, one, _)) = (of(0), of(1));
+        assert_eq!((none, one), ([json!(0), json!(0)], [json!(1), json!(1)]));
+        assert_eq!(refused, found);
+    }
+}
+
+/// A step refuses an event whose condition goes past the budget of the program,
+/// for a snapshot too.
+#[test]
+fn a_snapshot_has_what_the_budget_of_the_program_lets_through() {
+    let vpl = "\
+stream S = A as a
+    -> B where len(xs.map(x => x + n)) > 1 as b
+    .within(20s)
+    .emit(a: a.n)
+";
+    let small = EvalBudget::new(100, EvalBudget::DEFAULT.bytes());
+    for (budget, held) in [(EvalBudget::DEFAULT, 6), (small, 3)] {
+        let mut program = compile(vpl);
+        program.set_eval_budget(budget);
+        for (second, long) in [2, 200, 3, 300, 400, 4].into_iter().enumerate() {
+            let event = json!({ "n": 1, "timestamp": 1000 * second, "xs": vec![0; long] });
+            let given = program.feed_json("B", event.to_string().as_bytes());
+            assert!(given.unwrap().is_empty());
+        }
+        let snapshot = read(&program);
+        let events = &snapshot["sase_states"]["S"]["read_ahead"]["events"];
+        assert_eq!(events.as_array().unwrap().len(), held, "{budget:?}");
+    }
+}
+
 /// A snapshot that no engine wrote: what a run, a window, a join or what waits
 /// says of itself does not hold together, or a part of it is not there.
 #[test]
@@ -1032,6 +1169,46 @@ stream S = P
         let refused = refusal(vpl, &snapshot);
         assert!(refused.contains(CHANGED), "{path}: {refused}");
     }
+    // Two `B`s and a `C`, read before the `A` that they follow.
+    let read_ahead = taken_after(SEQUENCE, &[("B", 2, 2), ("B", 3, 3), ("C", 4, 4)]);
+    let more_than_it_may = json!({ "events": vec![0; 10_001], "steps": [
+        { "holds": (0..10_001).collect::<Vec<_>>(), "cut_ns": null },
+        { "holds": [], "cut_ns": null },
+    ] });
+    for (path, to) in [
+        ("read_ahead/events", json!([1, 0, 2])),
+        ("read_ahead/events", json!([0, 1, 2, 2])),
+        ("read_ahead/steps/0/holds", json!([1, 0])),
+        ("read_ahead/steps/0/holds", json!([0, 0, 1])),
+        ("read_ahead/steps/0/holds", json!([0])),
+        ("read_ahead/steps/1/holds", json!([2, 3])),
+        // One of another type, and one step more than the pattern has.
+        ("read_ahead/steps/1/holds", json!([1, 2])),
+        (
+            "read_ahead/steps",
+            json!([{ "holds": [0, 1] }, { "holds": [2] }, { "holds": [2] }]),
+        ),
+        ("read_ahead", more_than_it_may),
+    ] {
+        let mut snapshot = read_ahead.clone();
+        edit(&mut snapshot["sase_states"]["S"], path, to);
+        // The one that has another event for each has no other in its list.
+        if path == "read_ahead" {
+            let events = snapshot["events"].as_array_mut().unwrap();
+            events.truncate(1);
+        }
+        let refused = refusal(SEQUENCE, &snapshot);
+        assert!(refused.contains(CHANGED), "{path}: {refused}");
+        assert!(refused.contains("`S`"), "{path}: {refused}");
+    }
+    let mut elsewhere = read_ahead;
+    let events = "sase_states/S/read_ahead/events";
+    edit(&mut elsewhere, events, json!([0, 1, 3]));
+    let error = compile(SEQUENCE).restore(elsewhere.to_string().as_bytes());
+    let error = error.unwrap_err().to_string();
+    let says = "stream 'S' holds an event that the checkpoint does not have";
+    assert!(error.contains(says), "{error}");
+
     let mut renamed = taken(JOIN, 9);
     let mut undated = renamed.clone();
     let kept = renamed["join_states"]["J"]["buffers"].as_object_mut();
@@ -1170,10 +1347,8 @@ fn no_event_that_waits_is_left_out() {
 
     // `S` reads no window any more: it reads its events at once.
     let at_once = TURNS.replace("S = W as w", "S = A as w");
-    let mut alone = snapshot;
-    alone["sase_states"] = json!({});
     assert_eq!(
-        refusal(&at_once, &alone),
+        refusal(&at_once, &snapshot),
         "it holds what `S` had yet to read, and nothing waits for `S` in this program"
     );
 }
