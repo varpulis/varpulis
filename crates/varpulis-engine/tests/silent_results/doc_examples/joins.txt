@@ -1193,3 +1193,16 @@ events:
 expect:
 ByRegion { region: "us", total: 17.0 }
 ByRegion { region: "asia", total: 5.0 }
+
+example: stream Passed = join(Planned, Seen)
+says: Keys That Are Times: "A train planned at `"2025-12-01T10:00:00Z"` and seen
+  at `"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key, though
+  nothing declares what `Seen` holds".
+events:
+@0s Planned { train: "t1", at: "2025-12-01T10:00:00Z" }
+@10s Seen { gate: "north", at: "2025-12-01T11:00:00+01:00" }
+=> Passed { train: "t1", gate: "north" }
+@20s Seen { gate: "south", at: 1764583200000 }
+=> Passed { train: "t1", gate: "south" }
+@30s Seen { gate: "east", at: "2025-12-01T10:00:01Z" }
+end

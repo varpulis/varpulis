@@ -46,11 +46,11 @@ stream Settled = join(Order, Payments)
   `.on(Order.timestamp == Payment.timestamp)` matches two events of one
   instant, however each writes it. Two keys match when they are
   [one value](../language/operators.md#what-is-equal-is-one-value): 2000 and
-  2000.0 do, while a duration and the number of its milliseconds, or a date and
-  a text that writes it, are two keys. A source may be named by the event type
-  its stream reads, `Payment.order_id` for `Payments` above, when no other
-  source reads that type. A sequence, a join or a merge reads several events
-  or types: as a source it has its own name only.
+  2000.0 do. A key that a source declares `timestamp` or `duration` is the time
+  that it writes ([Keys That Are Times](#keys-that-are-times)). A source may be
+  named by the event type its stream reads, `Payment.order_id` for `Payments`
+  above, when no other source reads that type. A sequence, a join or a merge
+  reads several events or types: as a source it has its own name only.
 - **`.window(<duration>)`** is how far apart in time two events can be and
   still match. A join without one is refused (E013). How long the join waits
   for a source that runs behind, or for events out of order, is set beside
@@ -92,6 +92,38 @@ other alone.
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the
 window.
+
+### Keys That Are Times
+
+A field declared `duration` or `timestamp` takes a number of milliseconds or a
+text ([Durations and Dates in a Field](../language/types.md#durations-and-dates-in-a-field)).
+Where an equality of `.on()` has such a field, the key is that time, as
+[`==` reads it](../language/operators.md#durations-and-dates):
+
+```vpl
+event Planned:
+    train: str
+    at: timestamp
+
+stream Passed = join(Planned, Seen)
+    .on(Planned.at == Seen.at)
+    .window(1h)
+    .emit(train: Planned.train, gate: Seen.gate)
+```
+
+A train planned at `"2025-12-01T10:00:00Z"` and seen at
+`"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key, though
+nothing declares what `Seen` holds. So are `"5s"`, `"5000ms"` and `5000` in a
+field declared `duration`.
+
+- The join has one key for all its sources: one equality that declares a time
+  has every source read by it, one that declares nothing included.
+- A text that writes no such time is itself: `"N/A"` matches `"N/A"`.
+- Where one equality declares a duration and another a date, and where none
+  declares either, a key is the value that came: a duration and the number of
+  its milliseconds, or a date and a text that writes it, are then two keys.
+- A join that goes on from a snapshot files the events it holds under the keys
+  read so.
 
 ### The Times of a Match
 
@@ -588,8 +620,10 @@ stream All = full_join(Billed, Shipment)
 
 A join needs a time window, `.window(<duration>)`: two events match when
 they are stamped at most that far apart, either way. Two keys are one when
-[`==` calls them equal](../language/operators.md#what-is-equal-is-one-value), as
-for a partition: `7` and `7.0` join, and `[7]` and `[7.0]`; `7` and `"7"` do not.
+[`==` calls them equal](../language/operators.md#what-is-equal-is-one-value):
+`7` and `7.0` join, and `[7]` and `[7.0]`; `7` and `"7"` do not. A key that is
+declared a date or a duration is [the time that it writes](#keys-that-are-times),
+which the key of a partition is not.
 `null` is a key like another: two events whose key is `null` match.
 An event without its key field joins nothing, gives nothing in an
 outer join either and moves no clock of the pairs; it counts in
