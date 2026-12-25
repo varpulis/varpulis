@@ -2405,6 +2405,9 @@ impl SaseEngine {
             Clock::Host => Vec::new(),
         };
         self.note_behind(event.timestamp);
+        if self.steps.as_ref().is_some_and(|steps| steps.near_bound) {
+            self.note_pace(event, clocks);
+        }
         if !self.kept.is_empty() {
             self.open_kept(event, clocks);
         }
@@ -2600,7 +2603,7 @@ impl SaseEngine {
         if self.kept.is_due() {
             self.sort_out_the_kept(clocks);
         }
-        self.look_near_the_bound(self.kept.len(), clocks);
+        self.look_near_the_bound(self.kept.len());
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
             self.make_room_among_the_kept(clocks);
             if self.kept.len() > self.max_runs {
@@ -2629,16 +2632,24 @@ impl SaseEngine {
         }
     }
 
-    /// Look at how far behind the types that the runs wait for come
-    /// ([`Steps::look`]), when `held` runs are more than seven eighths of what the
-    /// pattern may hold.
+    /// Once `held` runs are more than seven eighths of what the pattern may hold,
+    /// the events of the types that the runs wait for say how far behind those
+    /// come ([`Self::note_pace`]).
     #[inline]
-    fn look_near_the_bound(&mut self, held: usize, clocks: &StepClocks<'_>) {
+    fn look_near_the_bound(&mut self, held: usize) {
         if held > self.max_runs - self.max_runs.div_ceil(PART) {
-            let own = self.read_past();
-            if let (Some(steps), Some(own)) = (&mut self.steps, own) {
-                steps.look(own, clocks);
+            if let Some(steps) = &mut self.steps {
+                steps.near_bound = true;
             }
+        }
+    }
+
+    /// Take in how far behind the pattern's clock `event` comes
+    /// ([`Steps::note_pace`]).
+    #[inline(never)]
+    fn note_pace(&mut self, event: &varpulis_core::Event, clocks: &StepClocks<'_>) {
+        if let (Some(own), Some(steps)) = (self.read_past(), &mut self.steps) {
+            steps.note_pace(&event.event_type, event.timestamp, own, clocks);
         }
     }
 
@@ -4402,7 +4413,7 @@ impl SaseEngine {
         completed: &mut Vec<Completed>,
     ) -> (bool, Option<ProcessWarning>) {
         let held = self.runs.len() + self.listed_parked_count() + self.kept.len();
-        self.look_near_the_bound(held, clocks);
+        self.look_near_the_bound(held);
         if held < self.max_runs || self.make_room(None, clocks, completed) {
             // IDX-02: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
@@ -4544,7 +4555,7 @@ impl SaseEngine {
     ) -> (bool, Option<ProcessWarning>) {
         let held = self.partitioned_runs.get(partition_key);
         let held = held.map_or(0, Partition::len);
-        self.look_near_the_bound(held, clocks);
+        self.look_near_the_bound(held);
         if held < self.max_runs || self.make_room(Some(partition_key), clocks, completed) {
             // IDX-03: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
@@ -5061,7 +5072,7 @@ impl SaseEngine {
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
         );
         let given = completed.len();
-        self.look_near_the_bound(held, clocks);
+        self.look_near_the_bound(held);
         let mut room = held < self.max_runs || self.make_room(partition_key, clocks, completed);
         if completed.len() > given {
             let after = if waits { Run::next_seq() } else { fork.seq };
