@@ -537,6 +537,48 @@ impl Drop for Begun {
     }
 }
 
+/// What follows, while the guard lives, reads events that a pattern has kept
+/// since others came, and not the input event handled on this thread: each
+/// evaluation has its own budget alone, and takes nothing from what that one has
+/// left. Dropped, that one goes on from where it was, with the bytes that its
+/// matches have given back meanwhile ([`lend`]).
+pub(super) fn apart() -> Apart {
+    INPUT.with(|i| {
+        let before = i.get();
+        i.set(Meter {
+            steps: u64::MAX,
+            bytes: UNSPENT,
+            ..before
+        });
+        Apart { before }
+    })
+}
+
+/// The bytes of an input event that pays for nothing ([`apart`]): no evaluation
+/// has more of its own, and there is room for those that come back.
+const UNSPENT: u64 = isize::MAX as u64;
+
+/// What the input event had left as [`apart`] began.
+#[must_use]
+pub(super) struct Apart {
+    before: Meter,
+}
+
+impl Drop for Apart {
+    #[inline]
+    fn drop(&mut self) {
+        INPUT.with(|i| {
+            let now = i.get();
+            let back = now.bytes.saturating_sub(UNSPENT);
+            i.set(Meter {
+                steps: self.before.steps,
+                bytes: self.before.bytes.saturating_add(back),
+                ..now
+            });
+        });
+    }
+}
+
 /// Forget the input event this thread was handling: for an entry point of
 /// a wasm instance after a trap, which unwinds without running a
 /// destructor.
@@ -1184,6 +1226,41 @@ mod tests {
         assert_eq!(ran_out(), before + 1);
         report_cuts(Cut::Input, 40);
         assert_eq!(ran_out(), before + 41);
+    }
+
+    #[test]
+    fn what_is_asked_apart_takes_nothing_from_the_input_event() {
+        let left = || INPUT.with(Cell::get).left();
+        let ask = |steps: u64| {
+            refill();
+            let has = take_steps(steps);
+            if !has {
+                exhaust(Cut::Steps);
+            }
+            settle();
+            (has, REASON.with(Cell::get))
+        };
+        let mut meter = Meter::full(EvalBudget::new(100, 1_000));
+        let _input = Lent::new(&mut meter);
+        let [dropped, held] = [600, 100].map(|bytes| lend(10, bytes).unwrap());
+        assert_eq!(left(), (80, 300));
+        {
+            let _apart = apart();
+            let _own = enter(EvalBudget::new(500, 500));
+            // Each has its own budget, past what the input event has left.
+            assert_eq!([ask(500), ask(500)], [(true, None); 2]);
+            assert_eq!(ask(501), (false, Some(Cut::Steps)));
+            drop(dropped);
+        }
+        // It has the bytes that a match gave back meanwhile.
+        assert_eq!(left(), (80, 900));
+        drop(held);
+        assert_eq!(left(), (80, 1_000));
+        assert_eq!(ask(81), (false, Some(Cut::Input)));
+
+        let _outside = begin_input(None);
+        drop(apart());
+        assert_eq!(left(), Meter::NONE.left());
     }
 
     #[test]

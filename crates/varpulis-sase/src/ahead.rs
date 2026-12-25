@@ -65,10 +65,10 @@ const OFTEN: usize = 64;
 
 /// With so many events that the clocks have not passed when it asks them, a
 /// pattern asks what those are for. So it keeps less than [`OFTEN`] more without
-/// having asked. It asks at the price of the event at hand, as it does for one
-/// that comes behind them. Should eighty rules ask at once, that is 25,600
-/// conditions, of up to a dozen steps where each compares a field or matches a
-/// short text, and an input event may spend 128,000,000 steps.
+/// having asked. Each has the budget of one evaluation, and takes nothing from
+/// the event at hand ([`apart`]): at the longest, the call of an event that comes
+/// behind them asks 319 events of each pattern, which would have paid for it one
+/// by one as they came.
 const RECENT: usize = 256;
 
 /// What a pattern holds for the steps after its first, as a snapshot has it.
@@ -698,6 +698,15 @@ impl Ahead {
     }
 }
 
+/// Run `ask`, which reads conditions of events that a pattern has kept, at the
+/// price of no event ([`ExprEvaluator::apart`]).
+pub(crate) fn apart(evaluator: Option<&dyn ExprEvaluator>, ask: &mut dyn FnMut()) {
+    match evaluator {
+        Some(evaluator) => evaluator.apart(ask),
+        None => ask(),
+    }
+}
+
 /// Offer `event` to `run` ([`advance_run_shared`]), which reads on when it has
 /// taken it and `ahead` has some that comes after ([`Ahead::meet`]). `key` is the
 /// partition of the run.
@@ -758,8 +767,16 @@ pub(crate) struct ReadingOn<'a> {
 
 impl ReadingOn<'_> {
     /// Offer `run` these events, in time order, until it has ended or there is no
-    /// more.
+    /// more. The event that it has just taken pays for none of them ([`apart`]).
     pub(crate) fn read_on(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
+        let mut advanced = RunAdvanceResult::Continue;
+        apart(self.evaluator, &mut || {
+            advanced = self.read_each(run, effects);
+        });
+        advanced
+    }
+
+    fn read_each(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
         let goes_on = RunAdvanceResult::Continue;
         let Some(at) = run.latest_event_time else {
             return goes_on;

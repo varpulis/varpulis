@@ -4161,6 +4161,11 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
         uncounted(|| self.eval(expr, event, captured))
     }
 
+    fn apart(&self, ask: &mut dyn FnMut()) {
+        let _apart = budget::apart();
+        ask();
+    }
+
     fn was_cut(&self) -> bool {
         budget::was_cut()
     }
@@ -4367,6 +4372,11 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
 
     fn lets_through(&self, stream: usize, event: &Event) -> bool {
         self.through.lets_through(stream, event)
+    }
+
+    fn apart(&self, ask: &mut dyn FnMut()) {
+        let _apart = budget::apart();
+        ask();
     }
 
     fn was_cut(&self) -> bool {

@@ -14,7 +14,7 @@ use super::advance::{
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
-use super::ahead::{offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
+use super::ahead::{apart, offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -3584,14 +3584,16 @@ impl SaseEngine {
             if ahead.goes_past(event.timestamp) {
                 let field = self.partition_by.as_deref();
                 let evaluator = self.evaluator.as_deref();
-                ahead.meet(
-                    &event,
-                    clocks,
-                    &self.nfa,
-                    field,
-                    evaluator,
-                    |step, event| self.parts.may_take(step, event, evaluator),
-                );
+                apart(evaluator, &mut || {
+                    ahead.meet(
+                        &event,
+                        clocks,
+                        &self.nfa,
+                        field,
+                        evaluator,
+                        |step, event| self.parts.may_take(step, event, evaluator),
+                    );
+                });
             }
         }
 
@@ -3627,8 +3629,10 @@ impl SaseEngine {
                 && ahead.is_refused(&event, |step| self.parts.has_refused(step));
             if !refused && ahead.note(&event) {
                 let evaluator = self.evaluator.as_deref();
-                ahead.sort_out(clocks, |step, event| {
-                    self.parts.may_take(step, event, evaluator)
+                apart(evaluator, &mut || {
+                    ahead.sort_out(clocks, |step, event| {
+                        self.parts.may_take(step, event, evaluator)
+                    });
                 });
             }
         }

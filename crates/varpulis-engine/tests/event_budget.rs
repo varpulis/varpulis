@@ -341,6 +341,104 @@ fn a_step_that_reads_through_a_stream_counts_what_the_input_event_cuts_there() {
     });
 }
 
+/// `json` at the second `at` of an hour, with the fields `rest`.
+fn at(at: i64, rest: &str) -> String {
+    let (minute, second) = (at / 60, at % 60);
+    format!(r#"{{"@timestamp": "2026-12-25T10:{minute:02}:{second:02}Z", {rest}}}"#)
+}
+
+/// What rules have read ahead of a late event, and ask about once it comes, is
+/// at the price of no event: the late one has its budget whole for its own
+/// conditions, in each rule.
+#[test]
+fn a_late_event_pays_for_none_of_those_read_before_it() {
+    on_stack(2, || {
+        // Twenty rules search the login, some 400 steps each, and the text of
+        // each of the sixty scripts read before it, some 2,000.
+        let rule = |i: i64| {
+            format!("stream S{i} = Login where regex_match(host, '(?i)^srv\\w+$') as l\n    -> Script where regex_match(text, '(?i)\\w+-item \\w+$') and user == l.user as s\n    .within(1h)\n    .emit(k: {i})\n")
+        };
+        let rules: String = (0..20).map(rule).collect();
+        let budget = per_event(EvalBudget::new(20_000, 1 << 20));
+        let mut program = compile_with(&rules, &budget);
+        let text = "get-item ".repeat(5);
+        for script in 1..=60 {
+            let json = at(script, &format!(r#""text": "{text}x", "user": 1"#));
+            assert!(fed(&mut program, "Script", &json, "k").is_empty());
+        }
+        let login = at(0, r#""host": "srvone", "user": 1"#);
+        let mut given = fed(&mut program, "Login", &login, "k");
+        given.sort_by_key(|k| k.as_int());
+        assert_eq!(given, (0..20).map(Value::Int).collect::<Vec<_>>());
+        assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// Nor do the runs that a late event moves pay from its budget for those that
+/// they read on: each run that waits for it takes it.
+#[test]
+fn the_runs_that_take_a_late_event_read_on_at_the_price_of_none() {
+    on_stack(2, || {
+        // Ten runs ask some 300 steps each of the `B` that they take, and of each
+        // of the ten `C`s that they read on, of which they take the last.
+        let source = format!("{SPIN}\nstream P = A as a\n    -> B where spin(n) > a.k as b\n    -> C where spin(n) > b.n as c\n    .within(1h)\n    .emit(k: a.k)\n");
+        let budget = per_event(EvalBudget::new(10_000, 1 << 20));
+        let mut program = compile_with(&source, &budget);
+        for k in 0..10 {
+            let json = at(k, &format!(r#""k": {k}"#));
+            assert!(fed(&mut program, "A", &json, "k").is_empty());
+        }
+        for c in 1..=10 {
+            let json = at(100 + c, &format!(r#""n": {}"#, 91 + c));
+            assert!(fed(&mut program, "C", &json, "k").is_empty());
+        }
+        let mut given = fed(&mut program, "B", &at(50, r#""n": 100"#), "k");
+        given.sort_by_key(|k| k.as_int());
+        assert_eq!(given, (0..10).map(Value::Int).collect::<Vec<_>>());
+        assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// What a rule has read ahead is for a step or not whatever the event at hand
+/// has left as the rule asks: one that spends its budget in another rule changes
+/// nothing for the others, nor does a snapshot put back before it.
+#[test]
+fn an_event_that_spends_its_budget_changes_nothing_for_those_read_before_it() {
+    on_stack(2, || {
+        let source = format!("{SPIN}\nstream First = A\n    .where(spin(n) < 0)\n    .emit(b: 0)\n\nstream Second = B\n    .where(spin(n) < 0)\n    .emit(b: 0)\n\nstream P = A as a\n    -> B where lower(kind) == 'x' as b\n    .within(1h)\n    .emit(b: b.id)\n");
+        let options = per_event(EvalBudget::new(2_000, 1 << 20));
+        // The `B`s come first, then the `A`s: which of either spends it all.
+        let given = |costly: Option<(&str, i64)>, restored_before: Option<(&str, i64)>| {
+            let mut program = compile_with(&source, &options);
+            let mut given = Vec::new();
+            let events = (0..300).map(|b| ("B", b, b + 1));
+            for (ty, id, second) in events.chain((0..5).map(|a| ("A", a, 70 * a))) {
+                if restored_before == Some((ty, id)) {
+                    let snapshot = program.snapshot().unwrap();
+                    program = compile_with(&source, &options);
+                    program.restore(&snapshot).unwrap();
+                }
+                let n = if costly == Some((ty, id)) { 1_000 } else { 1 };
+                let rest = format!(r#""kind": "X", "id": {id}, "n": {n}"#);
+                given.push(fed(&mut program, ty, &at(second, &rest), "b"));
+            }
+            given.split_off(300)
+        };
+        let found = |b: i64| vec![Value::Int(b)];
+        let of_each = [0, 70, 140, 210, 280].map(found);
+        assert_eq!(given(None, None), of_each);
+        // The rule asks what they are for at the 256th of them, or at the first
+        // `A`. That one has no step left for its own match.
+        for b in 250..260 {
+            assert_eq!(given(Some(("B", b)), None), of_each, "B {b}");
+        }
+        let first = Some(("A", 0));
+        let costly = given(first, None);
+        assert_eq!(costly[1..], of_each[1..]);
+        assert_eq!(given(first, first), costly);
+    });
+}
+
 #[test]
 fn an_emit_or_a_select_whose_fields_together_pass_the_evaluation_budget_is_cut() {
     on_stack(2, || {

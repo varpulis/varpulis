@@ -163,6 +163,14 @@ pub trait ExprEvaluator: Send + Sync {
         false
     }
 
+    /// Run `ask`, which reads conditions of events that an engine has kept since
+    /// they came. An evaluator that bounds what an event may spend takes nothing
+    /// there from the one at hand: each reading has all that one may take, so its
+    /// answer is the same whenever it is asked. The default runs it.
+    fn apart(&self, ask: &mut dyn FnMut()) {
+        ask();
+    }
+
     /// Whether the expression this evaluator has just read, which had no
     /// value, was cut: reading it takes more than there is left to spend.
     /// Whether the condition it is in holds is then not known, and neither
