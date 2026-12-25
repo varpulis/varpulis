@@ -450,6 +450,14 @@ the clocks of B and C both hold it, and in `A -> all B -> NOT C` too: the run
 takes the Bs that come before its deadline. The alert is dated at the deadline,
 whichever event moved the clock past it.
 
+**What cancels a run counts by its time, read before the run starts or after.**
+Where the orders are read behind their acks, an `Ack` stays until the clock of
+`Order` has passed it, and cancels the order that it answers when that one comes.
+The alert of an order that no `Ack` answers comes with the order, if its deadline
+has passed by then. So a rule gives the same alerts however far behind one another
+its sources are read, where each source comes in its own order. [Timeout
+Handling](../guides/sase-patterns.md#timeout-handling) says how much stays.
+
 After a closure, the deadline gives the matches the [emission
 mode](#emission-mode-how-matches-are-produced) says, as a step after the closure
 would. `A -> all B as b -> NOT C` gives one alert per B under the default
@@ -460,10 +468,11 @@ A run that has not reached the absence yet does not go by that clock. In
 inside the `within` ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
 past its deadline has been read. A C that comes then, stamped inside the
-`within`, starts the wait, and unless that C came behind another (below), the
-alert follows at once: the clock of `Ack` has passed the deadline. The events
-are judged in the order they are read, so an `Ack` read before that C does not
-cancel, though it is stamped after it and inside the `within`.
+`within`, starts the wait. An `Ack` read before that C, stamped after it and
+inside the `within`, cancels the run there. Where there is none, and unless that C
+came behind another (below), the alert follows at once: the clock of `Ack` has
+passed the deadline. After a closure, an `and` or an `or`, with a `.not()` or
+under `.strict()`, only an `Ack` read after the event that starts the wait cancels.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So

@@ -642,6 +642,13 @@ fn cases() -> Vec<Case> {
             let steps = vec![step("A"), keyed("B", "b", "a"), not(keyed("C", "c", "a"))];
             engine(steps, WITHIN)
         }),
+        case("an absence after the first step", AB, None, || {
+            engine(vec![step("A"), not(keyed("B", "b", "a"))], WITHIN)
+        }),
+        case("two absences at the end", ABC, None, || {
+            let absences = [not(keyed("B", "b", "a")), not(keyed("C", "c", "a"))];
+            engine([vec![step("A")], absences.to_vec()].concat(), WITHIN)
+        }),
         case("an absence in the middle", A_THEN_BC, None, || {
             let steps = vec![step("A"), not(keyed("B", "b", "a")), keyed("C", "c", "a")];
             engine(steps, WITHIN)
@@ -698,12 +705,38 @@ fn cases() -> Vec<Case> {
 }
 
 impl Case {
-    /// Whether it is a sequence of plain steps, which reads again what it has
-    /// read before the event that a step follows.
+    /// Whether it is a sequence of plain steps, or one that absences end, which
+    /// reads again what it has read before the event that a step follows.
     fn reads_again(&self) -> bool {
         let mut engine = (self.build)();
         engine.follow_step_clocks(&HeldAhead::default());
         engine.read_ahead_types().is_some()
+    }
+
+    /// Whether what has been `read` breaks an absence at the end of the pattern
+    /// for the run that the first event of `m` opens: by the times and the keys,
+    /// an event of a type after those that `m` holds, once each step has taken the
+    /// first of its own.
+    fn is_broken(&self, m: &MatchResult, read: &[&Event]) -> bool {
+        let first = &m.captured["a"];
+        let inside = |event: &&&Event| {
+            let of_its_key = event.get("k") == first.get("k");
+            of_its_key
+                && event.timestamp > first.timestamp
+                && m.completed_at >= Some(event.timestamp)
+        };
+        let mut inside: Vec<_> = read.iter().filter(inside).collect();
+        inside.sort_by_key(|event| event.timestamp);
+        let mut inside = inside.into_iter();
+        let types = self.types.iter().map(|(ty, _)| *ty);
+        let (steps, forbidden): (Vec<_>, Vec<_>) = types
+            .enumerate()
+            .skip(1)
+            .partition(|(n, _)| *n < m.captured.len());
+        steps
+            .iter()
+            .all(|(_, ty)| inside.any(|event| *event.event_type == **ty))
+            && inside.any(|event| forbidden.iter().any(|(_, ty)| *event.event_type == **ty))
     }
 
     /// Whether the events of `m` are a match by their own times and keys.
@@ -856,8 +889,9 @@ fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
 /// earliest event it has read for a step, which can be another one: each event
 /// that has begun a match on the pattern's own clock has begun one here by
 /// then, up to where the cap lets a run go, which can be another one: the runs
-/// here have read further. The cap refuses no start that it does not refuse
-/// otherwise. A trend aside: its groups hold one run each, and an event that
+/// here have read further. So does one that absences end, but for the matches that
+/// what it has read by then breaks. The cap refuses no start that it does not
+/// refuse otherwise. A trend aside: its groups hold one run each, and an event that
 /// comes late can go on with the one kept for it, where it would open another.
 #[test]
 fn an_input_out_of_order_gives_nothing_less() {
@@ -865,7 +899,7 @@ fn an_input_out_of_order_gives_nothing_less() {
         if case.name == "a trend, then a step" {
             continue;
         }
-        let (mut more, reads_again) = (0, case.reads_again());
+        let (mut apart, reads_again) = (0, case.reads_again());
         for round in 0..64 {
             let mut rng = Rng(round * 0x51_7CC1 + 3);
             let input = in_time_order(&mut rng, case.types, 300, 1_500);
@@ -885,7 +919,9 @@ fn an_input_out_of_order_gives_nothing_less() {
             let mut by_step = Host::new(set((case.build)(), round), true);
             let (mut all_given, mut all_expected) = (Vec::new(), Vec::new());
             let mut begun = HashSet::new();
+            let mut read: Vec<&Event> = Vec::new();
             for (_, event) in &arriving {
+                read.push(event);
                 let expected = own.feed(event);
                 let given = by_step.feed(event);
                 for m in &given {
@@ -900,7 +936,8 @@ fn an_input_out_of_order_gives_nothing_less() {
                     }
                     let first = |m: &MatchResult| m.captured["a"].timestamp;
                     begun.extend(given.iter().map(first));
-                    let left_out = expected.iter().find(|m| !begun.contains(&first(m)));
+                    let mut left_out = expected.iter().filter(|m| !begun.contains(&first(m)));
+                    let left_out = left_out.find(|m| !case.is_broken(m, &read));
                     let left_out = left_out.map(shown);
                     assert_eq!(left_out, None, "{}, round {round}", case.name);
                 }
@@ -913,7 +950,7 @@ fn an_input_out_of_order_gives_nothing_less() {
             }
             all_given.extend(all_shown(&by_step.end()));
             all_expected.extend(all_shown(&own.end()));
-            more += all_given.len() - all_expected.len();
+            apart += usize::from(counted(all_given) != counted(all_expected));
             let (dropped, own_dropped) = (
                 by_step.engine.total_runs_dropped,
                 own.engine.total_runs_dropped,
@@ -921,19 +958,40 @@ fn an_input_out_of_order_gives_nothing_less() {
             assert!(dropped <= own_dropped, "{}, round {round}", case.name);
         }
         // A pattern whose waits hold its clock back to the types of all its
-        // steps has nothing more to wait for.
+        // steps has nothing more to wait for, and gives the same if it does not
+        // read again.
         let mut engine = (case.build)();
         engine.follow_step_clocks(&HeldAhead::default());
         let holding = engine.holding_types();
         let held_back = engine.step_types().iter().all(|ty| holding.contains(ty));
-        assert_eq!(more == 0, held_back, "{}: {more} more", case.name);
+        let same = held_back && !reads_again;
+        assert_eq!(apart == 0, same, "{}: {apart} rounds apart", case.name);
     }
+}
+
+/// What was read before the event that a step follows is read again by a sequence
+/// of steps that each take one event, and by one that absences end.
+#[test]
+fn a_sequence_reads_again_with_absences_at_its_end_or_without() {
+    let cases = cases();
+    let again = cases.iter().filter(|case| case.reads_again());
+    let again: Vec<_> = again.map(|case| case.name).collect();
+    let expected = [
+        "two steps",
+        "three steps",
+        "one type twice",
+        "an absence at the end",
+        "an absence after the first step",
+        "two absences at the end",
+    ];
+    assert_eq!(again, expected);
 }
 
 /// A source that lags behind the others, its own events in order, is found
 /// as they are: the same matches, whatever each type lags, from nothing to a
 /// hundred times the `within`, as long as the events of a match come in the
-/// order of its steps. In a sequence of plain steps, they come in any order.
+/// order of its steps. In a sequence of plain steps, and in one that absences end,
+/// they come in any order.
 #[test]
 fn sources_that_lag_give_what_they_give_in_time_order() {
     for case in cases() {

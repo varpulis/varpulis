@@ -1827,9 +1827,10 @@ impl SaseEngine {
     /// the other runs, no more than one cap of them stay in all. The host
     /// sets it once the pattern has its modes.
     ///
-    /// A pattern that is a sequence of steps, each of one event, holds what it
-    /// has read for a step while an event of an earlier one can still come
-    /// before it, in the `room` that it shares with the host's other patterns.
+    /// A pattern that is a sequence of steps, each of one event, with absences at
+    /// its end or none, holds what it has read for a step, or that such an absence
+    /// forbids, while an event of an earlier step can still come before it, in the
+    /// `room` that it shares with the host's other patterns.
     pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
@@ -1877,8 +1878,8 @@ impl SaseEngine {
 
     /// The types whose clock [`StepClocks`] gives, in that order: those its runs
     /// wait for ([`Self::step_types`]), then the others that a step takes before
-    /// another. What the pattern has read ahead of the slowest of them stays with
-    /// it, for the runs that come behind.
+    /// another, or before an absence at the end. What the pattern has read ahead of
+    /// the slowest of them stays with it, for the runs that come behind.
     pub fn asked_types(&self) -> &[Arc<str>] {
         &self.asked
     }
@@ -1892,8 +1893,9 @@ impl SaseEngine {
         })
     }
 
-    /// The type of each step that it holds events for, in the order of
-    /// [`ReadAhead::steps`]. `None` for a pattern that holds none.
+    /// The type of each step that it holds events for, those of the absences at
+    /// its end last, in the order of [`ReadAhead::steps`]. `None` for a pattern that
+    /// holds none.
     pub fn read_ahead_types(&self) -> Option<Vec<&str>> {
         Some(self.ahead.as_ref()?.types().collect())
     }

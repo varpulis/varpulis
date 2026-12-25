@@ -85,7 +85,8 @@ pub(crate) struct SiteMap {
     /// Whether a step, an operand of an `and` or an absence has a site:
     /// without one, a run reads each condition whole and looks up nothing.
     sited: bool,
-    /// By state: the site of the state's own condition.
+    /// By state: the site of the state's own condition, that of a negated step
+    /// among them.
     step: Vec<Option<usize>>,
     /// By state: that condition, where it reads the event alone and has no site,
     /// as only a start reads it.
@@ -193,6 +194,7 @@ impl EventParts {
                         Some(Some(&info.forbidden_type)),
                         true,
                     );
+                    parts.step[id] = site;
                     if let Some(slot) = parts.absence.get_mut(info.continue_state) {
                         *slot = site;
                     }

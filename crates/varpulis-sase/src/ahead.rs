@@ -4,17 +4,19 @@
 //! the event of a later step then comes before that of the earlier step it
 //! follows in time. So the pattern holds it, until the clock of every type
 //! that a step before it takes has come to its time: no event of theirs can
-//! come before it any more.
+//! come before it any more. It holds the events that an absence at its end
+//! forbids in the same way.
 //!
 //! A run that such an earlier step opens or moves on, at an event stamped
 //! before some of those held, *reads on* ([`ReadingOn`]): it is offered those
-//! stamped after it, in time order, as if they came then. So what a rule finds
+//! stamped after it, in time order, as if they came then. One that an absence
+//! forbids ends it there, before its deadline is looked at. So what a rule finds
 //! does not depend on how far behind one another its sources are read.
 //!
 //! An event in time order finds nothing held after it, and no run reads on.
 //! An event is shared by all that hold it ([`SharedEvent`]). The patterns of an
 //! engine have room for so many events between them ([`HeldAhead`]), and hold
-//! none for a step that refuses it for what it carries alone.
+//! none for a step, or an absence, that refuses it for what it carries alone.
 //!
 //! What an event is for is asked once the answer is needed, and not as it is
 //! read: where the sources are in step, the clocks pass it before, and a rule
@@ -80,8 +82,9 @@ const UNASKED: usize = 320;
 pub struct ReadAhead<E> {
     /// Each event once, in the order that a run reads them.
     pub events: Vec<E>,
-    /// For each step that can hold some, those that it does, by their places in
-    /// `events`, and the latest time of an event that it let go for want of room.
+    /// For each step that can hold some, then for each absence that ends the
+    /// pattern, those that it does, by their places in `events`, and the latest time
+    /// of an event that it let go for want of room.
     pub steps: Vec<(Vec<usize>, Option<DateTime<Utc>>)>,
 }
 
@@ -190,10 +193,12 @@ impl Drop for Part {
 /// order in which a run reads on.
 type When = (DateTime<Utc>, u64);
 
-/// What the pattern holds for the steps after its first.
+/// What the pattern holds for the steps after its first, the absences that end
+/// it among them.
 #[derive(Debug)]
 pub(crate) struct Ahead {
-    /// The type that each step but the last takes, and its state, in their order.
+    /// The type that each step takes, and its state, in their order, but for a
+    /// step that ends the pattern.
     takes: Box<[(Arc<str>, usize)]>,
     /// In the order of the steps.
     steps: Box<[Awaited]>,
@@ -225,9 +230,10 @@ pub(crate) struct Ahead {
 /// What it holds for one of them.
 #[derive(Debug)]
 struct Awaited {
-    /// The state whose runs wait for the step.
+    /// The state whose runs wait for the step, or for their deadline while they
+    /// watch the absence.
     from: usize,
-    /// The state of the step, and the type that it takes.
+    /// The state of the step, and the type that it takes, or that it forbids.
     step: usize,
     ty: Arc<str>,
     /// The types that the steps before it take, by position in those that the
@@ -437,7 +443,7 @@ impl Awaited {
 
     /// File what is held, for runs to find their next event.
     fn file(&mut self, nfa: &Nfa, field: Option<&str>, expressions: bool) {
-        let by = Lookup::of(nfa, self.from, expressions, &aliases_before(nfa));
+        let by = Lookup::at(nfa, self.step, expressions, &aliases_before(nfa));
         let Some(by) = by.filter(|by| field.is_some() || !by.is_empty()) else {
             return;
         };
@@ -468,7 +474,7 @@ impl Awaited {
             of.is_some_and(|of| of.as_ref() == key)
         };
         let mut hasher = filed.start(key);
-        if !filed.by.hash_run(run, &mut hasher) {
+        if !filed.by.hash_taken(run, &mut hasher) {
             // What it compares with has no value: it reads each.
             return self.events.range(first..).find(of_its_key);
         }
@@ -488,11 +494,12 @@ impl Awaited {
 
 impl Ahead {
     /// What a pattern of `nfa` is to hold, in the `room` it shares: for a
-    /// sequence of steps that each take one event. The types whose clocks say how
-    /// long go to `types`, where those of its runs are. `None` when it holds
-    /// nothing: for any other form, and for a later step of the first one's type
-    /// where an event that a run takes opens none (`takes_starts`, `.stnm()`).
-    /// What such an event does depends on the runs that it finds.
+    /// sequence of steps that each take one event, and the absences that end it.
+    /// The types whose clocks say how long go to `types`, where those of its runs
+    /// are. `None` when it holds nothing: for any other form, and for a later step
+    /// of the first one's type where an event that a run takes opens none
+    /// (`takes_starts`, `.stnm()`). What such an event does depends on the runs
+    /// that it finds. One that an absence forbids opens its run whatever it ends.
     pub(crate) fn new(
         nfa: &Nfa,
         takes_starts: bool,
@@ -502,32 +509,49 @@ impl Ahead {
         let [first] = nfa.states[nfa.start_state].transitions[..] else {
             return None;
         };
-        let mut from = first;
-        let mut takes: Vec<(Arc<str>, usize)> = Vec::new();
-        let mut steps = Vec::new();
-        while let Some(step) = plain_step(nfa, from) {
-            takes.push((nfa.states[from].event_type.as_deref()?.into(), from));
-            let ty: Arc<str> = nfa.states[step].event_type.as_deref()?.into();
-            if takes_starts && nfa.opens_on(&ty) {
-                return None;
-            }
-            let others = takes.iter().filter(|(other, _)| *other != ty);
+        let steps = std::iter::successors(Some(first), |&step| plain_step(nfa, step));
+        let steps: Vec<usize> = steps.collect();
+        let mut end = steps[steps.len() - 1];
+        let mut absences = Vec::new();
+        for (state, info) in nfa.last_absences(end) {
+            absences.push(state);
+            end = info.continue_state;
+        }
+        // The start is no step, and an absence leads to a state of its own.
+        let whole = 1 + steps.len() + 2 * absences.len() == nfa.states.len();
+        if !whole || !nfa.states[end].transitions.is_empty() {
+            return None;
+        }
+        let type_of = |state: usize| Some(Arc::<str>::from(nfa.states[state].reads()?.0));
+        let takes = steps.iter().map(|&step| Some((type_of(step)?, step)));
+        let mut takes: Vec<_> = takes.collect::<Option<_>>()?;
+        if takes_starts && takes[1..].iter().any(|(ty, _)| nfa.opens_on(ty)) {
+            return None;
+        }
+        // Where a run waits for each, and the steps before it. It watches all the
+        // absences from the first.
+        let after = steps.windows(2).zip(1..).map(|(at, n)| (at[0], at[1], n));
+        let watched = absences.iter().map(|&at| (absences[0], at, steps.len()));
+        let mut held = Vec::new();
+        for (from, step, n) in after.chain(watched) {
+            let ty = type_of(step)?;
+            let others = takes[..n].iter().filter(|(other, _)| *other != ty);
             let mut before: Vec<_> = others.map(|(other, _)| position(types, other)).collect();
             before.sort_unstable();
             before.dedup();
             if !before.is_empty() {
-                steps.push(Awaited::new((from, step), ty, before.into_boxed_slice()));
+                held.push(Awaited::new((from, step), ty, before.into_boxed_slice()));
             }
-            from = step;
         }
-        // The start and the last step are not among them.
-        let whole = nfa.states[from].transitions.is_empty() && takes.len() + 2 == nfa.states.len();
-        if !whole || steps.is_empty() {
+        if held.is_empty() {
             return None;
+        }
+        if absences.is_empty() {
+            takes.pop();
         }
         Some(Self {
             takes: takes.into_boxed_slice(),
-            steps: steps.into_boxed_slice(),
+            steps: held.into_boxed_slice(),
             turn: room.0.patterns.load(Ordering::Relaxed) as u64,
             share: room.share(),
             recent: Vec::new(),
@@ -891,40 +915,45 @@ impl ReadingOn<'_> {
             return goes_on;
         };
         // One read before it at the same time is before it.
-        let mut after = (at, u64::MAX);
+        let mut taken = (at, u64::MAX);
         let mut parts = self.parts.for_held();
         let mut cut = false;
-        let steps = &self.ahead.steps;
-        while let Some(step) = steps.iter().find(|s| s.from == run.current_state) {
-            if !cut && step.cut > Some(after.0) {
+        // In the order of the pattern: a run that takes an event for one goes on to
+        // the next. One that watches the absences at the end reads for each.
+        for step in &self.ahead.steps {
+            if step.from != run.current_state {
+                continue;
+            }
+            if !cut && step.cut > Some(taken.0) {
                 cut = true;
                 self.ahead.note_cut();
             }
-            let Some((when, event)) = step.next(run, self.key, after) else {
-                break;
-            };
-            if run.event_time_excludes(event.timestamp) {
-                break;
-            }
-            after = *when;
-            parts.hold(step.step);
-            let advanced = advance_run_shared(
-                self.nfa,
-                self.strategy,
-                run,
-                Arc::clone(event),
-                self.limits,
-                &self.arrival,
-                self.evaluator,
-                &parts,
-                self.mode,
-                effects,
-            );
-            if !matches!(
-                advanced,
-                RunAdvanceResult::Continue | RunAdvanceResult::NoMatch
-            ) {
-                return advanced;
+            let mut after = taken;
+            while let Some((when, event)) = step.next(run, self.key, after) {
+                if run.event_time_excludes(event.timestamp) {
+                    break;
+                }
+                after = *when;
+                parts.hold(step.step);
+                match advance_run_shared(
+                    self.nfa,
+                    self.strategy,
+                    run,
+                    Arc::clone(event),
+                    self.limits,
+                    &self.arrival,
+                    self.evaluator,
+                    &parts,
+                    self.mode,
+                    effects,
+                ) {
+                    RunAdvanceResult::NoMatch => {}
+                    RunAdvanceResult::Continue => {
+                        taken = after;
+                        break;
+                    }
+                    ended => return ended,
+                }
             }
         }
         goes_on
@@ -953,6 +982,14 @@ mod tests {
             event_type: ty.into(),
             predicate: of.map(same_key),
             alias: Some(ty.to_lowercase()),
+        }
+    }
+
+    /// A step on a type, or an absence of it: `!B` for that of `B`.
+    fn of_type(ty: &str) -> SasePattern {
+        match ty.strip_prefix('!') {
+            Some(ty) => SasePattern::Not(Box::new(step(ty, None))),
+            None => step(ty, None),
         }
     }
 
@@ -1195,17 +1232,63 @@ mod tests {
     }
 
     /// Where a run takes what would open another, a later step that takes the
-    /// type of the first is read as it comes: the pattern holds nothing.
+    /// type of the first is read as it comes: the pattern holds nothing. An absence
+    /// that forbids it takes nothing.
     #[test]
     fn a_step_that_takes_the_first_type_again_holds_nothing_under_stnm() {
         let holds = |types: &[&str], takes_starts| {
-            let nfa = sequence(types.iter().map(|ty| step(ty, None)).collect());
+            let nfa = sequence(types.iter().map(|ty| of_type(ty)).collect());
             Ahead::new(&nfa, takes_starts, &mut Vec::new(), &HeldAhead::default()).is_some()
         };
-        for again in [&["A", "B", "A"][..], &["A", "A", "B"]] {
+        for again in [&["A", "B", "A"][..], &["A", "A", "B"], &["A", "A", "!B"]] {
             assert!(holds(again, false) && !holds(again, true), "{again:?}");
         }
-        assert!(holds(&["A", "B", "B"], true));
+        assert!(holds(&["A", "B", "B"], true) && holds(&["A", "B", "!A"], true));
+    }
+
+    /// Each absence that ends the pattern holds what it forbids, as long as an event
+    /// of any step before it, but for its own type, has not come. One that a step
+    /// follows holds nothing, nor does its pattern, nor one with a closure, an `and`
+    /// or an `or` anywhere.
+    #[test]
+    fn the_absences_at_the_end_hold_what_they_forbid() {
+        let holds = |steps: Vec<SasePattern>| {
+            let (nfa, mut types) = (sequence(steps), Vec::new());
+            let ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default());
+            let of = |step: &Awaited| {
+                let before = step.before.iter().map(|&ty| &*types[ty]);
+                format!("{} after {}", step.ty, before.collect::<Vec<_>>().join(" "))
+            };
+            ahead.map_or_else(Vec::new, |ahead| ahead.steps.iter().map(of).collect())
+        };
+        let rows: [(&[&str], &[&str]); 9] = [
+            (&["A", "!B"], &["B after A"]),
+            (&["A", "B", "!C"], &["B after A", "C after A B"]),
+            (&["A", "!B", "!C"], &["B after A", "C after A"]),
+            (
+                &["A", "B", "!A", "!C"],
+                &["B after A", "A after B", "C after A B"],
+            ),
+            (&["A", "A", "!A", "!B"], &["B after A"]),
+            (&["A", "!A"], &[]),
+            (&["A", "!B", "C"], &[]),
+            (&["A", "B", "!C", "D", "!C"], &[]),
+            (&["A"], &[]),
+        ];
+        for (types, held) in rows {
+            let steps = types.iter().map(|ty| of_type(ty)).collect();
+            assert_eq!(holds(steps), held, "{types:?}");
+        }
+        let two = || (Box::new(of_type("B")), Box::new(of_type("C")));
+        let all = SasePattern::KleenePlus(Box::new(of_type("B")));
+        let and = SasePattern::And(two().0, two().1);
+        let or = SasePattern::Or(two().0, two().1);
+        for one in [all, and, or] {
+            for before in [vec![], vec![of_type("A")]] {
+                let steps = [before, vec![one.clone(), of_type("!D")]].concat();
+                assert_eq!(holds(steps.clone()), [""; 0], "{steps:?}");
+            }
+        }
     }
 
     /// A step holds 10,000 events while the patterns of its engine hold 100,000 in

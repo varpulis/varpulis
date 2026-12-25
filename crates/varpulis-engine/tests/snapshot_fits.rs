@@ -953,6 +953,45 @@ fn what_a_rule_had_read_ahead_goes_on_under_the_rule_as_it_is_now() {
     assert_eq!(read(&another)["sase_states"], json!({}));
 }
 
+/// Each absence at the end of a sequence has what it forbids in a snapshot, in the
+/// order of the pattern, but for what it refuses by itself. A snapshot with nothing
+/// for them is taken as it is: what was read before it cancels nothing.
+#[test]
+fn what_an_absence_had_read_ahead_goes_on_from_a_snapshot() {
+    let vpl = "\
+pattern P = A as a -> NOT C where n == a.n -> NOT B where n > 5 within 10s
+
+stream S = P
+    .emit(a: a.n)
+";
+    let read_ahead = [
+        ("B", 5, 7),
+        ("B", 6, 2),
+        ("C", 8, 4),
+        ("B", 30, 0),
+        ("C", 30, 0),
+    ];
+    let mut snapshot = taken_after(vpl, &read_ahead);
+    assert_eq!(
+        snapshot["sase_states"]["S"]["read_ahead"]["steps"],
+        json!([
+            { "holds": [1, 2], "cut_ns": null },
+            { "holds": [0], "cut_ns": null }
+        ])
+    );
+    // A `B` cancels the first, a `C` the second.
+    let late = [("A", 1, 1), ("A", 6, 4), ("A", 7, 3)];
+    let gives = |snapshot: &Value| {
+        let given = feed_each(&mut restored(vpl, snapshot), &late).into_iter();
+        let of = |text: String| serde_json::from_str::<Value>(&text).unwrap()["a"].take();
+        given.map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(gives(&snapshot), [3]);
+    snapshot["sase_states"]["S"]["read_ahead"].take();
+    snapshot["events"] = json!([]);
+    assert_eq!(gives(&snapshot), [1, 4, 3]);
+}
+
 /// A snapshot has the events that a step's condition lets through, and says the
 /// same whether the step had been asked of them or not.
 #[test]

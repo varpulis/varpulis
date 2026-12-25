@@ -424,6 +424,15 @@ impl State {
         own.chain(options.map(|option| option.event_type.as_str()))
     }
 
+    /// The type of the events that it reads, where that is one, and their
+    /// condition: those that its step takes, or that it forbids, negated.
+    pub(crate) fn reads(&self) -> Option<(&str, Option<&Predicate>)> {
+        match &self.negation_info {
+            Some(info) => Some((&info.forbidden_type, info.predicate.as_ref())),
+            None => Some((self.event_type.as_deref()?, self.predicate.as_ref())),
+        }
+    }
+
     /// Set the event type this state matches.
     pub fn with_event(mut self, event_type: String) -> Self {
         self.event_type = Some(event_type);
@@ -584,6 +593,23 @@ impl Nfa {
                         .iter()
                         .all(|&t| self.ends_on_absences_from(t))
         })
+    }
+
+    /// The negated steps that end the pattern after `state`, where that is all
+    /// that follows it, in their order: a run that comes there watches them all
+    /// from the first.
+    pub(crate) fn last_absences(
+        &self,
+        state: usize,
+    ) -> impl Iterator<Item = (usize, &NegationInfo)> + '_ {
+        let after = |state: usize| {
+            let [next] = self.states[state].transitions[..] else {
+                return None;
+            };
+            let info = self.states[next].negation_info.as_ref();
+            Some((next, info.filter(|info| info.ends_pattern)?))
+        };
+        std::iter::successors(after(state), move |(_, info)| after(info.continue_state))
     }
 
     /// Whether an event of type `ty` can open a run.

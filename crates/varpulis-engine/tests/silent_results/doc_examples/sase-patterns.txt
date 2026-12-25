@@ -1251,6 +1251,49 @@ events:
 @2m Upload { user: "ana", bytes: 20 }
 end
 
+statement: an absence at the end, the first step read behind
+program:
+pattern Unread = Login as l
+    -> NOT Upload where user == l.user
+    within 10m
+stream Idle = Unread
+    .emit(user: l.user)
+says: Timeout Handling: "Where the As lag behind the Bs, an A that a B follows is
+  cancelled as it is read, and the alert of one that no B follows comes with it
+  if its deadline has passed." The upload of 2 minutes cancels the login of ana,
+  and is before the one of cy; that of 30 minutes says that all have come.
+events:
+@2m Upload { user: "ana" }
+@2m Upload { user: "cy" }
+@30m Upload { user: "dan" }
+@0s Login { user: "ana" }
+@1m Login { user: "bo" }
+=> Idle { user: "bo" }
+@3m Login { user: "cy" }
+=> Idle { user: "cy" }
+end
+losses: none
+
+statement: an absence after a closure, the closure read behind
+program:
+pattern Kept = Login as l
+    -> all Query where user == l.user as q
+    -> NOT Upload where user == l.user
+    within 10m
+stream Idle = Kept
+    .emit(user: l.user)
+says: Timeout Handling: "In `A -> all B -> NOT C` where the Bs lag behind the Cs, a
+  C read before the first B cancels nothing. No counter tells of either."
+events:
+@0s Login { user: "ana" }
+@5m Upload { user: "ana" }
+@30m Upload { user: "dan" }
+@3m Query { user: "ana" }
+@30m Query { user: "dan" }
+=> Idle { user: "ana" }
+end
+losses: none
+
 statement: an absence before the last step, the first step read behind
 program:
 pattern Unseen = Order as o
@@ -1260,7 +1303,7 @@ pattern Unseen = Order as o
 stream Unpaid = Unseen
     .emit(id: o.id)
 says: Timeout Handling: "In `A -> NOT B -> C` where the As lag behind the Cs, the
-  matches whose C is read first are missed, and nothing counts them."
+  matches whose C is read first are missed", "No counter tells of either."
 events:
 @120m Shipment { id: 7 }
 @60m Order { id: 7 }
