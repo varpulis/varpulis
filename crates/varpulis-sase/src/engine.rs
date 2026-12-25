@@ -3589,7 +3589,7 @@ impl SaseEngine {
         self.check_global_negations(&event);
 
         let ahead = self.ahead.as_mut();
-        if ahead.is_some_and(|ahead| ahead.has_to_ask(event.timestamp)) {
+        if ahead.is_some_and(|ahead| ahead.has_to_ask(&event)) {
             self.ask_ahead(&event, clocks);
         }
 

@@ -540,19 +540,22 @@ impl Ahead {
         })
     }
 
-    /// The pattern is to read an event of the time `at`, which no run reads on from
-    /// as yet. Whether it asks something before ([`Self::ask`]): it can hold an
-    /// event after that one, as it does not in time order, or it has read as many
-    /// as it does between two questions.
+    /// The pattern is to read `event`, which no run reads on from as yet. Whether it
+    /// asks something before ([`Self::ask`]): it can hold some after that one, as it
+    /// does not in time order, for a run that takes it, or it has read as many as it
+    /// does between two questions.
     #[inline]
-    pub(crate) fn has_to_ask(&mut self, at: DateTime<Utc>) -> bool {
+    pub(crate) fn has_to_ask(&mut self, event: &SharedEvent) -> bool {
         self.reads_on = false;
         self.read += 1;
-        if self.latest > Some(at) {
-            return true;
+        let is_time = self.read > self.asks_at;
+        let at = Some(event.timestamp);
+        if self.latest > at {
+            // A run reads on from an event of a step but the last.
+            return is_time || self.takes.iter().any(|(ty, _)| *ty == event.event_type);
         }
-        self.latest = Some(at);
-        self.read > self.asks_at
+        self.latest = at;
+        is_time
     }
 
     /// The pattern is to read `event`. Let go of what `clocks` have passed, and ask
@@ -1004,7 +1007,7 @@ mod tests {
         may_take: &impl Fn(usize, &SharedEvent) -> bool,
     ) {
         let of = |ty: usize| DateTime::from_timestamp((*clocks.get(ty)?)?, 0);
-        if ahead.has_to_ask(event.timestamp) {
+        if ahead.has_to_ask(event) {
             ahead.ask(event, &StepClocks::new(&of), nfa, field, None, may_take);
         }
         ahead.note(event);
@@ -1097,7 +1100,7 @@ mod tests {
         for secs in 1_000..1_064 {
             let event = event("A", 0, secs);
             let clock = |_| Some(event.timestamp);
-            if ahead.has_to_ask(event.timestamp) {
+            if ahead.has_to_ask(&event) {
                 let clocks = StepClocks::new(&clock);
                 ahead.ask(&event, &clocks, &nfa, None, None, |_, _| true);
             }
