@@ -448,8 +448,9 @@ that login comes, and the alert comes with the login. A rule whose first source 
 gives more alerts. An input in time order gives the same results at the same calls.
 
 - What such a sequence reads for a step stays until the clocks of the steps before have
-  passed it: at most 10,000 events for a step, and about 100,000 for all the steps of a
-  program, besides the last 256 that each pattern has read. A small event takes about
+  passed it: about 100,000 events for a program, and 10,000 for a step. The bound is
+  counted as each step takes an event, so where the types are read one after another a
+  program can hold several times that. A small event takes about
   1 KB of memory, and 200 bytes of a snapshot: a program whose first sources are not read
   yet can hold 100 MB more, and its snapshot 20 MB. On a live stream, an idle grace
   (`Program::set_idle_grace`) lets go of what waits for a quiet type.

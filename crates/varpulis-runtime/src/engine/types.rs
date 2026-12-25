@@ -404,10 +404,11 @@ pub struct LossCounters {
     /// Runs of a sequence that may miss an event which had left for want of room.
     /// A sequence whose steps each take one event keeps what it reads for a later
     /// step until the sources of the steps before that one have come to its time:
-    /// 10,000 events for a step at most, and 100,000 for all the steps of the
-    /// program, in equal parts. Past them the earliest leave. An event stamped
-    /// before one that left opens or moves on a run that no longer finds it: its
-    /// match takes a later event, or is not found.
+    /// about 100,000 events for a program, and 10,000 for a step. The bound is
+    /// counted as each step takes an event, so where the types are read one after
+    /// another several times that can be held. Past it the earliest leave. An
+    /// event stamped before one that left opens or moves on a run that no longer
+    /// finds it: its match takes a later event, or is not found.
     ///
     /// Counted once per run for each such event that it takes, whether one that
     /// left was for that run or not. An event leaves uncounted once the sources of
