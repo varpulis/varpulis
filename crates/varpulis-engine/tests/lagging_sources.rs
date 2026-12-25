@@ -2412,6 +2412,45 @@ fn a_source_that_lags_finds_its_runs_at_the_cap() {
     }
 }
 
+/// A run past its end makes room at the cap once the source of its next step has been
+/// read over half of its `within`, though that source lags. Where few logins have an
+/// upload, soon after them, those that wait for none leave: each upload finds its login
+/// while the source lags by no more than that half. Behind by more, a login can find no
+/// place. What leaves counts, since uploads of its time are still to come.
+#[test]
+fn the_runs_read_over_half_of_their_within_make_room() {
+    let vpl = "stream Alert = Login as l -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user)
+";
+    // How far behind the uploads are read, and at least how many alerts in a hundred: a
+    // login each 6.25 s, 96 in time, and at most a hundred runs.
+    for (lag, at_least) in [(60, 100), (300, 100), (540, 70)] {
+        let mut lines: Vec<(i64, String)> = Vec::new();
+        for user in 0..3_000 {
+            let at = user * 6_250;
+            lines.push((at, format!("@{at}ms Login {{ user: {user} }}\n")));
+            if user % 50 == 0 {
+                let of = at + 5_000;
+                let line = format!("@{of}ms Upload {{ user: {user} }}\n");
+                lines.push((of + lag * 1_000, line));
+            }
+        }
+        lines.sort_by_key(|(read, _)| *read);
+        let input = events(&lines.into_iter().map(|(_, line)| line).collect::<String>());
+        let mut program = compile(vpl);
+        program.set_max_runs(100);
+        let mut alerts = 0;
+        for event in input {
+            alerts += program.feed(event).unwrap().len();
+        }
+        let dropped = program.losses().runs_dropped;
+        let told = format!("{lag} s behind: {alerts} of 60, {dropped} dropped");
+        assert!(alerts * 100 >= 60 * at_least, "{told}");
+        assert!(dropped > 0, "{told}");
+    }
+}
+
 /// At its cap, a pattern that time completes makes room as another does,
 /// among its runs that wait for a step and that the latest time read of any
 /// type has passed: whether what completes it is read or not, the latest

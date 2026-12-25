@@ -1181,24 +1181,27 @@ a login stamped 10:25 has been read by then.
   a second, that is more than 10,000 runs.
 - At its maximum a pattern lets go first of the runs that nothing can complete any
   more, then of those past their `within` whose next event is not on its way, an
-  eighth of them at a time, the earliest deadlines first. A run is past its
-  `within` here once the latest time read of any type, less the pattern's
-  `.watermark()`, has passed its deadline. Its next event is on its way when the
-  type it waits for comes behind that time, and the deadline is no further behind
-  it than that type was, the last time an event of it moved its clock. Where a type
-  comes in time and seldom, or has fallen silent, the runs that wait for it make
-  room. Where a source lags so far that all of them are awaited, the pattern opens
-  no new run.
-- Each run that is not opened, and each that is let go of and whose event then
-  comes, counts in `runs_dropped`. That event can be for another of the runs that
-  were let go of with it: they count together, once.
+  eighth of them at a time, the earliest deadlines first. Where none can go, it
+  opens no new run. A run is past its `within` here once the latest time read of any
+  type, less the pattern's `.watermark()`, has passed its deadline.
+- The next event of such a run is on its way where its source lags, and has not been
+  read over half of the `within` yet: the event that follows mostly comes soon. How
+  far a source lags is what it did the last time an event of it moved its clock. So
+  the runs that wait for a source in time, or for one that has fallen silent, make
+  room. Of those that wait for the uploads read fifteen minutes behind, so does a
+  login stamped more than twenty minutes before the latest.
+- Each run that is not opened, and each that is let go of and whose source then gives
+  an event from before its end, counts in `runs_dropped`: the matches of those runs
+  may be missing, and `max_runs` is what to raise. Such an event counts all the runs
+  that made room at the same time, so this number can be far above that of the matches
+  missed.
 - Before all these go the waits of an absence, or of a closure that ends the
   pattern, whose deadline the clock has passed and that wait on for a slow key:
   each gives its match then.
 - With `partition by`, each key has a maximum of its own. Over all the keys, the
   runs that wait for a step past their deadline are at most as many: they make
-  room in the same way, and where more than that are awaited, those with the latest
-  deadlines go too, and count at once. The waits that wait on past theirs are at
+  room in the same way, and where more than that wait for an event on its way, those
+  with the latest deadlines go too, and count at once. The waits that wait on past theirs are at
   most as many as well: beyond that, those with the earliest deadlines go, with
   their match.
 

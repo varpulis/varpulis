@@ -456,12 +456,13 @@ rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
 A pattern holds at most 10,000 open runs, for each key with
-`.partition_by()`, unless its host sets another number. At that number it
-lets go first of the runs that nothing can complete any more, then of those
-past their `within` whose next event is not on its way. Where a source lags
-so far that all of them are awaited, it opens no new run. Each run that is
-not opened, and each that is let go of and whose event then comes, counts in
-`runs_dropped`: the match it would have led to can be missing ([Timeout
+`.partition_by()`, unless its host sets another number (`max_runs`). At that
+number it lets go first of the runs that nothing can complete any more, then of
+those past their `within` whose next event is not on its way: its source is in
+time, or has been read over half of the `within` already. Where none can go, it
+opens no new run. Each run that is not opened, and each that is let go of and
+whose source then gives an event from before its end, counts in `runs_dropped`:
+the matches of those runs may be missing, and `max_runs` is what to raise ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
 others counts in `timer_periods_skipped`. Two counters stay at 0 under

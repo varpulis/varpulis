@@ -12,17 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A pattern holds a maximum of open partial matches (10,000, `Program::set_max_runs`), and
 those that wait for a source that lags count in it past their `within`. At that maximum it
 lets go first of those that nothing can complete any more, then of those past their
-`within` whose next event is not on its way, the earliest deadlines first. An event is on
-its way where its type comes behind the others, by as much as it did when it was last read:
-a source that lags finds the partial matches that wait for it, and those that wait for a
-rare type, or for one that has fallen silent, make room. Where a source lags so far that
-all of them are awaited, the pattern opens no new one ([Timeout
+`within` whose next event is not on its way: its source is in time, or has been read over
+half of the `within` already. Where none can go, it opens no new one ([Timeout
 Handling](docs/guides/sase-patterns.md#timeout-handling)).
 
 - `runs_dropped` counts each partial match that is not opened, and each that is let go of
-  and whose event then comes. Where a rule gives fewer alerts than its events call for and
-  this count is above 0, a larger maximum, `.partition_by()` or a shorter `within` gives it
-  room.
+  and whose source then gives an event from before its end. The alerts of those may be
+  missing: a larger maximum, `.partition_by()` or a shorter `within` gives the rule room.
+  The count can be far above the number of alerts missed.
 - Below its maximum, a pattern gives the same results at the same calls.
 - A snapshot does not say how far behind each source comes, nor what made room before it: a
   program restored at its maximum learns the first within a few events, and does not count

@@ -89,11 +89,12 @@ pub struct LossCounters {
     /// Pattern runs that were never opened because the pattern already held
     /// its maximum of concurrent runs (see [`crate::Engine::set_max_runs`]),
     /// and runs that were let go of there. Each is a match the pattern may not
-    /// have found.
+    /// have found: the maximum is what to raise.
     ///
     /// Room is made by the runs that nothing can complete any more, which do not
     /// count, then by those past their deadline whose next event is not on its
-    /// way. Such a run counts once an event of a type that it waits for comes
+    /// way: its type is in time, or has been read over half of the `within`
+    /// already. Such a run counts once an event of a type that it waits for comes
     /// that is stamped no later than its deadline, with the others that left with
     /// it. One that only the lag of its own events kept open counts as it leaves.
     /// So does one that is awaited, where the runs past their deadline are more

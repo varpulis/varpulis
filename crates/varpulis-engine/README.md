@@ -106,7 +106,7 @@ also tries a rule from a script, in any language.
   for a host that explains a rule.
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap, or that made room
-  there and whose next event then came (`runs_dropped`), events a join
+  there and could still have found their next event (`runs_dropped`), events a join
   let go of at 1,000 of a key, while a match
   could still take them (`join_events_evicted`), events an `and` let go of
   at 20 waiting in a run, while an operand could still take them
@@ -201,9 +201,8 @@ also tries a rule from a script, in any language.
   each pattern, 10 000 by default. A partitioned pattern applies it to each
   partition, so its memory grows with partitions × `max_runs`. At the cap,
   the runs past their `within` make room, but for those whose next event is on
-  its way: where a source lags so far that all of them are awaited, no new run
-  is opened. A partitioned pattern keeps at most `max_runs` runs past their
-  `within` in all.
+  its way. Where none can go, no new run is opened. A partitioned pattern keeps
+  at most `max_runs` runs past their `within` in all.
 
 ## A live host
 

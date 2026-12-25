@@ -1822,7 +1822,8 @@ impl SaseEngine {
     /// At the run cap, runs the latest time read has passed make room for a
     /// new one: those that are over, and an eighth at a time of those whose next
     /// event is not on its way, the earliest deadlines first. The others are
-    /// awaited: the type that they wait for lags behind the pattern's clock. Under
+    /// awaited: the type that they wait for lags behind the pattern's clock, and
+    /// has not been read over half of the `within`. Under
     /// `partition by`, whose keys each have a cap of their own for the other runs,
     /// no more than one cap of the runs past it stay in all, the awaited ones
     /// among them. The host sets it once the pattern has its modes.
@@ -2495,7 +2496,7 @@ impl SaseEngine {
             return Vec::new();
         };
         self.unswept = 0;
-        let long_ago = varpulis_core::time_range::sub_std(own, steps.stays);
+        let long_ago = varpulis_core::time_range::sub_std(own, steps.stays());
         let long_ago = self.swept_at[STAYS - 1].min(Some(long_ago));
         self.swept_at.rotate_right(1);
         self.swept_at[0] = Some(own);

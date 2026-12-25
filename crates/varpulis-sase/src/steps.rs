@@ -26,10 +26,11 @@
 //!
 //! A run past its end that waits for a type that lags is *awaited*: its event is
 //! on its way. One that waits for a type that is silent, or that comes in time
-//! and seldom, is likely to wait for nothing. The two part where a pattern holds
-//! as many runs as it may ([`super::kept::Room`]), by how far behind the
-//! pattern's clock the type was as its own was last seen to move
-//! ([`Steps::look`]).
+//! and seldom, is likely to wait for nothing. So is one whose type, though it
+//! lags, has been read over half of the `within` already: what follows a first
+//! event mostly comes soon after it. They part where a pattern holds as many runs
+//! as it may ([`super::kept::Room`]), by how far behind the pattern's clock the
+//! type was as its own was last seen to move ([`Steps::look`]).
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -188,9 +189,8 @@ pub(crate) struct Steps {
     /// ([`super::ahead`]): the events a run needs after its next step can have
     /// been read, so their clocks do not say that it is over.
     pub(crate) holds: bool,
-    /// How long past its end a run of use stays where it is, at the least
-    /// ([`crate::SaseEngine::follow_step_clocks`]): an eighth of the `within`.
-    pub(crate) stays: Duration,
+    /// The `within` of the pattern.
+    within: Duration,
 }
 
 /// Whether time completes a run at `state`: an absence that ends the
@@ -244,7 +244,7 @@ impl Steps {
             order: order.into_boxed_slice(),
             on_time: nfa.has_negation() || (closure_waits && nfa.has_final_kleene()),
             holds: false,
-            stays: within.unwrap_or_default() / 8,
+            within: within.unwrap_or_default(),
         })
     }
 
@@ -289,7 +289,7 @@ impl Steps {
     /// stands still keeps its pace.
     pub(crate) fn look(&mut self, own: DateTime<Utc>, clocks: &StepClocks<'_>) {
         let last = self.looked.replace(own);
-        let last = last.filter(|&last| (own - last).to_std().is_ok_and(|ago| ago <= self.stays));
+        let last = last.filter(|&last| (own - last).to_std().is_ok_and(|ago| ago <= self.stays()));
         for (ty, pace) in self.paces.iter_mut().enumerate() {
             let clock = clocks.of(ty);
             if clock != pace.clock {
@@ -301,6 +301,12 @@ impl Steps {
         }
     }
 
+    /// How long past its end a run of use stays where it is, at the least
+    /// ([`crate::SaseEngine::follow_step_clocks`]).
+    pub(crate) fn stays(&self) -> Duration {
+        self.within / 8
+    }
+
     /// Forget what the looks have seen.
     pub(crate) fn forget_paces(&mut self) {
         self.paces.fill(Pace::default());
@@ -309,8 +315,9 @@ impl Steps {
 
     /// The end from which on a run at `state` is awaited, once the pattern's
     /// clock, at `own`, has passed it. One that ends before is over, or how late its
-    /// events came is all that keeps it ([`Self::late_alone_keeps`]), or none of the
-    /// types it can take next comes so far behind.
+    /// events came is all that keeps it ([`Self::late_alone_keeps`]), or each type it
+    /// can take next, as far behind as it comes, has been read over half of the
+    /// `within`.
     pub(crate) fn awaited_from(
         &self,
         state: usize,
@@ -321,7 +328,8 @@ impl Steps {
             return DateTime::<Utc>::MAX_UTC;
         };
         let behind = self.next_types(state).map(|ty| self.paces[ty].behind);
-        let from = varpulis_core::time_range::sub_std(own, behind.max().unwrap_or_default());
+        let past = (behind.max().unwrap_or_default()).saturating_sub(self.within / 2);
+        let from = varpulis_core::time_range::sub_std(own, past);
         passed[state].map_or(from, |passed| passed.max(from))
     }
 
@@ -576,7 +584,48 @@ mod tests {
         assert_eq!(by(&[("B", 3), ("C", 5)]), Some(5));
         assert_eq!(by(&[("B", 7)]), None);
         assert_eq!(steps.all_over_by(&StepClocks::own()), None);
-        assert_eq!(steps.stays, Duration::from_millis(1_250));
+        assert_eq!(steps.stays(), Duration::from_millis(1_250));
+    }
+
+    /// A run past its end is awaited for as long as its next type lags, less half of
+    /// the `within`. How far a type lags is seen as its clock moves, where the look
+    /// before is not long ago: not after a silence, nor where it comes in time.
+    #[test]
+    fn a_run_is_awaited_until_its_type_has_been_read_over_half_of_the_within() {
+        let nfa = within(vec![step("A"), step("B")]);
+        let mut steps = Steps::new(&nfa, false, false).unwrap();
+        let state = steps.next.iter().position(|next| !next.is_empty()).unwrap();
+        let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        // The pattern's clock at a look, that of `B`, and the end from which on a run
+        // within ten seconds is awaited.
+        for (own, of_b, from) in [
+            (100, None, 100),
+            // Twenty seconds behind, seven, four, and nothing new.
+            (101, Some(81), 86),
+            (102, Some(95), 100),
+            (103, Some(99), 103),
+            (104, Some(99), 104),
+            // After a silence, then 32 seconds behind, then in time.
+            (200, Some(150), 200),
+            (201, Some(150), 201),
+            (202, Some(170), 175),
+            (203, Some(202), 203),
+        ] {
+            let of = |_: usize| of_b.map(at);
+            let clocks = StepClocks::new(&of);
+            steps.look(at(own), &clocks);
+            assert_eq!(
+                steps.awaited_from(state, at(own), &clocks),
+                at(from),
+                "{own}"
+            );
+        }
+        // Without a host that gives these clocks, none is.
+        let none = StepClocks::own();
+        assert_eq!(
+            steps.awaited_from(state, at(203), &none),
+            DateTime::<Utc>::MAX_UTC
+        );
     }
 
     /// Every step left is needed: the first clock past the end is enough.
