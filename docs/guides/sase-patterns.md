@@ -1139,7 +1139,8 @@ a login stamped 10:25 has been read by then.
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes
   behind the latest login, keeps its run for eight more minutes by the clock of
-  the uploads. Of the events a run holds, the one furthest behind decides.
+  the uploads. Of the events a run holds, the one furthest behind decides. One
+  that was read before the run began (below) gives it no more time.
   Whether an event is inside the `within` is still judged by its own time. What
   a window, an absence or a timer gives, and an event that an outer join gives
   alone, come behind nothing: a run that one of them starts waits no longer.
@@ -1222,10 +1223,7 @@ it if its deadline has passed.
   than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
   the stream of the sequence or on the one that the step reads, keeps the right
   one for it. A run takes the first event after its last among those read, and
-  does not go back for one that comes behind it. A late event makes its run wait
-  longer for what an absence forbids
-  ([Absence](../language/operators.md#absence-not-b)), but not one that was read
-  before the run began.
+  does not go back for one that comes behind it.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
   the type of the first, nor in a pattern with a `.not()`, an absence that a step
   follows, an `and`, an `or` or a closure. There only what is read after the event

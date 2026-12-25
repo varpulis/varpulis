@@ -1274,7 +1274,34 @@ events:
 end
 losses: none
 
-statement: an absence after a query that came late, read before its login or after
+statement: an upload after a query that came late, read before its login or after
+program:
+stream Exfiltration = Login as l
+    -> Query where user == l.user as q
+    -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user)
+says: Timeout Handling: "Of the events a run holds, the one furthest behind decides.
+  One that was read before the run began (below) gives it no more time." The query
+  of ana comes 3 minutes late, before her login: the upload of 12 minutes has ended
+  her run when hers comes. That of cy comes 3 minutes late, after his: his run ends
+  past 23 minutes and a half.
+events:
+@5m Query { user: "bo" }
+@2m Query { user: "ana" }
+@12m Upload { user: "dan" }
+@0s Login { user: "ana" }
+@9m Upload { user: "ana" }
+@630s Login { user: "cy" }
+@15m Query { user: "bo" }
+@12m Query { user: "cy" }
+@21m Upload { user: "dan" }
+@20m Upload { user: "cy" }
+=> Exfiltration { user: "cy" }
+end
+losses: none
+
+statement: the same, where no upload is to come
 program:
 pattern Kept = Login as l
     -> Query where user == l.user as q
@@ -1282,11 +1309,7 @@ pattern Kept = Login as l
     within 10m
 stream Idle = Kept
     .emit(user: l.user)
-says: Timeout Handling: "A late event makes its run wait longer for what an absence
-  forbids (Absence), but not one that was read before the run began." The query of
-  ana comes 3 minutes late, before her login: the upload of 12 minutes ends her
-  wait. That of cy comes 3 minutes late, after his: his wait ends past 23 minutes
-  and a half.
+says: Timeout Handling, the same sentences.
 events:
 @5m Query { user: "bo" }
 @2m Query { user: "ana" }

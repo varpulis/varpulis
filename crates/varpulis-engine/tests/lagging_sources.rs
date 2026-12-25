@@ -1024,12 +1024,17 @@ fn what_an_absence_forbids_is_found_though_it_was_read_first() {
             &[("B", 20, 1), ("A", 10, 1), ("A", 12, 3), ("B", 90, 3)],
             &["90: Out a=12 @72"],
         ),
-        // Two absences: either one, and the clocks of both.
+        // Two absences: either one, and the clocks of both. The `B` of 25 s, which is
+        // let pass, comes after the `C` that breaks the second.
         (
-            pattern(&format!("{of_its_key} -> NOT C where k == a.k"), "a: a.n"),
+            pattern(
+                &format!("{of_its_key} and n < a.n + 10 -> NOT C where k == a.k"),
+                "a: a.n",
+            ),
             &[
+                ("B", 15, 2),
                 ("C", 20, 1),
-                ("B", 25, 2),
+                ("B", 25, 1),
                 ("A", 10, 1),
                 ("A", 11, 2),
                 ("A", 12, 3),
