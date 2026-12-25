@@ -26,8 +26,6 @@ Event processing language, generic term used by several CEP engines.
 ### Event
 Immutable record representing a timestamped fact.
 
-
-
 ## I
 
 ### IR (Intermediate Representation)
