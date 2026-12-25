@@ -454,18 +454,26 @@ user == l.user as u`, an upload read before the login that it follows is found o
 that login comes, and the alert comes with the login. A rule whose first source lags
 gives more alerts. An input in time order gives the same results at the same calls.
 
-- What such a sequence reads for a step stays until the clocks of the steps before have
-  passed it: about 100,000 events for a program, and 10,000 for a step. The bound is
-  counted as each step takes an event, so where the types are read one after another a
-  program can hold several times that. A small event takes about
-  1 KB of memory, and 200 bytes of a snapshot: where the first sources are not read yet,
-  100,000 events held are 100 MB more, and 20 MB of a snapshot. On a live stream, an idle
-  grace (`Program::set_idle_grace`) lets go of what waits for a quiet type.
+Absences at the end of such a sequence are judged the same way
+([Absence](docs/language/operators.md#absence-not-b)). In `Order as o -> NOT Ack where
+id == o.id`, an ack read before the order that it answers cancels that order as it
+comes, and the alert of an order that no ack answers comes with the order, where its
+deadline has passed by then. Where the orders lag, such a rule raises those that no ack
+answers, and no other. What an absence forbids can come from several sources
+(`merge()`), one behind another.
+
+- What such a sequence reads for a step, or for an absence at its end, stays until the
+  clocks of the steps before have passed it: about 100,000 events for a program, and
+  10,000 for a step. The bound is counted as each step takes an event, so where the types
+  are read one after another a program can hold several times that. A small event takes
+  about 1 KB of memory, and 200 bytes of a snapshot: where the first sources are not read
+  yet, 100,000 events held are 100 MB more, and 20 MB of a snapshot. On a live stream, an
+  idle grace (`Program::set_idle_grace`) lets go of what waits for a quiet type.
 - A pattern whose first type is rare, or never comes, reads the condition of each later
   step for each event of that step, as a partial match that waits there does.
 - Past those numbers, the earliest go. A run that comes from before one that has gone
-  takes a later event, or finds none, and counts in `late_runs_cut`, a new count of
-  `LossCounters`.
+  takes a later event, or finds none, or gives the alert of its absence, and counts in
+  `late_runs_cut`, a new count of `LossCounters`.
 - In `A -> B -> C`, a partial match that waits for its B ends once the clock of B has
   passed its deadline, whatever has been read of C.
 - Each source is taken to be in its own order. Where one is not, a match can have
@@ -474,9 +482,9 @@ gives more alerts. An input in time order gives the same results at the same cal
   `.watermark(out_of_order: ...)`, as long as its delay, keeps those that follow it.
 - An event that a stream has read early, past the number that may wait
   (`Program::set_max_waiting`), is found too.
-- Nothing changes for a pattern with a `.not()`, an absence, an `and`, an `or` or a
-  closure, nor under `.strict()`, nor under `.stnm()` where a later step takes the type of
-  the first.
+- Nothing changes for a pattern with a `.not()`, an absence that a step follows, an `and`,
+  an `or` or a closure, nor under `.strict()`, nor under `.stnm()` where a later step takes
+  the type of the first.
 - A snapshot has what stays so, and one that was saved before is restored. In a rule that
   was edited since, a step takes back what its condition lets through now.
 - `SaseCheckpoint` has a field `read_ahead`, and `SaseCheckpointExt::checkpoint` takes the

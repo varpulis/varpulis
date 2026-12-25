@@ -972,6 +972,10 @@ impl Engine {
         // asks a stream declared below it.
         self.install_step_evaluators(&around.filters);
 
+        // What can come behind its own events is known once all the streams
+        // are there.
+        self.follow_types_that_lag();
+
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
 

@@ -669,18 +669,20 @@ stream Read = E
     }
 
     /// What a sequence has read ahead of the sources before goes at the tick that
-    /// moves their clocks past it, whether they have sent something or nothing.
+    /// moves their clocks past it, whether they have sent something or nothing, and
+    /// whether a step takes it or an absence at the end forbids it.
     #[test]
     fn a_tick_lets_go_of_what_its_silent_sources_have_passed() {
-        let program = varpulis_parser::parse(
-            "stream Paired = A as a -> B as b
-    .within(1h)
-    .emit(b: b.n)
-",
-        )
-        .unwrap();
         let at = |secs| DateTime::from_timestamp(secs, 0).unwrap();
-        for first_read in [true, false] {
+        for (last, first_read) in [("B", true), ("B", false), ("NOT B", true), ("NOT B", false)] {
+            let program = format!(
+                "pattern Pair = A as a -> {last} within 1h
+
+stream Paired = Pair
+    .emit(a: a.n)
+"
+            );
+            let program = varpulis_parser::parse(&program).unwrap();
             let mut engine = Engine::new_sync();
             engine.load(&program).unwrap();
             engine.set_idle_grace(Some(GRACE));
@@ -699,7 +701,7 @@ stream Read = E
             assert_eq!(held(&engine), 10);
             for (tick, left) in [(60, 10), (65, 5), (65, 5), (70, 0)] {
                 engine.tick_sync_at(at(tick)).unwrap();
-                assert_eq!(held(&engine), left, "at {tick}, {first_read}");
+                assert_eq!(held(&engine), left, "at {tick}, {last}, {first_read}");
             }
         }
     }

@@ -70,6 +70,25 @@ events:
 => LateralMovement { rule: "lateral_movement_smb", mitre: "T1021.002", source_host: "ws-07", target_host: "srv-db-02", target_ip: "10.1.2.20", image: "PSEXESVC.exe", command_line: "PSEXESVC.exe", user: "SYSTEM" }
 end
 
+statement: an escalation where no one acknowledges, the acknowledgements read first
+program:
+pattern Unanswered = Alert as a
+    -> NOT Acknowledged where alert_id == a.alert_id
+    within 10m
+stream Escalate = Unanswered
+    .emit(alert_id: a.alert_id)
+says: Three tests: "A rule that ends on an absence (`-> NOT`) is judged the same
+  way: an acknowledgement read before the alert that it answers still cancels the
+  escalation."
+events:
+@4m Acknowledged { alert_id: 1 }
+@30m Acknowledged { alert_id: 9 }
+@0s Alert { alert_id: 1 }
+@1m Alert { alert_id: 2 }
+=> Escalate { alert_id: 2 }
+end
+losses: none
+
 statement: LateralMovement with `.watermark(out_of_order: 10m)` under `.within(2m)`, one host's process starts behind another's
 program:
 connector Bus = nats (

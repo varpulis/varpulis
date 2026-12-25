@@ -200,6 +200,79 @@ events:
 end
 losses: none
 
+example: pattern Unacked =
+says: Absence: "Where the orders are read behind their acks, an `Ack` stays until
+  the clock of `Order` has passed it, and cancels the order that it answers when
+  that one comes. The alert of an order that no `Ack` answers comes with the
+  order, if its deadline has passed by then."
+events:
+@20m Ack { id: "o-2" }
+@250m Ack { id: "o-9" }
+@0m Order { id: "o-1" }
+=> Alerts { order: "o-1", violation: "no acknowledgement within 4h" }
+@5m Order { id: "o-2" }
+@15m Order { id: "o-3" }
+@256m Ack { id: "o-8" }
+=> Alerts { order: "o-3", violation: "no acknowledgement within 4h" }
+end
+losses: none
+
+example: stream Orders = Order
+says: Absence: "give the stream of the orders a `.watermark()` as long [...] The
+  acks stay fifteen minutes longer for them". The order o-1 is read after its ack
+  and after an order twelve minutes later than it.
+events:
+@8m Ack { id: "o-1" }
+@17m Order { id: "o-2" }
+@18m Ack { id: "o-2" }
+@5m Order { id: "o-1" }
+expect: nothing
+losses: none
+
+statement: the same orders without the .watermark()
+program:
+pattern Unacked = Order as o
+    -> NOT Ack where id == o.id
+    within 10m
+
+stream Alerts = Unacked
+    .emit(id: o.id)
+says: Absence: "Without it, the alert of such an order comes though its ack was
+  read, and nothing counts it."
+events:
+@8m Ack { id: "o-1" }
+@17m Order { id: "o-2" }
+@18m Ack { id: "o-2" }
+@5m Order { id: "o-1" }
+expect:
+Alerts { id: "o-1" }
+losses: none
+
+statement: a step before the absence, read behind what the absence forbids
+program:
+pattern Shipped =
+    Order as o
+    -> Shipment where id == o.id
+    -> NOT Ack where id == o.id
+    within 4h
+
+stream Alerts = Shipped
+    .emit(order: o.id)
+says: Absence: "An `Ack` read before that C, stamped after it and inside the
+  `within`, cancels the run there. Where there is none, [...] the alert follows at
+  once: the clock of `Ack` has passed the deadline." The ack of o-2 is stamped
+  before its shipment.
+events:
+@0m Order { id: "o-1" }
+@1m Order { id: "o-2" }
+@10m Ack { id: "o-2" }
+@30m Ack { id: "o-1" }
+@250m Ack { id: "o-9" }
+@20m Shipment { id: "o-1" }
+@21m Shipment { id: "o-2" }
+=> Alerts { order: "o-2" }
+end
+
 example: pattern ShippedUnpaid =
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits. The statement below reads it.

@@ -953,6 +953,69 @@ fn what_a_rule_had_read_ahead_goes_on_under_the_rule_as_it_is_now() {
     assert_eq!(read(&another)["sase_states"], json!({}));
 }
 
+/// The first event that a restored program reads can be a late one: it finds
+/// what was read before the snapshot, for an absence as for a step.
+#[test]
+fn a_late_first_event_after_a_restore_finds_what_was_read_ahead() {
+    let rows = [
+        ("-> NOT B where n == a.n", 0),
+        ("-> B where n == a.n as b", 1),
+    ];
+    for (then, expected) in rows {
+        // No `C` comes: nothing moves the clock of `O` on as the `A` is read.
+        let vpl = format!(
+            "stream O = merge(A, C)\n\npattern P = O as a {then} within 10s\n\n\
+             stream S = P\n    .emit(a: a.n)\n"
+        );
+        // The second `B` passes the deadline of the `A` to come.
+        let snapshot = taken_after(&vpl, &[("B", 15, 1), ("B", 100, 9)]);
+        let mut program = restored(&vpl, &snapshot);
+        let given = feed_each(&mut program, &[("A", 10, 1)]);
+        assert_eq!(given.len(), expected, "{vpl}{given:?}");
+    }
+}
+
+/// Each absence at the end of a sequence has what it forbids in a snapshot, in the
+/// order of the pattern, but for what it refuses by itself. A snapshot with nothing
+/// for them is taken as it is: what was read before it cancels nothing.
+#[test]
+fn what_an_absence_had_read_ahead_goes_on_from_a_snapshot() {
+    let vpl = "\
+pattern P = A as a -> NOT C where n == a.n -> NOT B where n > 5 within 10s
+
+stream S = P
+    .emit(a: a.n)
+";
+    let read_ahead = [
+        ("B", 5, 7),
+        ("B", 6, 2),
+        ("C", 8, 4),
+        ("B", 30, 0),
+        ("C", 30, 0),
+    ];
+    let mut snapshot = taken_after(vpl, &read_ahead);
+    assert_eq!(
+        snapshot["sase_states"]["S"]["read_ahead"]["steps"],
+        json!([
+            { "holds": [1, 2], "cut_ns": null },
+            { "holds": [0], "cut_ns": null }
+        ])
+    );
+    // A `B` cancels the first, a `C` the second.
+    let late = [("A", 1, 1), ("A", 6, 4), ("A", 7, 3)];
+    let gives = |snapshot: &Value| {
+        let given = feed_each(&mut restored(vpl, snapshot), &late).into_iter();
+        let of = |text: String| serde_json::from_str::<Value>(&text).unwrap()["a"].take();
+        given.map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(gives(&snapshot), [3]);
+    // One without an event is of version 2.
+    snapshot["sase_states"]["S"]["read_ahead"].take();
+    snapshot["events"] = json!([]);
+    snapshot["version"] = json!(2);
+    assert_eq!(gives(&snapshot), [1, 4, 3]);
+}
+
 /// A snapshot has the events that a step's condition lets through, and says the
 /// same whether the step had been asked of them or not.
 #[test]

@@ -307,6 +307,19 @@ impl StepClock {
         };
         fed.iter().map(|(_, behind)| *behind).chain(own)
     }
+
+    /// Whether an event of the type can come behind this clock: it goes by the
+    /// events of the type itself, or by several sources, of which one can be
+    /// read behind another, or it is held back, for what comes out of order. One
+    /// source read in its order has each event's time as its clock reads it.
+    fn can_lag(&self) -> bool {
+        match self {
+            Self::Own(..) => true,
+            Self::Fed(clock) => {
+                clock.types.len() > 1 || clock.types.iter().any(|(_, behind)| !behind.is_zero())
+            }
+        }
+    }
 }
 
 /// The clocks a pass follows, as they stood before what moved them: the input
@@ -1282,6 +1295,34 @@ impl Engine {
         self.step_inputs
             .as_ref()
             .is_none_or(|steps| !steps.by_stream.is_empty())
+    }
+
+    /// Tell each pattern which of the types that it reads can come behind
+    /// their own events ([`StepClock::can_lag`]): what an absence forbids of
+    /// those waits for their clock too
+    /// ([`crate::sase::SaseEngine::follow_types_that_lag`]).
+    pub(super) fn follow_types_that_lag(&mut self) {
+        let mut graph = self.graph();
+        let mut lagging = Vec::new();
+        for (name, stream) in &self.streams {
+            if stream.sase_engine.is_none() {
+                continue;
+            }
+            let mut types = graph.inputs.get(name.as_str()).cloned().unwrap_or_default();
+            types.retain(|ty| graph.step_clock(name, ty).can_lag());
+            if !types.is_empty() {
+                let types: Vec<String> = types.into_iter().map(str::to_string).collect();
+                lagging.push((name.clone(), types));
+            }
+        }
+        for (name, types) in lagging {
+            let sase = self.streams.get_mut(&name);
+            if let Some(sase) = sase.and_then(|stream| stream.sase_engine.as_mut()) {
+                sase.follow_types_that_lag(&self.held_ahead, &|ty| {
+                    types.iter().any(|lagging| lagging == ty)
+                });
+            }
+        }
     }
 
     /// What the runs of each pattern wait for at a step ([`StepInputs`]).

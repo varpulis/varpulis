@@ -368,9 +368,10 @@ fn give(rows: impl IntoIterator<Item = (String, Read, Found, Found)>) {
     }
 }
 
-/// A sequence of steps that each take one event finds what it finds in time
-/// order when the log of its first step is read behind the others. Every other
-/// form takes what is read after the event that opens its run, and no more.
+/// A sequence of steps that each take one event, with absences at its end or none,
+/// finds what it finds in time order when the log of its first step is read behind
+/// the others. Every other form takes what is read after the event that opens its
+/// run, and no more.
 #[test]
 fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
     let of_two = |after: &str| {
@@ -378,7 +379,7 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
     };
     let then = |steps: &str| pattern(&format!("A as a -> {steps}"), "a: a.n");
     let of_two_found: Found = &["Out a=10 b=20 @20"];
-    let rows: [(String, Read, Found, Found); 12] = [
+    let rows: [(String, Read, Found, Found); 14] = [
         (
             of_two(""),
             &[("B", 20, 1), ("A", 10, 1)],
@@ -420,8 +421,21 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
         (
             then("B as b -> NOT C"),
             &[("B", 20, 1), ("A", 10, 1), ("C", 90, 1)],
-            &[],
             &["Out a=10 @70"],
+            &["Out a=10 @70"],
+        ),
+        (
+            then("NOT B"),
+            &[("B", 20, 1), ("A", 10, 1), ("B", 90, 1)],
+            &[],
+            &[],
+        ),
+        // Under `.strict()`, the first event read after the run's last ends it.
+        (
+            then("NOT B").replace(" P\n", " P\n    .strict()\n"),
+            &[("B", 20, 1), ("A", 10, 1), ("B", 90, 1)],
+            &["Out a=10 @70"],
+            &[],
         ),
         (
             then("NOT C -> B as b"),
@@ -828,15 +842,20 @@ stream Out = A as a -> B as b -> C where v < b.v as c
 /// Once a source has been silent for the idle grace, an event of its own can
 /// come before none of what was read since: what a sequence held for it goes.
 /// The source then starts behind, and finds what was read after that alone,
-/// restarted or not.
+/// restarted or not. So does an absence, reported where what it forbids has gone.
 #[test]
 fn a_silence_past_the_idle_grace_lets_go_of_what_waits_for_its_source() {
-    let vpl = format!(
-        "{THREE_LOGS}\n{}",
-        pattern("A as a -> B as b", "a: a.n, b: b.n")
-    );
+    let sequence = pattern("A as a -> B as b", "a: a.n, b: b.n");
+    let absence = pattern("A as a -> NOT B where n == a.n + 5", "a: a.n");
+    let found: [&[_]; 2] = [&["Out a=5 b=22 @22", "Out a=22 b=23 @23"], &["Out a=5 @65"]];
+    for (steps, found) in [sequence, absence].iter().zip(found) {
+        a_silence_gives(&format!("{THREE_LOGS}\n{steps}"), found);
+    }
+}
+
+fn a_silence_gives(vpl: &str, found: &[&str]) {
     let load = || {
-        let mut program = compile(&vpl);
+        let mut program = compile(vpl);
         program.set_idle_grace(Some(Duration::from_secs(10)));
         program
     };
@@ -852,7 +871,8 @@ fn a_silence_past_the_idle_grace_lets_go_of_what_waits_for_its_source() {
     // What comes, by its time and that of its arrival. The last `B` that the
     // silence of the `A`s has passed is that of 21 s.
     let seconds = (0..=30).map(|n| ("B", n, n));
-    for (ty, n, arrival) in seconds.chain([("A", 5, 31), ("A", 22, 31)]) {
+    let late = [("A", 5, 31), ("A", 22, 31), ("B", 90, 90)];
+    for (ty, n, arrival) in seconds.chain(late) {
         let results = shown(&program.feed_at(event(ty, n), at(arrival)).unwrap());
         let snapshot = restarted.snapshot().unwrap();
         restarted = load();
@@ -861,8 +881,397 @@ fn a_silence_past_the_idle_grace_lets_go_of_what_waits_for_its_source() {
         assert_eq!(shown(&after_a_restore), results, "{ty} @{n}");
         given.extend(results);
     }
-    assert_eq!(given, ["Out a=5 b=22 @22", "Out a=22 b=23 @23"]);
+    assert_eq!(given, found, "{vpl}");
     assert_eq!(program.losses(), LossCounters::default());
+}
+
+/// The first field of each result, sorted.
+fn of_each(found: &[String]) -> Vec<&str> {
+    let mut of_each: Vec<_> = found.iter().filter_map(|r| r.split(' ').nth(1)).collect();
+    of_each.sort_unstable();
+    of_each
+}
+
+/// An absence at the end of a sequence is reported for each run that a step with the
+/// same condition would find no event for, and for no other, however far behind one
+/// another the logs are read: what it forbids counts by its time, read before what
+/// it follows or after.
+#[test]
+fn an_absence_at_the_end_is_reported_where_a_step_would_find_nothing() {
+    let mut input = three_logs(0xAB5E, 60);
+    let firsts = input.iter().filter(|event| *event.event_type == *"A");
+    let firsts: Vec<_> = firsts
+        .map(|a| format!("Out a={}", a.get("n").unwrap()))
+        .collect();
+    // The last deadline passes before its end.
+    let end = ["B", "C", "A"].map(|ty| format!("@9000s {ty} {{ k: 0, n: 0, ok: true }}\n"));
+    input.extend(events(&end.concat()));
+    let rows: [(&str, &[&str]); 7] = [
+        ("A as a", &["B"]),
+        ("A as a", &["B where k == a.k"]),
+        ("A as a", &["C where ok == true and n > a.n + 1"]),
+        (
+            "A as a",
+            &["B where k == a.k", "C where k != a.k and ok == a.ok"],
+        ),
+        ("A as a -> B as b", &["C where k == a.k"]),
+        (
+            "A as a -> B where k == a.k as b",
+            &["C where n > b.n + 1", "A where k == b.k"],
+        ),
+        ("A as a -> B as b -> A as c", &["A where ok == b.ok"]),
+    ];
+    for (steps, forbidden) in rows {
+        let program = |steps: &str| format!("{THREE_LOGS}\n{}", pattern(steps, "a: a.n"));
+        let found_by = |steps: &str| {
+            let mut sequence = compile(&program(steps));
+            shown(&sequence.feed_batch(input.clone()).unwrap())
+        };
+        let absences = forbidden.iter().map(|of| format!(" -> NOT {of}"));
+        let alert = program(&format!("{steps}{}", absences.collect::<String>()));
+        let in_step = found(&alert, &input, "Out");
+
+        // Of the runs that come to the absences, those that no such step takes on.
+        let begun = match steps {
+            "A as a" => firsts.clone(),
+            _ => found_by(steps),
+        };
+        let next = |step: &&str| found_by(&format!("{steps} -> {step} as z"));
+        let with_a_step: Vec<_> = forbidden.iter().flat_map(next).collect();
+        let mut without = of_each(&begun);
+        without.retain(|run| !of_each(&with_a_step).contains(run));
+        assert_eq!(of_each(&in_step), without, "{alert}");
+        assert!(in_step.len() > 1 && !with_a_step.is_empty(), "{alert}");
+
+        for [a, b, c] in [
+            [60, 0, 0],
+            [400, 30, 0],
+            [30, 400, 90_000],
+            [90_000, 0, 400],
+        ] {
+            let input = lagging(&input, &[("A", a), ("B", b), ("C", c)]);
+            let found = found(&alert, &input, "Out");
+            assert_eq!(found, in_step, "{a} {b} {c}\n{alert}");
+        }
+    }
+}
+
+/// What an absence at the end forbids, read before what it follows, by hand: each
+/// result with the second of the event whose call gives it.
+#[test]
+fn what_an_absence_forbids_is_found_though_it_was_read_first() {
+    let of_its_key = "A as a -> NOT B where k == a.k";
+    let by_key =
+        |steps: &str| pattern(steps, "a: a.n").replace(" P\n", " P\n    .partition_by(k)\n");
+    let rows: [(String, Read, Found); 11] = [
+        // A condition on the event of the run.
+        (
+            pattern(of_its_key, "a: a.n"),
+            &[
+                ("B", 20, 1),
+                ("B", 25, 2),
+                ("A", 10, 1),
+                ("A", 12, 3),
+                ("B", 90, 9),
+            ],
+            &["90: Out a=12 @72"],
+        ),
+        // And one on the event it forbids alone.
+        (
+            pattern(&format!("{of_its_key} and n > 15"), "a: a.n"),
+            &[
+                ("B", 12, 1),
+                ("B", 20, 2),
+                ("A", 10, 1),
+                ("A", 11, 2),
+                ("B", 90, 9),
+            ],
+            &["90: Out a=10 @70"],
+        ),
+        // The deadline has passed as the run opens: the alert comes at that call.
+        (
+            pattern(of_its_key, "a: a.n"),
+            &[("B", 20, 1), ("B", 100, 9), ("A", 10, 1), ("A", 12, 3)],
+            &["12: Out a=12 @72"],
+        ),
+        // At the time of what it follows, what was read before that is before it.
+        (
+            pattern(of_its_key, "a: a.n"),
+            &[
+                ("B", 10, 1),
+                ("A", 10, 1),
+                ("A", 30, 2),
+                ("B", 30, 2),
+                ("B", 100, 9),
+            ],
+            &["100: Out a=10 @70"],
+        ),
+        // At the deadline, it is inside.
+        (
+            pattern(of_its_key, "a: a.n"),
+            &[
+                ("B", 70, 1),
+                ("B", 72, 2),
+                ("A", 10, 1),
+                ("A", 11, 2),
+                ("B", 100, 9),
+            ],
+            &["11: Out a=11 @71"],
+        ),
+        // A key.
+        (
+            by_key("A as a -> NOT B"),
+            &[("B", 20, 1), ("A", 10, 1), ("A", 12, 3), ("B", 90, 3)],
+            &["90: Out a=12 @72"],
+        ),
+        // Two absences: either one, and the clocks of both. The `B` of 25 s, which is
+        // let pass, comes after the `C` that breaks the second.
+        (
+            pattern(
+                &format!("{of_its_key} and n < a.n + 10 -> NOT C where k == a.k"),
+                "a: a.n",
+            ),
+            &[
+                ("B", 15, 2),
+                ("C", 20, 1),
+                ("B", 25, 1),
+                ("A", 10, 1),
+                ("A", 11, 2),
+                ("A", 12, 3),
+                ("B", 90, 9),
+                ("C", 90, 9),
+            ],
+            &["90: Out a=12 @72"],
+        ),
+        // After two steps, from the event of the second: a `C` before it breaks
+        // nothing.
+        (
+            pattern(
+                "A as a -> B where k == a.k as b -> NOT C where k == b.k",
+                "a: a.n",
+            ),
+            &[
+                ("C", 22, 2),
+                ("C", 30, 1),
+                ("C", 100, 9),
+                ("B", 20, 1),
+                ("B", 25, 2),
+                ("A", 10, 1),
+                ("A", 11, 2),
+            ],
+            &["11: Out a=11 @71"],
+        ),
+        // What it forbids is of the type of the first step.
+        (
+            pattern("A as a -> B as b -> NOT A where k == a.k", "a: a.n"),
+            &[
+                ("A", 10, 1),
+                ("A", 12, 2),
+                ("A", 30, 1),
+                ("B", 20, 1),
+                ("A", 100, 9),
+            ],
+            &["100: Out a=12 @72"],
+        ),
+        // The same where an event opens a run only if none takes it.
+        (
+            pattern("A as a -> B as b -> NOT A where k == a.k", "a: a.n")
+                .replace(" P\n", " P\n    .stnm()\n"),
+            &[
+                ("A", 10, 1),
+                ("A", 12, 2),
+                ("A", 30, 1),
+                ("B", 20, 1),
+                ("A", 100, 9),
+            ],
+            &["100: Out a=12 @72"],
+        ),
+        // Two runs that the events held do not break, in the order of their deadlines.
+        (
+            pattern(of_its_key, "a: a.n"),
+            &[("B", 20, 1), ("A", 10, 2), ("A", 12, 3), ("B", 90, 9)],
+            &["90: Out a=10 @70", "90: Out a=12 @72"],
+        ),
+    ];
+    for (program, read, expected) in rows {
+        let vpl = format!("{THREE_LOGS}\n{program}");
+        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
+        let lines = |read: &[_]| read.iter().map(line).collect::<String>();
+        assert_eq!(given(&vpl, &lines(read), "Out"), expected, "{vpl}");
+        let mut in_time_order = read.to_vec();
+        in_time_order.sort_by_key(|(_, at, _)| *at);
+        let results = |given: &[String]| -> Vec<String> {
+            let result = |given: &String| given.split_once(' ').unwrap().1.to_string();
+            given.iter().map(result).collect()
+        };
+        let in_order = given(&vpl, &lines(&in_time_order), "Out");
+        let as_read: Vec<String> = expected.iter().map(ToString::to_string).collect();
+        assert_eq!(results(&in_order), results(&as_read), "in order\n{vpl}");
+    }
+}
+
+/// Where an absence has let events go for want of room, a run from before them is
+/// reported, if none of the rest breaks it, though one of those could have: it
+/// counts in `late_runs_cut`.
+#[test]
+fn an_absence_from_before_what_had_to_go_is_counted() {
+    let absence = pattern("A as a -> NOT B where k == a.k", "a: a.n");
+    let vpl = format!("{THREE_LOGS}\n{absence}");
+    let event = |ty: &str, at: i64, k: i64| {
+        let mut event = Event::new(ty).with_field("k", k).with_field("n", at);
+        event.timestamp = DateTime::from_timestamp(at, 0).unwrap();
+        event
+    };
+    let mut program = compile(&vpl);
+    // The first fifty go.
+    let read_ahead = (0..10_050).map(|n| event("B", n, n)).collect();
+    assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    assert_eq!(program.losses(), LossCounters::default());
+    // The second of an `A`, its key, that of the `B` which would break it, whether
+    // it is reported, and whether the run counts.
+    for (a, k, reported, counts) in [
+        (20, 45, true, 1),
+        (20, 50, false, 1),
+        (20, 90, true, 1),
+        (49, 60, false, 0),
+        (20, 45, true, 0),
+    ] {
+        let mut restarted = compile(&vpl);
+        restarted.restore(&program.snapshot().unwrap()).unwrap();
+        let before = program.losses().late_runs_cut;
+        for (program, before) in [(&mut program, before), (&mut restarted, 0)] {
+            let given = shown(&program.feed(event("A", a, k)).unwrap());
+            let alert = reported.then(|| format!("Out a={a} @{}", a + 60));
+            assert_eq!(given, Vec::from_iter(alert), "A @{a}, key {k}");
+            assert_eq!(program.losses().late_runs_cut - before, counts, "A @{a}");
+        }
+    }
+}
+
+/// A machine seen by either of two probes: what `merge()` gives comes behind its
+/// own clock, which is that of the slower probe.
+const PROBES: &str = "stream Seen = merge(ProbeA, ProbeB)\n\n";
+
+/// Each event as `(type, second, host)`, numbered by its second unless `n` says.
+fn seen(read: &[(&str, i64, &str)]) -> String {
+    let line = |(ty, at, host): &(&str, i64, &str)| {
+        format!("@{at}s {ty} {{ host: \"{host}\", n: {at} }}\n")
+    };
+    read.iter().map(line).collect()
+}
+
+/// What `vpl` alerts on, without the call that gives each, in no particular
+/// order: the same as its events are read and in time order.
+fn alerts_in_either_order(vpl: &str, read: &[(&str, i64, &str)]) -> Vec<String> {
+    let alerts = |read: &[(&str, i64, &str)]| {
+        let mut alerts: Vec<String> = given(vpl, &seen(read), "Alerts")
+            .iter()
+            .map(|alert| alert.split_once(": Alerts ").unwrap().1.to_string())
+            .collect();
+        alerts.sort();
+        alerts
+    };
+    let mut in_time_order = read.to_vec();
+    in_time_order.sort_by_key(|(_, at, _)| *at);
+    let as_read = alerts(read);
+    assert_eq!(alerts(&in_time_order), as_read, "in order\n{vpl}");
+    as_read
+}
+
+/// An absence that forbids what a `merge()` gives finds it, whichever source it
+/// came from and however far behind the other is read: after a step of another
+/// type, and after one of its own.
+#[test]
+fn an_absence_of_what_a_merge_gives_is_found_though_it_was_read_first() {
+    let never_back = |mode: &str| {
+        format!(
+            "{PROBES}pattern NeverBack = Seen as s\n    -> Restart where host == s.host as r\n    \
+             -> NOT Seen where host == s.host\n    within 60s\n\n\
+             stream Alerts = NeverBack{mode}\n    .emit(host: s.host, seen: s.n, restart: r.n)\n"
+        )
+    };
+    // The second probe is read behind. `h1` is seen again after its restart, `h2`
+    // is restarted before it is seen, `h3` is not seen again.
+    let restarts = [
+        ("Restart", 10, "h1"),
+        ("ProbeA", 20, "h1"),
+        ("Restart", 25, "h2"),
+        ("ProbeB", 0, "h1"),
+        ("ProbeB", 30, "h2"),
+        ("ProbeA", 35, "h3"),
+        ("Restart", 36, "h3"),
+        ("ProbeA", 200, "h9"),
+        ("ProbeB", 200, "h9"),
+        ("Restart", 200, "h9"),
+    ];
+    for mode in ["", "\n    .stnm()"] {
+        assert_eq!(
+            alerts_in_either_order(&never_back(mode), &restarts),
+            ["host=\"h3\" restart=36 seen=35 @95"],
+            "{mode}"
+        );
+    }
+    let silent = |mode: &str| {
+        format!(
+            "{PROBES}pattern Silent = Seen as s\n    -> NOT Seen where host == s.host\n    \
+             within 60s\n\nstream Alerts = Silent{mode}\n    .emit(host: s.host, seen: s.n)\n"
+        )
+    };
+    // Both probes see `h1`, until 80 s. `h2` is seen once.
+    let beats = [
+        ("ProbeA", 30, "h1"),
+        ("ProbeA", 31, "h2"),
+        ("ProbeB", 0, "h1"),
+        ("ProbeA", 80, "h1"),
+        ("ProbeB", 50, "h1"),
+        ("ProbeA", 200, "h9"),
+        ("ProbeB", 200, "h8"),
+    ];
+    for mode in ["", "\n    .stnm()"] {
+        assert_eq!(
+            alerts_in_either_order(&silent(mode), &beats),
+            ["host=\"h1\" seen=80 @140", "host=\"h2\" seen=31 @91"],
+            "{mode}"
+        );
+    }
+    // Two sightings of one instant: the one read first is answered by the other.
+    for (first, second) in [("ProbeA", "ProbeB"), ("ProbeB", "ProbeA")] {
+        let lines = format!(
+            "@10s {first} {{ host: \"h1\", n: 1 }}\n@10s {second} {{ host: \"h1\", n: 2 }}\n\
+             @200s {first} {{ host: \"h9\", n: 9 }}\n@200s {second} {{ host: \"h8\", n: 8 }}\n"
+        );
+        assert_eq!(
+            given(&silent(""), &lines, "Alerts"),
+            ["200: Alerts host=\"h1\" seen=2 @70"],
+            "{first} first"
+        );
+    }
+}
+
+/// Under the `.watermark()` of the rule's stream, a source comes out of its own
+/// order: what an absence forbids can be read before what it follows.
+#[test]
+fn an_absence_finds_what_its_watermark_lets_come_out_of_order() {
+    let silent = |of: &str| {
+        format!(
+            "{PROBES}pattern Silent = {of} as s\n    -> NOT {of} where host == s.host\n    \
+             within 60s\n\nstream Alerts = Silent\n    .watermark(out_of_order: 30s)\n    \
+             .emit(host: s.host, seen: s.n)\n"
+        )
+    };
+    let beats = [
+        ("ProbeA", 50, "h1"),
+        ("ProbeA", 30, "h1"),
+        ("ProbeA", 300, "h9"),
+        ("ProbeB", 300, "h8"),
+    ];
+    for of in ["ProbeA", "Seen"] {
+        assert_eq!(
+            alerts_in_either_order(&silent(of), &beats),
+            ["host=\"h1\" seen=50 @110"],
+            "{of}"
+        );
+    }
 }
 
 /// A run takes its events in the order they are read. So a lag changes what
@@ -874,7 +1283,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    let rows: [(String, Read, Found, Found); 7] = [
+    let rows: [(String, Read, Found, Found); 6] = [
         (
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",
@@ -883,15 +1292,6 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &[("A", 10, 1), ("B", 25, 1), ("C", 20, 1)],
             &[],
             &["Out c=20 @20"],
-        ),
-        (
-            pattern(
-                "A as a -> C where k == a.k as c -> NOT B where k == a.k",
-                "c: c.n",
-            ),
-            &[("A", 10, 1), ("B", 25, 1), ("C", 20, 1), ("B", 100, 1)],
-            &["Out c=20 @70"],
-            &[],
         ),
         (
             pattern(
@@ -953,7 +1353,8 @@ fn the_forms_where_a_lag_changes_what_is_found() {
 /// The clock of an absence does not end a run that still waits for the step
 /// before it: a payment read after acks stamped past the deadline starts the
 /// wait, which completes at once, wherever the filter of the acks is
-/// written. In step, or read late, one alert.
+/// written. In step, or read late, one alert; and none for an order whose ack was
+/// read before its payment.
 #[test]
 fn a_run_before_an_absence_waits_for_its_step_wherever_the_filter_is() {
     let late = "\
@@ -975,6 +1376,15 @@ fn a_run_before_an_absence_waits_for_its_step_wherever_the_filter_is() {
 @100s Order { id: 2 }
 @200s Ack { id: 9, ok: true }
 @200s Paid { id: 7 }
+";
+    let acks_first = "\
+@0s Order { id: 1 }
+@1s Order { id: 2 }
+@40s Ack { id: 1, ok: true }
+@45s Ack { id: 2, ok: false }
+@70s Ack { id: 9, ok: true }
+@10s Paid { id: 1 }
+@11s Paid { id: 2 }
 ";
     for (good, forbidden) in [
         ("", "Ack where id == o.id and ok == true"),
@@ -1002,6 +1412,8 @@ stream Alert = Unacked
 "
         );
         assert_eq!(given(&vpl, late, "Alert"), ["10: Alert id=1 @60"], "{vpl}");
+        let of_acks_first = given(&vpl, acks_first, "Alert");
+        assert_eq!(of_acks_first, ["11: Alert id=2 @61"], "{vpl}");
         assert_eq!(
             given(&vpl, in_step, "Alert"),
             ["70: Alert id=1 @60"],

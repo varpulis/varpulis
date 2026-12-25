@@ -587,9 +587,10 @@ judges it, in the order it arrives.
 
 An input event is read as it comes. Where the source of an earlier step lags, a
 sequence whose steps each take one event finds the steps that arrived before the
-run that needs them ([Timeout Handling](#timeout-handling)). In any other form,
-a step that arrives before that run is opened is not matched, and an absence the
-run has already passed is not cancelled by an event that arrives after. The
+run that needs them, and the events that an absence at its end forbids ([Timeout
+Handling](#timeout-handling)). In any other form, what arrives before that run is
+opened is neither matched nor forbidden, and an absence the run has already passed
+is not cancelled by an event that arrives after. The
 results of a window, of an absence or of an outer join above the pattern take
 their place among the events by their time: an event waits for the results due
 before it, and what waits is read in time order, whatever order it came in
@@ -1138,7 +1139,8 @@ a login stamped 10:25 has been read by then.
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes
   behind the latest login, keeps its run for eight more minutes by the clock of
-  the uploads. Of the events a run holds, the one furthest behind decides.
+  the uploads. Of the events a run holds, the one furthest behind decides. One
+  that was read before the run began (below) gives it no more time.
   Whether an event is inside the `within` is still judged by its own time. What
   a window, an absence or a timer gives, and an event that an outer join gives
   alone, come behind nothing: a run that one of them starts waits no longer.
@@ -1188,38 +1190,53 @@ for a step stays until the clocks of the steps before have passed it. In
 times, already read or still to come. Where the logins of the rule above are read
 fifteen minutes behind the uploads, each alert comes with its login.
 
-- About 100,000 events are held for a program, and 10,000 for a step over all the
-  keys. The bound is counted as each step takes an event, so where the types are
-  read one after another a program can hold several times that: some three times
-  for 100 rules, five and a half for a thousand. Past the bound, the earliest go.
-  A run that comes from before one that has gone takes a later one, if any, and
-  counts in [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
+An absence at the end of such a sequence, or several in a row, is judged the same
+way. What it forbids stays too, until the clocks of all the steps before have passed
+it. `A -> NOT B` gives an alert for each A that `A -> B`, with the same condition,
+gives no match for, and for no other. Where the As lag behind the Bs, an A that a B
+follows is cancelled as it is read, and the alert of one that no B follows comes with
+it if its deadline has passed.
+
+- About 100,000 events are held for a program, and 10,000 for a step or an absence
+  over all the keys. The bound is counted as each step takes an event, so where the
+  types are read one after another a program can hold several times that: some three
+  times for 100 rules, five and a half for a thousand. Past the bound, the earliest
+  go. A run that comes from before one that has gone takes a later one, if any, or
+  gives the alert of its absence if none of the rest cancels it, and counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under an
+  idle grace, what waits for a type that is silent for longer goes too. An absence
+  that forbids what a `merge()` gives keeps it until the slowest of its sources has
+  passed it, so until the grace where one of them falls silent.
 - An event that several patterns keep counts for each of them, and is in memory
   once.
 - A pattern whose first type never comes, comes less than once in 256 of the
   events that it reads, or is read more than some 256 events behind the others,
-  reads the condition of each later step for each event of that step, as a run
-  that waits there does: eighty rules whose first source is 2,000 events behind
+  reads the condition of each later step or absence for each event of its type, as a
+  run that waits there does: eighty rules whose first source is 2,000 events behind
   cost about 30 % more instructions an event than if nothing were held. A late
   event asks each event held where the condition has no equality: with 10,000
   held, some 20 million instructions.
 - In one call, the event of a source that lagged can take as long as the kept
   events would have taken one by one.
-- Time order is what you get where the type of each step comes from one source. A
-  step on `merge(B, D)`, or on the results of another sequence without a key, can
-  have another partner than in time order.
+- Time order is what you get where the type of each step after the first comes
+  from one source. A later step on `merge(B, D)`, or on the results of another
+  sequence without a key, can have another partner than in time order. The first
+  step, and what an absence at the end forbids, can come from several.
 - Each source is taken to be in its own order. An event that comes behind a later
   one of its own type finds what is still there, so it can have a later partner
-  than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
-  the stream of the sequence or on the one that the step reads, keeps the right
-  one for it. A run takes the first event after its last among those read, and
-  does not go back for one that comes behind it.
+  than in time order, and an absence that follows is judged from that one, or
+  give the alert of an absence that was answered: nothing counts either. A
+  `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
+  sequence or on the one that the step reads, keeps the right one for it. A run
+  takes the first event after its last among those read, and does not go back for
+  one that comes behind it.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
-  the type of the first, nor in a pattern with a `.not()`, an absence, an `and`,
-  an `or` or a closure. There a run takes what is read after the event that opens
-  it. In `A -> NOT B -> C` where the As lag behind the Cs, the matches whose C is
-  read first are missed, and nothing counts them. Nothing stays either under
-  `VARPULIS_SASE_TIME=processing`.
+  the type of the first, nor in a pattern with a `.not()`, an absence that a step
+  follows, an `and`, an `or` or a closure. There only what is read after the event
+  that opens a run counts for it. In `A -> NOT B -> C` where the As lag behind the
+  Cs, the matches whose C is read first are missed. In `A -> all B -> NOT C` where
+  the Bs lag behind the Cs, a C read before the first B cancels nothing. No counter
+  tells of either. Nothing stays under `VARPULIS_SASE_TIME=processing`.
 
 A program put back from a snapshot finds what the one that never stopped finds
 while the program holds fewer than 100,000 events.
@@ -1227,9 +1244,9 @@ while the program holds fewer than 100,000 events.
 Where one source lags behind another, five forms can also find other matches than
 the same events in time order:
 
-- An absence is judged as the events come. In `A -> NOT B -> C`, where the Cs
-  lag behind the Bs, a B stamped after a C cancels the run when it is read before
-  that C. In `A -> C -> NOT B`, it does not: the wait starts at the C.
+- An absence between two steps is judged as the events come. In
+  `A -> NOT B -> C`, where the Cs lag behind the Bs, a B stamped after a C cancels
+  the run when it is read before that C.
 - A closure or a trend that has taken an event stamped after the step that
   follows it hides that step, which counts in `sequence_steps_out_of_order`; that
   count also takes an event that came behind where no match is lost for it.

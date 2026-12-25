@@ -1955,7 +1955,8 @@ pub struct SaseCheckpoint {
 pub struct ReadAheadCheckpoint {
     /// Each event once, in time order, those of one time in the order they came.
     pub events: Vec<HeldEvent>,
-    /// What each step that can hold some does, in the order of the pattern.
+    /// What each step that can hold some does, and each absence that ends the
+    /// pattern, in its order.
     pub steps: Vec<StepAheadCheckpoint>,
 }
 

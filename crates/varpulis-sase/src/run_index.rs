@@ -340,11 +340,22 @@ impl Lookup {
         expressions: bool,
         before: &[Vec<String>],
     ) -> Option<Self> {
-        let event_type = nfa.states[plain_step(nfa, state)?].event_type.clone()?;
-        let eq = plan_state(nfa, state, expressions, before).map(|(_, plan)| plan.eq);
+        Self::at(nfa, plain_step(nfa, state)?, expressions, before)
+    }
+
+    /// The same for the runs that wait for the step at `state`, or watch for what
+    /// that one, negated, forbids. `None` when it takes no event of one type.
+    pub(crate) fn at(
+        nfa: &Nfa,
+        state: usize,
+        expressions: bool,
+        before: &[Vec<String>],
+    ) -> Option<Self> {
+        let (event_type, condition) = nfa.states[state].reads()?;
+        let plan = condition.and_then(|of| plan_condition(of, expressions, &before[state]));
         Some(Self {
-            event_type,
-            eq: eq.unwrap_or_default(),
+            event_type: event_type.to_string(),
+            eq: plan.map(|plan| plan.eq).unwrap_or_default(),
         })
     }
 
@@ -360,7 +371,13 @@ impl Lookup {
 
     /// Feed `hasher` what `run` is filed by. `false` when it cannot be.
     pub(crate) fn hash_run(&self, run: &Run, hasher: &mut FxHasher) -> bool {
-        waits_for_its_step_alone(run) && hash_captured(&self.eq, run, hasher)
+        waits_for_its_step_alone(run) && self.hash_taken(run, hasher)
+    }
+
+    /// Feed `hasher` what the events that `run` took give the equalities. `false`
+    /// when one of them has no value, or one that is not filed.
+    pub(crate) fn hash_taken(&self, run: &Run, hasher: &mut FxHasher) -> bool {
+        hash_captured(&self.eq, run, hasher)
     }
 
     /// Feed `hasher` what the runs `event` can be for are filed by.
@@ -1763,20 +1780,26 @@ fn plan_state(
     before: &[Vec<String>],
 ) -> Option<(String, StatePlan)> {
     let next_id = plain_step(nfa, state_id)?;
-    let next = &nfa.states[next_id];
-    let event_type = next.event_type.clone()?;
+    let (event_type, condition) = nfa.states[next_id].reads()?;
+    let plan = plan_condition(condition?, expressions, &before[next_id])?;
+    Some((event_type.to_string(), plan))
+}
 
+/// How the runs that `condition` judges can be filed, `before` being the aliases
+/// that it reads an earlier event under; `None` when they cannot be.
+fn plan_condition(
+    condition: &Predicate,
+    expressions: bool,
+    before: &[String],
+) -> Option<StatePlan> {
     let mut conjuncts = Vec::new();
-    collect_conjuncts(next.predicate.as_ref()?, &mut conjuncts);
+    collect_conjuncts(condition, &mut conjuncts);
 
     let mut eq = Vec::new();
     let mut others = Vec::new();
     let mut ranges: Vec<RangePlan> = Vec::new();
     for conjunct in conjuncts {
-        let earlier = Earlier {
-            before: &before[next_id],
-        };
-        let Some(compared) = comparison(conjunct, earlier) else {
+        let Some(compared) = comparison(conjunct, Earlier { before }) else {
             continue;
         };
         let time = compared.time();
@@ -1859,7 +1882,7 @@ fn plan_state(
     if eq.is_empty() && range.is_none() {
         return None;
     }
-    Some((event_type, StatePlan { eq, range, others }))
+    Some(StatePlan { eq, range, others })
 }
 
 /// The top-level conjuncts of `predicate`: a run that satisfies it satisfies
