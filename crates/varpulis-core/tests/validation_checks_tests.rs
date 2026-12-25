@@ -5338,7 +5338,7 @@ fn a_field_of_a_step_by_its_key_is_loaded_as_the_one_after_a_dot() {
 
 /// The program that a check gives to load is checked again as it stands: an
 /// operation beside a field declared a duration or a date is written as one on
-/// times once, one inside another too, and the keys of a join never.
+/// times once, one inside another too, and so is an equality of the keys of a join.
 #[test]
 fn a_checked_program_is_checked_again_as_it_is() {
     let code = "event A:\n    at: timestamp\n    took: duration\n    of: int\n\n\
@@ -5357,6 +5357,6 @@ fn a_checked_program_is_checked_again_as_it_is() {
         program
     };
     let once = load(&parse(code).unwrap());
-    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 10);
+    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 11);
     assert_eq!(load(&once), once);
 }

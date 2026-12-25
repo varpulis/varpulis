@@ -2030,8 +2030,8 @@ fn a_join_on_two_times_that_the_program_makes() {
     }
 }
 
-/// A key declared `timestamp` or `duration`, by both sources, is the value that
-/// came: two texts that write one time in two ways are two keys.
+/// Two texts that write one time in two ways are one key, where the sources
+/// declare it `timestamp` or `duration`.
 #[test]
 fn a_join_on_two_fields_declared_a_time() {
     for (declared, one, other) in [
@@ -2053,12 +2053,12 @@ fn a_join_on_two_fields_declared_a_time() {
             "@1s A {{ id: 1, at: {one} }}\n@1s B {{ id: 2, at: {other} }}\n\
              @1s B {{ id: 3, at: {one} }}\n"
         );
-        assert_eq!(pairs_of(&vpl, &lines), ["a=1 b=3"], "{vpl}");
+        assert_eq!(pairs_of(&vpl, &lines), ["a=1 b=2", "a=1 b=3"], "{vpl}");
 
-        // An outer join: the event that matches nothing comes out alone.
+        // An outer join gives the match, and neither event alone.
         let outer = vpl.replace("= join(", "= left_join(");
         let lines = format!("@1s A {{ id: 1, at: {one} }}\n@1s B {{ id: 2, at: {other} }}\n");
-        assert_eq!(pairs_of(&outer, &lines), ["a=1"], "{outer}");
+        assert_eq!(pairs_of(&outer, &lines), ["a=1 b=2"], "{outer}");
     }
 }
 
@@ -2071,4 +2071,93 @@ fn a_join_of_three_on_times() {
                .window(10s)\n    .emit(a: P1.id, b: P2.id, c: P3.id)\n";
     let lines = "@1s A { id: 1 }\n@1s B { id: 2 }\n@1s C { id: 3, x: 5000 }\n@1s C { id: 4 }\n";
     assert_eq!(pairs_of(vpl, lines), ["a=1 b=2 c=4"]);
+}
+
+/// An `A` and a `B`, their `at` declared as said, joined by `.on(A.at == B.at)`
+/// or asked for by the same condition after a step.
+fn on_at(kind: &str, a: Option<&str>, b: Option<&str>) -> String {
+    let event = |name: &str, declared: Option<&str>| match declared {
+        Some(declared) => format!("event {name}:\n    id: int\n    at: {declared}\n"),
+        None => format!("event {name}:\n    id: int\n"),
+    };
+    format!(
+        "{}{}stream J = {kind}(A, B)\n    .on(A.at == B.at)\n    .window(10s)\n    \
+         .emit(a: A.id, b: B.id)\n",
+        event("A", a),
+        event("B", b)
+    )
+}
+
+/// The pairs of `on_at` for an `A` whose `at` is written `a` and a `B` whose
+/// `at` is written `b`, by the join and by the left join.
+fn keyed(declared: [Option<&str>; 2], [a, b]: [&str; 2]) -> (Vec<String>, Vec<String>) {
+    let lines = format!("@1s A {{ id: 1, at: {a} }}\n@1s B {{ id: 2, at: {b} }}\n");
+    let [of_a, of_b] = declared;
+    (
+        pairs_of(&on_at("join", of_a, of_b), &lines),
+        pairs_of(&on_at("left_join", of_a, of_b), &lines),
+    )
+}
+
+/// A key declared a date or a duration is the time that it writes, as `==`
+/// reads it; so is a side that nothing declares, by the other's declaration.
+#[test]
+fn a_key_declared_a_time_is_the_time_that_it_writes() {
+    let (date, duration) = (Some("timestamp"), Some("duration"));
+    let one = (vec!["a=1 b=2".to_string()], vec!["a=1 b=2".to_string()]);
+    let two = (Vec::new(), vec!["a=1".to_string()]);
+    let noon = "\"2025-12-01T10:00:00Z\"";
+    for (declared, values, expected) in [
+        ([date, date], [noon, "\"2025-12-01T11:00:00+01:00\""], &one),
+        ([date, date], [noon, "\"2025-12-01T10:00:00.000Z\""], &one),
+        ([date, date], [noon, "1764583200000"], &one),
+        ([date, date], ["1764583200000.0", noon], &one),
+        ([date, None], [noon, "\"2025-12-01T11:00:00+01:00\""], &one),
+        ([None, date], [noon, "1764583200000"], &one),
+        ([duration, duration], ["\"5s\"", "\"5000ms\""], &one),
+        ([duration, duration], ["\"5s\"", "5000"], &one),
+        ([duration, None], ["5000", "\"5s\""], &one),
+        ([duration, duration], ["\"1500us\"", "1.5"], &one),
+        // A text that writes no time is itself.
+        ([date, date], ["\"N/A\"", "\"N/A\""], &one),
+        ([date, date], ["\"N/A\"", "\"n/a\""], &two),
+        ([duration, duration], ["\"5s\"", "\"6s\""], &two),
+        // A fraction of a millisecond that no whole number of nanoseconds is.
+        ([duration, duration], ["\"1ms\"", "1.0000001"], &two),
+        ([duration, duration], ["1.0000001", "1.0000002"], &two),
+        // Two kinds in one join, and no declaration: the values that came.
+        ([duration, date], ["\"5s\"", "\"5000ms\""], &two),
+        ([None, None], [noon, "\"2025-12-01T10:00:00.000Z\""], &two),
+        ([Some("str"), Some("str")], ["\"5s\"", "\"5000ms\""], &two),
+    ] {
+        assert_eq!(
+            &keyed(declared, values),
+            expected,
+            "{declared:?} {values:?}"
+        );
+    }
+}
+
+/// One join has one key: an equality that declares a time has every source
+/// read by it, and two kinds leave the values that came.
+#[test]
+fn every_source_of_a_join_reads_its_key_by_the_kind_that_one_equality_declares() {
+    let vpl = |c: &str| {
+        format!(
+            "event A:\n    id: int\n    at: duration\nevent B:\n    id: int\n\
+             event C:\n    id: int\n{c}event D:\n    id: int\n\
+             stream J = join(B, D, C, A)\n    \
+             .on(B.at == D.at and D.at == C.at and C.at == A.at)\n    .window(10s)\n    \
+             .emit(a: A.id, b: B.id, c: C.id)\n"
+        )
+    };
+    // `B` and `D` are linked to no declared field themselves.
+    let lines = "@1s A { id: 1, at: \"5s\" }\n@1s B { id: 2, at: \"5000ms\" }\n\
+                 @1s D { id: 4, at: 5000 }\n@1s C { id: 3, at: \"5000000us\" }\n";
+    assert_eq!(pairs_of(&vpl(""), lines), ["a=1 b=2 c=3"]);
+    assert_eq!(pairs_of(&vpl("    at: duration\n"), lines), ["a=1 b=2 c=3"]);
+    assert_eq!(
+        pairs_of(&vpl("    at: timestamp\n"), lines),
+        Vec::<String>::new()
+    );
 }

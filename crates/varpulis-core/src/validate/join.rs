@@ -33,6 +33,7 @@ use std::fmt::Write as _;
 
 use super::shapes::{naming, Naming};
 use crate::ast::{BinOp, Expr, JoinClause, JoinType, Program, Stmt, StreamOp, StreamSource};
+use crate::beside::Time;
 
 /// A join whose sources or `.on()` the engine does not read as written.
 pub const JOIN_ON: &str = "E016";
@@ -452,6 +453,31 @@ pub(super) fn keys_or_hint(
         .zip(key)
         .map(|(clause, field)| (clause.source.clone(), field.unwrap_or_default().to_string()))
         .collect())
+}
+
+/// The kind of time that the keys of a join are read by.
+///
+/// It is the one that the equalities of its `.on()` among `ops` declare, as the
+/// checks marked them ([`Expr::OfTimes`]). A join has one key for all its
+/// sources. `None` where nothing declares a time, and where one equality
+/// declares a duration and another a date: each key is then the value that came.
+pub fn key_time(ops: &[StreamOp]) -> Option<Time> {
+    let mut terms = Vec::new();
+    for op in ops {
+        if let StreamOp::On(on) = op {
+            conjuncts(on, &mut terms);
+        }
+    }
+    let mut declared = terms
+        .into_iter()
+        .filter_map(|term| match term {
+            Expr::OfTimes { declared, .. } => Some(declared),
+            _ => None,
+        })
+        .flatten()
+        .flatten();
+    let first = *declared.next()?;
+    declared.all(|time| *time == first).then_some(first)
 }
 
 /// The second name of each source of a join, in the order of `clauses`.
