@@ -1094,17 +1094,15 @@ mod tests {
         }
         assert_eq!(ahead.len(), 500);
         // None of these is kept: a run that waits has refused them.
-        let mut read = 0;
-        while ahead.len() > 0 {
-            let event = event("A", 0, 1_000 + read);
+        for secs in 1_000..1_064 {
+            let event = event("A", 0, secs);
             let clock = |_| Some(event.timestamp);
             if ahead.has_to_ask(event.timestamp) {
                 let clocks = StepClocks::new(&clock);
                 ahead.ask(&event, &clocks, &nfa, None, None, |_, _| true);
             }
-            read += 1;
         }
-        assert!((1..=64).contains(&read), "{read}");
+        assert_eq!(ahead.len(), 0);
     }
 
     /// A step is asked whether it takes an event when the answer is needed: not
