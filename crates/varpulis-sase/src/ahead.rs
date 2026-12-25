@@ -91,8 +91,10 @@ pub struct ReadAhead<E> {
 }
 
 /// The room that the patterns of one engine share for what they have read ahead
-/// of a source that lags: 100,000 events between them, whether a step or an
-/// absence is known to read them or not, and 10,000 for one of these.
+/// of a source that lags.
+///
+/// 100,000 events between them, whether a step or an absence is known to read
+/// them or not, and 10,000 for one of these.
 ///
 /// Once they hold more, a step that has more than an equal part of it, one for each
 /// step of a pattern that holds more than a few, lets its earliest events go when
