@@ -5006,7 +5006,6 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> (Vec<Completed>, Offered) {
-        let past = self.past_end(clocks);
         self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
@@ -5022,6 +5021,12 @@ impl SaseEngine {
             late: clocks.late(),
             ..Offered::default()
         };
+        // No run is listed, parked or kept: the event can only open some.
+        if self.runs.is_empty() && self.kept.is_empty() && self.listed_parked_count() == 0 {
+            self.parts.pass_without_runs();
+            return (Vec::new(), offered);
+        }
+        let past = self.past_end(clocks);
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
         let trend = self.trends.any();

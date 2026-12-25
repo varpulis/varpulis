@@ -82,6 +82,31 @@ fn x(v: i64) -> String {
     format!("Some(Int({v}))")
 }
 
+/// An event that finds no run is judged by itself: what the condition said of
+/// the event before, for a run that its `within` has ended since, is not said
+/// of it.
+#[test]
+fn a_start_is_judged_by_itself_once_no_run_is_left() {
+    let steps = SasePattern::Seq(vec![
+        SasePattern::KleenePlus(Box::new(step("B", Some("b"), Some(positive())))),
+        step("A", Some("a"), None),
+    ]);
+    let mut e = SaseEngine::new(SasePattern::Within(
+        Box::new(steps),
+        Duration::from_secs(10),
+    ));
+    let out = feed(
+        &mut e,
+        &[
+            ev("B", 5, 0),
+            ev("B", -1, 1),
+            ev("B", 7, 20),
+            ev("A", 1, 21),
+        ],
+    );
+    assert_eq!(out[3], [format!("a={} b=[Int(7)]", x(1))], "{out:?}");
+}
+
 #[test]
 fn the_closure_skips_a_b_its_condition_refuses() {
     let mut e = SaseEngine::new(a_then_all_b(Some(positive()), None));
