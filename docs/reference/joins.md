@@ -105,6 +105,10 @@ event Planned:
     train: str
     at: timestamp
 
+event Seen:
+    gate: str
+    at: timestamp
+
 stream Passed = join(Planned, Seen)
     .on(Planned.at == Seen.at)
     .window(1h)
@@ -112,8 +116,7 @@ stream Passed = join(Planned, Seen)
 ```
 
 A train planned at `"2025-12-01T10:00:00Z"` and seen at
-`"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key, though
-nothing declares what `Seen` holds. So are `"5s"`, `"5000ms"` and `5000` in a
+`"2025-12-01T11:00:00+01:00"`, or at `1764583200000`, is one key. So are `"5s"`, `"5000ms"` and `5000` in a
 field declared `duration`.
 
 - The join has one key for all its sources: one equality that declares a time
