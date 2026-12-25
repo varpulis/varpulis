@@ -632,6 +632,47 @@ fn a_run_further_behind_than_what_its_sequence_keeps_is_counted() {
     }
 }
 
+/// The rules of a program make room for one another once they hold 100,000 events
+/// between them, and not before. So one that holds as many as a step can finds what
+/// it read first, beside ten that hold a few hundred each, restarted or not.
+#[test]
+fn what_other_rules_hold_takes_no_room_from_one_while_there_is_some() {
+    let rule = |i: usize| {
+        format!("stream S{i} = A{i} as a -> B{i} where k == a.k as b\n    .within(10h)\n    .emit(b: b.k)\n\n")
+    };
+    let vpl: String = (0..11).map(rule).collect();
+    let event = |ty: &str, at: i64, k: i64| {
+        let mut event = Event::new(ty).with_field("k", k);
+        event.timestamp = DateTime::from_timestamp(at, 0).unwrap();
+        event
+    };
+    // For the others, so many that they have asked what they are for, or have not.
+    for of_the_others in [400, 100] {
+        let mut program = compile(&vpl);
+        let read_ahead = (0..10_240).map(|k| event("B0", k, k)).collect();
+        assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+        for i in 1..11 {
+            let others = (0..of_the_others).map(|k| event(&format!("B{i}"), 20_000 + k, k));
+            assert!(program.feed_batch(others.collect()).unwrap().is_empty());
+        }
+        let mut restarted = compile(&vpl);
+        restarted.restore(&program.snapshot().unwrap()).unwrap();
+        for program in [&mut program, &mut restarted] {
+            assert!(program.feed(event("B0", 30_000, -1)).unwrap().is_empty());
+            for (k, found) in [(100, None), (300, Some(300)), (900, Some(900))] {
+                let given = shown(&program.feed(event("A0", 0, k)).unwrap());
+                let found = found.map(|k| format!("S0 b={k} @{k}"));
+                assert_eq!(
+                    given,
+                    Vec::from_iter(found),
+                    "{of_the_others} of the others"
+                );
+            }
+            assert_eq!(program.losses().late_runs_cut, 3);
+        }
+    }
+}
+
 /// Once a source has been silent for the idle grace, an event of its own can
 /// come before none of what was read since: what a sequence held for it goes.
 /// The source then starts behind, and finds what was read after that alone,

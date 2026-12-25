@@ -35,7 +35,7 @@ use super::types::{
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
 use crate::join::JoinBuffer;
-use crate::sase::{Matches, StepClocks};
+use crate::sase::{Matches, SaseEngine, StepClocks};
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
 
@@ -1775,6 +1775,24 @@ impl Engine {
     /// complete any more, by the clocks as they stand
     /// ([`crate::sase::SaseEngine::end_runs_over`]).
     fn end_runs_over(&mut self) {
+        self.each_pattern(SaseEngine::end_runs_over);
+        if let Some(turns) = &mut self.turns {
+            turns.let_clocks_go_back();
+        }
+    }
+
+    /// Have each pattern let go of what it has read ahead of the sources whose
+    /// clocks have come to it, as they stand once time alone has moved one.
+    pub(super) fn let_go_of_the_passed(&mut self) {
+        if self.step_inputs.is_none() {
+            self.work_out_step_inputs();
+        }
+        self.each_pattern(SaseEngine::let_go_of_the_passed);
+    }
+
+    /// Call `follow` for each pattern, with the clocks of the types that it asks
+    /// for, as they stand between two calls.
+    fn each_pattern(&mut self, follow: impl Fn(&mut SaseEngine, &StepClocks<'_>)) {
         let seen_by = self
             .turns
             .as_deref()
@@ -1788,11 +1806,8 @@ impl Engine {
                     ..step_times!(self)
                 };
                 let clock_of = |step| times.of(name, step);
-                sase.end_runs_over(&StepClocks::new(&clock_of));
+                follow(sase, &StepClocks::new(&clock_of));
             }
-        }
-        if let Some(turns) = &mut self.turns {
-            turns.let_clocks_go_back();
         }
     }
 

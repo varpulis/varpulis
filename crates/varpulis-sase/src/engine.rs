@@ -1955,11 +1955,19 @@ impl SaseEngine {
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks));
         if let Some(ahead) = &mut self.ahead {
-            ahead.let_go(clocks);
+            ahead.follow(clocks);
         }
         if let Some(steps) = &self.steps {
             let over = |run: &Run| steps.is_over(run, clocks);
             self.kept.sort_out(steps.over_before(clocks), over);
+        }
+    }
+
+    /// Let go of what the pattern has read ahead of a source whose clock has come
+    /// to it: a host calls it when time alone has moved a clock.
+    pub fn let_go_of_the_passed(&mut self, clocks: &StepClocks<'_>) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.follow(clocks);
         }
     }
 
@@ -3580,21 +3588,9 @@ impl SaseEngine {
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
 
-        if let Some(ahead) = &mut self.ahead {
-            if ahead.goes_past(event.timestamp) {
-                let field = self.partition_by.as_deref();
-                let evaluator = self.evaluator.as_deref();
-                apart(evaluator, &mut || {
-                    ahead.meet(
-                        &event,
-                        clocks,
-                        &self.nfa,
-                        field,
-                        evaluator,
-                        |step, event| self.parts.may_take(step, event, evaluator),
-                    );
-                });
-            }
+        let ahead = self.ahead.as_mut();
+        if ahead.is_some_and(|ahead| ahead.has_to_ask(event.timestamp)) {
+            self.ask_ahead(&event, clocks);
         }
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
@@ -3627,16 +3623,27 @@ impl SaseEngine {
         if let Some(ahead) = &mut self.ahead {
             let refused = self.parts.has_read_some()
                 && ahead.is_refused(&event, |step| self.parts.has_refused(step));
-            if !refused && ahead.note(&event) {
-                let evaluator = self.evaluator.as_deref();
-                apart(evaluator, &mut || {
-                    ahead.sort_out(clocks, |step, event| {
-                        self.parts.may_take(step, event, evaluator)
-                    });
-                });
+            if !refused {
+                ahead.note(&event);
             }
         }
         self.hand_on(completed)
+    }
+
+    /// Have the pattern ask what it holds ahead of `event`, which it is to read,
+    /// as [`Ahead::has_to_ask`] says.
+    #[cold]
+    fn ask_ahead(&mut self, event: &SharedEvent, clocks: &StepClocks<'_>) {
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        let field = self.partition_by.as_deref();
+        let evaluator = self.evaluator.as_deref();
+        apart(evaluator, &mut || {
+            ahead.ask(event, clocks, &self.nfa, field, evaluator, |step, event| {
+                self.parts.may_take(step, event, evaluator)
+            });
+        });
     }
 
     /// Open the runs `event` starts in the partition `key` (among all runs
