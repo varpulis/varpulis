@@ -154,8 +154,8 @@ pub(crate) struct Ahead {
     read: u64,
     /// With how many of them it asks the clocks.
     asks_at: usize,
-    /// No event that it holds is after this one: the time of the latest that it
-    /// had read, when the clocks were last asked, or has read since.
+    /// No event that it holds is after this time: that of the latest that it held
+    /// when a clock last moved, or has read since.
     latest: Option<DateTime<Utc>>,
     /// Whether some of it is after the event at hand: a run that takes that one
     /// reads on.
@@ -514,6 +514,8 @@ impl Ahead {
         let at = Some(event.timestamp);
         let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
         self.let_go(clocks);
+        // It is not held yet, and can be after all that is.
+        self.latest = self.latest.max(at);
         self.sort(at, may_take);
         for step in &mut self.steps {
             if step.latest() > at {
@@ -541,6 +543,7 @@ impl Ahead {
     /// ([`Self::sort_out`]).
     #[inline]
     pub(crate) fn note(&mut self, event: &SharedEvent) -> bool {
+        debug_assert!(self.latest >= Some(event.timestamp));
         self.recent.push((self.read, Arc::clone(event)));
         self.read += 1;
         self.recent.len() >= self.asks_at
@@ -877,7 +880,7 @@ mod tests {
         clocks: [Option<i64>; 2],
         may_take: &impl Fn(usize, &SharedEvent) -> bool,
     ) {
-        let of = |ty: usize| clocks[ty].map(|secs| DateTime::from_timestamp(secs, 0).unwrap());
+        let of = |ty: usize| DateTime::from_timestamp((*clocks.get(ty)?)?, 0);
         let clocks = StepClocks::new(&of);
         if ahead.goes_past(event.timestamp) {
             ahead.meet(event, &clocks, nfa, field, None, may_take);
@@ -923,6 +926,26 @@ mod tests {
         assert_eq!(
             reads_on("A", 8, clocks),
             (false, vec![vec![], vec![(7, 0)]])
+        );
+    }
+
+    /// An event that comes behind others, all of them over, is held as any other: a
+    /// run that comes behind it reads on.
+    #[test]
+    fn an_event_behind_others_that_have_gone_is_found() {
+        let types = ["A", "B", "C", "D"];
+        let nfa = sequence(types.map(|ty| step(ty, None)).to_vec());
+        let mut ahead = ahead_of(&nfa);
+        let of_a = Some(7);
+        read(&mut ahead, (&nfa, None), &event("A", 0, 7), [of_a, None]);
+        read(&mut ahead, (&nfa, None), &event("C", 0, 4), [of_a, None]);
+        assert!(!ahead.reads_on);
+        read(&mut ahead, (&nfa, None), &event("B", 0, 3), [of_a, Some(3)]);
+        assert!(ahead.reads_on);
+        let of_the_third = ahead.steps[1].events.iter().map(|(when, _)| when.0);
+        assert_eq!(
+            of_the_third.map(|at| at.timestamp()).collect::<Vec<_>>(),
+            [4]
         );
     }
 

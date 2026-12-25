@@ -449,10 +449,12 @@ gives more alerts. An input in time order gives the same results at the same cal
 
 - What such a sequence reads for a step stays until the clocks of the steps before have
   passed it: at most 10,000 events for a step, and about 100,000 for all the steps of a
-  program. A small event takes about 1 KB of memory, and 200 bytes of a snapshot: a
-  program whose first sources are not read yet can hold 100 MB more, and its snapshot
-  20 MB. On a live stream, an idle grace (`Program::set_idle_grace`) lets go of what waits
-  for a quiet type.
+  program, besides the last 256 that each pattern has read. A small event takes about
+  1 KB of memory, and 200 bytes of a snapshot: a program whose first sources are not read
+  yet can hold 100 MB more, and its snapshot 20 MB. On a live stream, an idle grace
+  (`Program::set_idle_grace`) lets go of what waits for a quiet type.
+- A pattern whose first type is rare, or never comes, reads the condition of each later
+  step for each event of that step, as a partial match that waits there does.
 - Past those numbers, the earliest go. A run that comes from before one that has gone
   takes a later event, or finds none, and counts in `late_runs_cut`, a new count of
   `LossCounters`.

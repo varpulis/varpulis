@@ -1191,6 +1191,11 @@ fifteen minutes behind the uploads, each alert comes with its login.
   the earliest go. A run that comes from before one that has gone takes a later
   one, if any, and counts in
   [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
+- Besides these 100,000, each pattern keeps the last 256 events that it read (319
+  at the most), and an event that several patterns keep is in memory once.
+- A pattern whose first type never comes, or comes less than once in 256 of the
+  events that it reads, reads the condition of each later step for each event of
+  that step, as a run that waits there does.
 - Each source is taken to be in its own order. An event that comes behind a later
   one of its own type finds what is still there, so it can have a later partner
   than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
