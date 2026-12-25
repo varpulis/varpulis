@@ -513,6 +513,17 @@ impl EventParts {
         self.waits
     }
 
+    /// [`Self::read_before_runs`] and [`Self::end_pass`] for an event that
+    /// finds no run: no condition is read for it but the start's, and what
+    /// was read for the event before is not its own.
+    #[inline]
+    pub(crate) fn pass_without_runs(&mut self) {
+        if self.waits {
+            self.generation += 1;
+            self.marked.clear();
+        }
+    }
+
     /// The pass over the runs is over: a condition read from here on (a
     /// start) may not have been read before. Nothing to do in a release
     /// build.

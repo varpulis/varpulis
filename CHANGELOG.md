@@ -438,6 +438,13 @@ The name that a message suggests in the place of an unknown one is the closest
 by the number of characters that change, whatever bytes they take: `duree`
 suggests `durée`.
 
+### Changed: an event costs a pattern less where nothing of it is open
+
+An event that comes while a pattern has no partial match open, or none for the
+event's key, can only start one, and the rest of the pattern's work is left out.
+With eighty rules over two types and nothing open, an event takes 30 % fewer
+instructions; 25 % fewer where the rules are read by key. No result changes.
+
 ### Changed (breaking): what a sequence has read is still there for a source that lags
 
 A sequence whose steps each take one event gives the matches of time order whichever
