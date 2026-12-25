@@ -140,8 +140,10 @@ pub struct SaseEngine {
     /// BP-01: Backpressure strategy
     backpressure: BackpressureStrategy,
     /// Cumulative count of runs dropped due to backpressure: those not opened
-    /// at the cap, and those that gave their place there while how late their
-    /// events came alone kept them open, for a step they waited for.
+    /// at the cap, and those that gave their place there while an event they
+    /// waited for could still come: at once where how late their events came alone
+    /// kept them open, or where more are awaited than the cap over all the keys
+    /// allows; the others as such an event comes.
     pub total_runs_dropped: u64,
     /// Cumulative count of runs evicted due to backpressure.
     pub total_runs_evicted: u64,
@@ -1818,10 +1820,12 @@ impl SaseEngine {
     /// the latest time read of any type.
     ///
     /// At the run cap, runs the latest time read has passed make room for a
-    /// new one, an eighth of them at a time, the earliest deadlines first;
-    /// and under `partition by`, whose keys each have a cap of their own for
-    /// the other runs, no more than one cap of them stay in all. The host
-    /// sets it once the pattern has its modes.
+    /// new one: those that are over, and an eighth at a time of those whose next
+    /// event is not on its way, the earliest deadlines first. The others are
+    /// awaited: the type that they wait for lags behind the pattern's clock. Under
+    /// `partition by`, whose keys each have a cap of their own for the other runs,
+    /// no more than one cap of the runs past it stay in all, the awaited ones
+    /// among them. The host sets it once the pattern has its modes.
     ///
     /// A pattern that is a sequence of steps, each of one event, with absences at
     /// its end or none, holds what it has read for a step, or that such an absence
@@ -1973,7 +1977,7 @@ impl SaseEngine {
     /// moved it): what the clock has passed is over, whenever the pattern
     /// next sorts its runs out, and what it has read ahead of that clock goes.
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
-        self.keep_the_passed(None, Some(clocks));
+        self.keep_the_passed(None, Some(clocks), false);
         if let Some(ahead) = &mut self.ahead {
             ahead.follow(clocks);
         }
@@ -2386,6 +2390,7 @@ impl SaseEngine {
     ///
     /// Then the runs kept past their end are opened to the event
     /// ([`Self::open_kept`]).
+    #[inline]
     fn cleanup_before(
         &mut self,
         event: &varpulis_core::Event,
@@ -2512,12 +2517,30 @@ impl SaseEngine {
     /// there: left where they were ([`Self::sweep`]), opened or moved on by an
     /// event behind the clock, put back for one ([`Self::list_again`]), and
     /// those a restore brings back.
-    fn keep_the_passed(&mut self, key: Option<&PartitionKey>, clocks: Option<&StepClocks<'_>>) {
+    ///
+    /// `awaited_stay`: those that are awaited ([`Steps::awaited_from`]) stay where
+    /// they are. They make no room at the cap of a pattern without partitions,
+    /// which counts them here and there alike: the next late event would only have
+    /// to put them back.
+    fn keep_the_passed(
+        &mut self,
+        key: Option<&PartitionKey>,
+        clocks: Option<&StepClocks<'_>>,
+        awaited_stay: bool,
+    ) {
         self.plan_kept();
+        let read = self.read_past();
         let (Some(steps), Some(own)) = (&self.steps, self.watermark) else {
             return;
         };
-        let leaves = |run: &mut Run| is_passed(run, steps, own);
+        let awaited = clocks.zip(read).filter(|_| awaited_stay);
+        let to = |state: usize| {
+            let awaited = awaited.map(|(clocks, read)| steps.awaited_from(state, read, clocks));
+            awaited.map_or(own, |from| from.min(own))
+        };
+        let leaves = |run: &mut Run| {
+            is_passed(run, steps, own) && run.is_timed_out_event_time(to(run.current_state))
+        };
         let kept = &mut self.kept;
         let mut keep = |run: Run, key: Option<&PartitionKey>| {
             if clocks.is_none_or(|clocks| !steps.is_over(&run, clocks)) {
@@ -2531,7 +2554,7 @@ impl SaseEngine {
             }
             if let Some(index) = self.run_index.as_mut() {
                 // Each waits for a step.
-                index.expire_event_time(own, |run| keep(run, None));
+                index.expire_event_time(to, |run| keep(run, None));
             }
             return;
         }
@@ -2545,7 +2568,7 @@ impl SaseEngine {
                 leave(run);
             }
             if let Some(index) = partition.index.as_mut() {
-                index.expire_event_time(own, leave);
+                index.expire_event_time(to, leave);
             }
             !partition.is_empty()
         };
@@ -2571,6 +2594,7 @@ impl SaseEngine {
     /// the end of one: the runs that wait for more than one plain step
     /// ([`KeptRuns::take_unfiled`]). They leave it again where the clock next
     /// ends runs.
+    #[inline(never)]
     fn open_kept(&mut self, event: &varpulis_core::Event, clocks: &StepClocks<'_>) {
         if self.kept.is_due() {
             self.sort_out_the_kept(clocks);
@@ -2639,6 +2663,7 @@ impl SaseEngine {
     /// Count the runs that made room at a bound and that waited for `event`, which
     /// comes behind the pattern's clock: it may be for one of them
     /// ([`LetGo::lost`]).
+    #[cold]
     fn count_the_lost(&mut self, event: &varpulis_core::Event, clocks: &StepClocks<'_>) {
         let (Some(steps), Some(own)) = (&self.steps, self.read_past()) else {
             return;
@@ -2716,7 +2741,7 @@ impl SaseEngine {
         self.drop_refused_runs();
         self.restore_what_waits();
         self.rebuild_deadlines();
-        self.keep_the_passed(None, None);
+        self.keep_the_passed(None, None, false);
         // Those that are over go before the others are counted against the cap.
         self.kept.sort_out_next();
         // What the runs of before waited for, and how far behind it came.
@@ -4212,7 +4237,7 @@ impl SaseEngine {
         completed: &mut Vec<Completed>,
     ) -> bool {
         if self.leaves_the_passed(clocks).is_some() || self.behind_from.is_some() {
-            self.keep_the_passed(key, Some(clocks));
+            self.keep_the_passed(key, Some(clocks), key.is_none());
         }
         loop {
             let (held, kept) = match key {
@@ -5923,11 +5948,14 @@ impl SaseEngine {
         // IDX-02: parked runs have no pending negation to confirm; expiring
         // them is all the watermark does, in deadline order.
         if let Some(index) = self.run_index.as_mut() {
-            index.expire_event_time(watermark, |run| {
-                if stays(&run) {
-                    self.kept.insert(run, None);
-                }
-            });
+            index.expire_event_time(
+                |_| watermark,
+                |run| {
+                    if stays(&run) {
+                        self.kept.insert(run, None);
+                    }
+                },
+            );
         }
 
         // Partitioned runs: only the partitions holding a run whose deadline
@@ -5967,12 +5995,15 @@ impl SaseEngine {
                 // IDX-03: as for the non-partitioned index, expiring is all
                 // the watermark does to parked runs.
                 if let Some(index) = partition.index.as_mut() {
-                    index.expire_event_time(watermark, |run| {
-                        release(deadlines, &run);
-                        if stays(&run) {
-                            self.kept.insert(run, Some(key.clone()));
-                        }
-                    });
+                    index.expire_event_time(
+                        |_| watermark,
+                        |run| {
+                            release(deadlines, &run);
+                            if stays(&run) {
+                                self.kept.insert(run, Some(key.clone()));
+                            }
+                        },
+                    );
                 }
                 if partition.is_empty() {
                     self.partitioned_runs.remove(&key);

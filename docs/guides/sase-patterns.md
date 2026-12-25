@@ -1116,7 +1116,8 @@ that reads a stream, it is the slowest clock of the input types feeding that
 stream, less what the streams on the way hold back, as for an
 [absence](../language/operators.md#absence-not-b). What is read of another type
 alone does not end the run. So the events of a source that lags behind those of
-the earlier steps find the runs that wait for them, however far behind they are.
+the earlier steps find the runs that wait for them, however far behind they are,
+while the pattern holds fewer runs than its maximum (below).
 
 ```vpl
 stream Exfiltration = Login as l
@@ -1169,20 +1170,36 @@ a login stamped 10:25 has been read by then.
   comes late by that time. Nothing bounds how far behind their sources those
   events are dated, so no source says when they have all come, and no idle grace
   moves that clock.
-- Runs that wait for a rare type stay open, and count against the pattern's
-  maximum of [10,000](../language/syntax.md#conditions-without-a-value). Those
-  that wait for a type never read do too, up to that maximum, on a live stream
-  without an idle grace. In `A -> B -> C`, where the Bs lag or never come, the
-  runs that the As start wait so: `.within()` with an idle grace, or `max_runs`,
-  bounds what they hold. Where a new run would go past it, room is made among
-  the runs that wait for a step and whose deadline the latest time read of any
-  type, less the pattern's `.watermark()`, has passed: an eighth of them go at
-  a time, the earliest deadlines first. Before them go the waits of an absence,
-  or of a closure that ends the pattern, whose deadline the clock has passed and
-  that wait on for a slow key: each gives its match then. With `partition by`,
-  each key has a maximum of its own. Over all the keys, the runs that wait for a
-  step past their deadline are at most as many, and so are the waits that wait on
-  past theirs: beyond that, those with the earliest deadlines go, these with
+- Runs that wait for a source that lags, or for a rare type, stay open, and count
+  against the pattern's maximum of
+  [10,000](../language/syntax.md#conditions-without-a-value). Those that wait for a
+  type never read do too, up to that maximum, on a live stream without an idle
+  grace. In `A -> B -> C`, where the Bs lag or never come, the runs that the As
+  start wait so: `.within()` with an idle grace, or `max_runs`, bounds what they
+  hold. Where the uploads of the rule above are read fifteen minutes behind, a
+  login that no upload follows keeps its run for twenty-five: at seven such logins
+  a second, that is more than 10,000 runs.
+- At its maximum a pattern lets go first of the runs that nothing can complete any
+  more, then of those past their `within` whose next event is not on its way, an
+  eighth of them at a time, the earliest deadlines first. A run is past its
+  `within` here once the latest time read of any type, less the pattern's
+  `.watermark()`, has passed its deadline. Its next event is on its way when the
+  type it waits for comes behind that time, and the deadline is no further behind
+  it than that type was, the last time an event of it moved its clock. Where a type
+  comes in time and seldom, or has fallen silent, the runs that wait for it make
+  room. Where a source lags so far that all of them are awaited, the pattern opens
+  no new run.
+- Each run that is not opened, and each that is let go of and whose event then
+  comes, counts in `runs_dropped`. That event can be for another of the runs that
+  were let go of with it: they count together, once.
+- Before all these go the waits of an absence, or of a closure that ends the
+  pattern, whose deadline the clock has passed and that wait on for a slow key:
+  each gives its match then.
+- With `partition by`, each key has a maximum of its own. Over all the keys, the
+  runs that wait for a step past their deadline are at most as many: they make
+  room in the same way, and where more than that are awaited, those with the latest
+  deadlines go too, and count at once. The waits that wait on past theirs are at
+  most as many as well: beyond that, those with the earliest deadlines go, with
   their match.
 
 A sequence whose steps each take one event gives the matches of time order
@@ -1241,7 +1258,8 @@ it if its deadline has passed.
   tells of either. Nothing stays under `VARPULIS_SASE_TIME=processing`.
 
 A program put back from a snapshot finds what the one that never stopped finds
-while the program holds fewer than 100,000 events.
+while the program holds fewer than 100,000 events, and each pattern fewer runs than
+its maximum.
 
 Where one source lags behind another, five forms can also find other matches than
 the same events in time order:
@@ -1462,7 +1480,8 @@ two never builds one. A snapshot records which indexes were on, and a restore
 puts them back. In event time, a program restored from a snapshot this
 version writes gives what the program that never stopped gives, under any
 budget: the same matches, in the same order, and the same counts, whether
-it was just compiled or went on past the snapshot. Under
+it was just compiled or went on past the snapshot, while the pattern holds fewer
+runs than [its maximum](../language/syntax.md#conditions-without-a-value). Under
 processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the wall
 clock, and a restore can give other matches. `VARPULIS_SASE_INDEX=1` forces
 the index, `0` disables it.

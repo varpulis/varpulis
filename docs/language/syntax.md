@@ -456,12 +456,12 @@ rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
 A pattern holds at most 10,000 open runs, for each key with
-`.partition_by()`, unless its host sets another number. Past it, each run
-it does not open counts in `runs_dropped`: the match that run would have
-led to is not found. A run past its `within` that still waits for a step
-gives its place first, and counts nowhere, unless only the lag of its own
-events kept it open: its match could still come, and it counts in
-`runs_dropped` too ([Timeout
+`.partition_by()`, unless its host sets another number. At that number it
+lets go first of the runs that nothing can complete any more, then of those
+past their `within` whose next event is not on its way. Where a source lags
+so far that all of them are awaited, it opens no new run. Each run that is
+not opened, and each that is let go of and whose event then comes, counts in
+`runs_dropped`: the match it would have led to can be missing ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
 others counts in `timer_periods_skipped`. Two counters stay at 0 under
@@ -585,8 +585,11 @@ In event time, a program restored from a snapshot gives what the program
 that never stopped gives: the same results, in the same order, and the same
 counts. This holds for a program just compiled and for one that went on past
 the snapshot, while the budget of each input event lasts. Where it runs out,
-it can do so at another run in each of the two, and each counts the cut. A
-snapshot keeps the runs in the order the engine created them, with their
+it can do so at another run in each of the two, and each counts the cut. It
+holds while no pattern is at its maximum of open runs, too: a restored program
+learns within a few events how far behind each source comes, so it can let go
+of other runs there, and one that was let go of before the snapshot counts no
+more. A snapshot keeps the runs in the order the engine created them, with their
 start, their deadline and the time of each event they hold to the nanosecond.
 A window keeps its times to the nanosecond too, and a join the clock of each
 source and each key's events in the order it took them. This holds for the
