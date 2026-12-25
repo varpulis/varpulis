@@ -149,6 +149,8 @@ fn statement<'p>(
                 let written = key.at.and_then(|at| op_spans.get(at));
                 given::check_key(v, key, written.copied().unwrap_or(span));
             }
+            // The events that the first operator gets: of a join, its matches.
+            let matched = reads.gets.first().cloned().map(Reads::Event);
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
                 let at = At::of(reads).left_out_when(is_off).over(&events);
@@ -231,6 +233,12 @@ fn statement<'p>(
                             }
                         }
                     }
+                }
+                // `.on()` is read on no event, and its fields are those of the
+                // sources: what they are declared says how the keys are read
+                // ([`super::join::key_time`]).
+                if let (StreamOp::On(on), Some(matched)) = (op, &matched) {
+                    on_keys(v, on, At::of(matched));
                 }
                 match op {
                     StreamOp::Aggregate(items) => {
@@ -574,6 +582,20 @@ fn operation(
             format!("`{}` has no value: {}", args::render(e), why(op, &l, &r)),
             WITHOUT_A_VALUE.to_string(),
         );
+    }
+}
+
+/// [`on_times`] of each equality of `on`, the condition of a join, read on its
+/// match.
+fn on_keys(v: &mut Validator, on: &Expr, matched: At<'_, '_>) {
+    let Expr::Binary { op, left, right } = on else {
+        return;
+    };
+    if *op == BinOp::And {
+        on_keys(v, left, matched);
+        on_keys(v, right, matched);
+    } else {
+        on_times(v, (left, *op, right), matched);
     }
 }
 

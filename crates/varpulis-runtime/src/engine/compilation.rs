@@ -376,6 +376,7 @@ impl Engine {
                 .with_join_type(join_type)
                 .with_second_names(second_names)
                 .with_carried_names(&carried)
+                .with_key_time(varpulis_core::validate::join::key_time(ops))
                 .with_delay(delay)
                 .with_lateness(late_by);
             Some(match lag {
