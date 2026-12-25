@@ -459,7 +459,8 @@ Absences at the end of such a sequence are judged the same way
 id == o.id`, an ack read before the order that it answers cancels that order as it
 comes, and the alert of an order that no ack answers comes with the order, where its
 deadline has passed by then. Where the orders lag, such a rule raises those that no ack
-answers, and no other.
+answers, and no other. What an absence forbids can come from several sources
+(`merge()`), one behind another.
 
 - What such a sequence reads for a step, or for an absence at its end, stays until the
   clocks of the steps before have passed it: about 100,000 events for a program, and

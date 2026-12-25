@@ -1203,7 +1203,10 @@ it if its deadline has passed.
   times for 100 rules, five and a half for a thousand. Past the bound, the earliest
   go. A run that comes from before one that has gone takes a later one, if any, or
   gives the alert of its absence if none of the rest cancels it, and counts in
-  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under an
+  idle grace, what waits for a type that is silent for longer goes too. An absence
+  that forbids what a `merge()` gives keeps it until the slowest of its sources has
+  passed it, so until the grace where one of them falls silent.
 - An event that several patterns keep counts for each of them, and is in memory
   once.
 - A pattern whose first type never comes, comes less than once in 256 of the
@@ -1215,12 +1218,14 @@ it if its deadline has passed.
   held, some 20 million instructions.
 - In one call, the event of a source that lagged can take as long as the kept
   events would have taken one by one.
-- Time order is what you get where the type of each step comes from one source. A
-  step on `merge(B, D)`, or on the results of another sequence without a key, can
-  have another partner than in time order.
+- Time order is what you get where the type of each step after the first comes
+  from one source. A later step on `merge(B, D)`, or on the results of another
+  sequence without a key, can have another partner than in time order. The first
+  step, and what an absence at the end forbids, can come from several.
 - Each source is taken to be in its own order. An event that comes behind a later
   one of its own type finds what is still there, so it can have a later partner
-  than in time order, and an absence that follows is judged from that one. A
+  than in time order, and an absence that follows is judged from that one, or
+  give the alert of an absence that was answered: nothing counts either. A
   `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
   sequence or on the one that the step reads, keeps the right one for it. A run
   takes the first event after its last among those read, and does not go back for

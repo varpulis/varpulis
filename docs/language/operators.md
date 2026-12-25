@@ -455,8 +455,28 @@ Where the orders are read behind their acks, an `Ack` stays until the clock of
 `Order` has passed it, and cancels the order that it answers when that one comes.
 The alert of an order that no `Ack` answers comes with the order, if its deadline
 has passed by then. So a rule gives the same alerts however far behind one another
-its sources are read, where each source comes in its own order. [Timeout
-Handling](../guides/sase-patterns.md#timeout-handling) says how much stays.
+its sources are read, where each source comes in its own order, for as much as
+stays: 10,000 acks and, under an idle grace, as long as the source of the orders is
+not silent for longer than that ([Timeout
+Handling](../guides/sase-patterns.md#timeout-handling)). Where it can be cut off
+for longer, or an order can come behind others, as where several sites send theirs,
+give the stream of the orders a `.watermark()` as long:
+
+```vpl
+stream Orders = Order
+    .watermark(out_of_order: 15m)
+
+pattern Unanswered = Orders as o
+    -> NOT Ack where id == o.id
+    within 10m
+
+stream Alerts = Unanswered
+    .emit(id: o.id)
+```
+
+The acks stay fifteen minutes longer for them, and no alert comes later for it.
+Without it, the alert of such an order comes though its ack was read, and nothing
+counts it.
 
 After a closure, the deadline gives the matches the [emission
 mode](#emission-mode-how-matches-are-produced) says, as a step after the closure

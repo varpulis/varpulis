@@ -91,8 +91,8 @@ pub struct ReadAhead<E> {
 }
 
 /// The room that the patterns of one engine share for what they have read ahead
-/// of a source that lags: 100,000 events between them, whether a step is known to
-/// take them or not, and 10,000 for a step.
+/// of a source that lags: 100,000 events between them, whether a step or an
+/// absence is known to read them or not, and 10,000 for one of these.
 ///
 /// Once they hold more, a step that has more than an equal part of it, one for each
 /// step of a pattern that holds more than a few, lets its earliest events go when
@@ -592,7 +592,8 @@ impl Ahead {
         let is_time = self.read > self.asks_at;
         let at = Some(event.timestamp);
         if self.latest > at {
-            // A run reads on from an event of a step but the last.
+            // A run reads on from an event that it takes for a step, the last one
+            // where absences follow it.
             return is_time || self.takes.iter().any(|(ty, _)| *ty == event.event_type);
         }
         self.latest = at;
@@ -622,9 +623,9 @@ impl Ahead {
     }
 
     /// The pattern is to read `event`, which comes behind some that it holds. A run
-    /// that takes it for a step but the last (`may_take`, by state) reads on: what
-    /// the clocks have passed goes, and what is after the event is sorted by step
-    /// and filed.
+    /// that takes it for a step (`may_take`, by state), the last one where absences
+    /// follow it, reads on: what the clocks have passed goes, and what is after the
+    /// event is sorted by step, then by absence, and filed.
     fn meet(
         &mut self,
         event: &SharedEvent,
@@ -756,7 +757,8 @@ impl Ahead {
         });
     }
 
-    /// The type of each step that can hold events, in their order.
+    /// The type of each step, then of each absence, that can hold events, in the
+    /// order of the pattern.
     pub(crate) fn types(&self) -> impl Iterator<Item = &str> {
         self.steps.iter().map(|step| &*step.ty)
     }
@@ -841,8 +843,9 @@ impl Ahead {
                 step = MOST,
                 program = SHARED,
                 "a run comes further behind than what its pattern has room to keep for it: at \
-                 most this many events for a step and for a program. Past them the earliest \
-                 leave: such a run counts in `late_runs_cut`, and may miss its match"
+                 most this many events for a step or an absence, and for a program. Past them \
+                 the earliest leave: such a run counts in `late_runs_cut`, and may miss its \
+                 match, or give the alert of an absence that was answered"
             );
         });
     }
