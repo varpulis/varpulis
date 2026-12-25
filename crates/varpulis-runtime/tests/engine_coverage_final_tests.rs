@@ -941,13 +941,8 @@ fn emit_with_expression() {
 // 44. .filter() is refused, and .where() is the spelling that works
 // ===========================================================================
 
-/// This test used to assert the alias — that `.filter(x > 5)` loaded and
-/// behaved as `.where(x > 5)` — which is exactly the behaviour `varpulis
-/// check` refused with E090. The engine and the validator disagreed, and the
-/// disagreement rejected programs that ran correctly.
-///
-/// They now agree, and the test asserts the agreement rather than one side
-/// of it.
+/// The engine refuses it as `varpulis check` does (E090), and the test
+/// asserts the agreement rather than one side of it.
 #[test]
 fn filter_is_refused_and_where_is_the_spelling_that_works() {
     let program = parse(

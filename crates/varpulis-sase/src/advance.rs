@@ -562,12 +562,8 @@ pub(crate) enum RunAdvanceResult {
 ///
 /// A negated step is entered by *arriving at it*, not by consuming an event —
 /// "B did not follow" is decided by time passing, and time passing produces no
-/// event to advance on. The constraint used to be registered inside the
-/// transition loop, which only runs when the next event arrives, so a run
-/// waiting for an absence sat at the preceding state with no pending negation
-/// and was discarded by the deadline sweep. The absence could never be
-/// observed, because observing it required the very event whose non-arrival
-/// was the point.
+/// event to advance on. So the constraint is registered as the run arrives,
+/// not at the next event, whose non-arrival is the point.
 ///
 /// Returns true when a negation was entered.
 pub(crate) fn enter_negation_if_next(nfa: &Nfa, run: &mut Run) -> bool {

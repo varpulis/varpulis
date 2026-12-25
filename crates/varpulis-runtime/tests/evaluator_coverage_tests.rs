@@ -1835,12 +1835,8 @@ fn method_call_nested_field_access() {
 }
 
 // =============================================================================
-// Mixed int/float ordered comparison (audit Phase 0 regression).
-//
-// Before the fix, `<=`/`>=` only had (Int,Int)/(Float,Float) arms, so an
-// integer field compared against a float threshold returned None → the filter
-// treated it as false → the event was silently dropped. `<`/`>` had the mixed
-// arms, so the same threshold with `>` vs `>=` gave opposite results.
+// Mixed int/float ordered comparison: `<=`/`>=` compare an integer field with
+// a float threshold, as `<`/`>` do.
 // =============================================================================
 
 #[test]
@@ -1872,7 +1868,7 @@ fn where_le_int_field_vs_float_threshold_keeps_event() {
 #[test]
 fn where_ge_int_field_below_float_threshold_drops_event() {
     // Correctness the other direction: a value that genuinely fails the
-    // comparison is still filtered out (the fix must not pass everything).
+    // comparison is filtered out.
     let code = r"
         stream S = Reading
             .where(temperature >= 98.6)
@@ -1889,10 +1885,8 @@ fn where_ge_int_field_below_float_threshold_drops_event() {
 
 #[test]
 fn int_add_overflow_does_not_panic() {
-    // `x + 1` with x == i64::MAX previously panicked in overflow-checked builds
-    // (a worker-crashing DoS reachable from event data). Now the overflow
-    // yields None, the filter treats it as false and drops the event, and no
-    // panic occurs.
+    // `x + 1` with x == i64::MAX has no value: the filter treats it as false
+    // and drops the event, and no panic occurs.
     let code = r"
         stream S = E
             .where(x + 1 > 0)

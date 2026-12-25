@@ -1,8 +1,7 @@
 //! `.process()` and `emit`: a VPL function called per event, its arguments
 //! evaluated as expressions, its result emitted with the fields the program
-//! names. The programs here are inline — the shipped example that used to
-//! exercise the same path was a web demo and went with the platform
-//! (ADR-008); every shipped `.vpl` is still loaded by `examples_e2e`.
+//! names. The programs here are inline; every shipped `.vpl` is loaded by
+//! `examples_e2e`.
 
 mod common;
 

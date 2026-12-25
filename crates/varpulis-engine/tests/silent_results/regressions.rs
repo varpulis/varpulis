@@ -1694,8 +1694,7 @@ fn text_functions_count_characters_and_do_not_quote() {
     assert_eq!(value("substring(\"héllo\", 3)"), serde_json::json!("lo"));
 }
 
-/// An array literal with an element that has no value has none: it used to
-/// drop the element (M23, on the PR D list), so `[zz, 1]` had one item.
+/// An array literal with an element that has no value has none (M23).
 #[test]
 fn an_array_with_an_element_without_value_has_none() {
     assert!(!has_value("[zz, 1]"));

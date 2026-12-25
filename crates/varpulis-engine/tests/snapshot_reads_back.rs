@@ -493,7 +493,7 @@ fn left_as_it_was(source: &str, program: &mut Program) {
 }
 
 #[test]
-fn a_document_nested_ten_thousand_levels_deep_is_refused() {
+fn a_json_snapshot_nested_ten_thousand_levels_deep_is_refused() {
     on_small_stack(|| {
         let document = document_with_variable(5_000);
         let mut program = compile(WINDOW);

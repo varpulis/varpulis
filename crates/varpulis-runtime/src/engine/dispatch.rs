@@ -661,7 +661,7 @@ pub(crate) struct WindowCloser {
     /// merges can. The load refuses this stream below a count window of
     /// more than one event whose events go on (E017). A pass takes this
     /// stream no further than that while they have closes due, and not at
-    /// all past a `None` ([`pass::reach`]).
+    /// all past a `None` ([`Engine::step_reach`]).
     above: Box<[(usize, Option<Duration>)]>,
     /// How far past when one of its closes is due, at the least, what that
     /// close gives can make a close of a stream below it due: for each

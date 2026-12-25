@@ -25,8 +25,7 @@ description = "Core types and AST for VPL"
 #
 # `Event` has the events a match is made of beside its fields, which its
 # methods alone read (`constructible_struct_adds_private_field`): an event is
-# built by `Event::new` and the constructors beside it, and no longer by a
-# literal.
+# built by `Event::new` and the constructors beside it, not by a literal.
 #
 # Items that nothing calls are gone: the modules `security` and `pagination`
 # with what they held (`module_missing`, `struct_missing`, `function_missing`,

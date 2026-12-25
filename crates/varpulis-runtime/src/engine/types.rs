@@ -1379,14 +1379,9 @@ impl WindowType {
 
 /// Where one `.emit()` item's value comes from.
 ///
-/// The two used to be collapsed into a single `String`, with the runtime
-/// guessing: look the name up as a field, and if it is missing, emit the name
-/// itself as a string. So `.emit(severity: "critical")` on an event carrying a
-/// field called `critical` emitted that field's value, and `.emit(k: k)` where
-/// `k` was absent emitted the literal `"k"`. Which of the two you got depended
-/// on the event's shape at runtime, and adding an unrelated arithmetic item to
-/// the same `.emit()` moved the whole thing onto the expression path and
-/// changed the answer again.
+/// A quoted string and a field name are told apart at load, whatever the
+/// event holds: `.emit(severity: "critical")` gives the text `critical`, and
+/// `.emit(k: k)` gives the field `k`, or nothing where the event has none.
 #[derive(Debug, Clone)]
 pub enum EmitSource {
     /// `.emit(out: field)` — copy the named field. Absent field, absent output.

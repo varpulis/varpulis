@@ -1590,8 +1590,8 @@ mod tests {
     }
 
     /// A source the join has no key for is never keyed by a field guessed
-    /// from its events: they used to join on the first of `symbol`, `key`,
-    /// `id`, `user_id` and `order_id` they carried (H34).
+    /// from its events, as `symbol`, `key`, `id`, `user_id` or `order_id`
+    /// (H34).
     #[test]
     fn a_source_with_no_key_is_not_keyed_by_a_guessed_field() {
         let sources = vec!["A".to_string(), "B".to_string()];

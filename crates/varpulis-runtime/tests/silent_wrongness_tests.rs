@@ -1,22 +1,19 @@
-//! Constructs that used to parse, validate, execute, and return a silently
-//! wrong answer.
+//! Constructs that could load, run, and return a wrong answer without a word.
 //!
-//! Every test here was written against the *unfixed* engine and observed to
-//! fail there. For a detection product a wrong answer is a missed or fabricated
-//! alert, and silence is what makes it lethal — so the rule applied throughout
-//! is: refuse to compile rather than compute a wrong answer, and where refusing
-//! would break a legitimate program, implement the construct properly.
+//! For a detection product a wrong answer is a missed or fabricated alert, and
+//! silence is what makes it lethal — so the rule applied throughout is: refuse
+//! to compile rather than compute a wrong answer, and where refusing would
+//! break a legitimate program, implement the construct properly.
 //!
-//! Cases, in the order of the audit:
+//! Cases:
 //!
-//! 1. `sum(<expression>)` aggregated a phantom field named `"value"`.
-//! 2. `.partition_by(<anything but a bare identifier>)` was discarded.
-//! 3. `==` was type-strict while `<`/`>` coerced, and SASE disagreed with
-//!    `.where()`.
-//! 4. `.emit(field: "literal")` could be replaced by a same-named field value.
-//! 5. `.not(EventType)` invalidated runs in every partition.
-//! 6. Kleene closures truncated at 20 events in silence.
-//! 7. `.concurrent()` was a no-op that still allocated a thread pool.
+//! 1. `sum(<expression>)` sums the expression.
+//! 2. `.partition_by(<anything but a field>)` is refused.
+//! 3. `==` coerces as `<`/`>` do, and SASE agrees with `.where()`.
+//! 4. `.emit(field: "literal")` gives the literal.
+//! 5. `.not(EventType)` invalidates the runs of its partition alone.
+//! 6. A Kleene closure lists twenty events and says when there are more.
+//! 7. `.concurrent()` is refused.
 
 mod common;
 
@@ -65,9 +62,7 @@ fn f(e: &Event, name: &str) -> Option<Value> {
 
 #[test]
 fn sum_of_an_expression_sums_the_expression() {
-    // sum(price * quantity) = 10*2 + 20*3 = 80. The unfixed compiler yielded
-    // `None` for the field name and `aggregation.rs` then read a phantom field
-    // called "value", returning 0.0.
+    // sum(price * quantity) = 10*2 + 20*3 = 80.
     let program = r"
         event Trade:
             price: float
@@ -203,7 +198,7 @@ fn shipped_example_10_computes_a_real_vwap() {
 }
 
 // ===========================================================================
-// 2. .partition_by(<non-identifier>) was silently discarded
+// 2. .partition_by() reads a field, or the program is refused
 // ===========================================================================
 
 #[test]
@@ -736,12 +731,6 @@ fn concurrent_is_refused_with_the_alternative_named() {
 }
 
 /// The engine refuses `.filter()`, agreeing with `varpulis check`.
-///
-/// It used to compile `.filter(expr)` as an alias for `.where(expr)` while the
-/// validator refused the same program with E090. A program that fails `check`
-/// and then runs correctly is a different failure from one that passes `check`
-/// and then does not, but both are the two halves disagreeing, and this one
-/// stopped valid programs from shipping.
 ///
 /// Refused rather than blessed because the name is taken: `arr.filter(x =>
 /// cond)` is a documented array builtin, and `StreamOp::Filter` is still

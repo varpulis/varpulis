@@ -2420,8 +2420,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         }),
         // `round(x)`: the nearest integer, a half away from zero.
         // `round(x, n)`: a float, to `n` decimals from 0 to 15, a half away
-        // from zero as `x * 10^n` is computed. The second argument used to
-        // be ignored.
+        // from zero as `x * 10^n` is computed.
         "round" if args.len() == 2 => {
             let decimals = usize::try_from(b?.as_exact_int()?).ok()?;
             let scale = POWERS_OF_TEN.get(decimals)?;
@@ -3612,10 +3611,9 @@ fn eval_inner(
         // Logic is two-valued, as in a `->` sequence step (varpulis-sase's
         // `eval_predicate`): an operand that yields no boolean, typically a
         // condition on a field the event does not carry, counts as false, and
-        // `and`/`or` stop at the first operand that decides. Propagating "no
-        // value" instead made `a == "x" or ends_with(b, "y")` miss every event
-        // without a `b`, and the same predicate answer differently in
-        // `.where()` and in a sequence step.
+        // `and`/`or` stop at the first operand that decides: `a == "x" or
+        // ends_with(b, "y")` takes an event without a `b`, and a predicate
+        // answers alike in `.where()` and in a sequence step.
         Expr::Binary {
             op: op @ (BinOp::And | BinOp::Or | BinOp::Xor),
             left,
@@ -3724,8 +3722,8 @@ fn eval_inner(
             // A condition that is not `true` or `false` (a field the event
             // does not carry, a division by zero, null) decides neither
             // branch: the `if` has no value, as a `.where()` has none for
-            // it. Taking `else` made `if errors / total > 0.05 then "alert"
-            // else "ok"` say "ok" for a total of 0.
+            // it. So `if errors / total > 0.05 then "alert" else "ok"` has
+            // none for a total of 0.
             pay_steps(1)?;
             let holds = eval_ref(cond, event, ctx, functions, bindings)?.as_bool()?;
             if holds {

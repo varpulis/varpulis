@@ -133,7 +133,7 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
 
 /// A timer's period and first delay are read once, at load: a duration
 /// literal, a `const` that holds one, or arithmetic on them. Anything else
-/// used to be replaced by one second, or dropped, with a log line.
+/// is refused.
 fn check_timer(decl: &TimerDecl, span: Span, out: &mut Vec<Diagnostic>) {
     const FORMS: &str =
         "a duration literal (`5s`, `1m`), a `const` that holds one, or arithmetic on them";

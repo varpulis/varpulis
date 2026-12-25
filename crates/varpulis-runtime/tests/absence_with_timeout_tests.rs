@@ -4,20 +4,16 @@
 //! one `.not()` cannot express, because `.not()` cancels an in-flight run when
 //! the forbidden event *arrives*.
 //!
-//! The grammar has always had `-> NOT B where …` in a `pattern` declaration.
-//! It parsed, compiled, and emitted nothing, for four separate reasons:
+//! It is written `-> NOT B where …` in a `pattern` declaration. For it to
+//! give a match:
 //!
 //! 1. The parser marks negation by prefixing the event type with `!`, and the
-//!    compiler used that string as the type to match, so the state waited for
-//!    an event literally named `!B`.
-//! 2. The negation constraint was registered inside the transition loop, which
-//!    only runs when the *next event* arrives — the one whose non-arrival is
-//!    the point.
-//! 3. Confirming a negation moved the run to `Accept` and returned nothing;
-//!    the comment there said "will be handled by the main processing loop",
-//!    and that loop advances on events.
-//! 4. The confirmation ran, and then the same sweep dropped the run for having
-//!    a deadline in the past — the deadline that had just completed it.
+//!    type to match is the one without it.
+//! 2. The negation constraint is registered as the run arrives at the negated
+//!    step, not at the next event, whose non-arrival is the point.
+//! 3. Confirming a negation returns the match: nothing else advances on time.
+//! 4. The sweep that drops the runs past their deadline keeps the one that
+//!    the deadline has just completed.
 
 mod common;
 

@@ -459,7 +459,6 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
 
 /// E062 on a division by a literal zero in an aggregate's expression,
 /// `count() / 0` or `sum(x / 0)`: it has no value on any window (M18).
-/// It was 0 between two integers, and NaN with a float.
 fn by_zero(v: &mut Validator, e: &Expr, span: Span) {
     match e {
         Expr::Binary { op, left, right } => {
