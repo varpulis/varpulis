@@ -962,8 +962,11 @@ fn a_late_first_event_after_a_restore_finds_what_was_read_ahead() {
         ("-> B where n == a.n as b", 1),
     ];
     for (then, expected) in rows {
-        let vpl =
-            format!("pattern P = A as a {then} within 10s\n\nstream S = P\n    .emit(a: a.n)\n");
+        // No `C` comes: nothing moves the clock of `O` on as the `A` is read.
+        let vpl = format!(
+            "stream O = merge(A, C)\n\npattern P = O as a {then} within 10s\n\n\
+             stream S = P\n    .emit(a: a.n)\n"
+        );
         // The second `B` passes the deadline of the `A` to come.
         let snapshot = taken_after(&vpl, &[("B", 15, 1), ("B", 100, 9)]);
         let mut program = restored(&vpl, &snapshot);

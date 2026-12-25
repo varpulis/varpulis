@@ -989,7 +989,7 @@ mod tests {
     use crate::types::{CompareOp, Predicate, SasePattern};
     use crate::SaseEngine;
     use rustc_hash::FxHashMap;
-    use varpulis_core::ast::Expr;
+    use varpulis_core::ast::{BinOp, Expr};
 
     fn step(ty: &str, of: Option<&str>) -> SasePattern {
         let same_key = |of: &str| Predicate::CompareRef {
@@ -1535,8 +1535,8 @@ mod tests {
         }
     }
 
-    /// Counts what it is asked with the events that a run has taken, and lets
-    /// every event through.
+    /// Reads `k == a.k`, and counts how many times it is asked with an event
+    /// that a run has taken.
     #[derive(Default)]
     struct Counting(AtomicUsize);
 
@@ -1544,12 +1544,16 @@ mod tests {
         fn eval(
             &self,
             _: &Expr,
-            _: &Event,
+            event: &Event,
             captured: &FxHashMap<String, SharedEvent>,
         ) -> Option<Value> {
-            self.0
-                .fetch_add(usize::from(!captured.is_empty()), Ordering::Relaxed);
-            Some(Value::Bool(true))
+            let taken = captured.get("a")?;
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(Value::Bool(event.get("k") == taken.get("k")))
+        }
+
+        fn indexable_comparisons(&self) -> bool {
+            true
         }
     }
 
@@ -1557,24 +1561,18 @@ mod tests {
     /// its value, and of no other.
     #[test]
     fn a_late_run_of_an_absence_asks_the_events_of_its_value_alone() {
-        let SasePattern::Event {
-            event_type,
-            predicate: Some(same_key),
-            alias,
-        } = step("B", Some("a"))
-        else {
-            unreachable!("a step with a condition");
-        };
-        // Read with what the run took, so that it is asked of each event that
-        // the run is offered.
-        let counted = Predicate::Expr(Box::new(Expr::Member {
-            expr: Box::new(Expr::Ident("a".into())),
-            member: "k".into(),
+        let same_key = Predicate::Expr(Box::new(Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Ident("k".into())),
+            right: Box::new(Expr::Member {
+                expr: Box::new(Expr::Ident("a".into())),
+                member: "k".into(),
+            }),
         }));
         let ack = SasePattern::Event {
-            event_type,
-            predicate: Some(Predicate::And(Box::new(counted), Box::new(same_key))),
-            alias,
+            event_type: "B".into(),
+            predicate: Some(same_key),
+            alias: None,
         };
         let absence = SasePattern::Seq(vec![of_type("A"), SasePattern::Not(Box::new(ack))]);
         let within = Duration::from_secs(3600);
