@@ -451,9 +451,9 @@ gives more alerts. An input in time order gives the same results at the same cal
   passed it: about 100,000 events for a program, and 10,000 for a step. The bound is
   counted as each step takes an event, so where the types are read one after another a
   program can hold several times that. A small event takes about
-  1 KB of memory, and 200 bytes of a snapshot: a program whose first sources are not read
-  yet can hold 100 MB more, and its snapshot 20 MB. On a live stream, an idle grace
-  (`Program::set_idle_grace`) lets go of what waits for a quiet type.
+  1 KB of memory, and 200 bytes of a snapshot: where the first sources are not read yet,
+  100,000 events held are 100 MB more, and 20 MB of a snapshot. On a live stream, an idle
+  grace (`Program::set_idle_grace`) lets go of what waits for a quiet type.
 - A pattern whose first type is rare, or never comes, reads the condition of each later
   step for each event of that step, as a partial match that waits there does.
 - Past those numbers, the earliest go. A run that comes from before one that has gone
