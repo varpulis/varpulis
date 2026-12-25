@@ -673,6 +673,158 @@ fn what_other_rules_hold_takes_no_room_from_one_while_there_is_some() {
     }
 }
 
+/// What one step of a pattern refuses, another of the same type can take: the
+/// event is kept for that one.
+#[test]
+fn an_event_that_one_step_refuses_is_kept_for_another_of_its_type() {
+    let vpl = "
+stream Out = A as a -> B where v < 2 as b -> C as c -> B where v > 2 as d
+    .within(10s)
+    .emit(a: a.v, d: d.v)
+";
+    let lines = "
+@1000 A { v: 1 }
+@2000 B { v: 0 }
+@3000 C { v: 0 }
+@4000 B { v: 0 }
+@20000 A { v: 2 }
+@21000 B { v: 0 }
+@22000 A { v: 3 }
+@25000 B { v: 9 }
+@23000 C { v: 0 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=2 d=9 @25"]);
+}
+
+/// A run that compares a key reads first the earliest of the events held that
+/// have it, before one with no such field.
+#[test]
+fn a_run_reads_the_earliest_of_the_events_of_its_key() {
+    let vpl = "
+stream Out = A as a -> B where k == a.k as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = "
+@9000 B { k: 1, v: 1 }
+@9500 B { v: 2 }
+@9600 B { k: 2, v: 0 }
+@1000 A { k: 1, v: 3 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=3 b=1 @9"]);
+}
+
+/// Under `partition_by`, a run whose key is null takes no event of another key.
+#[test]
+fn a_run_reads_the_events_of_its_partition_alone() {
+    let vpl = "
+stream Out = A as a -> B as b
+    .within(10m)
+    .partition_by(k)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = "
+@9000 B { k: 0, v: 1 }
+@9500 B { k: null, v: 2 }
+@1000 A { k: null, v: 3 }
+";
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=3 b=2 @9.5"]);
+}
+
+/// An event stamped at the time of one that a run takes, and read before it,
+/// is not after it: the run takes the next.
+#[test]
+fn a_run_takes_nothing_that_was_read_before_at_the_time_of_the_event_it_took() {
+    let vpl = "
+stream Out = A as a -> B where k == a.k as b -> C as c
+    .within(10m)
+    .emit(a: a.v, c: c.v)
+";
+    let lines = "
+@5000 A { k: 1, v: 1 }
+@5001 A { k: 2, v: 2 }
+@10000 C { k: 1, v: 1 }
+@12000 C { k: 1, v: 3 }
+@9000 B { k: 1, v: 0 }
+@10000 B { k: 2, v: 0 }
+";
+    assert_eq!(
+        found(vpl, &events(lines), "Out"),
+        ["Out a=1 c=1 @10", "Out a=2 c=3 @12"]
+    );
+}
+
+/// An event whose time could not be read is kept for no later step: what comes
+/// before it is not known.
+#[test]
+fn an_event_with_no_usable_time_is_kept_for_no_step() {
+    let vpl = "
+stream Out = A as a -> B where v > 5 as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    let lines = r#"
+@4000 B { v: 1 }
+{"event_type": "B", "timestamp": "not a time", "v": 7}
+@3000 A { v: 2 }
+@20000 B { v: 9 }
+"#;
+    assert_eq!(found(vpl, &events(lines), "Out"), ["Out a=2 b=9 @20"]);
+}
+
+/// `count` events of type `ty`, a millisecond apart from `from`, numbered from 0.
+fn numbered(ty: &str, from: i64, count: i64) -> Vec<Event> {
+    let event = |n: i64| {
+        let mut event = Event::new(ty).with_field("v", n);
+        event.timestamp = DateTime::from_timestamp_millis(from + n).unwrap();
+        event
+    };
+    (0..count).map(event).collect()
+}
+
+/// An event of type `ty` at `millis`, with `v` of -1.
+fn below_each(ty: &str, millis: i64) -> Event {
+    let mut event = numbered(ty, millis, 1).remove(0);
+    event.data.insert("v".into(), (-1).into());
+    event
+}
+
+/// A run that reads on from before what two steps have let go of counts once.
+#[test]
+fn a_run_behind_what_two_steps_let_go_of_counts_once() {
+    let vpl = "
+stream Out = A as a -> B as b -> C where v < b.v as c
+    .within(10h)
+    .emit(a: a.v, b: b.v, c: c.v)
+";
+    let mut program = compile(vpl);
+    for read_ahead in [numbered("B", 1_000, 15_000), numbered("C", 51_000, 15_000)] {
+        assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    }
+    assert_eq!(program.losses(), LossCounters::default());
+    assert!(program.feed(below_each("A", 0)).unwrap().is_empty());
+    assert_eq!(program.losses().late_runs_cut, 1);
+}
+
+/// A run that moves on at the time of the last event that a step let go of has
+/// lost none: the step takes what is after it.
+#[test]
+fn a_run_at_the_time_of_the_last_that_went_is_not_counted() {
+    let vpl = "
+stream Out = A as a -> B as b -> C where v < b.v as c
+    .within(10m)
+    .emit(a: a.v, b: b.v, c: c.v)
+";
+    let mut program = compile(vpl);
+    let read_ahead = numbered("C", 1_000, 15_000);
+    assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    // The `C`s of the first 5 s have gone, the last of them at 5999.
+    for event in [below_each("A", 500), below_each("B", 5_999)] {
+        assert!(program.feed(event).unwrap().is_empty());
+    }
+    assert_eq!(program.losses(), LossCounters::default());
+}
+
 /// Once a source has been silent for the idle grace, an event of its own can
 /// come before none of what was read since: what a sequence held for it goes.
 /// The source then starts behind, and finds what was read after that alone,
