@@ -44,8 +44,8 @@ fn span(ns: u64) -> Duration {
 }
 
 /// An argument `at_load::resolve` leaves as a literal that is not one: a
-/// host that built the operators itself. Refused, where a default used to
-/// stand in for it.
+/// host that built the operators itself. It is refused: no default stands in
+/// for it.
 fn not_read(what: &str, expr: &Expr) -> super::error::EngineError {
     super::error::EngineError::Compilation(format!(
         "{what} `{}` is not a value the engine reads at load",
@@ -668,9 +668,7 @@ impl Engine {
                                 // unwinding, so neither the playground's
                                 // execution timeout nor a `catch_unwind` can
                                 // intervene. Reject it loudly at compile time
-                                // instead: `varpulis check` used to answer
-                                // "Syntax OK" for an input that killed the
-                                // process on first run.
+                                // instead.
                                 if *count <= 0 {
                                     return Err(super::error::EngineError::Compilation(format!(
                                         "window size must be positive, got {count}"
@@ -767,10 +765,9 @@ impl Engine {
                     //                                 binds it (the form our own
                     //                                 docs publish)
                     //
-                    // Anything else used to be dropped on the floor, leaving a
-                    // global window and an *unpartitioned* SASE engine — for a
-                    // detection rule, kill-chain steps correlating across
-                    // different users and hosts. It is now refused.
+                    // Anything else is refused: without its key a detection
+                    // rule would correlate kill-chain steps across different
+                    // users and hosts.
                     match expr {
                         varpulis_core::ast::Expr::Ident(field) => {
                             partition_key = Some(field.clone());
@@ -820,9 +817,8 @@ impl Engine {
                     let context = super::at_load::context(source, ops);
                     for item in items {
                         // A field the aggregator cannot compute is an error
-                        // of the program. It used to be left out of every
-                        // result with only a log line, so `.where()` and
-                        // `.emit()` after it read a field that never came.
+                        // of the program: `.where()` and `.emit()` after it
+                        // would read a field that never comes.
                         let Some((func, field)) = compiler::compile_aggregate(
                             &item.expr,
                             &self.udf_registry,
@@ -888,10 +884,9 @@ impl Engine {
                     // references as separate, unambiguous things
                     // (`EmitSource`), so it stays usable for the common
                     // `.emit(rule: "x", host: Hostname)` shape; anything that
-                    // needs evaluation goes to `EmitExpr`. Crucially, both paths
-                    // now agree on what a quoted string means, so adding an
-                    // arithmetic item to an `.emit()` no longer changes the
-                    // meaning of its other items.
+                    // needs evaluation goes to `EmitExpr`. Both paths agree on
+                    // what a quoted string means, so an arithmetic item in an
+                    // `.emit()` leaves the meaning of its other items.
                     let has_complex_expr = args.iter().any(|arg| {
                         !matches!(
                             arg.value.literal(),
@@ -1332,12 +1327,10 @@ impl Engine {
             }
         }
 
-        // A field aggregate that cannot be resolved to `alias.field` used to be
-        // dropped here by `filter_map`, so `sum_trends(price)` produced no
-        // output field at all — and `.emit(sum: total)` then fabricated the
-        // literal string "total" for it. Refuse instead: the documented
-        // signature is `sum_trends(alias.field)`, and every shipped example
-        // writes it that way.
+        // A field aggregate that cannot be resolved to `alias.field`, as
+        // `sum_trends(price)`, is refused: the documented signature is
+        // `sum_trends(alias.field)`, and every shipped example writes it that
+        // way.
         let mut field_aggregates: Vec<FieldAggregateInfo> = Vec::new();
         for item in agg_items {
             let func = match item.func.as_str() {
@@ -1547,8 +1540,7 @@ impl Engine {
                 info!("Created SASE+ engine for sequence pattern");
                 Ok(Some(engine))
             } else {
-                // The `->` used to be dropped here, with a log line: the
-                // stream never fired.
+                // Without its pattern the stream would never fire.
                 Err(super::error::EngineError::Compilation(format!(
                     "the sequence after `{}` cannot be compiled: a sequence starts with an event \
                      type or a stream",
@@ -1574,7 +1566,7 @@ impl Engine {
 
             // Extract partition key from the pattern declaration. A stream
             // that partitions by another key is refused (the validator's
-            // E015): the pattern's key used to replace it with no word.
+            // E015).
             if let Some(varpulis_core::ast::Expr::Ident(field)) =
                 named_pattern.partition_by.as_ref()
             {
@@ -1692,8 +1684,8 @@ impl Engine {
 /// bound a function of replay speed, which is the wrong answer for the one
 /// workflow -- replaying a log -- that the bounds exist for.
 ///
-/// `VARPULIS_SASE_TIME=processing` restores the pre-fix wall-clock behaviour for
-/// a deployment that depended on it.
+/// `VARPULIS_SASE_TIME=processing` measures against arrival time instead, for
+/// a deployment that depends on the wall clock.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SaseTimeSemantics {
     /// Set by the kill switch: measure WITHIN against arrival time instead.

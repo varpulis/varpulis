@@ -1,8 +1,7 @@
 //! `Program::check` is what `varpulis check` and a host's own check run, so it
-//! has to find what the semantic validator finds. It used to parse and load
-//! only: a regular expression that could never compile, an unbounded Kleene
-//! closure, an event type misspelled in a program that declares its types, all
-//! checked "ok", and the documentation promised the opposite.
+//! has to find what the semantic validator finds beside what a load finds: a
+//! regular expression that can never compile, an unbounded Kleene closure, an
+//! event type misspelled in a program that declares its types.
 
 use varpulis_engine::{Error, Program};
 

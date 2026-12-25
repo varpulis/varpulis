@@ -1317,8 +1317,8 @@ fn zero(v: &mut Validator, written: &str, expr: &Expr, what: &str, span: Span) {
     );
 }
 
-/// The arguments of an aggregate function, which the engine reads at load
-/// and used to drop when it did not expect them: `sum(field: x)` was 0.
+/// The arguments of an aggregate function, which the engine reads at load:
+/// one it does not expect, as in `sum(field: x)`, is refused.
 fn aggregate_args(v: &mut Validator, items: &[AggItem], span: Span) {
     for item in items {
         let mut calls = Vec::new();

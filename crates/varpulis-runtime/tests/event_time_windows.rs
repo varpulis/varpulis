@@ -1,14 +1,13 @@
-//! Audit C2b — full event-time windowing matrix.
+//! The event-time windowing matrix.
 //!
-//! Covers, per the C2b design: (b) late-within-lateness admission,
+//! Covers: (b) late-within-lateness admission,
 //! (c) beyond-lateness drop / side-output routing, (f) end-of-input drain,
 //! (g) no double-emit, (h) multi-source
 //! min-watermark, (i) checkpoint/restore of binned mode, plus the sliding /
 //! session / partitioned window variants and (j) a property test asserting
 //! order-independence of emissions for events within `out_of_order`.
 //!
-//! (The fail-before/pass-after core cases (a)/(d)/(e) live in
-//! `event_time_core.rs`, which compiles against pre-C2b code.)
+//! (The core cases (a)/(d)/(e) live in `event_time_core.rs`.)
 
 mod common;
 
@@ -514,11 +513,8 @@ fn collect_counts(rx: &mpsc::Receiver<Event>, fields: &[&str]) -> Vec<(String, i
 }
 
 /// A window closes on the clocks of the sources that feed it. A fast source
-/// must not prematurely close a window a slow source still feeds; it no
-/// longer holds back a window the slow source does not feed. (The effective
-/// watermark used to be the minimum over every watermarked source of the
-/// program, so one source that fell behind or went quiet stopped every
-/// window from closing.)
+/// must not prematurely close a window a slow source still feeds, and the
+/// slow source holds back no window that it does not feed.
 #[test]
 fn a_window_waits_for_the_sources_that_feed_it_and_no_other() {
     let program = parse(

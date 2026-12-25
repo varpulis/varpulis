@@ -11,10 +11,6 @@
 //! event a run hid, and could have taken in a step, counts once in
 //! `sequence_steps_out_of_order`.
 //!
-//! Before the fix `A -> B .within(1m)` matched a B stamped before its A, by
-//! any amount: the distance between them went negative and passed the
-//! window. Each test here that expects no match, or fewer matches, failed on
-//! the engine before the fix, and so did each count of the counter.
 
 mod common;
 
@@ -225,7 +221,7 @@ fn a_closure_does_not_take_a_b_stamped_before_its_a() {
     // A@10, then B@5 (before A: hidden), B@20, B@25, C@30. The run holds
     // two Bs: .each() gives one match per B (2), .longest() one match with
     // both (n = 2), .subsets() one per non-empty subset (2^2 - 1 = 3).
-    // Before the fix the run took B@5 as well: 3, n = 3, and 7.
+    // B@5 counts in none of them.
     let events = [
         ev("A", 10),
         ev("B", 5),
@@ -239,7 +235,7 @@ fn a_closure_does_not_take_a_b_stamped_before_its_a() {
 #[test]
 fn a_closure_does_not_take_a_b_stamped_before_its_previous_b() {
     // A@10, B@20, then B@15 (before B@20: hidden), B@25, C@30: two Bs
-    // again, so 2, n = 2, and 3; before the fix 3, n = 3, and 7.
+    // again, so 2, n = 2, and 3.
     let events = [
         ev("A", 10),
         ev("B", 20),
@@ -255,8 +251,7 @@ fn a_b_one_closure_hides_another_takes() {
     // A@10 takes B@20; A@12 opens a second run; B@15 is hidden from the
     // first (its latest event is B@20) and taken by the second (A@12).
     // At C@30 each run holds one B: 2 matches in every mode, the longest
-    // with n = 1 each. Before the fix the first run held B@20 and B@15:
-    // 3, n = [2, 1], and 4.
+    // with n = 1 each.
     let events = [
         ev("A", 10),
         ev("B", 20),
@@ -300,8 +295,8 @@ stream S = A as a -> B as b -> C as c
 
 #[test]
 fn an_early_b_is_not_the_next_b_under_strict_or_next() {
-    // B@5 arrives first after A@10: before the fix it was the run's B.
-    // Hidden, it neither completes nor ends the run, and B@20 completes it.
+    // B@5 arrives first after A@10. Hidden, it neither completes nor ends the
+    // run, and B@20 completes it.
     for mode in [".strict()", ".stnm()"] {
         let (out, losses) = run(
             &format!(

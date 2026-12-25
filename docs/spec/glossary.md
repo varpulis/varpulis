@@ -26,11 +26,6 @@ Event processing language, generic term used by several CEP engines.
 ### Event
 Immutable record representing a timestamped fact.
 
-## H
-
-### Hypertree
-Data structure optimized for pattern matching on events.
-
 ## I
 
 ### IR (Intermediate Representation)

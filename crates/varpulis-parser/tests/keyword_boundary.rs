@@ -106,9 +106,8 @@ fn declarations_read_whole_words() {
 }
 
 /// `if`, `then` and `else` are not names (H42). In a function, `if c then
-/// return true` was read as names and statements, the last a `return`, and
-/// `x if c else y` returned `x`: both are refused, with the two forms an
-/// `if` takes. A field so named is read between backticks.
+/// return true` and `x if c else y` are refused, with the two forms an `if`
+/// takes. A field so named is read between backticks.
 #[test]
 fn if_then_and_else_are_not_names() {
     for line in [

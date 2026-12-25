@@ -653,11 +653,8 @@ fn test_transaction_monitoring_multi_query_sharing() {
 
 #[test]
 fn a_bare_field_trend_aggregate_is_refused() {
-    // `sum_trends(price)` used to be dropped by a `filter_map`, producing no
-    // output field at all — and `.emit(sum: total)` then fabricated the literal
-    // string "total" for it, which is how the engine's own test suite came to
-    // assert that `sum_trends` "worked". The documented signature, and the one
-    // every shipped example uses, is `sum_trends(alias.field)`.
+    // The documented signature, and the one every shipped example uses, is
+    // `sum_trends(alias.field)`: a bare field is refused.
     let err = unchecked_load_error(
         r"
         event StockTick:

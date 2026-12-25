@@ -39,8 +39,7 @@ emitted, between backticks, `` `if` `` (see
 [Field names that are not identifiers](syntax.md#field-names-that-are-not-identifiers)).
 A line of a function that starts with `if` is a block, `if c:`, or an
 expression that has its `then` and its `else`. `if c then return true` is
-refused when the program loads: it was read as separate statements, the
-last a `return`, which returned on every call.
+refused when the program loads.
 
 ## Stream Operators
 
@@ -153,8 +152,7 @@ whose next deadline would be past 2262 does not fire again, and
 
 A period or delay that is not a duration the engine reads at load (a number
 with no unit, a `var`), or a period of zero, is refused (E102) whatever the
-clock: such a period used to become one second, and a zero period would fire
-without end.
+clock: a zero period would fire without end.
 
 <!-- engine-refuses: E102 -->
 ```vpl

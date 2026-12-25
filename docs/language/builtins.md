@@ -19,6 +19,12 @@ program loads, wherever it is written: in an operator, the `where` of a
 step, a branch of a `merge()`, the argument of an aggregate, a lambda, a
 function's body.
 
+An argument without a value (a field the event lacks, a division by zero, a
+call that fails) reaches a function as `null`, in its own position: for a
+`total` of 0, `coalesce(errors / total, 0)` is 0 and `to_string(errors / total)`
+is the text `null`, and `is_null(to_int("4 cm"))` is true. A `coalesce` of
+nulls alone has no value.
+
 | Refused | Why | Written instead |
 |---|---|---|
 | `to_lower(name)`, `name.to_lower()` | No such function (E050); the message gives the nearest name | `lower(name)`, `name.lower()` |
@@ -302,7 +308,7 @@ below 0.0: `min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 | Function | Description |
 |----------|-------------|
 | `type_of(x)` | Type name as string |
-| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is, a duration as `5s` and a date as `2026-01-01T00:00:00Z`, with an `@` before it inside a list or a map |
+| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is, a float without a fraction as an integer (`1.0` is `1`), a duration as `5s` and a date as `2026-01-01T00:00:00Z`, with an `@` before it inside a list or a map |
 | `is_null(x)` / `is_int(x)` / `is_float(x)` | Type checks |
 | `is_string(x)` / `is_bool(x)` / `is_array(x)` / `is_map(x)` | Type checks |
 
@@ -555,6 +561,9 @@ A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
 `stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`
 leaves its field out and counts it in `values_left_out`, and a `.where()`
 that reads it drops the match and counts it in `filters_without_value`.
+
+`sum` and `avg` of a closure add the floats one by one: the sum of ten times 0.1
+is 0.9999999999999999, where a window's `sum`, which adds exactly, gives 1.0.
 
 ### Kleene Aggregate Example
 

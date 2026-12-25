@@ -1,14 +1,10 @@
 //! A time window closes when the event time of the types feeding it passes
 //! its end, not only when a later event reaches that same window.
 //!
-//! Windows used to close on arrival: a window over a filtered stream stayed
-//! open until the next event that passed the filter, and a partitioned window
-//! until the next event of the same partition. On a live stream a brute force
-//! that ended in a success, or simply stopped, never raised its count, since
-//! nothing reached its window again; `simulate` hid it by closing every window
-//! at the end of the file. With `.watermark()` the window did close on event
-//! time, but on the slowest of the program's event types: one type that went
-//! quiet held back every window of the others.
+//! So a window over a filtered or a partitioned stream closes although no
+//! event reaches it again: a brute force that ends in a success, or stops,
+//! raises its count. A window waits for the types that feed it, and no quiet
+//! type of another holds it back.
 
 use varpulis_engine::{Program, Utc};
 
@@ -209,8 +205,7 @@ stream Count = Log
 fn a_sliding_window_closes_each_window_at_its_end() {
     // The windows start at the first event, a slide apart, and each closes
     // once the clock passes its end: none while the events come, all at the
-    // end of the input. They used to close at an event's arrival, with the
-    // events of the size before it.
+    // end of the input.
     let mut program = Program::compile(
         r"
 stream Rate = Log

@@ -5,7 +5,7 @@
 //! it before loading. This is the engine's own guard for a host that loads a
 //! program without validating it: a duration argument is evaluated with the
 //! validator's rule ([`duration_ns`]) or the load is refused. None falls back
-//! to a default, as five minutes, one minute or zero used to.
+//! to a default.
 
 use std::sync::Arc;
 

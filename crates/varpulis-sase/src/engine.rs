@@ -2332,8 +2332,7 @@ impl SaseEngine {
     /// event, so the only thing that can deliver such a match is time moving —
     /// there is no event to hang it off. A closure that ends the pattern under
     /// `.longest()` or `.subsets()` finishes the same way, when its `within`
-    /// passes. This used to return `()`, which left the completion with
-    /// nowhere to go.
+    /// passes.
     #[must_use = "advancing the watermark can complete a negated pattern; \
                   dropping the result loses those matches"]
     pub fn advance_watermark(&mut self, new_watermark: DateTime<Utc>) -> Vec<MatchResult> {
@@ -3199,12 +3198,12 @@ impl SaseEngine {
     /// Give each run waiting out a negated step its constraint back.
     ///
     /// A checkpoint records the state a run is in, not the constraint that
-    /// entering the negated step attached to it, so a restored run had none:
-    /// the forbidden event no longer cancelled it, and at its deadline it was
-    /// dropped instead of completing. The constraint is the step's, with the
-    /// run's deadline, as entering the step built it; a step in the middle of
-    /// the pattern also forbids the negated steps right after it, and has no
-    /// deadline.
+    /// entering the negated step attached to it. Without it the forbidden
+    /// event would not cancel a restored run, and at its deadline the run
+    /// would be dropped instead of completing. The constraint is the step's,
+    /// with the run's deadline, as entering the step built it; a step in the
+    /// middle of the pattern also forbids the negated steps right after it,
+    /// and has no deadline.
     ///
     /// The run watches them from the time it began to ([`Run::absences_from`]).
     /// On a negated step, that is its latest event: the step before took
@@ -5561,9 +5560,8 @@ impl SaseEngine {
 
     /// Start a run for `event` unless, under skip-till-next-match, a run
     /// already took it: `.stnm()` promises that an event participates in at
-    /// most one match, and every event that could open the pattern used to
-    /// open a run whatever the strategy (four failed logins and a success
-    /// made one alert per failure under `.stnm()` as under the default).
+    /// most one match: under it, four failed logins and a success make one
+    /// alert, not one per failure.
     fn try_start_run_after(
         &self,
         event: SharedEvent,
@@ -6091,13 +6089,9 @@ impl SaseEngine {
             // Also check partitioned runs — but only the partition this event
             // belongs to.
             //
-            // This loop used to run over `partitioned_runs.values_mut()` with no
-            // key filter, unlike the correctly-keyed `process_partition_shared`.
             // With `.partition_by(device)`, one device acknowledging its own
-            // alarm invalidated every *other* device's pending match. The
-            // predicate-qualified form `.not(X where ...)` masked it, because
-            // the predicate usually re-states the correlation by hand; the bare
-            // `.not(X)` form had nothing to save it.
+            // alarm leaves every *other* device's pending match, under the
+            // bare `.not(X)` as under `.not(X where ...)`.
             //
             // The key is derived exactly as the routing path derives it,
             // including `unwrap_or_default()` for an event that does not carry
@@ -6591,7 +6585,7 @@ mod tests {
 
     #[test]
     fn a_partition_whose_runs_completed_leaves_the_map() {
-        // The watermark sweep no longer visits every partition, so a
+        // The watermark sweep does not visit every partition, so a
         // partition emptied by its own events must go when they empty it.
         let mut engine = a_then_b_within_a_minute();
         for i in 0..100 {

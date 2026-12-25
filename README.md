@@ -83,8 +83,7 @@ names no tokio, no broker client, no HTTP server, and a CI gate keeps it so.
 It runs inside a host that owns the bus. The reference host is
 [Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
 `detects/` is a unit with a durable JetStream consumer, emit-before-ack,
-snapshots and resume by sequence — the platform that used to live in this
-repository, retired in favour of it ([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+snapshots and resume by sequence ([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
 
 Working on detection for a SOC? [www.varpulis-cep.com](https://www.varpulis-cep.com)
 has a fixed-price proof of concept, and a free first step: send three of your

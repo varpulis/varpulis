@@ -3,11 +3,6 @@
 //! "A, then C, with no B in between." A run that has taken A is invalidated
 //! by a B that matches the negated step's `where`, from A until the run takes
 //! C; C then completes it at once, without waiting for the `within`.
-//!
-//! The engine used to treat every negated step as trailing: a run reached the
-//! step after it only when the pattern's deadline confirmed the absence, and
-//! that same deadline ended the run. A pattern with a step after its `NOT`
-//! compiled, loaded, and never matched.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};

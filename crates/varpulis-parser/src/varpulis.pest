@@ -476,8 +476,8 @@ assignment_stmt = { identifier ~ ":=" ~ expr }
 expr_stmt = { expr }
 
 // A line that starts `if c then` or `if c else` and is neither block nor
-// expression: `if amount > 10000.0 then return true` was read as names and
-// four statements (H42). Matched to be refused at load with a hint.
+// expression, as `if amount > 10000.0 then return true` (H42): matched to be
+// refused at load with a hint.
 if_without_else = { &kw_if ~ "if" ~ expr ~ ((&kw_then ~ "then") | (&kw_else ~ "else")) }
 
 // ============================================================================

@@ -1,12 +1,8 @@
 //! A sliding window must file events by timestamp, not by position in
 //! arrival order.
 //!
-//! `SlidingWindow` used to store events in the order they arrived and evict
-//! by draining the prefix up to the first in-window event. One out-of-order
-//! arrival put an old event *behind* a newer one, the prefix scan stopped at
-//! the newer one, and the old event was never evicted again: the window kept
-//! it forever, over-counting every aggregate computed over it and growing
-//! without bound. The window now holds its events sorted by time.
+//! `SlidingWindow` holds its events sorted by time, so an event that arrives
+//! out of order is evicted when its time leaves the window.
 //!
 //! Both of the documented headline examples use a window/slide ratio that
 //! selects this window type: `.window(5m, sliding: 1m)` in

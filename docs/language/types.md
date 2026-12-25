@@ -34,8 +34,7 @@ stay different, and a rule compares one with a string
 A timestamp literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS`, which is
 UTC, or followed by `Z` or an offset `+HH:MM` / `-HH:MM`, from
 `1677-09-21T00:12:44Z` to `2262-04-11T23:47:16Z`. One that is not a
-time is refused where it is written: `@2026-02-31` used to be 3 March,
-`@2026-13-01` December, and an offset `+05:30` five hours.
+time is refused where it is written, as `@2026-02-31` or `@2026-13-01`.
 
 ### Strings
 
@@ -231,6 +230,8 @@ text. A field declared `duration` or `timestamp` keeps what came, and an operato
 beside it [reads it](operators.md#durations-and-dates) as what it is declared, and
 so is the field of a [struct](#struct-types), `customer.since`. In `x in [a, b]` and
 in `contains([a, b], x)` that is `x`: an element of a list is the value it is.
+Two fields declared `duration` that arrive as numbers subtract as numbers, below
+zero too: 1000 less 3000 is -2000.
 
 ```vpl
 event Call:

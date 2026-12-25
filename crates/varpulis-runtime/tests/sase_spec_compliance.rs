@@ -45,9 +45,8 @@ fn seq_a_bplus_c() -> SasePattern {
 fn test_each_emits_one_per_kleene_event() {
     // Default mode (Each): SEQ(A, B+, C) with 3 Bs emits 3 matches, one per
     // B event, and it emits them when C arrives: a run that has not reached
-    // C is not a match of SEQ(A, B+, C). This test used to assert the
-    // opposite, one match at each B and nothing at C, which is how the
-    // brute-force rule raised "brute force succeeded" on failures alone.
+    // C is not a match of SEQ(A, B+, C): a match at each B would raise
+    // "brute force succeeded" on failures alone.
     let mut engine = SaseEngine::new(seq_a_bplus_c());
     // Default mode is Each (since no greedy Kleene)
 

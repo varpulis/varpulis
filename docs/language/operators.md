@@ -104,8 +104,7 @@ they stay two values, two keys and two elements, and `[2s] == [2000]` is false.
 `is` always has a value: `y is null` holds for an event without `y`, and for
 a `y` that is null. It takes `null` on its right and nothing else (E063): to
 compare two values, use `==`. `y == null`, `null == y` and `y != null` are
-refused (E064): for an event without `y` they had no value, and a `.where()`
-dropped the event. Write `y is null` and `y is not null`.
+refused (E064). Write `y is null` and `y is not null`.
 
 ## Logical Operators
 
@@ -117,6 +116,9 @@ dropped the event. Write `y is null` and `y is not null`.
 
 Each operand is a condition: `status == "failed" or "denied"` is refused
 (E060), and `status in ["failed", "denied"]` is what it means.
+
+`not x` is true when `x` is null, as when the event lacks it. `not not x` does
+not parse: write `not (not x)`.
 
 ## Bitwise Operators
 

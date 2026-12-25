@@ -140,9 +140,8 @@ fn compile_agg_expr_in(
             };
 
             // The arguments each function reads, and no other: a second
-            // argument that was not the expected literal used to fall back
-            // (`ema(x, 2.0)` was `ema(x, 12)`, `percentile(x, 95)` the
-            // median), and one too many was dropped.
+            // argument that is not the expected literal (`ema(x, 2.0)`,
+            // `percentile(x, 95)`), or one too many, compiles to nothing.
             if args.iter().any(|a| matches!(a, Arg::Named(..))) {
                 return None;
             }
@@ -520,8 +519,7 @@ pub(crate) fn negation_condition(
 /// Convert a VPL expression to a SASE predicate.
 ///
 /// Every expression converts: what the pattern engine cannot compare
-/// itself stays an expression for the evaluator (it used to be dropped,
-/// and with it the whole condition around it). A member access
+/// itself stays an expression for the evaluator. A member access
 /// `name.field` is read as a field of the event `name` captured; a
 /// pattern's own compilation knows its aliases and reads any other `name`
 /// as the event's own field, as a `.where()` does.

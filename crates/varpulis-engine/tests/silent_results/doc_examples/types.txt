@@ -204,8 +204,7 @@ stream HighValue = Order as o
     .where(o.total > 1000)
     .emit(order_id: o.id, total: o.total)
 says: Nested Field Access: "On a stream with no `->`, the alias names the
-  event the stream reads: `o.total` is the event's `total`. It used to read
-  nothing, so the `.where()` above never passed".
+  event the stream reads: `o.total` is the event's `total`".
 events:
 @0s Order { id: "a1", total: 1500.0 }
 @1s Order { id: "a2", total: 900.0 }

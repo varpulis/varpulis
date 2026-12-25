@@ -614,7 +614,7 @@ impl Engine {
     }
 
     /// A named pattern, its `within` read once, here: one the engine cannot
-    /// read is refused, where it used to leave the pattern unbounded.
+    /// read is refused: the pattern would have no bound.
     fn register_pattern(
         &mut self,
         name: &str,

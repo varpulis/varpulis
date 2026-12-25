@@ -316,9 +316,8 @@ mod binary_op_tests {
         assert_eq!(r, None);
     }
 
-    // ---- Ge/Le with mixed int/float (audit Phase 0 fix) ----
-    // These previously returned None (the filter then dropped the event);
-    // Ge/Le now coerce Int↔Float like Gt/Lt already did.
+    // ---- Ge/Le with mixed int/float ----
+    // Ge/Le coerce Int↔Float like Gt/Lt.
 
     #[test]
     fn ge_int_float_mixed() {

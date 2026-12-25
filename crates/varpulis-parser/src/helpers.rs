@@ -251,8 +251,7 @@ mod tests {
     #[test]
     fn parse_timestamp_extreme_year_does_not_panic() {
         // The grammar allows 4-digit years; a year whose nanosecond value
-        // exceeds i64 (≥ ~2263) previously overflowed and panicked the parser
-        // on user input. It now saturates instead of panicking.
+        // exceeds i64 (≥ ~2263) saturates.
         let ns = parse_timestamp("9999-12-31T23:59:59Z");
         assert_eq!(ns, i64::MAX, "out-of-range timestamp saturates");
         // A representable timestamp is unaffected.
