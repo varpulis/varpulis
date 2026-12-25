@@ -1160,12 +1160,14 @@ impl RunIndex {
         count
     }
 
-    /// The parked runs the watermark has passed, each after its slot.
-    pub(crate) fn passed_by(&self, watermark: DateTime<Utc>) -> impl Iterator<Item = (Slot, &Run)> {
-        let passed = self.filed.iter().flat_map(move |filed| {
-            let first = filed.ends.iter();
-            first.take_while(move |(end, _)| *end < watermark)
-        });
+    /// The parked runs that end before the time `by` gives for their state, each
+    /// after its slot.
+    pub(crate) fn passed_by(
+        &self,
+        by: impl Fn(usize) -> DateTime<Utc>,
+    ) -> impl Iterator<Item = (Slot, &Run)> {
+        let states = self.filed.iter().enumerate();
+        let passed = states.flat_map(move |(state, filed)| filed.ends.range(..(by(state), 0)));
         passed.map(|&(_, slot)| (slot, self.run(slot)))
     }
 

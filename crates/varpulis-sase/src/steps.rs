@@ -21,6 +21,15 @@
 //! that the host's own clock moved while it was quiet, goes by its own
 //! events from the first that comes from outside. The runs it had passed
 //! end just before ([`crate::SaseEngine::end_runs_over`]).
+//!
+//! # Which runs are awaited
+//!
+//! A run past its end that waits for a type that lags is *awaited*: its event is
+//! on its way. One that waits for a type that is silent, or that comes in time
+//! and seldom, is likely to wait for nothing. The two part where a pattern holds
+//! as many runs as it may ([`super::kept::Room`]), by how far behind the
+//! pattern's clock the type was as its own was last seen to move
+//! ([`Steps::look`]).
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -147,11 +156,25 @@ struct Next {
     then: usize,
 }
 
-/// What the runs of a pattern wait for, read once from its states.
+/// How far behind the pattern's clock a type comes, as it was last seen to
+/// ([`Steps::look`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// The clock of the type at the last look.
+    clock: Option<DateTime<Utc>>,
+    behind: Duration,
+}
+
+/// What the runs of a pattern wait for, read once from its states, and how far
+/// behind it comes.
 #[derive(Debug)]
 pub(crate) struct Steps {
     /// The types of the events the runs wait for ([`Self::types`]).
     types: Box<[Arc<str>]>,
+    /// That of each of these types. In no snapshot, nor is `looked`.
+    paces: Box<[Pace]>,
+    /// The pattern's clock at the last look.
+    looked: Option<DateTime<Utc>>,
     /// By state, the steps a run there can take next. Empty where time
     /// completes the run (a wait), and where no run stays.
     next: Box<[Box<[Next]>]>,
@@ -214,6 +237,8 @@ impl Steps {
         }
         let within = nfa.states.iter().filter_map(|state| state.timeout).max();
         Some(Self {
+            paces: vec![Pace::default(); types.len()].into_boxed_slice(),
+            looked: None,
             types: types.into_boxed_slice(),
             next,
             order: order.into_boxed_slice(),
@@ -247,12 +272,75 @@ impl Steps {
 
     /// Whether how late its events came is all that keeps `run` open, which
     /// waits for a step: the clock of the step has passed its deadline, and its
-    /// match can still come. One that gives its place at the cap is lost.
+    /// match can still come. One that gives its place at the bound counts as lost.
     pub(crate) fn late_alone_keeps(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
         let passed = || self.passed_by(clocks)?[run.current_state];
         !run.late.is_zero()
             && passed()
                 .is_some_and(|clock| run.is_timed_out_event_time(clock) && !run.is_over_by(clock))
+    }
+
+    /// Look at `clocks` near a bound, that of the pattern at `own`.
+    ///
+    /// A type whose clock has moved since the last look comes as far behind as it
+    /// is now. It counts as in time when it has come past that look: what the
+    /// pattern has read since is no lag of it. And when that look was longer ago
+    /// than a run [stays](Self::stays): nothing says when it moved. One whose clock
+    /// stands still keeps its pace.
+    pub(crate) fn look(&mut self, own: DateTime<Utc>, clocks: &StepClocks<'_>) {
+        let last = self.looked.replace(own);
+        let last = last.filter(|&last| (own - last).to_std().is_ok_and(|ago| ago <= self.stays));
+        for (ty, pace) in self.paces.iter_mut().enumerate() {
+            let clock = clocks.of(ty);
+            if clock != pace.clock {
+                let lags = clock.filter(|_| clock < last);
+                let behind = lags.and_then(|clock| (own - clock).to_std().ok());
+                let behind = behind.unwrap_or_default();
+                *pace = Pace { clock, behind };
+            }
+        }
+    }
+
+    /// Forget what the looks have seen.
+    pub(crate) fn forget_paces(&mut self) {
+        self.paces.fill(Pace::default());
+        self.looked = None;
+    }
+
+    /// The end from which on a run at `state` is awaited, once the pattern's
+    /// clock, at `own`, has passed it. One that ends before is over, or how late its
+    /// events came is all that keeps it ([`Self::late_alone_keeps`]), or none of the
+    /// types it can take next comes so far behind.
+    pub(crate) fn awaited_from(
+        &self,
+        state: usize,
+        own: DateTime<Utc>,
+        clocks: &StepClocks<'_>,
+    ) -> DateTime<Utc> {
+        let Some(passed) = self.passed_by(clocks) else {
+            return DateTime::<Utc>::MAX_UTC;
+        };
+        let behind = self.next_types(state).map(|ty| self.paces[ty].behind);
+        let from = varpulis_core::time_range::sub_std(own, behind.max().unwrap_or_default());
+        passed[state].map_or(from, |passed| passed.max(from))
+    }
+
+    /// The types a run at `state` can take next, by position in [`Self::types`].
+    fn next_types(&self, state: usize) -> impl Iterator<Item = usize> + '_ {
+        let events = self.next[state].iter().flat_map(|step| &step.events);
+        events.flatten().copied()
+    }
+
+    /// Whether a run at `state` can take an event of the type `ty` next.
+    pub(crate) fn waits_for(&self, state: usize, ty: &str) -> bool {
+        self.next_types(state).any(|n| *self.types[n] == *ty)
+    }
+
+    /// Whether the runs at `state` that end by `to`, how late their events came
+    /// in it, are over by `clocks`.
+    pub(crate) fn over_by(&self, state: usize, to: DateTime<Utc>, clocks: &StepClocks<'_>) -> bool {
+        let passed = self.passed_by(clocks);
+        passed.is_none_or(|passed| passed[state] > Some(to))
     }
 
     /// No run that waits for a step and whose deadline is at this time or later

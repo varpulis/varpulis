@@ -7,8 +7,10 @@
 //! an event of a source on time finds. An input in time order gives what the
 //! pattern's own clock gives; one out of order gives nothing less.
 //!
-//! The run cap bounds the runs held past the pattern's clock: they make room
-//! for a new run, an eighth of them at a time, the earliest deadlines first.
+//! The run cap bounds the runs held past the pattern's clock. Those whose next
+//! event is on its way keep their places; the others make room for a new run, an
+//! eighth of them at a time, the earliest deadlines first. A start that finds no
+//! room counts, and so does a run that left and whose event comes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -388,7 +390,8 @@ fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
 }
 
 /// Room is made of the runs past the pattern's clock that end first, an
-/// eighth of them: an event still finds the others.
+/// eighth of them: an event still finds the others. Those that left count once,
+/// at the first event that one of them could have taken.
 #[test]
 fn the_runs_past_the_clock_that_end_first_make_room() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
@@ -401,10 +404,16 @@ fn the_runs_past_the_clock_that_end_first_make_room() {
     // One more, and 11 leave: those that end first.
     let _ = host.feed(&ev("A", 100, 0, secs(100)));
     assert_eq!(host.held(), 90);
-    assert_eq!(host.engine.total_runs_dropped, 0);
-    assert_eq!(host.engine.total_runs_evicted, 0);
-    assert_eq!(host.feed(&ev("B", -1, 0, secs(20))).len(), 10);
+    let _ = host.feed(&ev("A", 101, 0, secs(15)));
+    assert_eq!(
+        host.engine.total_runs_dropped, 0,
+        "none has missed anything"
+    );
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(20))).len(), 11);
+    assert_eq!(host.engine.total_runs_dropped, 11);
     assert_eq!(host.feed(&ev("B", -1, 0, secs(40))).len(), 11);
+    assert_eq!(host.engine.total_runs_dropped, 11);
+    assert_eq!(host.engine.total_runs_evicted, 0);
 }
 
 /// The runs that end at one instant go by eighths too, in the order they
@@ -423,33 +432,106 @@ fn runs_of_one_instant_make_room_by_eighths() {
     assert_eq!(given, left);
 }
 
-/// One pass over the runs makes room for many starts. As many runs wait here
-/// as the cap holds, and each start finds one more that is over: those that
-/// end first go with it, an eighth of them in all.
+/// `A -> B` with one `k` within ten seconds, at most 640 runs: visited, filed by
+/// `k`, and in a partition for each `k`.
+fn by_key() -> [(&'static str, SaseEngine); 3] {
+    let build = || {
+        let steps = vec![step("A"), keyed("B", "b", "a")];
+        engine(steps, Duration::from_secs(10)).with_max_runs(640)
+    };
+    [
+        ("listed", build().with_predicate_index(false)),
+        ("filed", build().with_predicate_index(true)),
+        ("partitioned", build().with_partition_by("k".into())),
+    ]
+}
+
+/// One pass over the runs makes room for many starts, where nothing says that
+/// their events are on their way: those that end first go, an eighth of them.
 #[test]
 fn a_pass_at_the_cap_makes_room_for_many_starts() {
-    let within = Duration::from_secs(10);
-    let by_key = || engine(vec![step("A"), keyed("B", "b", "a")], within);
-    let forms = [
-        ("listed", by_key().with_predicate_index(false), 629),
-        ("filed", by_key().with_predicate_index(true), 629),
-        ("partitioned", by_key().with_partition_by("k".into()), 640),
-    ];
-    for (form, pattern, lag) in forms {
-        let mut host = Host::new(pattern.with_max_runs(640), true);
+    for (form, pattern) in by_key() {
+        let mut host = Host::new(pattern, true);
         let mut passes = 0;
         for now in 0..4_000 {
-            // Events of `B` the pattern does not read move its clock.
-            host.clocks.insert("B".into(), at(secs(now - lag)));
             let held = host.held();
             let _ = host.feed(&ev("A", now, now, secs(now)));
             passes += usize::from(host.held() <= held);
         }
-        assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
         assert!((20..60).contains(&passes), "{form}: {passes} passes");
-        // The latest are there.
+        // The latest are there, and none of those that left waited for this.
         let found = host.feed(&ev("B", -1, 3_900, secs(3_905)));
         assert_eq!(found.len(), 1, "{form}");
+        assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
+    }
+}
+
+/// The runs that wait for a type that lags keep their places at the cap. Where
+/// all of them fit, each start finds the place of one that is over; where they do
+/// not, some starts find none. Each start gives its match, or counts. It is so
+/// too where one event stamped a day later has the pattern's clock far ahead of
+/// all that comes.
+#[test]
+fn the_awaited_runs_stay_at_the_cap() {
+    // An `A` each second, its `B` five seconds later, read `lag` seconds behind.
+    let cases = [600, 900, 2_000].map(|lag| [(lag, false), (lag, true)]);
+    for (lag, far) in cases.into_iter().flatten() {
+        for (form, pattern) in by_key() {
+            let mut host = Host::new(pattern, true);
+            if far {
+                let _ = host.feed(&ev("A", -1, -1, secs(86_400)));
+            }
+            let (mut read, mut found) = (0, 0);
+            for now in 0..5_000 {
+                let _ = host.feed(&ev("A", now, now, secs(now)));
+                // Those of before the first `A` are for none.
+                let of = now - lag;
+                found += host.feed(&ev("B", -1, of - 5, secs(of))).len();
+                read += usize::from(of >= 5);
+            }
+            let dropped = host.engine.total_runs_dropped as usize;
+            let told = format!(
+                "{form}, {lag} s behind, far ahead: {far}: {found} of {read}, {dropped} dropped"
+            );
+            assert!(found + dropped >= read, "{told}");
+            if lag == 600 {
+                assert_eq!((found, dropped), (read, 0), "{told}");
+            } else {
+                // As many as fit wait at one time, and the cap holds 640.
+                let fit = read * 640 / (lag as usize + 5);
+                assert!(found * 10 >= fit * 8, "{told}: {fit} fit");
+            }
+        }
+    }
+}
+
+/// A strategy that evicts has the awaited runs to choose from at the cap too: no
+/// more are held than it allows.
+#[test]
+fn the_awaited_runs_are_evicted_where_the_strategy_evicts() {
+    for strategy in [
+        BackpressureStrategy::EvictOldest,
+        BackpressureStrategy::EvictLeastProgress,
+        BackpressureStrategy::Sample { rate: 1.0 },
+    ] {
+        let forms = by_key()
+            .into_iter()
+            .filter(|(form, _)| *form != "partitioned");
+        for (form, pattern) in forms {
+            let mut host = Host::new(pattern.with_backpressure(strategy.clone()), true);
+            for now in 0..3_000 {
+                let _ = host.feed(&ev("A", now, now, secs(now)));
+                let _ = host.feed(&ev("B", -1, -1, secs(now - 900)));
+                assert!(host.held() <= 640, "{strategy:?}, {form}");
+            }
+            let evicted = host.engine.total_runs_evicted;
+            assert!(evicted > 2_000, "{strategy:?}, {form}: {evicted}");
+            // The first to start left first, and the last are there.
+            for (id, times) in [(2_300, 0), (2_400, 1)] {
+                let found = host.feed(&ev("B", -1, id, secs(id + 5)));
+                assert_eq!(found.len(), times, "{strategy:?}, {form}");
+            }
+        }
     }
 }
 
@@ -857,9 +939,14 @@ fn an_input_in_time_order_gives_the_same() {
 /// own clock, `own`. The one that goes by the clocks of its steps makes room
 /// there: they hold other runs from then on.
 fn part_at_the_cap(own: &SaseEngine, by_step: &SaseEngine) -> bool {
-    let lost = |engine: &SaseEngine| engine.total_runs_dropped + engine.total_runs_evicted;
-    assert!(lost(by_step) <= lost(own));
-    lost(own) > 0 && !own.holding_types().is_empty()
+    let lost = lost(own);
+    assert!(self::lost(by_step) <= lost);
+    lost > 0 && !own.holding_types().is_empty()
+}
+
+/// The runs that an engine has not opened, or has let go of, at its cap.
+fn lost(engine: &SaseEngine) -> u64 {
+    engine.total_runs_dropped + engine.total_runs_evicted
 }
 
 /// `given` has each of `expected`, as many times.
@@ -888,11 +975,11 @@ fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
 /// that is right by the events' times. A sequence of plain steps takes the
 /// earliest event it has read for a step, which can be another one: each event
 /// that has begun a match on the pattern's own clock has begun one here by
-/// then, up to where the cap lets a run go, which can be another one: the runs
-/// here have read further. So does one that absences end, but for the matches that
-/// what it has read by then breaks. The cap refuses no start that it does not
-/// refuse otherwise. A trend aside: its groups hold one run each, and an event that
-/// comes late can go on with the one kept for it, where it would open another.
+/// then. So does one that absences end, but for the matches that what it has read
+/// by then breaks. All that is up to where the cap refuses a start here, or lets a
+/// run go: the runs that are awaited keep their places, and what is lost counts. A
+/// trend aside: its groups hold one run each, and an event that comes late can go
+/// on with the one kept for it, where it would open another.
 #[test]
 fn an_input_out_of_order_gives_nothing_less() {
     for case in cases() {
@@ -927,13 +1014,11 @@ fn an_input_out_of_order_gives_nothing_less() {
                 for m in &given {
                     assert!(case.right(m), "{}, round {round}: {}", case.name, shown(m));
                 }
-                if part_at_the_cap(&own.engine, &by_step.engine) {
+                let waits = !own.engine.holding_types().is_empty();
+                if lost(&by_step.engine) > 0 || (waits && lost(&own.engine) > 0) {
                     break;
                 }
                 if reads_again {
-                    if by_step.engine.total_runs_evicted > 0 {
-                        break;
-                    }
                     let first = |m: &MatchResult| m.captured["a"].timestamp;
                     begun.extend(given.iter().map(first));
                     let mut left_out = expected.iter().filter(|m| !begun.contains(&first(m)));
@@ -951,11 +1036,6 @@ fn an_input_out_of_order_gives_nothing_less() {
             all_given.extend(all_shown(&by_step.end()));
             all_expected.extend(all_shown(&own.end()));
             apart += usize::from(counted(all_given) != counted(all_expected));
-            let (dropped, own_dropped) = (
-                by_step.engine.total_runs_dropped,
-                own.engine.total_runs_dropped,
-            );
-            assert!(dropped <= own_dropped, "{}, round {round}", case.name);
         }
         // A pattern whose waits hold its clock back to the types of all its
         // steps has nothing more to wait for, and gives the same if it does not
