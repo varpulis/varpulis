@@ -517,7 +517,7 @@ impl Ahead {
         takes_starts: bool,
         types: &mut Vec<Arc<str>>,
         room: &HeldAhead,
-        lags: impl Fn(&str) -> bool,
+        lags: &dyn Fn(&str) -> bool,
     ) -> Option<Self> {
         let [first] = nfa.states[nfa.start_state].transitions[..] else {
             return None;
@@ -1024,7 +1024,7 @@ mod tests {
 
     /// What a pattern of `nfa` holds, alone in its engine.
     fn ahead_of(nfa: &Nfa) -> Ahead {
-        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default(), |_| {
+        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default(), &|_| {
             false
         })
         .unwrap()
@@ -1085,7 +1085,7 @@ mod tests {
         let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
         let mut types = Vec::new();
         let mut ahead =
-            Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), |_| false).unwrap();
+            Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), &|_| false).unwrap();
         assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
         let mut reads_on = |ty, secs, clocks| {
             read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
@@ -1272,7 +1272,7 @@ mod tests {
                 takes_starts,
                 &mut Vec::new(),
                 &HeldAhead::default(),
-                |_| false,
+                &|_| false,
             )
             .is_some()
         };
@@ -1285,14 +1285,14 @@ mod tests {
     /// Each absence that ends the pattern holds what it forbids, as long as an event
     /// of any step before it has not come, its own type included where a step takes
     /// it. Where no step takes another, it holds only if that type can come behind
-    /// its own events. One that a step follows holds nothing, nor does its pattern, nor one with a closure, an `and`
-    /// or an `or` anywhere.
+    /// its own events. One that a step follows holds nothing, nor does its pattern,
+    /// nor one with a closure, an `and` or an `or` anywhere.
     #[test]
     fn the_absences_at_the_end_hold_what_they_forbid() {
         let holds_if = |steps: Vec<SasePattern>, lags: &[&str]| {
             let (nfa, mut types) = (sequence(steps), Vec::new());
             let lags = |ty: &str| lags.contains(&ty);
-            let ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), lags);
+            let ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default(), &lags);
             let of = |step: &Awaited| {
                 let before = step.before.iter().map(|&ty| &*types[ty]);
                 format!("{} after {}", step.ty, before.collect::<Vec<_>>().join(" "))
@@ -1346,7 +1346,7 @@ mod tests {
     fn the_steps_of_an_engine_share_the_room_once_it_is_full() {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         let room = HeldAhead::default();
-        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, &|_| false).unwrap();
         let mut patterns: Vec<Ahead> = (0..25).map(pattern).collect();
         let mut secs = 0;
         // Read so many `B`s, a second apart: how many the step holds once asked.
@@ -1394,7 +1394,7 @@ mod tests {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         for (many, part) in [(2_000, 50), (10_000, 16)] {
             let room = HeldAhead::default();
-            let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
+            let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, &|_| false).unwrap();
             let mut patterns: Vec<Ahead> = (0..many).map(pattern).collect();
             // Those that hold a few take no part, and nor does what they keep unasked.
             let most = SHARED.max(many * 2 * FEW);
@@ -1431,7 +1431,7 @@ mod tests {
     fn the_patterns_of_an_engine_ask_in_turn() {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
         let room = HeldAhead::default();
-        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, |_| false).unwrap();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room, &|_| false).unwrap();
         let mut patterns: Vec<Ahead> = (0..128).map(pattern).collect();
         let asked = Cell::new(0);
         let may_take = |_, _: &SharedEvent| {

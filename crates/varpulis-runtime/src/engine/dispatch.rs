@@ -1318,7 +1318,7 @@ impl Engine {
         for (name, types) in lagging {
             let sase = self.streams.get_mut(&name);
             if let Some(sase) = sase.and_then(|stream| stream.sase_engine.as_mut()) {
-                sase.follow_types_that_lag(&self.held_ahead, |ty| {
+                sase.follow_types_that_lag(&self.held_ahead, &|ty| {
                     types.iter().any(|lagging| lagging == ty)
                 });
             }

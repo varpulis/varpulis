@@ -1842,7 +1842,7 @@ impl SaseEngine {
             let takes_starts =
                 self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
             self.steps = Steps::new(&self.nfa, closure_waits, takes_starts);
-            self.hold_ahead(room, |_| false);
+            self.hold_ahead(room, &|_| false);
             let states = self.wait_states();
             self.partition_deadlines.time_completes(Arc::clone(&states));
             self.listed_deadlines.time_completes(states);
@@ -1853,7 +1853,7 @@ impl SaseEngine {
     /// events (`lags`): the clock of what two sources give is that of the slower
     /// one. The host knows it once it has all of its streams, and says it before
     /// any event, after [`Self::follow_step_clocks`], with the same `room`.
-    pub fn follow_types_that_lag(&mut self, room: &HeldAhead, lags: impl Fn(&str) -> bool) {
+    pub fn follow_types_that_lag(&mut self, room: &HeldAhead, lags: &dyn Fn(&str) -> bool) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.hold_ahead(room, lags);
         }
@@ -1861,7 +1861,7 @@ impl SaseEngine {
 
     /// What the pattern holds of what it reads ([`Ahead`]), and the types whose
     /// clock it asks for that and for its steps.
-    fn hold_ahead(&mut self, room: &HeldAhead, lags: impl Fn(&str) -> bool) {
+    fn hold_ahead(&mut self, room: &HeldAhead, lags: &dyn Fn(&str) -> bool) {
         // A trend ends by group ([`Trends`]).
         let takes_starts =
             self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
