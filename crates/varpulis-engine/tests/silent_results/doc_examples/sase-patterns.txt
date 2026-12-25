@@ -1169,9 +1169,11 @@ stream Exfiltration = Login as l
     -> Upload where user == l.user as u
     .within(10m)
     .emit(user: l.user, bytes: u.bytes)
-says: Timeout Handling: "At most 10,000 events stay for a step, over all the
-  keys", "Past that, the earliest go. A run that comes from before one that has
-  gone takes a later one, if any, and counts in `late_runs_cut`."
+says: Timeout Handling: "About 100,000 events are held for a program, and 10,000
+  for a step or an absence over all the keys", "Past the bound, the earliest go. A
+  run that comes from before one that has gone takes a later one, if any, or gives
+  the alert of its absence if none of the rest cancels it, and counts in
+  `late_runs_cut`."
 events:
 @1m Upload { user: "ana", bytes: 10 }
 @2m Upload { user: "bo", bytes: 1 } x10000
@@ -1235,6 +1237,47 @@ events:
 => Exfiltration { user: "ana", bytes: 10 }
 @13m Upload { user: "ana", bytes: 20 }
 end
+
+statement: an absence after a login that comes behind a later one
+program:
+pattern Kept = Login as l
+    -> Query where user == l.user as q
+    -> NOT Upload where user == l.user
+    within 10m
+stream Idle = Kept
+    .emit(user: l.user, bytes: q.bytes)
+says: Timeout Handling: "it can have a later partner than in time order, and an
+  absence that follows is judged from that one." The login of 12 minutes has passed
+  the query of 5 minutes, which the upload of 6 minutes follows.
+events:
+@5m Query { user: "ana", bytes: 10 }
+@6m Upload { user: "ana" }
+@12m Login { user: "bo" }
+@4m Login { user: "ana" }
+@13m Query { user: "ana", bytes: 20 }
+@30m Upload { user: "bo" }
+=> Idle { user: "ana", bytes: 20 }
+end
+
+statement: the same, with a `.watermark()` as long as its delay
+program:
+pattern Kept = Login as l
+    -> Query where user == l.user as q
+    -> NOT Upload where user == l.user
+    within 10m
+stream Idle = Kept
+    .watermark(out_of_order: 8m)
+    .emit(user: l.user, bytes: q.bytes)
+says: Timeout Handling: "A `.watermark(out_of_order: ...)` as long as its delay
+  [...] keeps the right one for it."
+events:
+@5m Query { user: "ana", bytes: 10 }
+@6m Upload { user: "ana" }
+@12m Login { user: "bo" }
+@4m Login { user: "ana" }
+@13m Query { user: "ana", bytes: 20 }
+@30m Upload { user: "bo" }
+expect: nothing
 
 statement: an upload that comes behind a later one, already taken
 program:

@@ -497,10 +497,9 @@ A type's clock is the latest time read of that type, across all keys and
 partitions. Where one key's events lag behind another's, a run of the slow key
 waits as much longer as its events came late: the wait ends once the clock has
 passed the deadline by as much as an event of the run was behind the latest of
-its own type when it was read, the one furthest behind deciding, but for one read
-before the run began. An `Order` read
-8 seconds behind another waits 8 seconds more, so an `Ack` of the same key,
-which lags as much, still cancels it:
+its own type when it was read, the one furthest behind deciding, but for one
+read before the run began. An `Order` read 8 seconds behind another waits 8
+seconds more, so an `Ack` of the same key, which lags as much, still cancels it:
 
 | Read, in this order | What it does |
 |---|---|

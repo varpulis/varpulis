@@ -1220,10 +1220,11 @@ it if its deadline has passed.
   have another partner than in time order.
 - Each source is taken to be in its own order. An event that comes behind a later
   one of its own type finds what is still there, so it can have a later partner
-  than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
-  the stream of the sequence or on the one that the step reads, keeps the right
-  one for it. A run takes the first event after its last among those read, and
-  does not go back for one that comes behind it.
+  than in time order, and an absence that follows is judged from that one. A
+  `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
+  sequence or on the one that the step reads, keeps the right one for it. A run
+  takes the first event after its last among those read, and does not go back for
+  one that comes behind it.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
   the type of the first, nor in a pattern with a `.not()`, an absence that a step
   follows, an `and`, an `or` or a closure. There only what is read after the event
