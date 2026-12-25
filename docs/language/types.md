@@ -230,6 +230,9 @@ text. A field declared `duration` or `timestamp` keeps what came, and an operato
 beside it [reads it](operators.md#durations-and-dates) as what it is declared, and
 so is the field of a [struct](#struct-types), `customer.since`. In `x in [a, b]` and
 in `contains([a, b], x)` that is `x`: an element of a list is the value it is.
+A join's `.on()` reads it so too ([Keys That Are
+Times](../reference/joins.md#keys-that-are-times)), and the key of a
+`.partition_by()` does not.
 Two fields declared `duration` that arrive as numbers subtract as numbers, below
 zero too: 1000 less 3000 is -2000.
 

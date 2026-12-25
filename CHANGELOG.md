@@ -69,9 +69,14 @@ Handling](docs/guides/sase-patterns.md#timeout-handling)).
   divided into seconds, minutes, hours or days beside one of the two
   (`(b.timestamp - a.timestamp) / 1000 < 5s`).
 - As values, a duration, a date, a number and a text stay four: `[2s] == [2000]` is false,
-  and they are four keys of a `.partition_by()` or of a join, and four elements of a
-  `unique()`. So `.on()` compares its two keys as values, two durations or two dates
-  included: it reads neither a text nor a number there as a duration or a date.
+  and they are four keys of a `.partition_by()` and four elements of a `unique()`.
+- A join's `.on()` reads a key that a source declares `duration` or `timestamp` as
+  `==` does: `"2025-12-01T10:00:00Z"` and `"2025-12-01T11:00:00+01:00"` are one key,
+  and so are `"5s"`, `"5000ms"` and `5000`. One equality that declares a time has
+  every source read by it, and a join restored from a snapshot files its events so.
+  Keys of two kinds, a duration and a date, and keys that nothing declares are the
+  values that came: a join that wants those of a field declared a time leaves its
+  declaration out ([Keys That Are Times](docs/reference/joins.md#keys-that-are-times)).
 
 ### Fixed: `substring`, `range`, `split` and `to_float` read their arguments as the rest of the language does
 

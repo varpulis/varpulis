@@ -57,6 +57,16 @@ impl Time {
         }
     }
 
+    /// What a join keyed on a time declared so files `value` under: the time of
+    /// [`Self::of`]. `None` for what is none, which is its own key, and so is a
+    /// float that this time rounds, as `==` rounds nothing.
+    pub fn key_of(self, value: &Value) -> Option<Value> {
+        let time = self.of(value)?;
+        let exact = !matches!(value, Value::Float(_))
+            || matches!(compared(value, &time), Compared::Ordered(Ordering::Equal));
+        exact.then_some(time)
+    }
+
     /// The number of milliseconds of `value`, read so: one for two values that
     /// `==` holds equal beside such a field. `None` for what is none.
     pub fn milliseconds_of(self, value: &Value) -> Option<Value> {

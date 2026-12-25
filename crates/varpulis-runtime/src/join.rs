@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
+use varpulis_core::beside::Time;
 use varpulis_core::event_time::{self, EventTime};
 use varpulis_core::parts::Part;
 use varpulis_core::{time_range, PartitionKey, Value};
@@ -236,6 +237,9 @@ pub struct JoinBuffer {
     /// Join key field name for each source (extracted from .on() clause)
     /// Structure: source_name -> field_name
     join_keys: FxHashMap<String, String>,
+    /// The kind of time that the value of each key is read by, if `.on()` is on
+    /// times: [`varpulis_core::validate::join::key_time`].
+    key_time: Option<Time>,
     /// Window duration for correlation
     window_duration: Duration,
     /// How far behind the newest clock a source's clock counts: one window
@@ -319,6 +323,7 @@ impl JoinBuffer {
             buffers,
             sources,
             join_keys,
+            key_time: None,
             window_duration,
             lag: window_duration,
             reach: window_duration,
@@ -406,6 +411,24 @@ impl JoinBuffer {
         self
     }
 
+    /// Set the kind of time that the keys are read by, before any event.
+    pub(crate) const fn with_key_time(mut self, key_time: Option<Time>) -> Self {
+        self.key_time = key_time;
+        self
+    }
+
+    /// `key`, the value that an event has in its join field, as this join
+    /// files it: the time that it writes, where the keys are read as times.
+    fn filed_as(&self, key: PartitionKey) -> PartitionKey {
+        let Some(time) = self.key_time else {
+            return key;
+        };
+        match time.key_of(key.value()) {
+            Some(time) => PartitionKey::from_value(time),
+            None => key,
+        }
+    }
+
     /// Add an event from a source stream and attempt to correlate:
     /// [`Self::add_shared`], for an event nothing else holds.
     pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
@@ -461,6 +484,7 @@ impl JoinBuffer {
             self.keys_cut += u64::from(event.read(join_key_field).is_some());
             return None;
         };
+        let key_value = self.filed_as(key_value);
 
         trace!(
             "JoinBuffer: Adding event from '{}' with key '{}' = '{}'",
@@ -1157,6 +1181,7 @@ impl JoinBuffer {
                         .as_deref()
                         .and_then(|field| PartitionKey::read(&event, field))
                         .or_else(|| crate::persistence::partition_key_from_text(text).ok())
+                        .map(|key| self.filed_as(key))
                     else {
                         // Counted as a live event without the key is.
                         self.without_key += 1;
@@ -1196,6 +1221,7 @@ impl JoinBuffer {
                     self.without_key += 1;
                     continue;
                 };
+                let key = self.filed_as(key);
                 let waiting = Waiting { number, key, event };
                 self.unmatched[s].insert(place_of(&waiting.event), waiting);
             }
@@ -1511,6 +1537,46 @@ mod tests {
             .add_event("B", keyed("B", Value::Int(7)))
             .expect("the int key joins");
         assert_eq!(joined.get("A.k"), Some(&Value::Int(7)));
+    }
+
+    /// A state saved before the keys were read as times filed two writings of
+    /// one date apart: a restore files their events under the one key, in the
+    /// order of their times, those of an outer join that wait to come out too.
+    #[test]
+    fn a_snapshot_taken_before_keys_were_times_is_restored_under_them() {
+        let sources = vec!["A".to_string(), "B".to_string()];
+        let mut join_keys = FxHashMap::default();
+        join_keys.insert("A".to_string(), "k".to_string());
+        join_keys.insert("B".to_string(), "k".to_string());
+        let join = || {
+            JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1))
+                .with_join_type(JoinType::Left)
+        };
+        let keyed = |ty: &str, k: &str, x: i64| {
+            Event::new(ty)
+                .with_timestamp(DateTime::from_timestamp(1_795_946_401 + x, 0).unwrap())
+                .with_field("k", Value::str(k))
+                .with_field("x", x)
+        };
+        let mut before = join();
+        before.add_event("A", keyed("A", "2025-12-01T10:00:00.000Z", 1));
+        before.add_event("A", keyed("A", "2025-12-01T10:00:00Z", 2));
+        let (cp, events) = saved(&before);
+        assert_eq!(cp.buffers["A"].len(), 2, "two keys then");
+
+        let mut restored = join().with_key_time(Some(Time::Date));
+        restored.restore(&cp, &events);
+        let (again, listed) = saved(&restored);
+        assert_eq!(again.buffers["A"].len(), 1, "one key");
+        let held = again.buffers["A"].values().flatten();
+        let xs = held.map(|(_, held)| held.of(&listed).get_int("x"));
+        assert_eq!(xs.collect::<Vec<_>>(), [1, 2].map(Some));
+        assert_eq!(again.unmatched.len(), 2);
+        let joined = restored.add_event("B", keyed("B", "2025-12-01T11:00:00+01:00", 3));
+        assert_eq!(joined.expect("they join").get("A.x"), Some(&Value::Int(2)));
+        let (after, _) = saved(&restored);
+        // The one that found a partner waits no more.
+        assert_eq!(after.unmatched.len(), 1);
     }
 
     /// `[7]` and `[7.0]` are one key. A snapshot written when they were two

@@ -101,6 +101,14 @@ An `int` and a `float` are of one type here, the numbers. `2s == 2000` holds
 because the operator [reads the number as milliseconds](#durations-and-dates);
 they stay two values, two keys and two elements, and `[2s] == [2000]` is false.
 
+A field declared `duration` or `timestamp` is read by its declaration by an
+operator and by a join's `.on()`
+([Keys That Are Times](../reference/joins.md#keys-that-are-times)). The other
+keys and elements of the list above take the value that came: for them `"5s"`
+and `"5000ms"` are two. To make one key of two texts that write one time, give
+the time a name of its own and key by it, `.select(k: at + 0s)`. A number stays
+a number there.
+
 `is` always has a value: `y is null` holds for an event without `y`, and for
 a `y` that is null. It takes `null` on its right and nothing else (E063): to
 compare two values, use `==`. `y == null`, `null == y` and `y != null` are
