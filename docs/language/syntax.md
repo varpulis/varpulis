@@ -586,12 +586,13 @@ In event time, a program restored from a snapshot gives what the program
 that never stopped gives: the same results, in the same order, and the same
 counts. This holds for a program just compiled and for one that went on past
 the snapshot, while the budget of each input event lasts. Where it runs out,
-it can do so at another run in each of the two, and each counts the cut. It
-holds while no pattern is at its maximum of open runs, too: a restored program
-learns within a few events how far behind each source comes, so it can let go
-of other runs there, and one that was let go of before the snapshot counts no
-more. A snapshot keeps the runs in the order the engine created them, with their
-start, their deadline and the time of each event they hold to the nanosecond.
+it can do so at another run in each of the two, and each counts the cut. A
+pattern at its maximum of open runs is another exception. Which of them make
+room depends on how far behind each source comes, which a restored program
+learns within a few events: until then it can let go of others. Those that made
+room before the snapshot count no more. A snapshot keeps the runs in the order
+the engine created them, with their start, their deadline and the time of each
+event they hold to the nanosecond.
 A window keeps its times to the nanosecond too, and a join the clock of each
 source and each key's events in the order it took them. This holds for the
 snapshots this version writes: one written by an earlier version keeps some

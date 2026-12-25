@@ -1201,9 +1201,9 @@ a login stamped 10:25 has been read by then.
 - With `partition by`, each key has a maximum of its own. Over all the keys, the
   runs that wait for a step past their deadline are at most as many: they make
   room in the same way, and where more than that wait for an event on its way, those
-  with the latest deadlines go too, and count at once. The waits that wait on past theirs are at
-  most as many as well: beyond that, those with the earliest deadlines go, with
-  their match.
+  with the latest deadlines go too, and count at once. The waits that wait on past
+  theirs are at most as many as well: beyond that, those with the earliest deadlines
+  go, with their match.
 
 A sequence whose steps each take one event gives the matches of time order
 whichever source lags, where each source comes in its own order. What it reads
