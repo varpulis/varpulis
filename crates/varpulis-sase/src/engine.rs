@@ -4356,9 +4356,12 @@ impl SaseEngine {
         // From which end on a run is awaited, worked out once for each state: at
         // no time for one that waits for no step, so no run there has passed it.
         let from: Vec<DateTime<Utc>> = (0..self.nfa.states.len())
-            .map(|state| match steps.waits_for_a_step(state) {
-                true => steps.awaited_from(state, own, clocks).min(own),
-                false => DateTime::<Utc>::MIN_UTC,
+            .map(|state| {
+                if steps.waits_for_a_step(state) {
+                    steps.awaited_from(state, own, clocks).min(own)
+                } else {
+                    DateTime::<Utc>::MIN_UTC
+                }
             })
             .collect();
         let (runs, mut index) = match key {
