@@ -362,16 +362,16 @@ mod tests {
     }
 
     /// R7: `check` panicked on `(-9223372036854775807 - 1) / -1`, a quotient
-    /// no int holds, and on the same `% -1`. Both are left as written, as
-    /// the evaluator gives them no value at run time.
+    /// no int holds. It is left as written, as the evaluator gives it no value
+    /// at run time. The remainder of that division is 0.
     #[test]
     fn a_quotient_past_the_ints_is_not_folded() {
-        for op in [BinOp::Div, BinOp::Mod] {
-            let expr = bin(op, Expr::Int(i64::MIN), Expr::Int(-1));
-            assert!(matches!(fold_expr(expr), Expr::Binary { .. }), "{op:?}");
+        let expr = bin(BinOp::Div, Expr::Int(i64::MIN), Expr::Int(-1));
+        assert!(matches!(fold_expr(expr), Expr::Binary { .. }));
+        for by in [-1, 2] {
+            let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(by));
+            assert_eq!(fold_expr(expr), Expr::Int(0), "{by}");
         }
-        let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(2));
-        assert_eq!(fold_expr(expr), Expr::Int(0));
     }
 
     /// H4: `x * 0` was folded to 0, and `x * 1`, `x + 0`, `x - 0` and `x / 1`
