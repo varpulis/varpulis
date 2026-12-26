@@ -2537,11 +2537,14 @@ impl SaseEngine {
         let (Some(steps), Some(own)) = (&self.steps, self.watermark) else {
             return;
         };
+        // The end from which on a run at each state stays, worked out once.
         let awaited = clocks.zip(read).filter(|_| awaited_stay);
-        let to = |state: usize| {
-            let awaited = awaited.map(|(clocks, read)| steps.awaited_from(state, read, clocks));
-            awaited.map_or(own, |from| from.min(own))
-        };
+        let from: Option<Vec<DateTime<Utc>>> = awaited.map(|(clocks, read)| {
+            (0..self.nfa.states.len())
+                .map(|state| steps.awaited_from(state, read, clocks).min(own))
+                .collect()
+        });
+        let to = |state: usize| from.as_ref().map_or(own, |from| from[state]);
         let leaves = |run: &mut Run| {
             is_passed(run, steps, own) && run.is_timed_out_event_time(to(run.current_state))
         };
