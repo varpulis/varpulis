@@ -1061,6 +1061,7 @@ impl RunIndex {
 
     /// The states where a filed run waits for `event`: one that is not past
     /// its end, or one of those `left` there that the event finds ([`Left`]).
+    /// None of those whose `within` ends before the event.
     pub(crate) fn filed_states<'a>(
         &'a self,
         event: &'a Event,
@@ -1075,16 +1076,20 @@ impl RunIndex {
     /// `event`, waits for it ([`Self::filed_states`]).
     fn one_waits(&self, state: usize, event: &Event, left: Option<&Left<'_>>) -> bool {
         let filed = &self.filed[state];
-        let (Some(left), Some(&(end, last))) = (left, filed.ends.last()) else {
+        let Some(&(end, last)) = filed.ends.last() else {
             return filed.runs > 0;
         };
-        if filed.runs > filed.ends.len() || !left.is_passed(end) {
+        if filed.runs > filed.ends.len() {
             return true;
         }
-        // They are all past their end.
+        // They are all over for the event, stamped past the `within` of each.
         if event.timestamp > end {
             return false;
         }
+        let Some(left) = left.filter(|left| left.is_passed(end)) else {
+            return true;
+        };
+        // They are all past their end.
         let found = |slot: Slot| !left.misses(self.run(slot));
         let eq = self.plan.plans[state]
             .as_ref()

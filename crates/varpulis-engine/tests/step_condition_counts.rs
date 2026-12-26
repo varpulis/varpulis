@@ -1948,11 +1948,24 @@ fn a_run_that_is_over_counts_no_event_without_a_value() {
              -> Proc where (user == a.user and v <= 4) as b\n{end}    within 5m\n\
              stream S = P\n    .emit(user: a.user)\n"
         );
-        for (secs, counted) in [(300, 1), (301, 0), (3599, 0)] {
-            let mut program = compile(&vpl);
-            feed(&mut program, "Net", &at(0, r#""user": "u", "#));
-            let (_, without_value, _) = counts(&mut program, "Proc", &at(secs, ""));
-            assert_eq!(without_value, counted, "{secs} s\n{vpl}");
+        // From eight on, the runs are found by their user.
+        for held in [1, 8] {
+            let last = 300 + held - 1;
+            for (secs, counted) in [(last, 1), (last + 1, 0), (3599, 0)] {
+                let mut program = compile(&vpl);
+                for i in 0..held {
+                    feed(&mut program, "Net", &at(i, &format!(r#""user": "u{i}", "#)));
+                }
+                for i in 0..2 {
+                    feed(
+                        &mut program,
+                        "Proc",
+                        &at(held + i, r#""user": "u0", "v": 9, "#),
+                    );
+                }
+                let (_, without_value, _) = counts(&mut program, "Proc", &at(secs, ""));
+                assert_eq!(without_value, counted, "{held} runs, {secs} s\n{vpl}");
+            }
         }
     }
 }
