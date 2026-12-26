@@ -644,6 +644,25 @@ impl Run {
         self.event_time_deadline.is_some_and(|d| event_ts > d)
     }
 
+    /// The earliest time an event can have and still be this run's: its start.
+    /// In an `and` that opens the pattern, whose events come in any order, its
+    /// `within` before that. The least time for a run without a start.
+    pub(crate) fn takes_from(&self) -> DateTime<Utc> {
+        let Some(start) = self.event_time_started_at else {
+            return DateTime::<Utc>::MIN_UTC;
+        };
+        if self
+            .and_state
+            .as_ref()
+            .is_none_or(|and| and.after.is_some())
+        {
+            return start;
+        }
+        let before = self.event_time_span().unwrap_or(TimeDelta::MAX);
+        let from = start.checked_sub_signed(before);
+        from.unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
     /// Check if run has timed out based on event-time watermark
     pub fn is_timed_out_event_time(&self, watermark: DateTime<Utc>) -> bool {
         if let Some(deadline) = self.event_time_deadline {

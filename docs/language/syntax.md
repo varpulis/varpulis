@@ -456,13 +456,14 @@ rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
 A pattern holds at most 10,000 open runs, for each key with
-`.partition_by()`, unless its host sets another number. Past it, each run
-it does not open counts in `runs_dropped`: the match that run would have
-led to is not found. A run past its `within` that still waits for a step
-gives its place first, and counts nowhere, unless only the lag of its own
-events kept it open: its match could still come, and it counts in
-`runs_dropped` too ([Timeout
-Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
+`.partition_by()`, unless its host sets another number (`max_runs`). At that
+number it lets go first of the runs that nothing can complete any more, then of
+those past their `within` whose next event is not on its way: its source is in
+time, or has been read over half of the `within` already. Where none can go, it
+opens no new run. Each run that is not opened, and each that is let go of and
+whose source then gives an event from between its start and its end, counts in
+`runs_dropped`: the matches of those runs may be missing, and `max_runs` is what to
+raise ([Timeout Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
 others counts in `timer_periods_skipped`. Two counters stay at 0 under
 `varpulis simulate` and in a host of `Program`: `runs_evicted`, the open runs
@@ -586,8 +587,12 @@ that never stopped gives: the same results, in the same order, and the same
 counts. This holds for a program just compiled and for one that went on past
 the snapshot, while the budget of each input event lasts. Where it runs out,
 it can do so at another run in each of the two, and each counts the cut. A
-snapshot keeps the runs in the order the engine created them, with their
-start, their deadline and the time of each event they hold to the nanosecond.
+pattern at its maximum of open runs is another exception. Which of them make
+room depends on how far behind each source comes, which a restored program
+learns within a few events: until then it can let go of others. Those that made
+room before the snapshot count no more. A snapshot keeps the runs in the order
+the engine created them, with their start, their deadline and the time of each
+event they hold to the nanosecond.
 A window keeps its times to the nanosecond too, and a join the clock of each
 source and each key's events in the order it took them. This holds for the
 snapshots this version writes: one written by an earlier version keeps some

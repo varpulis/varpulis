@@ -73,7 +73,10 @@ pub struct EngineMetrics {
 /// counter, and gives the same results in the same order, whether the
 /// program was just compiled or went on past the snapshot. Where the budget
 /// of an event runs out, it can do so at another run in each of the two, and
-/// each counts the cut. This holds for the snapshots this version writes,
+/// each counts the cut. Where a pattern holds its maximum of runs, the restored
+/// program can let go of others, and fewer count in `runs_dropped`: how far
+/// behind each type comes, and which runs made room before the snapshot, are not
+/// in it. This holds for the snapshots this version writes,
 /// which keep the times of sequences, windows and joins to the nanosecond.
 /// One written by an earlier version keeps some of them to the millisecond,
 /// and a restore from it can take, refuse or order otherwise the events of
@@ -84,10 +87,19 @@ pub struct EngineMetrics {
 #[non_exhaustive]
 pub struct LossCounters {
     /// Pattern runs that were never opened because the pattern already held
-    /// its maximum of concurrent runs (see [`crate::Engine::set_max_runs`]).
-    /// Each is a match the pattern could not find. A run past its deadline that
-    /// gives its place to a new one counts too, where it waits for a step and
-    /// only the lag of its events kept it open: its match could still come.
+    /// its maximum of concurrent runs (see [`crate::Engine::set_max_runs`]),
+    /// and runs that were let go of there. Each is a match the pattern may not
+    /// have found: the maximum is what to raise.
+    ///
+    /// Room is made by the runs that nothing can complete any more, which do not
+    /// count, then by those past their deadline whose next event is not on its
+    /// way: its type is in time, or has been read over half of the `within`
+    /// already. Such a run counts once an event of a type that it waits for comes
+    /// that is stamped between its start and its deadline, with the others that
+    /// left with it (for an `and` that opens the pattern, whose events come in
+    /// any order, from its `within` before its start). One that only the lag of its own events kept open counts as it leaves.
+    /// So does one that is awaited, where the runs past their deadline are more
+    /// than the maximum over all the keys of a `.partition_by()`.
     pub runs_dropped: u64,
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.

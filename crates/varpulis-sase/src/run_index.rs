@@ -1140,15 +1140,17 @@ impl RunIndex {
         count
     }
 
-    /// Drop the runs the watermark has passed (`Run::is_timed_out_event_time`),
-    /// each handed to `expired` first: state by state, the first to end first.
+    /// Drop the runs that end before the time `by` gives for their state
+    /// (`Run::is_timed_out_event_time`), each handed to `expired` first: state by
+    /// state, the first to end first.
     pub(crate) fn expire_event_time(
         &mut self,
-        watermark: DateTime<Utc>,
+        by: impl Fn(usize) -> DateTime<Utc>,
         mut expired: impl FnMut(Run),
     ) -> usize {
         let mut count = 0;
         for state in 0..self.filed.len() {
+            let watermark = by(state);
             while let Some(&(deadline, slot)) = self.filed[state].ends.first() {
                 if watermark <= deadline {
                     break;
@@ -1160,12 +1162,14 @@ impl RunIndex {
         count
     }
 
-    /// The parked runs the watermark has passed, each after its slot.
-    pub(crate) fn passed_by(&self, watermark: DateTime<Utc>) -> impl Iterator<Item = (Slot, &Run)> {
-        let passed = self.filed.iter().flat_map(move |filed| {
-            let first = filed.ends.iter();
-            first.take_while(move |(end, _)| *end < watermark)
-        });
+    /// The parked runs that end before the time `by` gives for their state, each
+    /// after its slot.
+    pub(crate) fn passed_by(
+        &self,
+        by: impl Fn(usize) -> DateTime<Utc>,
+    ) -> impl Iterator<Item = (Slot, &Run)> {
+        let states = self.filed.iter().enumerate();
+        let passed = states.flat_map(move |(state, filed)| filed.ends.range(..(by(state), 0)));
         passed.map(|&(_, slot)| (slot, self.run(slot)))
     }
 
@@ -2333,7 +2337,7 @@ mod tests {
             park(&mut index, run);
         }
         assert_eq!(
-            index.expire_event_time(base + chrono::Duration::seconds(4), drop),
+            index.expire_event_time(|_| base + chrono::Duration::seconds(4), drop),
             4
         );
         assert_eq!(index.len(), 6);

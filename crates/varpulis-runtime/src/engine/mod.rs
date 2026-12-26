@@ -1309,8 +1309,9 @@ impl Engine {
             .max()
     }
 
-    /// Set the cap on concurrent runs of every pattern loaded so far. A run
-    /// that would exceed it is not opened and is counted in
+    /// Set the cap on concurrent runs of every pattern loaded so far. At the
+    /// cap, runs past their deadline make room, but for those whose next event is
+    /// on its way. A run that would exceed it is not opened, and is counted in
     /// [`LossCounters::runs_dropped`]. Runs already open are kept.
     pub fn set_max_runs(&mut self, max: usize) {
         for stream in self.streams.values_mut() {

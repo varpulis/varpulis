@@ -359,6 +359,11 @@ impl SaseCheckpointExt for SaseEngine {
         list: &mut EventList<'a>,
         clocks: &StepClocks<'_>,
     ) -> persistence::SaseCheckpoint {
+        // Not here: how far behind each type comes, which the pattern sees near its
+        // maximum of runs within a few events, and which runs have made room there.
+        // At its maximum, a restored one can let go of other runs, and it does not
+        // count those that left before if their events come.
+        //
         // Runs parked in the predicate index are active runs too, and so
         // are those kept past their end. They are written in creation order,
         // which a restore keeps (`Run::seq`): it numbers the runs in the

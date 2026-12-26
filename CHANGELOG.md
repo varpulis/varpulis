@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a pattern at its maximum keeps the partial matches whose events are on their way
+
+A pattern holds a maximum of open partial matches (10,000, `Program::set_max_runs`), and
+those that wait for a source that lags count in it past their `within`. At that maximum it
+lets go first of those that nothing can complete any more, then of those past their
+`within` whose next event is not on its way: its source is in time, or has been read over
+half of the `within` already. Where none can go, it opens no new one ([Timeout
+Handling](docs/guides/sase-patterns.md#timeout-handling)).
+
+- `runs_dropped` counts each partial match that is not opened, and each that is let go of
+  and whose source then gives an event from between its start and its end. The alerts of
+  those may be missing: a larger maximum, `.partition_by()` or a shorter `within` gives the
+  rule room. The count can be far above the number of alerts missed.
+- Below its maximum, a pattern gives the same results at the same calls.
+- A snapshot does not say how far behind each source comes, nor what made room before it: a
+  program restored at its maximum learns the first within a few events, and does not count
+  the second.
+
 ### Changed (breaking): a duration and a date are read, and given out, in milliseconds
 
 - **What reads the output of the engine has to change.** A duration leaves it as its
@@ -537,8 +555,9 @@ same results at the same calls.
   closure's own type has passed its deadline too: a failed login that comes late
   goes on with the attempts it belongs to, and starts no others.
 - At the maximum of open runs, a partial match past its deadline that waits for a
-  step gives its place to a new one. Where only the lag of its events kept it
-  open, its match could still come, and it counts in `runs_dropped`.
+  step gives its place to a new one, unless its next event is on its way. Where only
+  the lag of its own events kept it open, its match could still come, and it counts in
+  `runs_dropped`.
 - `RunCheckpoint` has a field `late_ns`. In `varpulis-sase`, `Run` has a field
   `late`, and `Run::push_at` and `push_at_kleene` take an `Arrival`, when the
   event was read and how far behind its type it came. A host says the latter with

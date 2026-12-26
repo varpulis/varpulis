@@ -528,9 +528,10 @@ impl Program {
     }
 
     /// The cap on concurrent runs of each pattern, 10 000 by default; `None`
-    /// when the program has no pattern. Past it, a new run is not opened and
-    /// is counted in [`LossCounters::runs_dropped`]. For a partitioned
-    /// pattern the cap is per partition.
+    /// when the program has no pattern. At the cap, runs past their `within` make
+    /// room, but for those whose next event is on its way. Without room, a new run
+    /// is not opened, and is counted in [`LossCounters::runs_dropped`]. For a
+    /// partitioned pattern the cap is per partition.
     pub fn max_runs(&self) -> Option<usize> {
         self.engine.max_runs()
     }

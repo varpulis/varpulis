@@ -10,7 +10,8 @@
 //!
 //! Each program here is fed one event at a time, in batches, and restarted
 //! from its snapshot after every event: the results and the losses are the
-//! same.
+//! same. At its cap, a restarted one counts fewer runs: it does not know which
+//! have made room before.
 
 use std::time::Duration;
 
@@ -76,7 +77,13 @@ fn calls_at_most(
         restarted.restore(&snapshot).unwrap();
         let after_a_restore = shown(&restarted.feed(event.clone()).unwrap());
         assert_eq!(Some(&after_a_restore), given.last(), "restarted\n{vpl}");
-        let losses = carried.zip_with(restarted.losses(), u64::saturating_add);
+        let mut losses = carried.zip_with(restarted.losses(), u64::saturating_add);
+        if max_runs.is_some() {
+            let dropped = program.losses().runs_dropped;
+            let told = format!("restarted, at {event:?}: {losses:?}\n{vpl}");
+            assert!(losses.runs_dropped <= dropped, "{told}");
+            losses.runs_dropped = dropped;
+        }
         assert_eq!(losses, program.losses(), "restarted, at {event:?}\n{vpl}");
     }
     given.push(shown(&program.end_of_input().unwrap()));
@@ -2266,13 +2273,14 @@ stream Alert = P
     }
 }
 
-/// A rare second type, its source behind, under a cap that holds the runs in
-/// time and as many again: the runs that wait past the latest time read make
-/// room, those that end first before the others, so each `B` finds every `A`
+/// A rare second type, in time or its source behind, under a cap that holds the
+/// runs in time and as many again: the runs that wait past the latest time read
+/// make room, those that end first before the others, so each `B` finds every `A`
 /// it is in time for, and no run is dropped.
 #[test]
-fn a_rare_type_that_lags_finds_its_runs_under_the_cap() {
-    for by_key in ["", "\n    .partition_by(k)"] {
+fn a_rare_type_finds_its_runs_under_the_cap() {
+    let cases = ["", "\n    .partition_by(k)"].map(|by_key| [(by_key, 0), (by_key, 10)]);
+    for (by_key, behind) in cases.into_iter().flatten() {
         let mut program = compile(&format!(
             "stream Pair = A as a -> B where k == a.k as b
     .within(1m){by_key}
@@ -2289,21 +2297,310 @@ fn a_rare_type_that_lags_finds_its_runs_under_the_cap() {
                 feed(&mut program, format!("@{now}s A {{ k: 1, n: {now} }}")),
                 0
             );
-            // The `B` of every five minutes, read ten seconds later.
-            let of = now - 10;
+            // The `B` of every five minutes, read as many seconds later.
+            let of = now - behind;
             if of > 0 && of % 300 == 0 {
                 let pairs = feed(&mut program, format!("@{of}s B {{ k: 1 }}"));
-                assert_eq!(pairs, 61, "at {of} s{by_key}");
+                assert_eq!(pairs, 61, "at {of} s, {behind} s behind{by_key}");
             }
         }
-        assert_eq!(program.losses().runs_dropped, 0);
+        let dropped = program.losses().runs_dropped;
+        assert_eq!(dropped, 0, "{behind} s behind{by_key}");
+    }
+}
+
+/// A run that made room at the cap, and whose event comes after all, is lost: it
+/// counts then. The fourth start finds the first past its end; and over all the
+/// keys, those past their end are one more than the cap.
+#[test]
+fn a_run_that_made_room_counts_once_its_event_comes() {
+    let first = "@0s A { k: 1 }\n@10s A { k: 2 }\n@20s A { k: 3 }\n";
+    for (by_key, more) in [
+        ("", "@31s A { k: 4 }\n"),
+        (
+            "\n    .partition_by(k)",
+            "@21s A { k: 4 }\n@60s A { k: 5 }\n",
+        ),
+    ] {
+        let vpl = format!(
+            "stream Pair = A as a -> B where k == a.k as b
+    .within(30s){by_key}
+    .emit(k: a.k)
+"
+        );
+        let counted = |late: &str| {
+            let lines = format!("{first}{more}{late}");
+            let (given, losses) = given_at_most(Some(3), &vpl, &lines, "Pair");
+            (given.len(), losses.runs_dropped)
+        };
+        assert_eq!(counted(""), (0, 0), "{vpl}");
+        assert_eq!(counted("@9s B { k: 1 }\n"), (0, 1), "{vpl}");
+        // It has another partner, or none: this is not known of it.
+        assert_eq!(
+            counted("@9s B { k: 1 }\n@11s B { k: 1 }\n"),
+            (0, 1),
+            "{vpl}"
+        );
+        assert_eq!(counted("@25s B { k: 3 }\n"), (1, 1), "{vpl}");
+        // Stamped past its end, an event is not for it.
+        assert_eq!(counted("@35s B { k: 2 }\n"), (1, 0), "{vpl}");
+        assert_eq!(counted("@9s C { k: 1 }\n"), (0, 0), "{vpl}");
+    }
+}
+
+/// An `and` that opens a pattern takes its events in any order: a run that made
+/// room counts for one stamped before its start, inside its `within`.
+#[test]
+fn an_and_that_opens_a_pattern_counts_what_comes_before_its_start() {
+    let vpl = "pattern P = (A as a and B where k == a.k as b) within 10s
+
+stream Out = P
+    .emit(k: a.k)
+";
+    let starts = "@100s A { k: 1 }\n@101s A { k: 2 }\n@102s A { k: 3 }\n@111s A { k: 4 }\n";
+    let lines = format!("{starts}@95s B {{ k: 1 }}\n");
+    let (given, losses) = given_at_most(Some(100), vpl, &lines, "Out");
+    assert_eq!((given.len(), losses.runs_dropped), (1, 0));
+    // The run that gave its place, and the start that the `B` itself opens.
+    let (given, losses) = given_at_most(Some(3), vpl, &lines, "Out");
+    assert_eq!((given.len(), losses.runs_dropped), (0, 2));
+}
+
+/// `A -> B` on the key, within `within` seconds.
+fn a_then_b(within: i64) -> String {
+    format!(
+        "stream Pair = A as a -> B where k == a.k as b
+    .within({within}s)
+    .emit(k: a.k)
+"
+    )
+}
+
+/// An `A` each so many milliseconds from `from` to `to`, its key its time, each
+/// read when it happens.
+fn starts_each(every: i64, from: i64, to: i64) -> impl Iterator<Item = (i64, String)> {
+    (from..to)
+        .step_by(every as usize)
+        .map(|at| (at, format!("@{at}ms A {{ k: {at} }}\n")))
+}
+
+/// What the program of [`a_then_b`] finds of `lines`, each with when it is read,
+/// under a bound of `max_runs`: the keys, and the runs that count as dropped.
+fn keys_found(within: i64, max_runs: usize, mut lines: Vec<(i64, String)>) -> (Vec<i64>, u64) {
+    lines.sort_by_key(|(read, _)| *read);
+    let input = events(&lines.into_iter().map(|(_, line)| line).collect::<String>());
+    let mut program = compile(&a_then_b(within));
+    program.set_max_runs(max_runs);
+    let mut found = Vec::new();
+    for event in input {
+        for emit in program.feed(event).unwrap() {
+            found.push(emit.to_json()["k"].as_i64().unwrap());
+        }
+    }
+    (found, program.losses().runs_dropped)
+}
+
+/// A second type that is rare and in time, on a live host whose idle grace moves
+/// its clock while it is quiet: that is no lag of it. The runs past their end make
+/// room, and each of its events finds its start.
+#[test]
+fn a_rare_type_in_time_under_a_grace_finds_its_runs_at_the_cap() {
+    // The grace, shorter and longer than the `within` of ten seconds, the time
+    // between two starts, and the cap.
+    for (grace, every, max_runs) in [(8, 100, 120), (30, 200, 100)] {
+        let mut program = compile(&a_then_b(10));
+        program.set_max_runs(max_runs);
+        program.set_idle_grace(Some(Duration::from_secs(grace)));
+        let mut found = 0;
+        let mut feed = |program: &mut Program, line: String, at: i64| {
+            let at = DateTime::from_timestamp_millis(at).unwrap();
+            found += program.feed_at(events(&line).remove(0), at).unwrap().len();
+        };
+        for second in 0..321 {
+            for (at, line) in starts_each(every, second * 1_000, second * 1_000 + 1_000) {
+                feed(&mut program, line, at);
+                // A `B` each 40 seconds, a second after its `A`.
+                if at % 40_000 == 39_000 {
+                    let b = at + 1_000;
+                    feed(&mut program, format!("@{b}ms B {{ k: {at} }}\n"), b);
+                }
+            }
+            let now = DateTime::from_timestamp_millis(second * 1_000 + 999).unwrap();
+            assert!(program.tick_at(now).unwrap().is_empty());
+        }
+        let dropped = program.losses().runs_dropped;
+        assert_eq!((found, dropped), (8, 0), "a grace of {grace} s");
+    }
+}
+
+/// A rare second type, one delivery in four late: each of those that come in time
+/// finds its start, the next one after a late one too.
+#[test]
+fn a_late_delivery_of_a_rare_type_holds_no_place_for_the_next() {
+    let mut lines: Vec<(i64, String)> = starts_each(500, 0, 920_000).collect();
+    let mut in_time = Vec::new();
+    for n in 0..12 {
+        let a = 59_000 + 60_000 * n;
+        let b = a + 1_000;
+        let late = if n % 4 == 1 { 45_000 } else { 0 };
+        lines.push((b + late, format!("@{b}ms B {{ k: {a} }}\n")));
+        if late == 0 {
+            in_time.push(a);
+        }
+    }
+    let (mut found, _) = keys_found(20, 50, lines);
+    found.retain(|k| in_time.contains(k));
+    assert_eq!(found, in_time);
+}
+
+/// A rare producer in time beside a chatty one of the same type that is an hour
+/// behind: what the second sends says nothing of the lag of the type, and each
+/// event of the first finds its start. Nothing is dropped: the events of the
+/// second are stamped before every start.
+#[test]
+fn a_producer_far_behind_holds_no_place_for_one_in_time() {
+    let start = 10_000_000;
+    let mut lines: Vec<(i64, String)> = starts_each(500, start, start + 1_010_000).collect();
+    let mut expected = Vec::new();
+    for n in 0..20 {
+        let a = start + 49_000 + 50_000 * n;
+        let b = a + 1_000;
+        lines.push((b, format!("@{b}ms B {{ k: {a} }}\n")));
+        expected.push(a);
+    }
+    for read in (start + 500..start + 1_010_000).step_by(10_000) {
+        let at = read - 3_600_000;
+        lines.push((read, format!("@{at}ms B {{ k: -1 }}\n")));
+    }
+    let (found, dropped) = keys_found(60, 150, lines);
+    assert_eq!((found, dropped), (expected, 0));
+}
+
+/// An event stamped before every start of the runs that made room is for none of
+/// them.
+#[test]
+fn what_is_stamped_before_every_start_counts_nothing() {
+    let vpl = a_then_b(30);
+    let starts = "@10s A { k: 1 }\n@20s A { k: 2 }\n@30s A { k: 3 }\n@41s A { k: 4 }\n";
+    for (at, dropped) in [(9, 0), (10, 1)] {
+        let lines = format!("{starts}@{at}s B {{ k: 9 }}\n");
+        let (given, losses) = given_at_most(Some(3), &vpl, &lines, "Pair");
+        assert_eq!(
+            (given.len(), losses.runs_dropped),
+            (0, dropped),
+            "at {at} s"
+        );
+    }
+}
+
+/// The runs that wait for a source that lags keep their places at the cap, and its
+/// events find as many as fit. A start without a place counts, and so does a run
+/// that gives its own over all the keys: each login gives its alert, or counts. A
+/// program put back from its snapshot lets some go before it knows how far behind
+/// the source is; they count too.
+#[test]
+fn a_source_that_lags_finds_its_runs_at_the_cap() {
+    // A login each so many milliseconds, how many there are, and at least how many
+    // alerts in a hundred: at most a hundred runs, 905 seconds each.
+    for (every, by_key, logins, at_least) in [
+        (8_333, "", 800, 90),
+        (1_000, "", 3_000, 10),
+        (1_000, "\n    .partition_by(user)", 3_000, 30),
+    ] {
+        let vpl = format!(
+            "stream Alert = Login as l -> Upload where user == l.user as u
+    .within(10m){by_key}
+    .emit(user: l.user)
+"
+        );
+        let mut lines: Vec<(i64, String)> = Vec::new();
+        for user in 0..logins {
+            let at = user * every;
+            lines.push((at, format!("@{at}ms Login {{ user: {user} }}\n")));
+            // Its upload comes five seconds later, and is read 15 minutes behind.
+            let (of, read) = (at + 5_000, at + 905_000);
+            lines.push((read, format!("@{of}ms Upload {{ user: {user} }}\n")));
+        }
+        lines.sort_by_key(|(read, _)| *read);
+        let input = events(&lines.into_iter().map(|(_, line)| line).collect::<String>());
+        // In batches of `size`, put back from a snapshot after the batch `put_back`.
+        let play = |size: usize, put_back: Option<usize>| {
+            let started = || {
+                let mut program = compile(&vpl);
+                program.set_max_runs(100);
+                program
+            };
+            let mut program = started();
+            let (mut alerts, mut dropped) = (0, 0);
+            for (n, batch) in input.chunks(size).enumerate() {
+                alerts += program.feed_batch(batch.to_vec()).unwrap().len() as i64;
+                if Some(n) == put_back {
+                    let snapshot = program.snapshot().unwrap();
+                    dropped = program.losses().runs_dropped;
+                    program = started();
+                    program.restore(&snapshot).unwrap();
+                }
+            }
+            (alerts, (dropped + program.losses().runs_dropped) as i64)
+        };
+        let (alerts, dropped) = play(1, None);
+        let told = format!("{alerts} of {logins}, {dropped} dropped\n{vpl}");
+        assert!(alerts * 100 >= logins * at_least, "{told}");
+        assert!(alerts + dropped >= logins, "{told}");
+        assert_eq!(play(7, None), (alerts, dropped), "in batches\n{vpl}");
+        assert_eq!(play(input.len(), None), (alerts, dropped), "at once\n{vpl}");
+        let (alerts, dropped) = play(1, Some(input.len() / 2));
+        assert!(
+            alerts + dropped >= logins,
+            "put back: {alerts} and {dropped}\n{vpl}"
+        );
+    }
+}
+
+/// A run past its end makes room at the cap once the source of its next step has been
+/// read over half of its `within`, though that source lags. Where few logins have an
+/// upload, soon after them, those that wait for none leave: each upload finds its login
+/// while the source lags by no more than that half. Behind by more, a login can find no
+/// place. What leaves counts, since uploads of its time are still to come.
+#[test]
+fn the_runs_read_over_half_of_their_within_make_room() {
+    let vpl = "stream Alert = Login as l -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user)
+";
+    // How far behind the uploads are read, and at least how many alerts in a hundred: a
+    // login each 6.25 s, 96 in time, and at most a hundred runs.
+    for (lag, at_least) in [(60, 100), (300, 100), (540, 65)] {
+        let mut lines: Vec<(i64, String)> = Vec::new();
+        for user in 0..3_000 {
+            let at = user * 6_250;
+            lines.push((at, format!("@{at}ms Login {{ user: {user} }}\n")));
+            if user % 50 == 0 {
+                let of = at + 5_000;
+                let line = format!("@{of}ms Upload {{ user: {user} }}\n");
+                lines.push((of + lag * 1_000, line));
+            }
+        }
+        lines.sort_by_key(|(read, _)| *read);
+        let input = events(&lines.into_iter().map(|(_, line)| line).collect::<String>());
+        let mut program = compile(vpl);
+        program.set_max_runs(100);
+        let mut alerts = 0;
+        for event in input {
+            alerts += program.feed(event).unwrap().len();
+        }
+        let dropped = program.losses().runs_dropped;
+        let told = format!("{lag} s behind: {alerts} of 60, {dropped} dropped");
+        assert!(alerts * 100 >= 60 * at_least, "{told}");
+        assert!(dropped > 0, "{told}");
     }
 }
 
 /// At its cap, a pattern that time completes makes room as another does,
 /// among its runs that wait for a step and that the latest time read of any
 /// type has passed: whether what completes it is read or not, the latest
-/// starts are there when their step comes, and none is refused.
+/// starts are there when their step comes, and none is refused. The others
+/// count, as their steps come too.
 #[test]
 fn a_pattern_that_time_completes_makes_room_at_the_cap() {
     let forms = [
@@ -2359,7 +2656,7 @@ stream Out = P{tail}
                 ["id=16", "id=17", "id=18", "id=19"],
                 "Acks {acks}\n{vpl}"
             );
-            assert_eq!(losses.runs_dropped, 0, "Acks {acks}\n{vpl}");
+            assert_eq!(losses.runs_dropped, 16, "Acks {acks}\n{vpl}");
         }
     }
 }
@@ -2392,7 +2689,7 @@ stream Out = P
 #[test]
 fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
     // The name, the pattern and what follows it, the cap, the input, the ids
-    // of the matches, and the starts refused.
+    // of the matches, and the runs that count as dropped.
     type Case<'a> = (&'a str, String, usize, String, &'a [i64], u64);
     let a = |at: i64, id: i64| format!("@{at}s A {{ id: {id} }}\n");
     let b = |at: i64, id: i64| format!("@{at}s B {{ id: {id} }}\n");
@@ -2400,7 +2697,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
         |ats: &[i64]| -> String { ats.iter().zip(0..).map(|(&at, id)| a(at, id)).collect() };
     let by_id = "B where id == a.id as b";
     let first_eight = [1, 2, 3, 4, 5, 6, 7, 8];
-    let cases: [Case<'_>; 6] = [
+    let cases: [Case<'_>; 7] = [
         // A step can still come to the first two: the third start has no room.
         (
             "its .watermark()",
@@ -2428,23 +2725,34 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
             &[8],
             0,
         ),
-        // One of the first three leaves, and the two others are still there.
+        // One of the first three leaves: the late `B` was for it too. The two
+        // others are still there.
         (
             "those that end last",
             "A as a -> B where id > a.id as b -> NOT C within 5s|".to_string(),
             3,
             starts(&[4, 5, 6, 20]) + &b(7, 99),
             &[1, 2],
-            0,
+            1,
         ),
-        // The late `B` opens a run past its end, beside two that are not.
+        // The late `B` opens a run past its end, beside two that are not. It has
+        // the next `A` in its place; and once two have said how far behind `B`
+        // comes, the next finds that what comes as far behind is awaited there.
         (
             "an event behind",
             "(A as a and B as b) -> C as c within 5s|".to_string(),
             2,
-            starts(&[17, 18]) + &b(12, 9) + &b(13, 9),
+            starts(&[17, 18]) + &b(12, 9) + &a(18, 2),
             &[],
             0,
+        ),
+        (
+            "three events behind",
+            "(A as a and B as b) -> C as c within 5s|".to_string(),
+            2,
+            starts(&[17, 18]) + &b(12, 9) + &b(13, 9) + &b(14, 9),
+            &[],
+            2,
         ),
         // The first is over. The eight others are as many as may stay, over all
         // the keys: a restart keeps them too.
@@ -2460,7 +2768,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
             0,
         ),
     ];
-    for (what, pattern, cap, lines, ids, refused) in cases {
+    for (what, pattern, cap, lines, ids, dropped) in cases {
         let (pattern, tail) = pattern.split_once('|').unwrap();
         let vpl =
             format!("pattern P = {pattern}\n\nstream Out = P\n    {tail}\n    .emit(id: a.id)\n");
@@ -2473,7 +2781,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
             })
             .collect();
         assert_eq!(found, ids, "{what}\n{vpl}");
-        assert_eq!(losses.runs_dropped, refused, "{what}\n{vpl}");
+        assert_eq!(losses.runs_dropped, dropped, "{what}\n{vpl}");
     }
 }
 

@@ -43,7 +43,8 @@ pub struct Note {
 /// included, so that nothing is lost in silence.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Losses {
-    /// Pattern runs not opened because the pattern held its maximum.
+    /// Pattern runs not opened because the pattern held its maximum, or that made
+    /// room there and whose next event then came.
     pub runs_dropped: u64,
     /// Open runs closed early to make room for a new one.
     pub runs_evicted: u64,
