@@ -65,6 +65,9 @@ Handling](docs/guides/sase-patterns.md#timeout-handling)).
   list, a map or a text written out that writes neither (`5s > "soon"`), and a time
   divided into seconds, minutes, hours or days beside one of the two
   (`(b.timestamp - a.timestamp) / 1000 < 5s`).
+- In a constant as in an `.emit()`, a number beside a computed duration or date is
+  milliseconds: `const K = 1 + (2s - 1s)` loads and holds 1001, alone as under `??`,
+  `is null`, `and` or a comparison.
 - As values, a duration, a date, a number and a text stay four: `[2s] == [2000]` is false,
   and they are four keys of a `.partition_by()` and four elements of a `unique()`.
 - A join's `.on()` reads a key that a source declares `duration` or `timestamp` as
@@ -84,6 +87,18 @@ Handling](docs/guides/sase-patterns.md#timeout-handling)).
 - `split(s, "")` is the list of the characters of `s`, without the empty text that came
   before the first and after the last.
 - `to_float(true)` is 1.0 and `to_float(false)` is 0.0, as `to_int` gives 1 and 0.
+
+### Fixed: the smallest integer has a remainder by -1
+
+- `-9223372036854775808 % -1` is 0, in a constant, a `.where()` and an `.emit()` alike.
+  `% 0` has no value, and neither has `/ -1` of that integer, which no integer holds.
+
+### Fixed: a run past its `within` counts nothing
+
+- An event stamped past the `within` of a partial match adds nothing to
+  `filters_without_value` for the condition of the step that the match waits for, though a
+  pattern that ends on a `NOT` holds it until a clock passes its end. A program restored
+  from a snapshot counts the same.
 
 ### Added: the condition of a step reads its event by its type
 

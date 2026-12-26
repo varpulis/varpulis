@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use varpulis_core::ast::*;
 use varpulis_core::constant::{self, Constant};
-use varpulis_core::{arith, Value};
+use varpulis_core::Value;
 
 /// Fold constants in an entire program. What a constant is declared with stays
 /// as it is written: it is read when the program loads, once.
@@ -177,12 +177,7 @@ fn by_name(e: &mut Expr) {
     }
 }
 
-/// The longest text, in bytes, that two written side by side make. A longer one
-/// is joined on each event.
-const LONGEST_TEXT: usize = 64 * 1024;
-
-/// What a binary operation on two literals gives, as at run time
-/// ([`varpulis_core::arith`]).
+/// What a binary operation on two literals gives ([`constant::folded_binary`]).
 ///
 /// `None` when that has no value: an integer past 64 bits, a float that is not
 /// finite, a division by zero, a shift by 64 or more. The operation is left as
@@ -193,43 +188,33 @@ const LONGEST_TEXT: usize = 64 * 1024;
 /// `x + 0`, `x - 0` and `x / 1` are not `x` then either (H4). Nor is `x * 0` the
 /// int 0 when `x` is a float.
 fn fold_binary(op: BinOp, left: &Expr, right: &Expr) -> Option<Expr> {
-    use BinOp::{Add, BitAnd, BitOr, BitXor, Div, Mod, Mul, Pow, Shl, Shr, Sub};
-    let (left, right) = match (op, left, right) {
-        // Two texts that the program writes are one: `P + "[0-9]+"` is a pattern,
-        // checked as one when the program loads.
-        (Add, Expr::Str(a), Expr::Str(b)) => {
-            let is_short = a.len() + b.len() <= LONGEST_TEXT;
-            return is_short.then(|| Expr::Str([&**a, b].concat().into()));
-        }
-        (
-            Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr,
-            Expr::Int(a),
-            Expr::Int(b),
-        ) => (Value::Int(*a), Value::Int(*b)),
-        (Add | Sub | Mul | Div, Expr::Float(a), Expr::Float(b)) => {
-            (Value::Float(*a), Value::Float(*b))
-        }
-        _ => return None,
-    };
-    // `2 ** -1` is 0.5.
-    arith::binary(op, &left, &right).map(|value| constant::literal_of(&value))
+    let value = constant::folded_binary(op, &scalar(left)?, &scalar(right)?)?;
+    Some(constant::literal_of(&value))
 }
 
-/// What a unary operation on a literal gives.
+/// What a unary operation on a literal gives ([`constant::folded_unary`]).
 ///
 /// The least integer has no negation: `-(-9223372036854775807 - 1)` is left
 /// as written, for the validator to refuse.
 fn fold_unary(op: UnaryOp, inner: &Expr) -> Option<Expr> {
-    match (op, inner) {
-        (UnaryOp::Neg, Expr::Int(a)) => a.checked_neg().map(Expr::Int),
-        (UnaryOp::Neg, Expr::Float(a)) => Some(Expr::Float(-a)),
-        (UnaryOp::BitNot, Expr::Int(a)) => Some(Expr::Int(!a)),
+    let value = constant::folded_unary(op, &scalar(inner)?)?;
+    Some(constant::literal_of(&value))
+}
+
+/// The number or the text that the literal `e` is: what the folder computes on.
+fn scalar(e: &Expr) -> Option<Value> {
+    match e {
+        Expr::Int(n) => Some(Value::Int(*n)),
+        Expr::Float(f) => Some(Value::Float(*f)),
+        Expr::Str(text) => Some(Value::Str(text.clone())),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use varpulis_core::constant::LONGEST_TEXT;
+
     use super::*;
 
     fn fold_expr(mut expr: Expr) -> Expr {
@@ -377,16 +362,16 @@ mod tests {
     }
 
     /// R7: `check` panicked on `(-9223372036854775807 - 1) / -1`, a quotient
-    /// no int holds, and on the same `% -1`. Both are left as written, as
-    /// the evaluator gives them no value at run time.
+    /// no int holds. It is left as written, as the evaluator gives it no value
+    /// at run time. The remainder of that division is 0.
     #[test]
     fn a_quotient_past_the_ints_is_not_folded() {
-        for op in [BinOp::Div, BinOp::Mod] {
-            let expr = bin(op, Expr::Int(i64::MIN), Expr::Int(-1));
-            assert!(matches!(fold_expr(expr), Expr::Binary { .. }), "{op:?}");
+        let expr = bin(BinOp::Div, Expr::Int(i64::MIN), Expr::Int(-1));
+        assert!(matches!(fold_expr(expr), Expr::Binary { .. }));
+        for by in [-1, 2] {
+            let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(by));
+            assert_eq!(fold_expr(expr), Expr::Int(0), "{by}");
         }
-        let expr = bin(BinOp::Mod, Expr::Int(i64::MIN), Expr::Int(2));
-        assert_eq!(fold_expr(expr), Expr::Int(0));
     }
 
     /// H4: `x * 0` was folded to 0, and `x * 1`, `x + 0`, `x - 0` and `x / 1`
