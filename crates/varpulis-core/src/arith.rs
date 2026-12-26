@@ -56,7 +56,7 @@ pub fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (BinOp::Sub, Value::Int(a), Value::Int(b)) => a.checked_sub(*b).map(Value::Int),
         (BinOp::Mul, Value::Int(a), Value::Int(b)) => a.checked_mul(*b).map(Value::Int),
         (BinOp::Div, Value::Int(a), Value::Int(b)) => a.checked_div(*b).map(Value::Int),
-        (BinOp::Mod, Value::Int(a), Value::Int(b)) => a.checked_rem(*b).map(Value::Int),
+        (BinOp::Mod, Value::Int(a), Value::Int(b)) => remainder(*a, *b).map(Value::Int),
         (BinOp::Add, Value::Float(a), Value::Float(b)) => finite(a + b),
         (BinOp::Sub, Value::Float(a), Value::Float(b)) => finite(a - b),
         (BinOp::Mul, Value::Float(a), Value::Float(b)) => finite(a * b),
@@ -203,15 +203,22 @@ pub(crate) fn order(n: i64, f: f64) -> Option<Ordering> {
     }
 }
 
+/// `a % b`: none by zero. It is 0 for `i64::MIN % -1`, of which the quotient
+/// alone is past the integers.
+#[inline]
+fn remainder(a: i64, b: i64) -> Option<i64> {
+    (b != 0).then(|| a.wrapping_rem(b))
+}
+
 #[inline]
 fn ints(op: BinOp, a: i64, b: i64) -> Option<Value> {
     let n = match op {
         BinOp::Add => a.checked_add(b),
         BinOp::Sub => a.checked_sub(b),
         BinOp::Mul => a.checked_mul(b),
-        // By zero, and `i64::MIN / -1`, have none.
+        // By zero, and `i64::MIN / -1`, have none. `i64::MIN % -1` is 0.
         BinOp::Div => a.checked_div(b),
-        BinOp::Mod => a.checked_rem(b),
+        BinOp::Mod => remainder(a, b),
         BinOp::Pow => return int_pow(a, b),
         BinOp::BitAnd => Some(a & b),
         BinOp::BitOr => Some(a | b),
@@ -321,6 +328,11 @@ mod tests {
         assert_eq!(int(BinOp::Mod, -7, 3), Some(Value::Int(-1)));
         assert_eq!(int(BinOp::Div, 1, 0), None);
         assert_eq!(int(BinOp::Mod, 1, 0), None);
+        // The quotient is past the integers, the remainder is not.
+        assert_eq!(int(BinOp::Div, i64::MIN, -1), None);
+        assert_eq!(int(BinOp::Mod, i64::MIN, -1), Some(Value::Int(0)));
+        assert_eq!(ints(BinOp::Mod, i64::MIN, -1), Some(Value::Int(0)));
+        assert_eq!(ints(BinOp::Mod, 1, 0), None);
         assert_eq!(int(BinOp::Div, i64::MIN, -1), None);
         assert_eq!(negate(&Value::Int(i64::MIN)), None);
         assert_eq!(negate(&Value::Int(3)), Some(Value::Int(-3)));

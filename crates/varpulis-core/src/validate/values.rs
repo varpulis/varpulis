@@ -402,8 +402,7 @@ pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
     let Expr::Binary { op, left, right } = e else {
         return None;
     };
-    let value = |side: &Expr| constant::value(side, &mut 0).ok();
-    let (left, right) = (value(left)?, value(right)?);
+    let (left, right) = (constant::written_out(left)?, constant::written_out(right)?);
     beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
 }
 

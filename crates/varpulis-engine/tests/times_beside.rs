@@ -632,6 +632,79 @@ fn a_sum_and_a_difference() {
     }
 }
 
+/// A constant holds what its text gives in an `.emit()`: a number beside a duration
+/// or a date is refused where both are written out, and is milliseconds where one is
+/// computed. A row is the text, what an `.emit()` of it gives, and what an `.emit()`
+/// of the constant gives; `None` is a program that E062 refuses.
+#[test]
+fn a_constant_and_its_text_give_one_value() {
+    let ms = |ms: i64| Some(json!(ms));
+    let yes = || Some(json!(true));
+    let no = || Some(json!(false));
+    #[rustfmt::skip]
+    let rows = [
+        // text, in the constant, in the .emit()
+        // Both sides written out, as they stand or once folded.
+        ("5 + 2s",                        None, None),
+        ("2s - 5",                        None, None),
+        ("-5 + 2s",                       None, None),
+        ("(1 + 1) + 2s",                  None, None),
+        ("[2s][0] + 1",                   None, None),
+        ("TWO + 1",                       None, None),
+        ("1 + (5 + 2s)",                  None, None),
+        // One side computed.
+        ("1 + (2s - 1s)",                 ms(1001), ms(1001)),
+        ("(2s - 1s) - 1",                 ms(999), ms(999)),
+        ("1 + (TWO - 1s)",                ms(1001), ms(1001)),
+        ("(1 + (2s - 1s)) ?? 0s",         ms(1001), ms(1001)),
+        ("(1000 + (1m - 30s)) is null",   no(), no()),
+        ("(1000 + (1m - 30s)) is not null", yes(), yes()),
+        ("((-1.0) + (1d - 5s)) ?? 2s",    Some(json!(86_394_999.0)), Some(json!(86_394_999.0))),
+        (
+            "(@2025-01-02T00:00:00Z - @2025-01-01T00:00:00Z + @2025-01-01T00:00:00Z) ?? 0",
+            ms(1_735_776_000_000), ms(1_735_776_000_000),
+        ),
+        (
+            "true and 1000 < @2025-12-31T23:59:59Z + 1d + (2147483648 >> 1)",
+            yes(), yes(),
+        ),
+        (
+            "not (@1969-12-31T23:59:59Z >= 2s + @1969-12-31T23:59:59Z + \
+             (@2024-02-29T12:00:00Z - @2026-01-01T00:00:00Z))",
+            no(), no(),
+        ),
+        ("(1 + (2s - 1s)) == 1001",       yes(), yes()),
+    ];
+    let given = |program: &str| match Program::compile(program) {
+        Err(error) => {
+            let error = error.to_string();
+            assert!(error.contains("E062"), "{program}\n{error}");
+            assert!(
+                error.contains("the number has no unit"),
+                "{program}\n{error}"
+            );
+            None
+        }
+        Ok(_) => {
+            let event = Event::new("E").with_field("k", Value::Int(1));
+            let (emits, _) = run(program, vec![event]);
+            let v = emits[0]
+                .event
+                .data
+                .get("v")
+                .unwrap_or_else(|| panic!("{program}"));
+            Some(serde_json::to_value(v).expect("a value"))
+        }
+    };
+    for (text, in_the_constant, in_the_emit) in rows {
+        let head = "const TWO = 2s\nevent E:\n    k: int\n";
+        let emit = format!("{head}stream S = E\n    .emit(v: {text})");
+        assert_eq!(given(&emit), in_the_emit, "{emit}");
+        let constant = format!("{head}const K = {text}\nstream S = E\n    .emit(v: K)");
+        assert_eq!(given(&constant), in_the_constant, "{constant}");
+    }
+}
+
 /// The operators beside a field declared `duration` or `timestamp`: on the fields of
 /// an event, and beside a literal.
 #[test]

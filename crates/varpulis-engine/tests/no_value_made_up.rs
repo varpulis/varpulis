@@ -13,6 +13,8 @@
 //!   list.
 //! - A map literal leaves out a key whose value has none, and counts it.
 
+mod common;
+
 use std::fmt::Write;
 
 use varpulis_engine::{LossCounters, Program, Value};
@@ -943,4 +945,18 @@ fn an_evt_word_past_the_floats_is_text_wherever_a_value_goes() {
     );
     let err = EventFileParser::parse("{\"event_type\": \"X\", \"v\": 1e400}\n").unwrap_err();
     assert!(err.contains("line 1"), "{err}");
+}
+
+/// The smallest integer by -1 has a remainder, 0, and no quotient: in a constant,
+/// in a `.where()` and in an `.emit()`.
+#[test]
+fn the_smallest_integer_has_a_remainder_by_minus_one() {
+    let program = "const LEAST = -9223372036854775807 - 1\nconst R = LEAST % -1\n\
+                   stream S = A\n    .where(i % j == 0)\n    \
+                   .emit(constant: R, computed: i % j, q: i / j)";
+    let event = [("A", r#""i": -9223372036854775808, "j": -1"#)];
+    assert_eq!(
+        common::results(program, &event),
+        [serde_json::json!({"constant": 0, "computed": 0})]
+    );
 }

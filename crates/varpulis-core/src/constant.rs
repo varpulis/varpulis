@@ -423,6 +423,7 @@ impl<'e> Reading<'_, 'e> {
                     _ => Err(without),
                 },
                 op => {
+                    let left_side = left;
                     let left = self.value(left)?;
                     // Looked up by the two ends of a range, of which no list
                     // is made.
@@ -430,7 +431,15 @@ impl<'e> Reading<'_, 'e> {
                         let found = arith::in_range(&left, self.ends(right)?);
                         return Ok(Value::Bool(found == (*op == BinOp::In)));
                     }
+                    let right_side = right;
                     let right = self.value(right)?;
+                    // `5 + 2s` says no unit; `1 + (2s - 1s)` is milliseconds.
+                    if beside::is_of_two_kinds(*op, &left, &right)
+                        && written_out(left_side).is_some()
+                        && written_out(right_side).is_some()
+                    {
+                        return Err(without);
+                    }
                     let value = binary(*op, &left, &right).ok_or(without)?;
                     self.counted(value)
                 }
@@ -535,6 +544,68 @@ impl<'e> Reading<'_, 'e> {
     }
 }
 
+/// The longest text, in bytes, that two written side by side make. A longer one
+/// is joined on each event.
+pub const LONGEST_TEXT: usize = 64 * 1024;
+
+/// The value of `e` where the program writes it out: a literal, the name of a
+/// constant that holds one, or what the parser folds into one, `-5`, `1 + 1`,
+/// `[2s][0]`. `None` for what is computed, as `2s - 1s` is.
+///
+/// Two sides written out that are of two kinds, `5 + 2s`, have no value
+/// ([`beside::is_of_two_kinds`]). A stream's expression is folded when it is
+/// checked and a constant's is not: both ask here.
+pub(crate) fn written_out(e: &Expr) -> Option<Value> {
+    match e.literal() {
+        Expr::Int(n) => Some(Value::Int(*n)),
+        Expr::Float(f) => Some(Value::Float(*f)),
+        Expr::Str(text) => Some(Value::Str(text.clone())),
+        Expr::Bool(b) => Some(Value::Bool(*b)),
+        Expr::Null => Some(Value::Null),
+        Expr::Duration(ns) => Some(Value::Duration(*ns)),
+        Expr::Timestamp(ns) => Some(Value::Timestamp(*ns)),
+        Expr::Unary { op, expr } => folded_unary(*op, &written_out(expr)?),
+        Expr::Binary { op, left, right } => {
+            folded_binary(*op, &written_out(left)?, &written_out(right)?)
+        }
+        e => entry(e).and_then(|held| written_out(&held)),
+    }
+}
+
+/// What the parser folds `left op right` into, for two values written out.
+///
+/// Two texts are one, up to [`LONGEST_TEXT`], and the arithmetic of two integers
+/// or of two floats is computed. `None` for what it leaves as written.
+pub fn folded_binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    use BinOp::{Add, BitAnd, BitOr, BitXor, Div, Mod, Mul, Pow, Shl, Shr, Sub};
+    match (op, left, right) {
+        (Add, Value::Str(a), Value::Str(b)) => {
+            let is_short = a.len() + b.len() <= LONGEST_TEXT;
+            is_short.then(|| Value::Str([&**a, b].concat().into()))
+        }
+        (
+            Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr,
+            Value::Int(_),
+            Value::Int(_),
+        )
+        | (Add | Sub | Mul | Div, Value::Float(_), Value::Float(_)) => {
+            arith::binary(op, left, right)
+        }
+        _ => None,
+    }
+}
+
+/// What the parser folds `op value` into, for a value written out. The least
+/// integer has no negation.
+pub fn folded_unary(op: UnaryOp, value: &Value) -> Option<Value> {
+    match (op, value) {
+        (UnaryOp::Neg, Value::Int(a)) => a.checked_neg().map(Value::Int),
+        (UnaryOp::Neg, Value::Float(a)) => Some(Value::Float(-a)),
+        (UnaryOp::BitNot, Value::Int(a)) => Some(Value::Int(!a)),
+        _ => None,
+    }
+}
+
 /// `left op right`, for an operator that takes two values.
 fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
     let equal = || left.vpl_equals(right, None, &|_, _| Some(()));
@@ -547,7 +618,6 @@ fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         BinOp::Ge => left.vpl_ordered(right, Ordering::is_ge)?,
         BinOp::In => is_in(left, right)?,
         BinOp::NotIn => !is_in(left, right)?,
-        _ if beside::is_of_two_kinds(op, left, right) => return None,
         _ => return arith::binary(op, left, right),
     };
     Some(Value::Bool(holds))

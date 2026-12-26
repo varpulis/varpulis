@@ -1934,3 +1934,42 @@ fn a_restore_under_a_budget_that_cuts_a_part_read_once_per_event_gives_what_the_
     }
     assert!(differences.is_empty(), "{differences:#?}");
 }
+
+/// An event stamped past a run's `within` counts nothing for it, though the
+/// run is still held: a pattern that ends on an absence holds its run until a
+/// clock moves past its deadline.
+#[test]
+fn a_run_that_is_over_counts_no_event_without_a_value() {
+    for end in ["", "    -> NOT Alarm\n"] {
+        let vpl = format!(
+            "event Alarm:\n    user: str\nevent Net:\n    user: str\n\
+             event Proc:\n    user: str\n    v: int\n\
+             pattern P =\n    Net as a\n    \
+             -> Proc where (user == a.user and v <= 4) as b\n{end}    within 5m\n\
+             stream S = P\n    .emit(user: a.user)\n"
+        );
+        for (secs, counted) in [(300, 1), (301, 0), (3599, 0)] {
+            let mut program = compile(&vpl);
+            feed(&mut program, "Net", &at(0, r#""user": "u", "#));
+            let (_, without_value, _) = counts(&mut program, "Proc", &at(secs, ""));
+            assert_eq!(without_value, counted, "{secs} s\n{vpl}");
+        }
+    }
+}
+
+/// The snapshot holds a run that is over too, and the program restored from it
+/// counts what the program that never stopped counts.
+#[test]
+fn a_restore_with_a_run_that_is_over_counts_what_the_program_counts() {
+    let vpl = "event A:\n    v: int\nevent D:\n    v: int\nevent E:\n    v: int\n\
+               pattern P =\n    E as x\n    -> NOT A where v > 0\n    \
+               -> all E where v > u.v as u\n    within 13s\n\
+               stream S = P\n    .not(D)\n    .emit(x: x.v)\n";
+    let mut program = compile(vpl);
+    feed(&mut program, "E", &at(15, ""));
+    feed(&mut program, "D", &at(57, ""));
+    let mut restored = restored_from(&program, vpl);
+    for program in [&mut program, &mut restored] {
+        assert_eq!(counts(program, "A", &at(60, "")), (0, 0, 0));
+    }
+}

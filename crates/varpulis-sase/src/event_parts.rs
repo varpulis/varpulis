@@ -464,6 +464,14 @@ impl EventParts {
             if left.is_some_and(|left| left.misses(run)) {
                 continue;
             }
+            // Over for this event, stamped past its `within`, though it is
+            // held until a clock moves: it does not wait, and whether it is
+            // still here depends on what moved the clocks, and on a restore.
+            // Asked after the state is known to be new, and at the cost of a
+            // comparison whatever the event carries.
+            if run.event_time_excludes(event.timestamp) {
+                continue;
+            }
             if alike {
                 walked[run.current_state] = generation;
                 if let Some(at) = typed {
