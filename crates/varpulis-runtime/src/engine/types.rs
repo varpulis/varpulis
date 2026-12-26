@@ -95,8 +95,9 @@ pub struct LossCounters {
     /// count, then by those past their deadline whose next event is not on its
     /// way: its type is in time, or has been read over half of the `within`
     /// already. Such a run counts once an event of a type that it waits for comes
-    /// that is stamped no later than its deadline, with the others that left with
-    /// it. One that only the lag of its own events kept open counts as it leaves.
+    /// that is stamped between its start and its deadline, with the others that
+    /// left with it (for an `and` that opens the pattern, whose events come in
+    /// any order, from its `within` before its start). One that only the lag of its own events kept open counts as it leaves.
     /// So does one that is awaited, where the runs past their deadline are more
     /// than the maximum over all the keys of a `.partition_by()`.
     pub runs_dropped: u64,

@@ -17,9 +17,9 @@ half of the `within` already. Where none can go, it opens no new one ([Timeout
 Handling](docs/guides/sase-patterns.md#timeout-handling)).
 
 - `runs_dropped` counts each partial match that is not opened, and each that is let go of
-  and whose source then gives an event from before its end. The alerts of those may be
-  missing: a larger maximum, `.partition_by()` or a shorter `within` gives the rule room.
-  The count can be far above the number of alerts missed.
+  and whose source then gives an event from between its start and its end. The alerts of
+  those may be missing: a larger maximum, `.partition_by()` or a shorter `within` gives the
+  rule room. The count can be far above the number of alerts missed.
 - Below its maximum, a pattern gives the same results at the same calls.
 - A snapshot does not say how far behind each source comes, nor what made room before it: a
   program restored at its maximum learns the first within a few events, and does not count

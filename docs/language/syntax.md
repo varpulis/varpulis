@@ -461,9 +461,9 @@ number it lets go first of the runs that nothing can complete any more, then of
 those past their `within` whose next event is not on its way: its source is in
 time, or has been read over half of the `within` already. Where none can go, it
 opens no new run. Each run that is not opened, and each that is let go of and
-whose source then gives an event from before its end, counts in `runs_dropped`:
-the matches of those runs may be missing, and `max_runs` is what to raise ([Timeout
-Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
+whose source then gives an event from between its start and its end, counts in
+`runs_dropped`: the matches of those runs may be missing, and `max_runs` is what to
+raise ([Timeout Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
 others counts in `timer_periods_skipped`. Two counters stay at 0 under
 `varpulis simulate` and in a host of `Program`: `runs_evicted`, the open runs

@@ -1186,15 +1186,18 @@ a login stamped 10:25 has been read by then.
   type, less the pattern's `.watermark()`, has passed its deadline.
 - The next event of such a run is on its way where its source lags, and has not been
   read over half of the `within` yet: the event that follows mostly comes soon. How
-  far a source lags is what it did the last time an event of it moved its clock. So
-  the runs that wait for a source in time, or for one that has fallen silent, make
-  room. Of those that wait for the uploads read fifteen minutes behind, so does a
-  login stamped more than twenty minutes before the latest.
+  far a source lags is what the last two events of it say that came in its own order,
+  the smaller of the two. So the runs that wait for a source in time, or for one that
+  was in time when it fell silent, make room. Of those that wait for the uploads read
+  fifteen minutes behind, so does a login stamped more than twenty minutes before the
+  latest.
 - Each run that is not opened, and each that is let go of and whose source then gives
-  an event from before its end, counts in `runs_dropped`: the matches of those runs
-  may be missing, and `max_runs` is what to raise. Such an event counts all the runs
-  that made room at the same time, so this number can be far above that of the matches
-  missed.
+  an event from between its start and its end, counts in `runs_dropped`: the matches of
+  those runs may be missing. For an `and` that opens the pattern, whose events come in
+  any order, such an event can be stamped up to the `within` before the start. That
+  event may have been for another run: this number can be far above that of the matches
+  missed, and says that the pattern is at its maximum while a source lags. `max_runs`
+  is what to raise.
 - Before all these go the waits of an absence, or of a closure that ends the
   pattern, whose deadline the clock has passed and that wait on for a slow key:
   each gives its match then.
