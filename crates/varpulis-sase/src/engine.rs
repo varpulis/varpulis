@@ -4353,7 +4353,14 @@ impl SaseEngine {
         else {
             return false;
         };
-        let awaited_from = |state| steps.awaited_from(state, own, clocks).min(own);
+        // From which end on a run is awaited, worked out once for each state: at
+        // no time for one that waits for no step, so no run there has passed it.
+        let from: Vec<DateTime<Utc>> = (0..self.nfa.states.len())
+            .map(|state| match steps.waits_for_a_step(state) {
+                true => steps.awaited_from(state, own, clocks).min(own),
+                false => DateTime::<Utc>::MIN_UTC,
+            })
+            .collect();
         let (runs, mut index) = match key {
             Some(key) => match self.partitioned_runs.get_mut(key) {
                 Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
@@ -4366,16 +4373,14 @@ impl SaseEngine {
         let listed = runs.len();
         let mut room = Room::default();
         for (at, run) in runs.iter().enumerate() {
-            let state = run.current_state;
-            if run.is_timed_out_event_time(own)
-                && steps.waits_for_a_step(state)
-                && run.is_timed_out_event_time(awaited_from(state))
-            {
+            if run.is_timed_out_event_time(from[run.current_state]) {
                 room.offer(run, steps.is_over(run, clocks), at);
             }
         }
         // Each waits for a step.
-        let filed = index.iter().flat_map(|index| index.passed_by(awaited_from));
+        let filed = index
+            .iter()
+            .flat_map(|index| index.passed_by(|state| from[state]));
         for (slot, run) in filed {
             room.offer(run, steps.is_over(run, clocks), listed + slot as usize);
         }
