@@ -78,8 +78,10 @@ ServiceStart { host: "srv-9", image: 'C:\Windows\psexesvc.exe' }
 {"event_type": "ServiceStart", "host": "srv-9", "image": "svcupdate.exe"}
 ```
 
-The file is read before its first event is fed. A line that is none of
-these is an error that gives its number, and the program does not run.
+A line that is none of these is an error that gives its number, and the run
+stops there without a result: `simulate` prints its results once the file is
+read to its end. It reads the file as it goes: whatever the size of the file,
+a run holds in memory what the program keeps open, and those results.
 
 ### `Type { field: value, ... }`
 

@@ -16,9 +16,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
-use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::engine::{PROGRAM_LOG_TARGET, VALIDATOR_LOG_TARGET};
-use varpulis_runtime::{Event, StreamingEventReader};
+use varpulis_runtime::StreamingEventReader;
 
 #[derive(Parser)]
 #[command(
@@ -79,16 +79,6 @@ fn replay_options() -> CompileOptions {
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The events of an event file, and how many of them were cut to the limits
-/// of an input. All are read before the first is fed: a line that cannot be
-/// read stops the run before it prints a result.
-fn read_events(path: &Path) -> Result<(Vec<Event>, u64), String> {
-    let in_file = |e: String| format!("{}: {e}", path.display());
-    let mut reader = StreamingEventReader::from_file(path).map_err(in_file)?;
-    let events = reader.by_ref().collect::<Result<_, _>>().map_err(in_file)?;
-    Ok((events, reader.inputs_cut()))
 }
 
 /// Print on stderr what the engine logs: its warnings, and every line the
@@ -183,25 +173,31 @@ fn run() -> Result<(), String> {
             for warning in program.warnings() {
                 eprintln!("{warning}");
             }
-            let (events, inputs_cut) = read_events(&events)?;
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            let (fed, mut emitted) = (events.len(), 0usize);
-            for event in events {
+            let in_file = |e: String| format!("{}: {e}", events.display());
+            let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
+            // The results wait for the end of the file: a line that cannot be
+            // read stops the run before it prints one.
+            let mut results = Vec::new();
+            let (mut fed, mut emitted) = (0usize, 0usize);
+            let mut keep = |emits: Vec<Emit>| {
+                emitted += emits.len();
+                for emit in emits {
+                    results.extend_from_slice(emit.to_json().to_string().as_bytes());
+                    results.push(b'\n');
+                }
+            };
+            for event in read.by_ref() {
+                let event = event.map_err(in_file)?;
                 if verbose {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
-                for emit in program.feed(event).map_err(|e| e.to_string())? {
-                    emitted += 1;
-                    writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
-                }
+                fed += 1;
+                keep(program.feed(event).map_err(|e| e.to_string())?);
             }
-            for emit in program.end_of_input().map_err(|e| e.to_string())? {
-                emitted += 1;
-                writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
-            }
+            keep(program.end_of_input().map_err(|e| e.to_string())?);
+            (std::io::stdout().write_all(&results)).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
-            losses.inputs_cut += inputs_cut;
+            losses.inputs_cut += read.inputs_cut();
             for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
                 eprintln!("{counter}: {n} ({})", meaning(counter));
             }

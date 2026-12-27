@@ -427,6 +427,25 @@ fn a_line_that_cannot_be_read_is_named() {
     }
 }
 
+/// A file is read as it goes, whatever its size: the program has run over the
+/// events before a line that cannot be read. None of its results is printed.
+#[test]
+fn a_file_is_read_as_the_program_runs() {
+    let dir = Dir::new("as-it-goes");
+    dir.write("p.vpl", "stream S = A\n    .emit(v: v)\n");
+    dir.write("e.evt", "A { v: 1 }\nA { v: 2 }\nA { v: 3\n");
+    let said = dir.varpulis(&["simulate", "-p", "p.vpl", "-e", "e.evt", "--verbose"]);
+    assert_eq!((said.ok, &*said.stdout), (false, ""), "{said:?}");
+    let mut lines = said.stderr.lines().rev();
+    let error = lines.next().unwrap();
+    assert!(
+        error.starts_with("error: e.evt: Error at line 3: "),
+        "{said:?}"
+    );
+    let fed = lines.filter(|line| line.starts_with("-> ")).count();
+    assert_eq!(fed, 2, "{said:?}");
+}
+
 /// An event whose time fields hold no time in an accepted form prints with
 /// `@time_unreadable: true`, and only such an event. An event that comes in
 /// with that field set to `true` has no usable time either.
