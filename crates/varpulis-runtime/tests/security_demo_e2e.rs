@@ -204,71 +204,7 @@ fn test_full_killchain() {
 }
 
 // =========================================================================
-// Phase 4: Sigma Comparison
-// =========================================================================
-
-#[test]
-fn test_sigma_misses_renamed_psexec() {
-    let vpl = load_file("examples/security-demo/sigma_comparison/sigma_only.vpl");
-    let events = parse_jsonl_events(&load_file(
-        "examples/security-demo/sigma_comparison/evasion_dataset.jsonl",
-    ));
-    let outputs = run_sync(&vpl, events);
-    assert_eq!(
-        outputs.len(),
-        0,
-        "Sigma-style rule should NOT detect renamed PsExec, but got {} alerts",
-        outputs.len()
-    );
-}
-
-#[test]
-fn test_vpl_catches_renamed_psexec() {
-    let vpl = load_file("examples/security-demo/sigma_comparison/vpl_behavioral.vpl");
-    let events = parse_jsonl_events(&load_file(
-        "examples/security-demo/sigma_comparison/evasion_dataset.jsonl",
-    ));
-    let outputs = run_sync(&vpl, events);
-    assert!(
-        !outputs.is_empty(),
-        "VPL behavioral rule should catch renamed PsExec, got {} alerts",
-        outputs.len()
-    );
-    assert_eq!(
-        outputs[0].data.get("rule"),
-        Some(&Value::str("behavioral_psexec"))
-    );
-    assert_eq!(
-        outputs[0].data.get("sigma_would_miss"),
-        Some(&Value::str("true"))
-    );
-}
-
-#[test]
-fn test_both_catch_normal_psexec() {
-    let sigma_vpl = load_file("examples/security-demo/sigma_comparison/sigma_only.vpl");
-    let vpl_behavioral = load_file("examples/security-demo/sigma_comparison/vpl_behavioral.vpl");
-    let events = parse_jsonl_events(&load_file(
-        "examples/security-demo/sigma_comparison/normal_dataset.jsonl",
-    ));
-
-    let sigma_outputs = run_sync(&sigma_vpl, events.clone());
-    assert!(
-        !sigma_outputs.is_empty(),
-        "Sigma should detect normal PsExec, got {} alerts",
-        sigma_outputs.len()
-    );
-
-    let vpl_outputs = run_sync(&vpl_behavioral, events);
-    assert!(
-        !vpl_outputs.is_empty(),
-        "VPL should detect normal PsExec, got {} alerts",
-        vpl_outputs.len()
-    );
-}
-
-// =========================================================================
-// Phase 5: Multi-Rule Detection (directory mode)
+// Phase 4: Multi-Rule Detection (directory mode)
 // =========================================================================
 
 #[test]
@@ -312,37 +248,5 @@ fn test_multi_rule_full_chain_detection() {
         rules.len() >= 2,
         "Expected alerts from 2+ different rules, got: {:?}",
         rules
-    );
-}
-
-#[test]
-fn test_evasion_coverage_matrix() {
-    // Simulates the analyze command: run rules against both baseline
-    // and evasion datasets, verify the expected coverage pattern.
-    let sigma_vpl = load_file("examples/security-demo/sigma_comparison/sigma_only.vpl");
-    let behavioral_vpl = load_file("examples/security-demo/sigma_comparison/vpl_behavioral.vpl");
-    let baseline_events = parse_jsonl_events(&load_file(
-        "examples/security-demo/sigma_comparison/normal_dataset.jsonl",
-    ));
-    let evasion_events = parse_jsonl_events(&load_file(
-        "examples/security-demo/sigma_comparison/evasion_dataset.jsonl",
-    ));
-
-    // Sigma: detects baseline, misses evasion
-    let sigma_baseline = run_sync(&sigma_vpl, baseline_events.clone());
-    let sigma_evasion = run_sync(&sigma_vpl, evasion_events.clone());
-    assert!(!sigma_baseline.is_empty(), "Sigma should detect baseline");
-    assert!(sigma_evasion.is_empty(), "Sigma should miss evasion");
-
-    // Behavioral: detects both
-    let behavioral_baseline = run_sync(&behavioral_vpl, baseline_events);
-    let behavioral_evasion = run_sync(&behavioral_vpl, evasion_events);
-    assert!(
-        !behavioral_baseline.is_empty(),
-        "Behavioral should detect baseline"
-    );
-    assert!(
-        !behavioral_evasion.is_empty(),
-        "Behavioral should detect evasion"
     );
 }

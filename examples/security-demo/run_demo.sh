@@ -71,23 +71,6 @@ run_test "Full Kill Chain: 4-step APT (T1059, T1003, T1021, T1041)" \
     "$DEMO_DIR/detect_full_killchain.vpl" \
     "$DEMO_DIR/data/apt29_full_chain.jsonl" 1
 
-# Phase 4: Sigma comparison — the money shot
-run_test "Sigma: Renamed PsExec (should MISS)" \
-    "$DEMO_DIR/sigma_comparison/sigma_only.vpl" \
-    "$DEMO_DIR/sigma_comparison/evasion_dataset.jsonl" 0 0
-
-run_test "VPL Behavioral: Renamed PsExec (should CATCH)" \
-    "$DEMO_DIR/sigma_comparison/vpl_behavioral.vpl" \
-    "$DEMO_DIR/sigma_comparison/evasion_dataset.jsonl" 1
-
-run_test "Sigma: Normal PsExec (sanity check)" \
-    "$DEMO_DIR/sigma_comparison/sigma_only.vpl" \
-    "$DEMO_DIR/sigma_comparison/normal_dataset.jsonl" 1
-
-run_test "VPL Behavioral: Normal PsExec (sanity check)" \
-    "$DEMO_DIR/sigma_comparison/vpl_behavioral.vpl" \
-    "$DEMO_DIR/sigma_comparison/normal_dataset.jsonl" 1
-
 echo ""
 echo "========================================"
 echo "  Results: $PASS passed, $FAIL failed"

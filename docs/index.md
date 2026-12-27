@@ -13,8 +13,8 @@ hero:
       text: The language
       link: /language/overview
     - theme: alt
-      text: SIEM Evasion Lab
-      link: /siem-evasion-lab-01-psexec
+      text: Scenarios
+      link: /scenarios/
 
 features:
   - title: Sequences, not single events
@@ -38,8 +38,7 @@ snapshotted and resumed by stream sequence after a crash. The decision and its
 reasons are in [ADR-008](/adr/008-engine-only-platform-retired).
 
 What stayed here is what a detection engineer writes and reads: the language,
-its semantics, the engines behind it, the scenarios and the
-[SIEM Evasion Lab](/siem-evasion-lab-01-psexec).
+its semantics, the engines behind it and the [scenarios](/scenarios/).
 
 ## A rule, end to end
 
