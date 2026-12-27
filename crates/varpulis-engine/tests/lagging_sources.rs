@@ -1439,11 +1439,29 @@ fn at_the_bound_the_first_to_have_begun_make_room() {
     // The steps, how many runs there is room for, the events, the match, how many runs
     // make room, and how many are not opened.
     for (steps, room, events, matches, lost) in [
-        ("A as a -> C as z", 4, after(&[], 11), "from=10 to=11 @11", (4, 0)),
+        (
+            "A as a -> C as z",
+            4,
+            after(&[], 11),
+            "from=10 to=11 @11",
+            (4, 0),
+        ),
         // Over five minutes after all but the last two of the burst.
-        ("A as a -> C as z", 4, after(&[], 309), "from=10 to=309 @309", (4, 0)),
+        (
+            "A as a -> C as z",
+            4,
+            after(&[], 309),
+            "from=10 to=309 @309",
+            (4, 0),
+        ),
         // The one that began last is not the last that was opened.
-        ("A as a -> C as z", 4, [&late[..], &[("C", 11)]].concat(), "from=10 to=11 @11", (2, 0)),
+        (
+            "A as a -> C as z",
+            4,
+            [&late[..], &[("C", 11)]].concat(),
+            "from=10 to=11 @11",
+            (2, 0),
+        ),
         // One run waits for C, the others for B.
         (
             "A as a -> B as b -> C as z",
@@ -1487,7 +1505,10 @@ fn at_the_bound_the_first_to_have_begun_make_room() {
 #[test]
 fn at_the_bound_runs_that_an_index_holds_make_room() {
     let flood = (1..=400).map(|at| format!("@{at}s A {{ k: 1, n: {at}, ok: true }}\n"));
-    let input = format!("{}@650s C {{ k: 1, n: 650, ok: true }}\n", flood.collect::<String>());
+    let input = format!(
+        "{}@650s C {{ k: 1, n: 650, ok: true }}\n",
+        flood.collect::<String>()
+    );
     for key in ["", "\n    .partition_by(k)"] {
         let vpl = format!(
             "{THREE_LOGS}\nstream Out = A as a -> C where k == a.k as z\n    .within(5m){key}\n    \
@@ -1510,16 +1531,34 @@ fn eight_runs_give_under_latest_what_all_of_them_give() {
     let one = "from: a.n, to: z.n";
     for (steps, emit) in [
         ("A as a -> C where RARE as z", one),
-        ("A as a -> B as b -> C where RARE as z", "from: a.n, by: b.n, to: z.n"),
+        (
+            "A as a -> B as b -> C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
         (
             "A as a -> all B as b -> C where RARE as z",
             "from: a.n, by: count(b), last: last(b).n, to: z.n",
         ),
-        ("A as a -> NOT B where n % 40 == 2 -> C where RARE as z", one),
-        ("(A as a and B as b) -> C where RARE as z", "from: a.n, by: b.n, to: z.n"),
-        ("A as a and B as b and C where RARE as z", "from: a.n, by: b.n, to: z.n"),
-        ("A as a -> (B where ok as b or C where ok as c) -> C where RARE as z", one),
-        ("A as a -> all C where RARE as z", "from: a.n, to: z.n, on: count(z)"),
+        (
+            "A as a -> NOT B where n % 40 == 2 -> C where RARE as z",
+            one,
+        ),
+        (
+            "(A as a and B as b) -> C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
+        (
+            "A as a and B as b and C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
+        (
+            "A as a -> (B where ok as b or C where ok as c) -> C where RARE as z",
+            one,
+        ),
+        (
+            "A as a -> all C where RARE as z",
+            "from: a.n, to: z.n, on: count(z)",
+        ),
     ] {
         for (key, seed) in [("", 5), (" partition by k", 6)] {
             // One event in ninety ends a match.
