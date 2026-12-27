@@ -1264,7 +1264,8 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
     let two = "stream Alerts = A as a\n    -> B where host == a.host as b\n    .within(60s)";
     let three = "stream Alerts = A as a\n    -> B where host == a.host as b\n    \
                  -> C where host == a.host as c\n    .within(60s)";
-    let rows: &[(&str, &[(&str, i64, &str)], &[&str])] = &[
+    type Row<'a> = (&'a str, &'a [(&'a str, i64, &'a str)], &'a [&'a str]);
+    let rows: &[Row<'_>] = &[
         // Read in step.
         (
             two,
