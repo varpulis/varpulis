@@ -35,7 +35,7 @@ sigma convert -t varpulis rules/     # a VPL program on stdout
 Correlation rules convert too: a `temporal_ordered` correlation becomes a
 sequence matched as the events arrive. We converted the Windows rules of the
 SigmaHQ repository, 2,398 of 2,410, and ran them as one program over the
-196,081 events of MITRE's APT29 evaluation. They raised 2,824 alerts from 81
+196,081 events of MITRE's APT29 evaluation. They raised 2,834 alerts from 82
 rules, on exactly the events an independent Sigma engine flags, in 23 seconds
 on one laptop core. [How it was checked, and how to run it yourself](https://github.com/varpulis/pySigma-backend-varpulis/tree/main/bench).
 
