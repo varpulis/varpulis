@@ -6,8 +6,11 @@ offline; running a program on a bus is a host's job — the reference host is
 `detects/` is a unit ([ADR-008](../adr/008-engine-only-platform-retired.md)).
 
 ```bash
-cargo install --path crates/varpulis-cli
+cargo install varpulis-cli
 ```
+
+The [releases](https://github.com/varpulis/varpulis/releases) have a binary for
+Linux, macOS and Windows.
 
 None of the three connects to anything, reads a credentials profile or
 creates a file: the connectors a program declares are checked, not used.

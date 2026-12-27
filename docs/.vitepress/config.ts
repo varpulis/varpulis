@@ -22,6 +22,9 @@ export default defineConfig({
     'adr/README.md': 'adr/index.md',
   },
 
+  // Notes for an article that is not written.
+  srcExclude: ['siem-evasion-lab-05-OUTLINE.md'],
+
   sitemap: {
     hostname: 'https://varpulis-cep.com',
     transformItems: (items) => items.map(item => ({
@@ -47,7 +50,7 @@ export default defineConfig({
   ],
 
   head: [
-    ['link', { rel: 'icon', href: '/docs/favicon.ico' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/docs/logo.svg' }],
 
     // SEO meta tags — data-driven keyword targeting (stream processing + detection engineering wedge)
     ['meta', { name: 'keywords', content: 'stream processing, rust, apache flink alternative, detection engineering, detection as code, real-time detection, mitre att&ck, sigma rules, fraud detection, threat detection, pattern matching, streaming engine, event processing, soc automation, ai soc, siem alternative, no jvm, single binary, kafka, mqtt, nats' }],
@@ -187,6 +190,7 @@ export default defineConfig({
             { text: 'ADR-006: Emission Modes', link: '/adr/006-emission-modes' },
             { text: 'ADR-007: JetStream Cluster Substrate', link: '/adr/007-jetstream-cluster-substrate' },
             { text: 'ADR-008: The Platform Is Retired', link: '/adr/008-engine-only-platform-retired' },
+            { text: 'ADR-009: Evaluation Budget', link: '/adr/009-evaluation-budget' },
           ]
         },
       ],

@@ -8,11 +8,12 @@ runs as a library inside a host that owns the bus.
 ## Install the command line
 
 ```bash
-git clone https://github.com/varpulis/varpulis
-cd varpulis
-cargo install --path crates/varpulis-cli
+cargo install varpulis-cli
 varpulis --version
 ```
+
+Without Rust, take the binary for Linux, macOS or Windows from the
+[releases](https://github.com/varpulis/varpulis/releases).
 
 ## Write a program
 

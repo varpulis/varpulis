@@ -92,10 +92,14 @@ correlation rules and get them back ported.
 ## The command line
 
 ```bash
-cargo install --path crates/varpulis-cli
+cargo install varpulis-cli
 varpulis check examples/security-demo/detect_lateral_movement.vpl
 varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt
 ```
+
+The [releases](https://github.com/varpulis/varpulis/releases) have a binary for
+Linux, macOS and Windows. The two files are in this repository, and
+`cargo install --path crates/varpulis-cli` builds the command from it.
 
 `check` loads the program into the engine and says `ok` or why not;
 `simulate` runs it over an `.evt` file and prints every emit as a JSON line.
