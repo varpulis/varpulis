@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Full Varpulis CEP engine compiled to WebAssembly — parse VPL, process events, get outputs"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["cep", "event-processing", "wasm", "pattern-matching", "streaming"]
 categories = ["wasm", "data-structures"]
 
