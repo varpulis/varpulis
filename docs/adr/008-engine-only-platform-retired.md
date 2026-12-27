@@ -45,7 +45,7 @@ serves the people who write for it:
   files, for authors and for the documentation's own checks;
 - the language reference, the semantics, the benchmarks and comparisons (the
   comparison pages were removed on 2026-12-22), the scenarios, the SIEM
-  evasion lab, the engine's decision records.
+  evasion lab (removed on 2026-12-27), the engine's decision records.
 
 It removes the platform:
 

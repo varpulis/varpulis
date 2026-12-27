@@ -1,21 +1,14 @@
 # Varpulis Security Demo: APT Kill Chain Detection
 
-Varpulis detects multi-step attack sequences that SIEMs miss — because it reasons
-about **temporal patterns**, not isolated events.
-
-This demo processes Sysmon logs from an APT29-style attack and detects every
-stage of the kill chain in real-time.
-
-## Demo Recording
-
-Watch the full demo (58 seconds): `asciinema play examples/security-demo/demo.cast`
-
-Or record a fresh one: `asciinema rec -c "bash examples/security-demo/record_demo.sh" demo.cast`
+Rules for the steps of an APT29-style attack, from the first script to the
+exfiltration, over Sysmon logs. Most of them are sequences: one event, then
+another that follows it on the same host or on the next one, within a time
+counted in the logs.
 
 ## Quick Start
 
 ```bash
-# Run all detections (11 tests)
+# Run all detections (7 tests)
 bash examples/security-demo/run_demo.sh
 
 # Or run individually:
@@ -33,19 +26,6 @@ varpulis simulate -p examples/security-demo/detect_full_killchain.vpl \
 | [Persistence](detect_persistence_registry.vpl) | T1547.001 | Process -> Registry Run key modification | 2-step sequence |
 | [Data Staging + Exfil](detect_data_staging_exfil.vpl) | T1560, T1041 | Archive creation -> external network connection | 2-step sequence |
 | [Full Kill Chain](detect_full_killchain.vpl) | T1059, T1003, T1021, T1041 | Script -> Credential -> Lateral -> Exfil | **4-step sequence** |
-
-## The Money Shot: Sigma vs VPL
-
-See [`sigma_comparison/`](sigma_comparison/) for the head-to-head demo.
-
-**The setup:** An attacker renames `PsExec.exe` to `svcupdate.exe` and uses it for lateral movement.
-
-| | Sigma (name match) | VPL (behavioral) |
-|---|:---:|:---:|
-| Renamed PsExec | **MISS** (0 alerts) | **CATCH** (1 alert) |
-| Normal PsExec | catch | catch |
-
-VPL detects the **behavior** (SMB -> services.exe -> cmd), not the **filename**.
 
 ## How It Works
 
@@ -67,8 +47,10 @@ A field has the type its exporter gives it. Some write a port as a number and
 some as a string (`"DestinationPort": "445"`), so the rules compare
 `to_int(DestinationPort)`, which takes both.
 
-VPL rules express multi-step attack patterns as temporal sequences with
-cross-event correlation — something Sigma's single-event model cannot do.
+VPL rules express multi-step attack patterns as sequences over time, whose
+steps compare the fields of different events. The correlation rules of Sigma
+convert to such sequences with the
+[Sigma converter](https://github.com/varpulis/pySigma-backend-varpulis).
 
 ## Alert Format
 

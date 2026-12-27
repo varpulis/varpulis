@@ -35,7 +35,7 @@ Varpulis is open-source under MIT/Apache-2.0 and we welcome contributions across
 - **Runtime** (`crates/varpulis-runtime/`, `crates/varpulis-sase/`, `crates/varpulis-zdd/`) — engine, SASE+ pattern matching, Hamlet, optimizations.
 - **VPL language** (`crates/varpulis-parser/`, `crates/varpulis-core/`) — grammar, AST, type/semantic checks, new operators.
 - **CLI** (`crates/varpulis-cli/`) — commands, output formats, ergonomics.
-- **Security demo & detection rules** (`examples/security-demo/`) — new MITRE ATT&CK detections, evasion-resistant rules, Sigma-comparison pairs, MORDOR/APT dataset coverage.
+- **Security demo & detection rules** (`examples/security-demo/`) — new MITRE ATT&CK detections, MORDOR/APT dataset coverage.
 - **LSP** (`crates/varpulis-lsp/`) — diagnostics, completion, hovers.
 - **Documentation** (`docs/`, examples, READMEs, tutorials, ADRs).
 - **Tests, benchmarks, CI hardening, performance work** anywhere in the workspace.

@@ -23,7 +23,6 @@ export default defineConfig({
   },
 
   // Notes for an article that is not written.
-  srcExclude: ['siem-evasion-lab-05-OUTLINE.md'],
 
   sitemap: {
     hostname: 'https://varpulis-cep.com',
