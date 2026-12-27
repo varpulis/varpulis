@@ -167,6 +167,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the signed statement of the last step.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 
@@ -229,3 +232,20 @@ jobs:
             artifacts/varpulis-lsp-x86_64-pc-windows-msvc.exe/varpulis-lsp-x86_64-pc-windows-msvc.exe
             artifacts/checksums.txt
 
+      # A signed statement of where these files were built, for
+      # `gh attestation verify <file> --repo varpulis/varpulis`. It is the last
+      # step: if it fails, the release is already published.
+      - name: Attest the release files
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            artifacts/varpulis-linux-x86_64/varpulis-linux-x86_64
+            artifacts/varpulis-linux-aarch64/varpulis-linux-aarch64
+            artifacts/varpulis-macos-x86_64/varpulis-macos-x86_64
+            artifacts/varpulis-macos-aarch64/varpulis-macos-aarch64
+            artifacts/varpulis-windows-x86_64.exe/varpulis-windows-x86_64.exe
+            artifacts/varpulis-lsp-x86_64-unknown-linux-gnu/varpulis-lsp-x86_64-unknown-linux-gnu
+            artifacts/varpulis-lsp-aarch64-unknown-linux-gnu/varpulis-lsp-aarch64-unknown-linux-gnu
+            artifacts/varpulis-lsp-x86_64-apple-darwin/varpulis-lsp-x86_64-apple-darwin
+            artifacts/varpulis-lsp-aarch64-apple-darwin/varpulis-lsp-aarch64-apple-darwin
+            artifacts/varpulis-lsp-x86_64-pc-windows-msvc.exe/varpulis-lsp-x86_64-pc-windows-msvc.exe
