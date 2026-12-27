@@ -13,6 +13,7 @@
 //! same. At its cap, a restarted one counts fewer runs: it does not know which
 //! have made room before.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1252,6 +1253,166 @@ fn an_absence_of_what_a_merge_gives_is_found_though_it_was_read_first() {
             ["200: Alerts host=\"h1\" seen=2 @70"],
             "{first} first"
         );
+    }
+}
+
+/// Under `.latest()` an event gives one match: that of the run that began last, of
+/// those that it completes as it comes, or the first that comes behind and goes on to
+/// it. Each row is what is read, in that order, and what gives a match.
+#[test]
+fn an_event_gives_one_match_whatever_comes_behind_it() {
+    let two = "stream Alerts = A as a\n    -> B where host == a.host as b\n    .within(60s)";
+    let three = "stream Alerts = A as a\n    -> B where host == a.host as b\n    \
+                 -> C where host == a.host as c\n    .within(60s)";
+    let rows: &[(&str, &[(&str, i64, &str)], &[&str])] = &[
+        // Read in step.
+        (
+            two,
+            &[("A", 1, "h"), ("A", 2, "h"), ("B", 3, "h"), ("B", 4, "h")],
+            &["3: a=2 b=3"],
+        ),
+        // The later start comes behind, then the earlier one, then both.
+        (
+            two,
+            &[("A", 1, "h"), ("B", 3, "h"), ("A", 2, "h")],
+            &["3: a=1 b=3"],
+        ),
+        (
+            two,
+            &[("A", 2, "h"), ("B", 3, "h"), ("A", 1, "h")],
+            &["3: a=2 b=3"],
+        ),
+        (
+            two,
+            &[("B", 3, "h"), ("A", 1, "h"), ("A", 2, "h")],
+            &["1: a=1 b=3"],
+        ),
+        // Each of two ends has a match of its own, and each host.
+        (
+            two,
+            &[
+                ("B", 3, "h"),
+                ("B", 5, "h"),
+                ("B", 6, "i"),
+                ("A", 1, "h"),
+                ("A", 4, "h"),
+                ("A", 2, "h"),
+                ("A", 0, "i"),
+            ],
+            &["1: a=1 b=3", "4: a=4 b=5", "0: a=0 b=6"],
+        ),
+        // One event moves both runs on, and both read on to the `C` read before it.
+        (
+            three,
+            &[
+                ("C", 6, "h"),
+                ("A", 1, "h"),
+                ("A", 2, "h"),
+                ("B", 4, "h"),
+                ("B", 5, "h"),
+                ("A", 3, "h"),
+            ],
+            &["4: a=2 b=4 c=6"],
+        ),
+        (
+            three,
+            &[
+                ("C", 6, "h"),
+                ("B", 4, "h"),
+                ("C", 9, "h"),
+                ("A", 1, "h"),
+                ("B", 8, "h"),
+                ("A", 7, "h"),
+                ("A", 2, "h"),
+            ],
+            &["1: a=1 b=4 c=6", "7: a=7 b=8 c=9"],
+        ),
+    ];
+    for (pattern, read, matches) in rows {
+        let last = if pattern.contains("-> C") { ", c: c.n" } else { "" };
+        let vpl =
+            |mode: &str| format!("{pattern}{mode}\n    .emit(a: a.n, b: b.n{last})\n");
+        let found = |mode: &str| {
+            let found = given(&vpl(mode), &seen(read), "Alerts");
+            let without = |found: String| {
+                let (told, _) = found.rsplit_once(" @").unwrap();
+                told.replace("Alerts ", "")
+            };
+            found.into_iter().map(without).collect::<Vec<_>>()
+        };
+        for key in ["", "\n    .partition_by(host)"] {
+            assert_eq!(found(&format!("{key}\n    .latest()")), *matches, "{read:?}");
+        }
+        // Without it, the match of each run is there too.
+        let all = found("");
+        assert!(all.len() > matches.len(), "{read:?}: {all:?}");
+        assert!(matches.iter().all(|one| all.contains(&one.to_string())));
+    }
+}
+
+/// Of the events of one time, the one at hand ends the match, and not one that waited
+/// for it in an `and`: two that did give one match with it.
+#[test]
+fn the_event_at_hand_ends_the_matches_of_its_time() {
+    let vpl = "pattern Both = A where host == b.host as a and B as b within 60s\n\
+               stream Alerts = Both\n    .latest()\n    .emit(a: a.n, b: b.n)\n";
+    let read = "@5s A { host: 1, n: 1 }\n@5s A { host: 1, n: 2 }\n@5s B { host: 1, n: 3 }\n";
+    assert_eq!(given(vpl, read, "Alerts"), ["5: Alerts a=2 b=3 @5"]);
+}
+
+/// Whatever each log lags, the events that end a match under `.latest()` are those of
+/// time order, each once, and with a match that the rule gives without it.
+#[test]
+fn the_events_that_end_a_match_are_the_same_whatever_the_logs_lag() {
+    let by_key = "\n    .partition_by(k)";
+    for (steps, key, seed) in [
+        ("A as a\n    -> B where k == a.k as z", "", 1),
+        (
+            "A as a\n    -> B where n > a.n as b\n    -> C where ok as z",
+            by_key,
+            2,
+        ),
+        (
+            "A as a\n    -> B where n > a.n + 3 as b\n    -> A where k == b.k as z",
+            "",
+            3,
+        ),
+        (
+            "A as a\n    -> A where k == a.k as b\n    -> C where k == a.k as z",
+            by_key,
+            4,
+        ),
+    ] {
+        let vpl = |modes: &str| {
+            format!(
+                "{THREE_LOGS}\nstream Out = {steps}\n    .within(5m){key}{modes}\n    \
+                 .emit(from: a.n, to: z.n)\n"
+            )
+        };
+        let latest = vpl("\n    .latest()");
+        let ends = |found: &[String]| -> Vec<String> {
+            let end = |one: &String| one.split_once("to=").unwrap().1.to_string();
+            let mut ends: Vec<String> = found.iter().map(end).collect();
+            ends.sort();
+            ends
+        };
+        let input = three_logs(seed, 100);
+        let in_step = ends(&found(&latest, &input, "Out"));
+        assert!(in_step.len() > 5, "{steps}: {in_step:?}");
+        assert!(in_step.windows(2).all(|two| two[0] != two[1]), "{steps}");
+        for (a, b, c) in [(0, 60, 0), (40, 0, 0), (300, 7, 90), (900, 400, 5000)] {
+            let input = lagging(&input, &[("A", a), ("B", b), ("C", c)]);
+            let told = format!("{steps}: {a}, {b}, {c} s behind");
+            let given = found(&latest, &input, "Out");
+            assert_eq!(ends(&given), in_step, "{told}");
+            let mut each_run = compile(&vpl(""));
+            let all: BTreeSet<String> = input
+                .iter()
+                .flat_map(|event| shown(&each_run.feed(event.clone()).unwrap()))
+                .collect();
+            assert!(given.iter().all(|one| all.contains(one)), "{told}");
+            assert!(all.len() > given.len(), "{told}");
+        }
     }
 }
 

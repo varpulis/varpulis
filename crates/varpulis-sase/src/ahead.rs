@@ -27,7 +27,7 @@
 //! its place among those read. Those that nothing has asked about take room as
 //! the others do.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -198,7 +198,7 @@ impl Drop for Part {
 
 /// The time of an event, then its place among those the pattern has read: the
 /// order in which a run reads on.
-pub(crate) type When = (DateTime<Utc>, u64);
+type When = (DateTime<Utc>, u64);
 
 /// What the pattern holds for the steps after its first, the absences that end
 /// it among them.
@@ -263,8 +263,17 @@ struct Awaited {
     /// nothing is held.
     filed: Option<Filed>,
     /// Those that have completed a match, asked or not, where each completes one at
-    /// most ([`Ahead::gives_first`]).
-    given: BTreeSet<When>,
+    /// most ([`Ahead::completes_first`]).
+    given: Given,
+}
+
+/// Events by their time, then by where they are, which is their own while they are
+/// here.
+type Given = BTreeMap<(DateTime<Utc>, usize), SharedEvent>;
+
+/// The place of `event` among the [`Given`].
+fn given_as(event: &SharedEvent) -> (DateTime<Utc>, usize) {
+    (event.timestamp, Arc::as_ptr(event) as usize)
 }
 
 /// The events held for a step, by what its equalities compare, under the hash
@@ -333,7 +342,7 @@ impl Awaited {
             part: None,
             cut: None,
             filed: None,
-            given: BTreeSet::new(),
+            given: BTreeMap::new(),
         }
     }
 
@@ -401,7 +410,7 @@ impl Awaited {
             self.let_first_go();
         }
         if let Some(passed) = passed.filter(|_| !self.given.is_empty()) {
-            self.given = self.given.split_off(&(passed, u64::MAX));
+            self.given = self.given.split_off(&(passed, usize::MAX));
         }
         if self.events.len() <= FEW {
             self.part = None;
@@ -425,7 +434,7 @@ impl Awaited {
 
     fn let_first_go(&mut self) {
         if let Some((when, event)) = self.events.pop_front() {
-            self.given.remove(&when);
+            self.given.remove(&given_as(&event));
             if let Some(filed) = &mut self.filed {
                 if let Some(place) = filed.place(&event) {
                     filed.places.remove(&(place, when));
@@ -687,16 +696,18 @@ impl Ahead {
         self.recent.push((self.read, Arc::clone(event)));
     }
 
-    /// Under `.latest()`, whether an event completes its first match: the one at hand
-    /// (`event`), or the one of `by`, which a run that comes behind read on to. It is
-    /// noted, for the runs that read on to it later.
-    pub(crate) fn gives_first(&mut self, by: Option<When>, event: &SharedEvent) -> bool {
+    /// Under `.latest()`, whether `event`, which completes a match, has completed none
+    /// before: the one at hand, or one that a run which comes behind went on to. It is
+    /// noted for as long as a run can come behind it.
+    pub(crate) fn completes_first(&mut self, event: &SharedEvent) -> bool {
         let Some(last) = self.steps.last_mut() else {
             return true;
         };
-        let when = by.unwrap_or((event.timestamp, self.read));
-        let is_held = Some(when.0) > last.passed && (by.is_some() || !event.time_unreadable());
-        !is_held || last.given.insert(when)
+        if Some(event.timestamp) <= last.passed || event.time_unreadable() {
+            return true;
+        }
+        let noted = last.given.insert(given_as(event), Arc::clone(event));
+        noted.is_none()
     }
 
     /// Let go of what `clocks` have passed, and ask which steps take the others
@@ -810,10 +821,15 @@ impl Ahead {
         let place = |held: &(When, _)| events.partition_point(|(when, _)| *when < held.0);
         let steps = steps.iter();
         let steps = steps.map(|(held, cut)| (held.iter().map(place).collect(), *cut));
-        let given = self.steps.iter().flat_map(|step| &step.given);
-        let given = given.map(|at| events.binary_search_by_key(at, |(when, _)| *when));
+        let given = |event| {
+            let mut steps = self.steps.iter();
+            steps.any(|step| step.given.contains_key(&given_as(event)))
+        };
+        let numbered = events.iter().enumerate();
         Some(ReadAhead {
-            given: given.flatten().collect(),
+            given: numbered
+                .filter_map(|(at, (_, event))| given(event).then_some(at))
+                .collect(),
             steps: steps.collect(),
             events: events.iter().map(|(_, event)| *event).collect(),
         })
@@ -848,8 +864,8 @@ impl Ahead {
             step.part = (step.events.len() > FEW).then(|| self.share.room.part());
         }
         if let Some(last) = self.steps.last_mut() {
-            let given = given.iter().map(|&at| (events[at].timestamp, at as u64));
-            last.given = given.collect();
+            let given = given.iter().map(|&at| &events[at]);
+            last.given = given.map(|e| (given_as(e), Arc::clone(e))).collect();
         }
         self.latest = self.steps.iter().filter_map(Awaited::latest).max();
         self.share.has(self.len() + self.share.room.asks().0);
@@ -966,7 +982,6 @@ impl ReadingOn<'_> {
         let Some(at) = run.latest_event_time else {
             return goes_on;
         };
-        let given = effects.completed.len();
         // One read before it at the same time is before it.
         let mut taken = (at, u64::MAX);
         let mut parts = self.parts.for_held();
@@ -1005,12 +1020,7 @@ impl ReadingOn<'_> {
                         taken = after;
                         break;
                     }
-                    ended => {
-                        for run in &mut effects.completed[given..] {
-                            run.read_on_to(after);
-                        }
-                        return ended;
-                    }
+                    ended => return ended,
                 }
             }
         }
@@ -1186,6 +1196,35 @@ mod tests {
             assert!(ahead.recent.len() < UNASKED);
         }
         assert!(ahead.steps[0].events.is_empty());
+    }
+
+    /// Under `.latest()`, an event completes one match for as long as a run can come
+    /// behind it. The mark goes then, and with the event where there is no room.
+    #[test]
+    fn the_mark_of_an_event_that_has_completed_a_match_goes_with_it() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let mut ahead = ahead_of(&nfa);
+        for secs in 1..=30 {
+            let of_b = event("B", 0, secs);
+            read(&mut ahead, (&nfa, None), &of_b, [Some(0), Some(secs)]);
+            assert!(ahead.completes_first(&of_b));
+            assert!(!ahead.completes_first(&of_b));
+        }
+        let mut marks = |of_a: i64| {
+            let of = |ty: usize| DateTime::from_timestamp([of_a, 30][ty], 0);
+            ahead.follow(&StepClocks::new(&of));
+            ahead.steps[0].given.len()
+        };
+        assert_eq!([marks(0), marks(12), marks(30)], [30, 18, 0]);
+
+        let room = HeldAhead::default();
+        let mut step = Awaited::new((1, 2), "B".into(), Box::new([0]));
+        for place in 1..=3 {
+            let of_b = event("B", 0, 5);
+            step.given.insert(given_as(&of_b), Arc::clone(&of_b));
+            step.hold((of_b.timestamp, place), of_b, 2, &room);
+        }
+        assert_eq!((step.events.len(), step.given.len()), (2, 2));
     }
 
     /// The clocks are asked as the pattern reads, whether what it reads is for a
@@ -1490,10 +1529,14 @@ mod tests {
     /// clock of the first step's type being at `clock`.
     fn snapshot(ahead: &Ahead, clock: i64) -> Option<(Vec<i64>, ReadAhead<SharedEvent>)> {
         let clock = |_| DateTime::from_timestamp(clock, 0);
-        let ReadAhead { events, steps } = ahead.held(&StepClocks::new(&clock), |_, _| true)?;
-        let keys = events.iter().map(|event| key(event)).collect();
-        let events = events.into_iter().cloned().collect();
-        Some((keys, ReadAhead { events, steps }))
+        let held = ahead.held(&StepClocks::new(&clock), |_, _| true)?;
+        let keys = held.events.iter().map(|event| key(event)).collect();
+        let held = ReadAhead {
+            events: held.events.into_iter().cloned().collect(),
+            steps: held.steps,
+            given: held.given,
+        };
+        Some((keys, held))
     }
 
     /// A snapshot has each event once, whatever the number of steps that hold it,
@@ -1504,7 +1547,10 @@ mod tests {
         let nfa = sequence(vec![step("A", None), step("B", None), step("B", None)]);
         let mut ahead = ahead_of(&nfa);
         for (k, secs) in [(1, 9), (2, 4), (3, 9), (4, 2)] {
-            read(&mut ahead, (&nfa, None), &event("B", k, secs), [None; 2]);
+            let of_b = event("B", k, secs);
+            read(&mut ahead, (&nfa, None), &of_b, [None; 2]);
+            // That one completes a match, under `.latest()`.
+            assert!(k != 3 || ahead.completes_first(&of_b));
         }
         let of_each_step = |has: &ReadAhead<_>| -> Vec<Vec<usize>> {
             let steps = has.steps.iter();
@@ -1513,9 +1559,14 @@ mod tests {
         let (keys, all) = snapshot(&ahead, 1).unwrap();
         assert_eq!(keys, [4, 2, 1, 3]);
         assert_eq!(of_each_step(&all), [[0, 1, 2, 3], [0, 1, 2, 3]]);
+        assert_eq!(all.given, [3]);
         let (keys, since) = snapshot(&ahead, 2).unwrap();
         assert_eq!(keys, [2, 1, 3]);
         assert_eq!(of_each_step(&since), [[0, 1, 2], [0, 1, 2]]);
+        assert_eq!(since.given, [2]);
+        let [_, first_of_nine, given] = &since.events.clone()[..] else {
+            panic!("three events");
+        };
         assert!(snapshot(&ahead, 9).is_none());
 
         // The second step refuses one of them now.
@@ -1525,6 +1576,7 @@ mod tests {
         let may_take =
             |step, event: &SharedEvent| step == first || event.get("k") != Some(&Value::Int(1));
         back.hold_again(Some(since), may_take);
+        assert!(back.completes_first(first_of_nine) && !back.completes_first(given));
         read(&mut back, (&nfa, None), &event("B", 5, 9), [None; 2]);
         let all = vec![(4, 2), (9, 1), (9, 3), (9, 5)];
         let of_the_second = vec![(4, 2), (9, 3), (9, 5)];

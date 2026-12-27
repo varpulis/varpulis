@@ -3723,23 +3723,29 @@ impl SaseEngine {
         result
     }
 
-    /// Under `.latest()`, leave out of the runs that `event` or one read before it
-    /// ([`Completed::by`]) `completed` all but the one that began last, for each of
-    /// these, and all of them for one that has given before.
+    /// Under `.latest()`, leave out of the runs that are `completed` at `event` all but
+    /// the one that began last, for each event that completes some ([`Completed::end`]):
+    /// the one at hand, or one read before it. That of an event which has completed one
+    /// before is left out too.
     fn keep_the_latest(&mut self, event: &SharedEvent, completed: &mut Vec<Completed>) {
         if !self.latest || completed.is_empty() {
             return;
         }
         let mut last = FxHashMap::default();
-        for run in completed.iter().filter(|run| run.completed_at().is_none()) {
-            let began = last.entry(run.by()).or_insert_with(|| run.began());
-            *began = run.began().max(*began);
+        for run in completed.iter() {
+            if let Some(end) = run.end(event) {
+                let of_it = last.entry(Arc::as_ptr(end));
+                let (_, began) = of_it.or_insert_with(|| (Arc::clone(end), run.began()));
+                *began = run.began().max(*began);
+            }
         }
         if let Some(ahead) = &mut self.ahead {
-            last.retain(|by, _| ahead.gives_first(*by, event));
+            last.retain(|_, (end, _)| ahead.completes_first(end));
         }
         completed.retain(|run| {
-            run.completed_at().is_some() || last.get(&run.by()) == Some(&run.began())
+            let kept = |end| last.get(&Arc::as_ptr(end));
+            run.end(event)
+                .is_none_or(|end| kept(end).is_some_and(|(_, began)| *began == run.began()))
         });
     }
 

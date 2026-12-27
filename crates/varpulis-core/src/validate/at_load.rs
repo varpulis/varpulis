@@ -44,8 +44,8 @@ const NOT_OUTPUT: &str = "W004";
 const NEVER_ENDS: &str = "E045";
 /// A sequence whose starts nothing ends but the step they wait for.
 const NO_BOUND: &str = "W045";
-/// `.latest()` on a pattern of which it can keep nothing of use.
-const NOTHING_TO_KEEP: &str = "E094";
+/// `.latest()` where it cannot keep the match that is meant.
+pub(super) const NOT_THE_LATEST: &str = "E094";
 /// An operator or a type that would act on nothing the stream reads.
 const NOT_APPLIED: &str = "E024";
 
@@ -528,8 +528,8 @@ pub(super) fn check_closure_end<'p>(
     );
 }
 
-/// E094 on a `.latest()` that has nothing to choose from, or that would keep what the
-/// closure at the start of the pattern has of no use.
+/// E094 on a `.latest()` that has nothing to choose from, or that would keep the last
+/// event alone of the closure that the pattern starts with.
 ///
 /// It keeps one match for each event that completes some: where time completes them,
 /// each has its own deadline. And each event of a closure that starts a pattern
@@ -594,7 +594,7 @@ pub(super) fn check_latest(
     v.emit_with_hint(
         Severity::Error,
         span,
-        NOTHING_TO_KEEP,
+        NOT_THE_LATEST,
         message,
         hint.to_string(),
     );

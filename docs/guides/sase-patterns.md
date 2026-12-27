@@ -438,6 +438,32 @@ filters each match by the last event of its subset.
 
 > **Warning**: unless you need every subset, prefer `.each()` (linear) or `.longest()` (constant).
 
+### `.latest()`: One Match per Event
+
+Runs that wait for the same event each give a match with it: with `A -> B` and events A1, A2, B1, both complete with B1. Under `.latest()`, an event gives one match at most: of those that it completes, the one that began last, here (A2, B1).
+
+```vpl
+# One alert for each remote execution, with the last logon before it
+stream RemoteExecution = Logon as logon
+    -> ServiceInstall where host == logon.host as service
+    .within(10m)
+    .partition_by(host)
+    .latest()
+    .emit(host: logon.host, user: logon.user, service: service.name)
+```
+
+Three logons on a host and a service give one alert, with the user of the third; a logon more and another service give a second one. Without `.latest()` the first service gives three alerts.
+
+It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B.
+
+Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, the events that end a match are the same however late each source is, each once; which A the match shows can differ.
+
+It is refused (E094) where it cannot keep the match that is meant:
+
+- on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: no event completes the matches, and each has a deadline of its own;
+- on a pattern that starts with a closure (`all A as a -> B`): each A begins a match, with those that follow it, and the last to begin has the last A alone. `.stnm()` keeps one run for them all;
+- beside a `.where()` that filters the match, as `count(b) > 3` does: it would judge the match that began last alone. Write it in a stream that reads this one.
+
 ### Combining Modes
 
 Modes are independent and can be combined:
@@ -589,7 +615,9 @@ judges it, in the order it arrives.
 An input event is read as it comes. Where the source of an earlier step lags, a
 sequence whose steps each take one event finds the steps that arrived before the
 run that needs them, and the events that an absence at its end forbids ([Timeout
-Handling](#timeout-handling)). In any other form, what arrives before that run is
+Handling](#timeout-handling)). Under
+[`.latest()`](#latest-one-match-per-event), one that has completed a match completes
+no other. In any other form, what arrives before that run is
 opened is neither matched nor forbidden, and an absence the run has already passed
 is not cancelled by an event that arrives after. The
 results of a window, of an absence or of an outer join above the pattern take

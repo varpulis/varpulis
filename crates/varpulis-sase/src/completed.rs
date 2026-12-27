@@ -14,7 +14,6 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 
-use super::ahead::When;
 use super::kleene::{KleeneCapture, Subsets};
 use super::run::Run;
 use super::types::{MatchResult, SharedEvent, StackEntry};
@@ -97,9 +96,6 @@ pub(crate) struct Completed {
     seq: u64,
     /// The time of the earliest event of the run ([`Run::earliest_event_time`]).
     from: Option<DateTime<Utc>>,
-    /// The event that completed it, read before the one at hand, when the run read
-    /// on to it ([`super::ahead::ReadingOn`]).
-    by: Option<When>,
     ready: MatchResult,
     /// How many matches it has left, the next one among them.
     left: usize,
@@ -180,7 +176,6 @@ impl Completed {
         Self {
             seq: run.seq,
             from: run.earliest_event_time,
-            by: None,
             ready: MatchResult {
                 captured,
                 stack,
@@ -270,14 +265,12 @@ impl Completed {
         (self.from, self.seq)
     }
 
-    /// The event that completed it, when the one at hand did not.
-    pub(crate) const fn by(&self) -> Option<When> {
-        self.by
-    }
-
-    /// The run read on to the event of `when`, which completed it.
-    pub(crate) const fn read_on_to(&mut self, when: When) {
-        self.by = Some(when);
+    /// The latest of its events, which completes it in time order: `event`, the one at
+    /// hand, among those of its time. `None` for a match that time completes.
+    pub(crate) fn end(&self, event: &SharedEvent) -> Option<&SharedEvent> {
+        let taken = self.ready.stack.iter().map(|entry| &entry.event);
+        let latest = taken.max_by_key(|taken| (taken.timestamp, Arc::ptr_eq(taken, event)));
+        latest.filter(|_| self.ready.completed_at.is_none())
     }
 
     /// Its matches come in the place of those of the run of this number.

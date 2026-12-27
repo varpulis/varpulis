@@ -1307,6 +1307,35 @@ fn of_a_pattern<'p>(
     }
 }
 
+/// E094: beside `.latest()`, a `.where()` that filters the matches of `pattern`. Of the
+/// runs that one event completes, it would judge the match of the one that began last
+/// alone, and that of another could have passed.
+fn check_latest(
+    v: &mut Validator,
+    pattern: &Pattern<'_>,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    if !ops.contains(&StreamOp::Latest) {
+        return;
+    }
+    for condition in pattern.conditions(ops) {
+        if condition.placed().iter().any(|(at, _)| at.is_none()) {
+            v.emit_with_hint(
+                Severity::Error,
+                op_spans.get(condition.op).copied().unwrap_or(span),
+                super::at_load::NOT_THE_LATEST,
+                "this `.where()` filters the match, and under `.latest()` it would judge the one \
+                 that began last alone: that of a run that began before could have passed"
+                    .to_string(),
+                "to filter what `.latest()` keeps, write it in a stream that reads this one"
+                    .to_string(),
+            );
+        }
+    }
+}
+
 /// E056: under `.subsets()`, a step, an absence or a `.not()` of `pattern` that reads
 /// the event of a closure before it. A match has any of the closure's events, and one
 /// answer would have to do for all the matches: it does where the field that is read has
@@ -1974,6 +2003,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program) {
             let at = ops.iter().position(is_the_mode);
             let of_the_mode = at.and_then(|at| op_spans.get(at)).copied();
             check_subsets(v, own, ops, of_the_mode.unwrap_or(stmt.span));
+            check_latest(v, own, ops, op_spans, stmt.span);
         }
         let losses = own.map(|own| own.losses(ops)).unwrap_or_else(|| {
             let (name, alias, written) = match source {

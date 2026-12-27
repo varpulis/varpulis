@@ -1763,6 +1763,83 @@ fn a_forecast_is_refused_at_its_line_whatever_its_arguments() {
     }
 }
 
+/// `.latest()` is refused where no event completes the matches, where it would keep a
+/// closure's last event alone, and beside a condition on the match (E094).
+#[test]
+fn latest_is_refused_where_it_keeps_nothing_of_use() {
+    let by_time = |ends: &str| {
+        format!(
+            "error[E094] `.latest()` keeps one match for each event that completes some, and no \
+             event completes those of a pattern that ends with `{ends}`: time does"
+        )
+    };
+    let starts = "error[E094] `.latest()` on a pattern that starts with `all A` would keep the \
+                  last `A` alone: each begins a match of its own, with those that follow it";
+    let named = |steps: &str| format!("pattern P = {steps} within 5s\n\nstream S = P\n    .latest()");
+    for (stream, message) in [
+        (named("A as a -> NOT B"), by_time("NOT B")),
+        (
+            named("A as a -> all B as b") + "\n    .longest()",
+            by_time("all B"),
+        ),
+        (
+            "stream S = A as a\n    -> all B as b\n    .within(5s)\n    .latest()\n    \
+             .subsets()"
+                .to_string(),
+            by_time("all B"),
+        ),
+        (
+            "stream S = A as a\n    -> all B where x > b.x as b\n    .within(5s)\n    .latest()"
+                .to_string(),
+            by_time("all B"),
+        ),
+        (
+            "stream S = all A as a\n    -> B as b\n    .within(5s)\n    .latest()".to_string(),
+            starts.to_string(),
+        ),
+        (named("all A as a -> B as b"), starts.to_string()),
+        (
+            "stream S = A as a\n    -> all C as c\n    -> B as b\n    .within(5s)\n    \
+             .where(b.x > a.x and count(c) > 3)\n    .latest()"
+                .to_string(),
+            "5:5: error[E094] this `.where()` filters the match, and under `.latest()` it would \
+             judge the one that began last alone: that of a run that began before could have \
+             passed"
+                .to_string(),
+        ),
+        (
+            "stream S = A as a\n    .latest()".to_string(),
+            "error[E020] `.latest()` on a stream with no sequence has no meaning".to_string(),
+        ),
+        (
+            "stream S = A as a\n    -> B as b\n    .within(5s)\n    .latest()\n    .latest()"
+                .to_string(),
+            "error[E015] `.latest()` is written twice on one stream".to_string(),
+        ),
+    ] {
+        let vpl = format!("{stream}\n    .emit(x: a.x)\n");
+        let refused = Program::check(&vpl).unwrap_err().to_string();
+        assert!(refused.contains(&message), "{vpl}\n{refused}");
+    }
+    // Where an event completes them, it is not.
+    for stream in [
+        named("A as a -> B as b"),
+        named("A as a -> all B as b"),
+        named("A as a -> NOT C -> B as b"),
+        named("A as a and B as b"),
+        named("A as a -> all C as c -> B as b") + "\n    .where(b.x > a.x)\n    .where(c.x > 3)",
+        "stream S = A as a\n    -> all C as c\n    -> B as b\n    .within(5s)\n    .latest()\n    \
+         .longest()"
+            .to_string(),
+        "stream S = A as a\n    -> B as b\n    .not(C)\n    .within(5s)\n    .stnm()\n    \
+         .latest()"
+            .to_string(),
+    ] {
+        let vpl = format!("{stream}\n    .emit(x: a.x)\n");
+        Program::check(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    }
+}
+
 /// L6: `Program` loads only what `check` accepts, with its message (#326).
 /// `simulate` and `Program::compile` ran each of these: a stream or a
 /// pattern declared twice, two windows on one stream, a `.within()` on a
