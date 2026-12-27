@@ -423,6 +423,7 @@ impl SaseCheckpointExt for SaseEngine {
                 persistence::ReadAheadCheckpoint {
                     events: events.map(|e| HeldEvent::At(list.place(e))).collect(),
                     steps: steps.collect(),
+                    given: ahead.given,
                 }
             }),
         }
@@ -515,6 +516,7 @@ impl SaseCheckpointExt for SaseEngine {
             ReadAhead {
                 events: ahead.events.iter().map(|held| held.of(events)).collect(),
                 steps: steps.collect(),
+                given: ahead.given.clone(),
             }
         }));
         // Not in the checkpoint: rebuilt from the runs.

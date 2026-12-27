@@ -88,6 +88,9 @@ pub struct ReadAhead<E> {
     /// pattern, those that it does, by their places in `events`, and the latest time
     /// of an event that it let go for want of room.
     pub steps: Vec<(Vec<usize>, Option<DateTime<Utc>>)>,
+    /// Under `.latest()`, those that have completed a match, by their places in
+    /// `events`, in order.
+    pub given: Vec<usize>,
 }
 
 /// The room that the patterns of one engine share for what they have read ahead
@@ -195,7 +198,7 @@ impl Drop for Part {
 
 /// The time of an event, then its place among those the pattern has read: the
 /// order in which a run reads on.
-type When = (DateTime<Utc>, u64);
+pub(crate) type When = (DateTime<Utc>, u64);
 
 /// What the pattern holds for the steps after its first, the absences that end
 /// it among them.
@@ -259,6 +262,9 @@ struct Awaited {
     /// How a run finds its next one. `None` until one reads on, and again once
     /// nothing is held.
     filed: Option<Filed>,
+    /// Those that have completed a match, asked or not, where each completes one at
+    /// most ([`Ahead::gives_first`]).
+    given: BTreeSet<When>,
 }
 
 /// The events held for a step, by what its equalities compare, under the hash
@@ -327,6 +333,7 @@ impl Awaited {
             part: None,
             cut: None,
             filed: None,
+            given: BTreeSet::new(),
         }
     }
 
@@ -393,6 +400,9 @@ impl Awaited {
             }
             self.let_first_go();
         }
+        if let Some(passed) = passed.filter(|_| !self.given.is_empty()) {
+            self.given = self.given.split_off(&(passed, u64::MAX));
+        }
         if self.events.len() <= FEW {
             self.part = None;
         }
@@ -415,6 +425,7 @@ impl Awaited {
 
     fn let_first_go(&mut self) {
         if let Some((when, event)) = self.events.pop_front() {
+            self.given.remove(&when);
             if let Some(filed) = &mut self.filed {
                 if let Some(place) = filed.place(&event) {
                     filed.places.remove(&(place, when));
@@ -676,6 +687,18 @@ impl Ahead {
         self.recent.push((self.read, Arc::clone(event)));
     }
 
+    /// Under `.latest()`, whether an event completes its first match: the one at hand
+    /// (`event`), or the one of `by`, which a run that comes behind read on to. It is
+    /// noted, for the runs that read on to it later.
+    pub(crate) fn gives_first(&mut self, by: Option<When>, event: &SharedEvent) -> bool {
+        let Some(last) = self.steps.last_mut() else {
+            return true;
+        };
+        let when = by.unwrap_or((event.timestamp, self.read));
+        let is_held = Some(when.0) > last.passed && (by.is_some() || !event.time_unreadable());
+        !is_held || last.given.insert(when)
+    }
+
     /// Let go of what `clocks` have passed, and ask which steps take the others
     /// (`may_take`, by state) where they would be too many before it asks again, or
     /// have no room as they are.
@@ -787,7 +810,10 @@ impl Ahead {
         let place = |held: &(When, _)| events.partition_point(|(when, _)| *when < held.0);
         let steps = steps.iter();
         let steps = steps.map(|(held, cut)| (held.iter().map(place).collect(), *cut));
+        let given = self.steps.iter().flat_map(|step| &step.given);
+        let given = given.map(|at| events.binary_search_by_key(at, |(when, _)| *when));
         Some(ReadAhead {
+            given: given.flatten().collect(),
             steps: steps.collect(),
             events: events.iter().map(|(_, event)| *event).collect(),
         })
@@ -800,8 +826,8 @@ impl Ahead {
         held: Option<ReadAhead<SharedEvent>>,
         may_take: impl Fn(usize, &SharedEvent) -> bool,
     ) {
-        let held = held.map(|held| (held.events, held.steps));
-        let (events, steps) = held.unwrap_or_default();
+        let held = held.map(|held| (held.events, held.steps, held.given));
+        let (events, steps, given) = held.unwrap_or_default();
         self.recent.clear();
         self.read = events.len() as u64;
         self.asks_at = self.read;
@@ -820,6 +846,10 @@ impl Ahead {
                 }
             }
             step.part = (step.events.len() > FEW).then(|| self.share.room.part());
+        }
+        if let Some(last) = self.steps.last_mut() {
+            let given = given.iter().map(|&at| (events[at].timestamp, at as u64));
+            last.given = given.collect();
         }
         self.latest = self.steps.iter().filter_map(Awaited::latest).max();
         self.share.has(self.len() + self.share.room.asks().0);
@@ -936,6 +966,7 @@ impl ReadingOn<'_> {
         let Some(at) = run.latest_event_time else {
             return goes_on;
         };
+        let given = effects.completed.len();
         // One read before it at the same time is before it.
         let mut taken = (at, u64::MAX);
         let mut parts = self.parts.for_held();
@@ -974,7 +1005,12 @@ impl ReadingOn<'_> {
                         taken = after;
                         break;
                     }
-                    ended => return ended,
+                    ended => {
+                        for run in &mut effects.completed[given..] {
+                            run.read_on_to(after);
+                        }
+                        return ended;
+                    }
                 }
             }
         }

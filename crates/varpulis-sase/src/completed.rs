@@ -14,6 +14,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 
+use super::ahead::When;
 use super::kleene::{KleeneCapture, Subsets};
 use super::run::Run;
 use super::types::{MatchResult, SharedEvent, StackEntry};
@@ -94,6 +95,11 @@ impl From<Vec<Completed>> for Matches {
 pub(crate) struct Completed {
     /// The run's [`Run::seq`].
     seq: u64,
+    /// The time of the earliest event of the run ([`Run::earliest_event_time`]).
+    from: Option<DateTime<Utc>>,
+    /// The event that completed it, read before the one at hand, when the run read
+    /// on to it ([`super::ahead::ReadingOn`]).
+    by: Option<When>,
     ready: MatchResult,
     /// How many matches it has left, the next one among them.
     left: usize,
@@ -173,6 +179,8 @@ impl Completed {
     fn of(run: &Run, captured: FxHashMap<String, SharedEvent>, stack: Vec<StackEntry>) -> Self {
         Self {
             seq: run.seq,
+            from: run.earliest_event_time,
+            by: None,
             ready: MatchResult {
                 captured,
                 stack,
@@ -255,6 +263,21 @@ impl Completed {
     /// When the engine created the run, among the others.
     pub(crate) const fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// When the run began: by its earliest event, then as the engine created it.
+    pub(crate) const fn began(&self) -> (Option<DateTime<Utc>>, u64) {
+        (self.from, self.seq)
+    }
+
+    /// The event that completed it, when the one at hand did not.
+    pub(crate) const fn by(&self) -> Option<When> {
+        self.by
+    }
+
+    /// The run read on to the event of `when`, which completed it.
+    pub(crate) const fn read_on_to(&mut self, when: When) {
+        self.by = Some(when);
     }
 
     /// Its matches come in the place of those of the run of this number.

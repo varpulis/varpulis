@@ -203,6 +203,8 @@ pub struct SaseEngine {
     /// the NFA: greedy patterns (`.increasing()`/`.decreasing()`) → Longest,
     /// otherwise → Each.
     pub(crate) emission_mode_override: Option<EmissionMode>,
+    /// Whether an event completes one match at most ([`Self::with_latest`]).
+    latest: bool,
     /// IDX-02: when the run index is used (`with_predicate_index`).
     index_mode: IndexMode,
     /// IDX-02: no state of the pattern can be planned, so the index is
@@ -1410,6 +1412,7 @@ impl SaseEngine {
             cleanup_interval: Duration::from_millis(100),
             evaluator: None,
             emission_mode_override: None,
+            latest: false,
             index_mode: IndexMode::from_env(),
             index_unplannable: false,
             run_index: None,
@@ -1687,6 +1690,20 @@ impl SaseEngine {
     pub fn with_emission_mode(mut self, mode: EmissionMode) -> Self {
         self.emission_mode_override = Some(mode);
         self.let_each_wait();
+        self
+    }
+
+    /// Of the runs that one event completes, only the one that began last gives: its
+    /// match, or those that its emission mode gives of it.
+    ///
+    /// An event that the pattern has read ahead of a source that lags
+    /// ([`Self::follow_step_clocks`]) has given once a run that was open, or the first
+    /// that comes behind, has gone on to it: a later one ends there without a match.
+    ///
+    /// It says nothing of a match that time completes: that of an absence, or of a
+    /// closure, that ends the pattern.
+    pub fn with_latest(mut self) -> Self {
+        self.latest = true;
         self
     }
 
@@ -3527,6 +3544,7 @@ impl SaseEngine {
                 self.metrics.record_run_expired();
             }
         }
+        self.keep_the_latest(&shared_event, &mut completed);
 
         let completed: Vec<MatchResult> = self.hand_on(completed).collect();
 
@@ -3630,6 +3648,7 @@ impl SaseEngine {
             completed.extend(advanced);
             self.open_runs(&event, None, offered, &clocks, &mut completed, &mut opened);
         }
+        self.keep_the_latest(&event, &mut completed);
 
         let matches: Vec<MatchResult> = self.hand_on(completed).collect();
         stats.runs_completed = matches.len();
@@ -3704,6 +3723,26 @@ impl SaseEngine {
         result
     }
 
+    /// Under `.latest()`, leave out of the runs that `event` or one read before it
+    /// ([`Completed::by`]) `completed` all but the one that began last, for each of
+    /// these, and all of them for one that has given before.
+    fn keep_the_latest(&mut self, event: &SharedEvent, completed: &mut Vec<Completed>) {
+        if !self.latest || completed.is_empty() {
+            return;
+        }
+        let mut last = FxHashMap::default();
+        for run in completed.iter().filter(|run| run.completed_at().is_none()) {
+            let began = last.entry(run.by()).or_insert_with(|| run.began());
+            *began = run.began().max(*began);
+        }
+        if let Some(ahead) = &mut self.ahead {
+            last.retain(|by, _| ahead.gives_first(*by, event));
+        }
+        completed.retain(|run| {
+            run.completed_at().is_some() || last.get(&run.by()) == Some(&run.began())
+        });
+    }
+
     /// Count the matches of the runs an event completed, and hand them on.
     fn hand_on(&mut self, completed: Vec<Completed>) -> Matches {
         let matches = Matches::from(completed);
@@ -3755,6 +3794,7 @@ impl SaseEngine {
             completed.extend(advanced);
             self.open_runs(&event, None, offered, clocks, &mut completed, |_, _, _| {});
         }
+        self.keep_the_latest(&event, &mut completed);
 
         if let Some(ahead) = &mut self.ahead {
             let refused = self.parts.has_read_some()

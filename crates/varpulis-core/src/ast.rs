@@ -594,7 +594,8 @@ impl StreamOp {
             | Self::Score(_)
             | Self::Forecast
             | Self::SelectionMode(_)
-            | Self::EmissionMode(_) => Vec::new(),
+            | Self::EmissionMode(_)
+            | Self::Latest => Vec::new(),
         }
     }
 }
@@ -681,7 +682,8 @@ impl StreamOp {
             | Self::Score(_)
             | Self::Forecast
             | Self::SelectionMode(_)
-            | Self::EmissionMode(_) => Vec::new(),
+            | Self::EmissionMode(_)
+            | Self::Latest => Vec::new(),
         }
     }
 }
@@ -975,6 +977,9 @@ pub enum StreamOp {
     /// SASE+ emission mode: `.each()`, `.longest()`, or `.subsets()`.
     /// Controls how many MatchResults each completed run produces.
     EmissionMode(EmissionMode),
+    /// `.latest()`: of the runs that one event completes, only the one that began
+    /// last gives its matches.
+    Latest,
 }
 
 /// SASE+ selection strategy. See `crates/varpulis-sase/src/types.rs::SelectionStrategy`

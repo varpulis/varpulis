@@ -1422,6 +1422,7 @@ const fn says_how_to_match(op: &StreamOp) -> bool {
             | StreamOp::AllowedLateness(_)
             | StreamOp::SelectionMode(_)
             | StreamOp::EmissionMode(_)
+            | StreamOp::Latest
             | StreamOp::Context(_)
     )
 }
