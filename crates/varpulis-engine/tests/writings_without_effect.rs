@@ -1030,6 +1030,64 @@ fn a_fair_operand_loads() {
     );
 }
 
+/// A string has no escapes: a path whose backslashes are each written twice, as
+/// JSON has them, is the path of nothing. The hint has the one that was meant.
+#[test]
+fn a_path_is_not_written_as_json_has_it() {
+    let path = r"C:\\Windows\\Temp\\a.exe";
+    let events: Events<'_> = &[("A", r#""v": 5.0, "path": "C:\\Windows\\Temp\\a.exe""#)];
+    for condition in [
+        "path == \"@\"",
+        "'@' == path",
+        "path != \"@\" and v < 1",
+        "path in ['x', '@', '@']",
+        "path not in ['@'] and v < 1",
+        "contains(path, '@')",
+        "path.contains('@')",
+        "starts_with(path, \"@\")",
+        "ends_with(path, \"@\")",
+        "not path.ends_with('@') and v < 1",
+        "path == PATH",
+        "path in PATHS",
+    ] {
+        let program = |path: &str| {
+            let constants = format!("const PATH = '{path}'\nconst PATHS = ['{path}']\n");
+            let condition = condition.replace('@', path);
+            constants + &WHERE.replace('@', &condition)
+        };
+        let written_once = path.replace(r"\\", r"\");
+        let hint = format!("unless the events hold it twice: \"{written_once}\"");
+        check_warned(&program(path), "4:5", "W064", &[&hint]);
+        assert_eq!(
+            results(&program(path), events),
+            [Value::Null; 0],
+            "{condition}"
+        );
+        assert!(warnings(&program(&written_once)).is_empty(), "{condition}");
+        if !condition.contains("v < 1") {
+            let given = results(&program(&written_once), events);
+            assert_eq!(given, vec![json!({ "x": 5.0 })], "{condition}");
+        }
+    }
+    // The end of a path that names its program alone.
+    let end = WHERE.replace('@', r"ends_with(path, '\\a.exe')");
+    check_warned(&end, "2:5", "W064", &[r#"hold it twice: "\a.exe""#]);
+    // A share begins with two, a pattern writes each twice, and a function of the
+    // program has its own arguments.
+    for fair in [
+        r"path == '\\srv-9\c$\a.exe'",
+        r"starts_with(path, '\\srv-9')",
+        r"contains(path, ' \\srv-9\c$')",
+        r"regex_match(path, '(?i)^C:\\Windows\\')",
+    ] {
+        let program = WHERE.replace('@', fair);
+        assert!(warnings(&program).is_empty(), "{:?}", warnings(&program));
+    }
+    let own = "fn contains(s: str, t: str) -> bool:\n    return s != t\n".to_string();
+    let program = own + &WHERE.replace('@', &format!("contains(path, '{path}')"));
+    check_fair(&program, &json!(5.0));
+}
+
 /// `in` looks a value up in a range as in the list of its integers, and the
 /// bounds of the range are the sums on either side of the `..`.
 #[test]
