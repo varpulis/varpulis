@@ -48,7 +48,7 @@ pub struct Run {
     /// without it takes the span from its start to its deadline
     /// ([`Run::event_time_span`]).
     pub event_time_within: Option<Duration>,
-    /// Partition key (for SASEXT optimization)
+    /// The value of the partition-by field
     pub partition_key: Option<Value>,
     /// Is this run invalidated by negation?
     pub invalidated: bool,

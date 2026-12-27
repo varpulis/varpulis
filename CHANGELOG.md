@@ -162,6 +162,9 @@ Know these before you rely on a rule.
   the host sets another number. Past it, matches may be missing, and
   `runs_dropped` counts
   ([counts](https://github.com/varpulis/varpulis/blob/v0.12.0/docs/language/syntax.md#conditions-without-a-value)).
+- Each step of a run takes the next event that fits it: A, B, B gives one match
+  of `A -> B`. There is no skip-till-any-match
+  ([the default](https://github.com/varpulis/varpulis/blob/v0.12.0/docs/guides/sase-patterns.md#the-default-skip-till-next-match)).
 - A closure (`all X`) lists 20 events per match, and one run gives at most
   10,000 matches
   ([the caps](https://github.com/varpulis/varpulis/blob/v0.12.0/docs/language/operators.md#the-kleene-event-cap)).

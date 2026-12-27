@@ -202,4 +202,4 @@ Hamlet's explicit graphlet-based sharing with O(1) transitions outperforms ZDD's
 
 - **GRETA** (VLDB 2017): Olga Poppe, Chuan Lei, Elke A. Rundensteiner, David Maier. "Graph-based Real-time Event Trend Aggregation." Proceedings of the VLDB Endowment, Vol. 11, No. 1, pp. 80-92. DOI: [10.14778/3151113.3151120](https://doi.org/10.14778/3151113.3151120)
 
-- **Hamlet** (SIGMOD 2021): Olga Poppe, Allison Rozet, Chuan Lei, Elke A. Rundensteiner, David Maier. "To Share or Not to Share: Online Event Trend Aggregation Over Bursty Event Streams." Proceedings of the 2021 International Conference on Management of Data (SIGMOD '21), pp. 1453-1465. DOI: [10.1145/3448016.3457310](https://doi.org/10.1145/3448016.3457310)
+- **Hamlet** (SIGMOD 2021): Olga Poppe, Chuan Lei, Lei Ma, Allison Rozet, Elke A. Rundensteiner. "To Share, or not to Share: Online Event Trend Aggregation Over Bursty Event Streams." Proceedings of the 2021 International Conference on Management of Data (SIGMOD '21), pp. 1452-1464. DOI: [10.1145/3448016.3452785](https://doi.org/10.1145/3448016.3452785)

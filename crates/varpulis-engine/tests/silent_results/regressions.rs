@@ -107,8 +107,8 @@ const TWO: &[(&str, i64, &str)] = &[
 // ---- detections: a match missed or invented ------------------------------
 
 /// sase-patterns.md, "Emission Modes": a closure that ends the pattern
-/// emits "one match each time it takes a B"; under the default
-/// skip-till-any-match "a step skips whatever comes before its event".
+/// emits "one match each time it takes a B"; under the default selection
+/// "a step skips whatever comes before its event".
 #[test]
 fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
     let vpl = "stream S = A as a\n    -> all B where x > 0 as b\n    .within(10s)\n    \
@@ -126,7 +126,7 @@ fn a_closure_that_ends_a_pattern_skips_an_event_its_filter_refuses() {
     assert_eq!(out[3], vec![serde_json::json!({"n": 2})], "{out:?}");
 }
 
-/// sase-patterns.md, "Skip-Till-Any-Match (Default)": "Every event that can
+/// sase-patterns.md, "Skip-Till-Next-Match (Default)": "Every event that can
 /// start the pattern opens a run"; the runs already open go on.
 #[test]
 fn a_new_start_does_not_end_the_run_in_the_last_closure() {

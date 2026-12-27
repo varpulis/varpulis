@@ -1,10 +1,8 @@
 //! `.stnm()`: an event that extends a run does not also start a new one.
 //!
-//! The patterns guide promises that under skip-till-next-match "each event
-//! participates in at most one match". Every event that could start the
-//! pattern started a run anyway, whatever the strategy, so a brute force of
-//! four failures and a success raised one alert per failure under `.stnm()`
-//! exactly as under the default. A detection wants one alert per attack.
+//! Under the default every event that can start the pattern opens a run, so a
+//! brute force of four failures and a success raises one alert per failure. A
+//! detection wants one alert per attack.
 
 use varpulis_engine::Program;
 

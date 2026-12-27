@@ -2145,7 +2145,7 @@ fn test_kleene_self_reference_strictly_increasing() {
     // SEQ(A, B+ WHERE b.val > b.val, C) — strict greater-than self-reference.
     // With eager evaluation (sliding window): 10 enters, 5 < 10 rejected,
     // 3 < 10 rejected. Only single-element [10] remains.
-    // Multiple runs (skip-till-any-match) may produce additional results
+    // Multiple runs (one for each event that can start) may produce additional results
     // starting from later events.
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("A"),
@@ -2483,7 +2483,7 @@ fn test_kleene_predicate_filters_non_matching_events() {
     // 70 > 50: extends Kleene
     engine.process(&make_event("Tick", vec![("val", Value::Int(70))]));
 
-    // End: completes — may produce multiple matches (skip-till-any-match)
+    // End: completes — may produce multiple matches (one for each open run)
     let results = engine.process(&make_event("End", vec![]));
     assert!(!results.is_empty(), "Should complete on End");
     // The longest match: start(50) + rising(60,70) + End = 4

@@ -28,7 +28,7 @@ stream LongestMode = Start -> all Reading as r -> End
     .within(1m)
     .emit(mode: "longest", reading: r.id, val: r.value)
 
-# ─── Subsets mode (paper-correct STAM verbose, expert mode) ───────
+# ─── Subsets mode (expert mode) ───────────────────────────────────
 # Emits 2^N - 1 matches at End, one per non-empty subset of the
 # captured Readings. For 3 Readings: 7 matches.
 # Each subset binds `r` to the last element of that subset.

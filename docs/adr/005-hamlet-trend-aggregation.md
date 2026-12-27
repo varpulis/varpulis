@@ -166,7 +166,7 @@ Hamlet's per-query throughput degrades sub-linearly with query count (6.9 M at 1
 ## References
 
 - **GRETA (VLDB 2017)**: Olga Poppe, Chuan Lei, Elke A. Rundensteiner, David Maier. "GRETA: Graph-based Real-time Event Trend Aggregation." VLDB Vol. 11, No. 1, pp. 80-92. DOI: [10.14778/3151113.3151120](https://doi.org/10.14778/3151113.3151120)
-- **Hamlet (SIGMOD 2021)**: Olga Poppe, Allison Rozet, Chuan Lei, Elke A. Rundensteiner, David Maier. "To Share or Not to Share: Online Event Trend Aggregation Over Bursty Event Streams." SIGMOD '21, pp. 1453-1465. DOI: [10.1145/3448016.3457310](https://doi.org/10.1145/3448016.3457310)
+- **Hamlet (SIGMOD 2021)**: Olga Poppe, Chuan Lei, Lei Ma, Allison Rozet, Elke A. Rundensteiner. "To Share, or not to Share: Online Event Trend Aggregation Over Bursty Event Streams." SIGMOD '21, pp. 1452-1464. DOI: [10.1145/3448016.3452785](https://doi.org/10.1145/3448016.3452785)
 - `crates/varpulis-runtime/src/hamlet/` — Hamlet implementation
 - `crates/varpulis-runtime/src/greta.rs` — GRETA baseline
 - `crates/varpulis-runtime/src/zdd_unified/` — ZDD-Unified (research reference)

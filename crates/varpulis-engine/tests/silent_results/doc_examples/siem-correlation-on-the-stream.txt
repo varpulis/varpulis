@@ -173,7 +173,7 @@ says: Credential dump, then remote use: "A process opens LSASS with an access
   mask that includes reading its memory, and within the hour the same
   machine logs on to another one over the network"; the program's masks
   0x1010, 0x1410, 0x143a and 0x1fffff, one dump each, each machine then
-  logging on elsewhere; guides/sase-patterns.md, Skip-Till-Any-Match: each
+  logging on elsewhere; guides/sase-patterns.md, Skip-Till-Next-Match: each
   dump opens its own run.
 events:
 @0s ProcessAccess { host: "ws-30", source_image: "debughelper.exe", target_image: "C:\Windows\System32\lsass.exe", granted_access: "0x1010" }

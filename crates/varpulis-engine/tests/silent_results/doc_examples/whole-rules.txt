@@ -281,7 +281,7 @@ stream SuspiciousActivity = Login as login
         user_id: login.user_id,
         severity: if failed_tx.amount > 1000 then "high" else "medium"
     )
-says: Skip-Till-Any-Match: "Every event that can start the pattern opens a
+says: Skip-Till-Next-Match: "Every event that can start the pattern opens a
   run ... A run that has completed is closed", so u1's second failure finds no
   run; Per-Transition Constraints: the `within` counts from the first event,
   so u4's failure 650 s after its login is out; language/syntax.md,
@@ -330,7 +330,7 @@ stream FraudPattern = Login as login
     )
 says: the steps take three purchases under 100 of the login's user, then a
   withdrawal over 1000. A step skips the events its `where` refuses
-  (Skip-Till-Any-Match), so u2's purchase and u1's withdrawal of 500 before
+  (Skip-Till-Next-Match), so u2's purchase and u1's withdrawal of 500 before
   the third purchase are passed over.
 events:
 @0s Login { user_id: "u1", ip_address: "10.0.0.1" }

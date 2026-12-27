@@ -320,11 +320,14 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 ### Selection strategy (how runs are spawned)
 
+Without one, every event that can start the pattern opens a run, and each step
+takes the next event that fits it (skip-till-next-match).
+
 | Operator | Description | Example |
 |----------|-------------|---------|
 | `.strict()` | Strict contiguity — each step takes the very next event of the pattern's types; one that the step's condition or the stream it names refuses breaks it | `stream X = A -> B.strict().emit(...)` |
-| `.stnm()` | Skip-till-next-match — an event a run takes does not open a new run | `stream X = A -> B.stnm().emit(...)` |
-| `.stam()` | Skip-till-any-match — overlapping runs (default) | `stream X = A -> B.stam().emit(...)` |
+| `.stnm()` | As the default, and an event a run takes does not open a new run | `stream X = A -> B.stnm().emit(...)` |
+| `.stam()` | Writes the default out; Varpulis has no [skip-till-any-match](../guides/sase-patterns.md#the-default-skip-till-next-match) | `stream X = A -> B.stam().emit(...)` |
 
 ### Emission mode (how matches are produced)
 
@@ -332,7 +335,7 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 |----------|-------------|---------|
 | `.each()` | Emit one match per Kleene event extension (**default**) | `stream X = A as a -> all B as b .each().emit(...)` |
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
-| `.subsets()` | Emit 2^N − 1 matches (paper-correct STAM verbose, expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
+| `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
 ### The Kleene event cap
 

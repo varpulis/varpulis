@@ -310,7 +310,7 @@ fn kleene_simple_two_step() {
     ";
 
     let results = run_scenario(program, events);
-    // Each B after A triggers incremental Kleene output (SASE+ STAM)
+    // Each B after A triggers incremental Kleene output
     assert!(
         !results.is_empty(),
         "A followed by Bs should produce Kleene matches"

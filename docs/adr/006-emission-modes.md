@@ -6,9 +6,9 @@
 
 ## Context
 
-The SASE+ paper (SIGMOD 2008, Agrawal/Diao/Gyllstrom/Immerman) defines pattern matching with three event selection strategies (strict-contiguity, skip-till-next-match, skip-till-any-match) but conflates **selection** with **output cardinality**. Under skip-till-any-match (STAM) with a Kleene closure like `SEQ(A, B+, C)`, the paper specifies that **2^N − 1** matches are output — one per non-empty subset of the Kleene events. This is a verbose mode; a compressed mode shares state but conceptually emits the same number of matches.
+The SASE+ paper (SIGMOD 2008, Agrawal/Diao/Gyllstrom/Immerman) defines event selection strategies (strict contiguity, partition contiguity, skip-till-next-match, skip-till-any-match), and the strategy decides how many matches there are. Under skip-till-any-match (STAM), a Kleene closure like `SEQ(A, B+, C)` has **2^N − 1** matches for one A and one C, one per non-empty subset of the Kleene events. The paper's verbose mode outputs each of them; its compressed mode gives them in one shared structure.
 
-For practitioners using Varpulis, this exponential output is rarely what they want. A pattern like `Start -> all TempReading as r -> End` with 9 readings would emit 511 matches under spec-correct STAM verbose. Most users expect either:
+For practitioners using Varpulis, this exponential output is rarely what they want. A pattern like `Start -> all TempReading as r -> End` with 9 readings would emit 511 matches under STAM. Most users expect either:
 - **One emit per reading** (linear, "for each B do something")
 - **One emit at completion** with all readings accessible
 
@@ -24,13 +24,13 @@ We split SASE+ output semantics into two independent operators:
 
 1. **Selection strategy** (`SelectionStrategy` enum, `varpulis-sase/src/types.rs`):
    - `StrictContiguous` — events must be adjacent
-   - `SkipTillNextMatch` — non-overlapping maximal matches
-   - `SkipTillAnyMatch` — overlapping runs from every anchor (default)
+   - `SkipTillNextMatch` — an event that a run takes opens no other run
+   - `SkipTillAnyMatch` — overlapping runs from every anchor (default); the name is not the paper's, see the [amendment of 2026-12-27](#amendment-2026-12-27-what-the-strategies-are-in-the-papers)
 
 2. **Emission mode** (`EmissionMode` enum, `varpulis-sase/src/types.rs` — new):
    - `Each` — emit one match per Kleene event extension (linear)
    - `Longest` — emit one consolidated match at terminator/break
-   - `Subsets` — emit one match per non-empty subset of the Kleene capture (paper-correct STAM verbose)
+   - `Subsets` — emit one match per non-empty subset of the Kleene capture
 
 User-facing operators in VPL:
 - `.strict()`, `.stnm()`, `.stam()` — selection
@@ -49,7 +49,7 @@ The default is **overridden to `Longest`** for monotonic patterns (`.increasing(
 ### Subsets mode is opt-in
 
 `.subsets()` is the only mode that produces exponential output. We keep it available because:
-- It's the SASE+ paper's formal semantics — users doing spec compliance or research need it
+- It gives the matches that STAM has for the events of one closure
 - The enumeration of the subsets was already implemented; not exposing it would waste existing infrastructure
 
 It's capped at `MAX_ENUMERATION_RESULTS = 10_000` and documented prominently as "expert mode".
@@ -85,15 +85,15 @@ The new `Drained` variant signals "run is finished, drop it, don't emit a final 
 
 ### Default to `Longest`
 
-Closer to FlinkCEP's "first match" semantics. Rejected because users frequently want intermediate emissions during accumulation (e.g., for streaming dashboards), and the SASE+ paper's spirit is closer to "every match is interesting".
+Closer to FlinkCEP's "first match" semantics. Rejected because users frequently want intermediate emissions during accumulation (e.g., for streaming dashboards), which one match at the end does not give.
 
-### Default to `Subsets` (paper-compliant)
+### Default to `Subsets`
 
-Strictly correct per SIGMOD 2008. Rejected because exponential output is impractical for typical workloads — a 20-event Kleene produces over a million matches.
+The matches of STAM for a closure. Rejected because exponential output is impractical for typical workloads — a 20-event Kleene produces over a million matches.
 
 ### Single mode flag instead of two axes
 
-Combine selection and emission into one enum. Rejected because they're genuinely orthogonal: a user might want STNM selection (no overlapping runs) with Subsets emission (paper-correct subset enumeration of the single match).
+Combine selection and emission into one enum. Rejected because they're genuinely orthogonal: a user might want STNM selection (no overlapping runs) with Subsets emission (every subset of the closure of the single match).
 
 ### Auto-detect mode from pattern shape
 
@@ -251,12 +251,30 @@ event of the fall opens a run, and the rise gives one match per event of
 the fall. With a give-way at every refused event, a begun trend's included,
 a rise followed by a dip and a drop gives two matches.
 
+### Amendment (2026-12-27): what the strategies are in the papers
+
+The names given to the strategies above are not those of the SASE+ paper.
+
+- **The default, `SkipTillAnyMatch` and `.stam()`, is the paper's
+  skip-till-next-match.** Every event that can start the pattern opens a run,
+  and each step takes the next event that fits it. A run never leaves out an
+  event that fits, which is what the paper's skip-till-any-match adds. Varpulis
+  has no such strategy.
+- **`SkipTillNextMatch` and `.stnm()` are the default with a rule of
+  Varpulis's own**: an event that a run takes opens no other run.
+- **`.subsets()` is not skip-till-any-match.** It gives the subsets of the
+  events that the closures of a run took, up to the event that the next step
+  takes. The other steps take the next event, as always.
+
+What each does is unchanged, and so are the operators, so that the programs
+that hold them still load. The guides describe the default by what it does.
+
 ## Consequences
 
 ### Positive
 
 - **Practitioner-friendly defaults**: most patterns "just work" without configuring a mode
-- **Spec compliance available**: `.subsets()` provides paper-correct STAM verbose for users who need it
+- **Every subset available**: `.subsets()` enumerates them for users who need it
 - **Orthogonal axes**: selection and emission can be combined freely
 - **Bug fixed**: Kleene patterns now produce the correct number of matches per the chosen mode
 - **Test suite strengthened**: `crates/varpulis-runtime/tests/sase_spec_compliance.rs` adds 15 oracle tests asserting exact match counts
@@ -276,8 +294,8 @@ Users on v0.10.0 or earlier with patterns like `Start -> all B as b -> End` shou
 
 ## References
 
-- **SASE+ (SIGMOD 2008)**: Agrawal, Diao, Gyllstrom, Immerman. "Efficient Pattern Matching over Event Streams." §4.2 (Output Modes), §3 (Selection Strategies)
-- **SIGMOD 2014**: Zhang, Diao, Immerman. "On Complexity and Optimization of Expensive Queries in Complex Event Processing." §1 (exponential STAM cost), §5 (sharing optimizations)
+- **SASE+ (SIGMOD 2008)**: Agrawal, Diao, Gyllstrom, Immerman. "Efficient Pattern Matching over Event Streams." §2 (selection strategies), §4.2 (verbose and compressed output). DOI: [10.1145/1376616.1376634](https://doi.org/10.1145/1376616.1376634)
+- **SIGMOD 2014**: Zhang, Diao, Immerman. "On Complexity and Optimization of Expensive Queries in Complex Event Processing." §5 (optimizations). DOI: [10.1145/2588555.2593671](https://doi.org/10.1145/2588555.2593671)
 - `crates/varpulis-sase/src/types.rs::EmissionMode` — runtime enum
 - `crates/varpulis-sase/src/advance.rs::complete_run` — dispatch logic
 - `crates/varpulis-sase/src/engine.rs::resolved_emission_mode` — auto-resolution
