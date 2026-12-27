@@ -95,3 +95,15 @@ Connectors are Vejas's. The security demo runs on Vejas.
 
 **Costs.** The platform's history is in git, not in the tree. ADR-003 and
 ADR-007 are superseded by this one.
+
+## Amendment, 2026-12-27: the engine in Python
+
+The tooling that stays (Decision) counts one more package beside the two for
+WebAssembly: `varpulis-python`, the engine as a module of Python. Those who
+write detection rules often work in Python, and without it they had to run a
+command and read its output.
+
+It is the library and nothing more: events come from the program that imports
+it, and results go back to it. It opens no connection, starts no thread and
+keeps no file. `varpulis-engine` does not depend on it, and its dependency gate
+stays as it is.

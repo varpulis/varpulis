@@ -1,0 +1,31 @@
+[package]
+name = "varpulis-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The Varpulis engine in a Python program"
+readme = "README.md"
+# It is a Python package: `pyproject.toml` says how it is built.
+publish = false
+
+[lib]
+name = "_varpulis"
+crate-type = ["cdylib"]
+# Its tests are in Python, on the built package (`tests/`).
+test = false
+doctest = false
+
+[features]
+# The Python that loads the module gives it Python's symbols: `maturin` builds
+# with this feature.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+varpulis-engine = { version = "0.12.0", path = "../varpulis-engine" }
+# One package for each system serves every Python from 3.10 on.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+
+[lints]
+workspace = true

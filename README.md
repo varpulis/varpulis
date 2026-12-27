@@ -114,6 +114,7 @@ There is no `run`: a program runs on a bus as a Vejas detect unit.
 | `varpulis-runtime` | execution: SASE+, windows, joins, snapshots |
 | `varpulis-sase`, `varpulis-hamlet`, `varpulis-zdd`, `varpulis-simd` | pattern matching and Kleene closures, trend aggregation and its decision diagrams (not reachable from VPL until rewritten), SIMD kernels |
 | `varpulis-lsp`, `varpulis-wasm`, `varpulis-engine-wasm` | the language server, the parser and the engine for WebAssembly |
+| [`varpulis-python`](crates/varpulis-python/README.md) | the engine as a Python package, built with `maturin` |
 | `varpulis-cli` | `varpulis check`, `parse`, `simulate` |
 
 ## Performance

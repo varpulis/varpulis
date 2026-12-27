@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The engine as a Python package, in `crates/varpulis-python`: a program takes
+  events as `dict`s or JSON and gives its results as `dict`s, on the time of
+  the events or, with `live=True`, on the clock of the machine; its state goes
+  out and back in as bytes. One package for each system serves Python 3.10 and
+  later. It is built from the sources for now.
+
 ## [0.12.0] - 2026-12-27
 
 Varpulis 0.12 is an engine: a library (`varpulis-engine`), a command

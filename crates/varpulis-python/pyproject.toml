@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "varpulis"
+description = "Correlation rules on event streams: \"this, then that, within five minutes\", in your Python program"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+authors = [{ name = "Varpulis Contributors" }]
+keywords = ["event-processing", "correlation", "detection", "siem", "streaming"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Security",
+    "Topic :: System :: Monitoring",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://www.varpulis-cep.com"
+Documentation = "https://www.varpulis-cep.com/docs/"
+Repository = "https://github.com/varpulis/varpulis"
+Changelog = "https://github.com/varpulis/varpulis/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+module-name = "varpulis._varpulis"
+python-source = "python"
+features = ["extension-module"]
