@@ -35,8 +35,8 @@ sigma convert -t varpulis rules/     # a VPL program on stdout
 Correlation rules convert too: a `temporal_ordered` correlation becomes a
 sequence matched as the events arrive. We converted the Windows rules of the
 SigmaHQ repository, 2,398 of 2,410, and ran them as one program over the
-196,081 events of MITRE's APT29 evaluation. They raised 2,824 alerts from 81
-rules, on exactly the events an independent Sigma engine flags, in 23 seconds
+196,081 events of MITRE's APT29 evaluation. They raised 2,834 alerts from 82
+rules, on exactly the events an independent Sigma engine flags, in 26 seconds
 on one laptop core. [How it was checked, and how to run it yourself](https://github.com/varpulis/pySigma-backend-varpulis/tree/main/bench).
 
 ## Ten lines
@@ -92,10 +92,14 @@ correlation rules and get them back ported.
 ## The command line
 
 ```bash
-cargo install --path crates/varpulis-cli
+cargo install varpulis-cli
 varpulis check examples/security-demo/detect_lateral_movement.vpl
 varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt
 ```
+
+The [releases](https://github.com/varpulis/varpulis/releases) have a binary for
+Linux, macOS and Windows. The two files are in this repository, and
+`cargo install --path crates/varpulis-cli` builds the command from it.
 
 `check` loads the program into the engine and says `ok` or why not;
 `simulate` runs it over an `.evt` file and prints every emit as a JSON line.

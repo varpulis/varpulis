@@ -131,7 +131,7 @@ stream BehavioralLateralMovement = SMBServicePipe as smb
     )
 ```
 
-This rule uses SASE+ (Streaming Active Sequence Elements) to match a **temporal pattern across multiple events**. It fires when:
+This rule matches a **temporal pattern across multiple events**. It fires when:
 1. A network connection to port 445 is observed
 2. Followed by a process creation where the parent is `services.exe` (or `PSEXESVC.exe`)
 3. Both events occur within a 2-minute window

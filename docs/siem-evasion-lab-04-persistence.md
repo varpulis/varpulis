@@ -151,7 +151,7 @@ stream PersistenceBroad = SysmonProcessCreate as proc
     )
 ```
 
-This rule uses SASE+ (Streaming Active Sequence Elements) to match a **temporal pattern across two events**. It fires when:
+This rule matches a **temporal pattern across two events**. It fires when:
 1. A process creation event is observed
 2. Followed by a registry write to *any* known autostart location
 3. Both events share the same `ProcessId` on the same `Hostname`
