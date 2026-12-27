@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installed there give one alert, with the last logon. In a sequence whose steps each
   take one event, the events that end a match are the same however late each source is.
   It goes with every selection and emission mode, and is refused (E094) where it cannot
-  keep the match that is meant.
+  keep the match that is meant. A flood of logons past the 10,000 open runs of a key
+  leaves the last ones open.
   [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
 
 ## [0.12.0] - 2026-12-27

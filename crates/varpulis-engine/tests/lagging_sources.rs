@@ -1424,6 +1424,138 @@ fn the_events_that_end_a_match_are_the_same_whatever_the_logs_lag() {
     }
 }
 
+/// At the bound of open runs, those that `.latest()` lets go of are the first to have
+/// begun of those that have come as far: one that began last, or that is alone in how
+/// far it has come, is still there for the event that ends its match.
+#[test]
+fn at_the_bound_the_first_to_have_begun_make_room() {
+    let read = |events: &[(&str, i64)]| -> Vec<Event> {
+        let line = |(ty, at): &(&str, i64)| format!("@{at}s {ty} {{ k: 1, n: {at}, ok: true }}\n");
+        self::events(&events.iter().map(line).collect::<String>())
+    };
+    let burst: Vec<(&str, i64)> = (3..=10).map(|at| ("A", at)).collect();
+    let after = |first: &[(&'static str, i64)], end: i64| [first, &burst, &[("C", end)]].concat();
+    let late = [10, 3, 4, 5, 6, 7].map(|at| ("A", at));
+    // The steps, how many runs there is room for, the events, the match, how many runs
+    // make room, and how many are not opened.
+    for (steps, room, events, matches, lost) in [
+        ("A as a -> C as z", 4, after(&[], 11), "from=10 to=11 @11", (4, 0)),
+        // Over five minutes after all but the last two of the burst.
+        ("A as a -> C as z", 4, after(&[], 309), "from=10 to=309 @309", (4, 0)),
+        // The one that began last is not the last that was opened.
+        ("A as a -> C as z", 4, [&late[..], &[("C", 11)]].concat(), "from=10 to=11 @11", (2, 0)),
+        // One run waits for C, the others for B.
+        (
+            "A as a -> B as b -> C as z",
+            4,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=1 to=11 @11",
+            (5, 0),
+        ),
+        // Two do, and with room for two alone each is as far as no other.
+        (
+            "A as a -> B as b -> C as z",
+            2,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=1 to=11 @11",
+            (0, 7),
+        ),
+        // The run that B opens has the A after it, and waits for C alone.
+        (
+            "A as a and B as b and C as z",
+            4,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=3 to=11 @11",
+            (6, 0),
+        ),
+    ] {
+        for key in ["", " partition by k"] {
+            let vpl = format!(
+                "{THREE_LOGS}\npattern P = {steps} within 5m{key}\n\nstream Out = P\n    \
+                 .latest()\n    .watermark(out_of_order: 10s)\n    .emit(from: a.n, to: z.n)\n"
+            );
+            let (calls, losses) = calls_at_most(Some(room), &vpl, &read(&events));
+            assert_eq!(calls.concat(), [format!("Out {matches}")], "{vpl}");
+            assert_eq!((losses.runs_evicted, losses.runs_dropped), lost, "{vpl}");
+        }
+    }
+}
+
+/// Runs that an index finds by what their step compares are looked at as the others are:
+/// a flood of 400 `A`s in as many seconds with room for 200, and a `C` that the last
+/// fifty of them alone still wait for.
+#[test]
+fn at_the_bound_runs_that_an_index_holds_make_room() {
+    let flood = (1..=400).map(|at| format!("@{at}s A {{ k: 1, n: {at}, ok: true }}\n"));
+    let input = format!("{}@650s C {{ k: 1, n: 650, ok: true }}\n", flood.collect::<String>());
+    for key in ["", "\n    .partition_by(k)"] {
+        let vpl = format!(
+            "{THREE_LOGS}\nstream Out = A as a -> C where k == a.k as z\n    .within(5m){key}\n    \
+             .latest()\n    .emit(from: a.n, to: z.n)\n"
+        );
+        let mut program = compile(&vpl);
+        program.set_max_runs(200);
+        let given = program.feed_batch(events(&input)).unwrap();
+        assert_eq!(shown(&given), ["Out from=400 to=650 @650"], "{vpl}");
+        let lost = program.losses();
+        // An eighth of them at a time.
+        assert_eq!((lost.runs_evicted, lost.runs_dropped), (200, 0), "{vpl}");
+    }
+}
+
+/// In time order, where a step asks no more of what its run has than its key, a rule
+/// gives under `.latest()` the same with room for eight runs as with room for all.
+#[test]
+fn eight_runs_give_under_latest_what_all_of_them_give() {
+    let one = "from: a.n, to: z.n";
+    for (steps, emit) in [
+        ("A as a -> C where RARE as z", one),
+        ("A as a -> B as b -> C where RARE as z", "from: a.n, by: b.n, to: z.n"),
+        (
+            "A as a -> all B as b -> C where RARE as z",
+            "from: a.n, by: count(b), last: last(b).n, to: z.n",
+        ),
+        ("A as a -> NOT B where n % 40 == 2 -> C where RARE as z", one),
+        ("(A as a and B as b) -> C where RARE as z", "from: a.n, by: b.n, to: z.n"),
+        ("A as a and B as b and C where RARE as z", "from: a.n, by: b.n, to: z.n"),
+        ("A as a -> (B where ok as b or C where ok as c) -> C where RARE as z", one),
+        ("A as a -> all C where RARE as z", "from: a.n, to: z.n, on: count(z)"),
+    ] {
+        for (key, seed) in [("", 5), (" partition by k", 6)] {
+            // One event in ninety ends a match.
+            let steps = steps.replace("RARE", "n % 30 == 1");
+            let vpl = format!(
+                "{THREE_LOGS}\npattern P = {steps} within 2h{key}\n\n\
+                 stream Out = P\n    .latest()\n    .emit({emit})\n"
+            );
+            // Restarted from its snapshot now and then.
+            let input = three_logs(seed, 900);
+            let give = |room: usize| {
+                let (mut given, mut lost, mut snapshot) = (Vec::new(), (0, 0), Vec::new());
+                for part in input.chunks(70) {
+                    let mut program = compile(&vpl);
+                    program.set_max_runs(room);
+                    if !snapshot.is_empty() {
+                        program.restore(&snapshot).unwrap();
+                    }
+                    for event in part {
+                        given.extend(shown(&program.feed(event.clone()).unwrap()));
+                    }
+                    let losses = program.losses();
+                    lost = (lost.0 + losses.runs_evicted, lost.1 + losses.runs_dropped);
+                    snapshot = program.snapshot().unwrap();
+                }
+                (given, lost)
+            };
+            let (all, free) = give(10_000);
+            let (at_the_bound, lost) = give(8);
+            assert_eq!(at_the_bound, all, "{vpl}");
+            assert!(all.len() > 4 && free == (0, 0), "{vpl}{all:?} {free:?}");
+            assert!(lost.0 > 0 && lost.1 == 0, "{vpl}{lost:?}");
+        }
+    }
+}
+
 /// Under the `.watermark()` of the rule's stream, a source comes out of its own
 /// order: what an absence forbids can be read before what it follows.
 #[test]

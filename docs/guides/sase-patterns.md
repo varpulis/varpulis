@@ -458,6 +458,8 @@ It goes with every selection and emission mode. It chooses among the runs that o
 
 Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, the events that end a match are the same however late each source is, each once; which A the match shows can differ.
 
+A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags.
+
 It is refused (E094) where it cannot keep the match that is meant:
 
 - on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: no event completes the matches, and each has a deadline of its own;

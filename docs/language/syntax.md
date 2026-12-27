@@ -460,14 +460,17 @@ A pattern holds at most 10,000 open runs, for each key with
 number it lets go first of the runs that nothing can complete any more, then of
 those past their `within` whose next event is not on its way: its source is in
 time, or has been read over half of the `within` already. Where none can go, it
-opens no new run. Each run that is not opened, and each that is let go of and
+opens no new run; under
+[`.latest()`](../guides/sase-patterns.md#latest-one-match-per-event) it lets go
+of the first to have begun of those that wait for the same step, and counts them
+in `runs_evicted`. Each run that is not opened, and each that is let go of and
 whose source then gives an event from between its start and its end, counts in
 `runs_dropped`: the matches of those runs may be missing, and `max_runs` is what to
 raise ([Timeout Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
-others counts in `timer_periods_skipped`. Two counters stay at 0 under
-`varpulis simulate` and in a host of `Program`: `runs_evicted`, the open runs
-closed early to make room for others, and `streams_reset`, which nothing counts.
+others counts in `timer_periods_skipped`. One counter stays at 0 under
+`varpulis simulate` and in a host of `Program`: `streams_reset`, which nothing
+counts.
 
 A join holds at most 1,000 events of a key for each of its sources. Past
 it, each event it lets go of while a match could still take it counts in

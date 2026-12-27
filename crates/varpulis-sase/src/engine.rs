@@ -4288,7 +4288,8 @@ impl SaseEngine {
     /// Those are the kept ones, in a pattern whose cap they are under too; and
     /// in one that time completes, whose clock can be far behind the latest
     /// time read, those that wait for a step and that this time has passed,
-    /// less the pattern's `.watermark()`. A run that waits for time leaves
+    /// less the pattern's `.watermark()`; and under `.latest()`, runs that others
+    /// outdo ([`Self::make_room_among_the_first`]). A run that waits for time leaves
     /// with its match: before all of them, one that is over later than its
     /// deadline says ([`Self::end_late_waits`]).
     #[cold]
@@ -4314,7 +4315,8 @@ impl SaseEngine {
             }
             let made = self.end_late_waits(key, completed)
                 || (kept > 0 && self.make_room_among_the_kept(clocks))
-                || self.make_room_among_the_passed(key, clocks);
+                || self.make_room_among_the_passed(key, clocks)
+                || (self.latest && self.make_room_among_the_first(key));
             if !made {
                 return false;
             }
@@ -4413,16 +4415,9 @@ impl SaseEngine {
                 }
             })
             .collect();
-        let (runs, mut index) = match key {
-            Some(key) => match self.partitioned_runs.get_mut(key) {
-                Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
-                None => return false,
-            },
-            None => (&mut self.runs, self.run_index.as_deref_mut()),
+        let Some((runs, index)) = self.runs_of(key) else {
+            return false;
         };
-        // The listed runs by their positions, the filed ones by their slots
-        // after them.
-        let listed = runs.len();
         let mut room = Room::default();
         for (at, run) in runs.iter().enumerate() {
             if run.is_timed_out_event_time(from[run.current_state]) {
@@ -4434,9 +4429,73 @@ impl SaseEngine {
             .iter()
             .flat_map(|index| index.passed_by(|state| from[state]));
         for (slot, run) in filed {
-            room.offer(run, steps.is_over(run, clocks), listed + slot as usize);
+            room.offer(run, steps.is_over(run, clocks), runs.len() + slot as usize);
         }
-        let mut leave = room.leave(self.max_runs);
+        let left = self.take_out(key, room.leave(self.max_runs));
+        self.count_what_left(&left, clocks);
+        !left.is_empty()
+    }
+
+    /// Under `.latest()`, make room among the runs of the partition `key` (among
+    /// all runs without one). Of those that have come as far, an event completes
+    /// for the one that began last: where the most of them are, the first to have
+    /// begun leave, an eighth of these ([`Room`]). A run that is alone there stays.
+    /// Whether any left.
+    fn make_room_among_the_first(&mut self, key: Option<&PartitionKey>) -> bool {
+        let Some((runs, index)) = self.runs_of(key) else {
+            return false;
+        };
+        let filed = index.iter().flat_map(|index| index.runs_by_slot());
+        let filed = filed.map(|(slot, run)| (runs.len() + slot as usize, run));
+        // How far a run has come: its step, and which operands of an `and` it has.
+        let mut come: FxHashMap<(usize, &[bool]), Room> = FxHashMap::default();
+        for (at, run) in runs.iter().enumerate().chain(filed) {
+            let has = run.and_state.as_ref().map_or(&[][..], |and| &and.completed);
+            let as_far = come.entry((run.current_state, has));
+            as_far.or_default().began(run, at);
+        }
+        let most = come.into_iter().map(|(far, room)| (room.len(), far, room));
+        let most = most.max_by_key(|&(runs, far, _)| (runs, far));
+        let Some((2.., _, room)) = most else {
+            return false;
+        };
+        let left = self.take_out(key, room.leave(self.max_runs));
+        let mut released = Vec::new();
+        for run in &left {
+            released_alternatives(&self.nfa, run, &mut released);
+        }
+        let runs = match key {
+            Some(key) => self.partitioned_runs.get_mut(key).map(|of| &mut of.runs),
+            None => Some(&mut self.runs),
+        };
+        reopen_alternatives(runs.map_or(&mut [], |runs| runs), &released);
+        self.total_runs_evicted += left.len() as u64;
+        true
+    }
+
+    /// The runs of the partition `key` (all runs without one): the listed ones, and
+    /// the index that holds the others.
+    fn runs_of(&self, key: Option<&PartitionKey>) -> Option<(&[Run], Option<&RunIndex>)> {
+        match key {
+            Some(key) => {
+                let partition = self.partitioned_runs.get(key)?;
+                Some((&partition.runs, partition.index.as_deref()))
+            }
+            None => Some((&self.runs, self.run_index.as_deref())),
+        }
+    }
+
+    /// Take out the runs at `leave` among those of [`Self::runs_of`]: the listed ones
+    /// by their positions, the filed ones by their slots after them.
+    fn take_out(&mut self, key: Option<&PartitionKey>, mut leave: Vec<usize>) -> Vec<Run> {
+        let (runs, mut index) = match key {
+            Some(key) => match self.partitioned_runs.get_mut(key) {
+                Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
+                None => return Vec::new(),
+            },
+            None => (&mut self.runs, self.run_index.as_deref_mut()),
+        };
+        let listed = runs.len();
         leave.sort_unstable();
         let mut leaving = Leaving::default();
         let mut left = Vec::with_capacity(leave.len());
@@ -4458,8 +4517,7 @@ impl SaseEngine {
             }
             left.push(run);
         });
-        self.count_what_left(&left, clocks);
-        !left.is_empty()
+        left
     }
 
     /// BP-01: Handle backpressure for non-partitioned runs
