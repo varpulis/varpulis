@@ -76,7 +76,7 @@ the wall clock, so the same file gives the same answer every run.
 
 ```toml
 [dependencies]
-varpulis-engine = { git = "https://github.com/varpulis/varpulis" }
+varpulis-engine = "0.12"
 ```
 
 ```rust

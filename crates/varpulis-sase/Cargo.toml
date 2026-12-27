@@ -11,7 +11,7 @@ keywords = ["pattern-matching", "streaming", "detection", "nfa", "temporal"]
 categories = ["science", "algorithms", "data-structures"]
 
 [dependencies]
-varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
+varpulis-core = { version = "0.12.0", path = "../varpulis-core" }
 chrono = { workspace = true }
 rustc-hash = { workspace = true }
 # Used only to report a Kleene closure hitting its event cap — at most one

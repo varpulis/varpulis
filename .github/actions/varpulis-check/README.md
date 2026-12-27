@@ -18,7 +18,7 @@ jobs:
       - uses: varpulis/varpulis/.github/actions/varpulis-check@main
         with:
           path: 'pipelines/'    # optional, defaults to '**/*.vpl'
-          version: '0.4.0'      # optional, defaults to latest release
+          version: '0.12.0'      # optional, defaults to latest release
           strict: 'false'       # optional, treat warnings as errors
 ```
 
@@ -56,7 +56,7 @@ Errors and warnings are reported as GitHub annotations, appearing inline on pull
 ```yaml
 - uses: varpulis/varpulis/.github/actions/varpulis-check@main
   with:
-    version: '0.4.0'
+    version: '0.12.0'
 ```
 
 ## Supported Platforms

@@ -3181,7 +3181,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "varpulis-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -3193,7 +3193,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "indexmap",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-engine"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "regex",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-engine-wasm"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-hamlet"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "proptest",
  "rustc-hash",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-lsp"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "dashmap 6.2.1",
  "tokio",
@@ -3264,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-parser"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "insta",
  "logos",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-runtime"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-sase"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "iai-callgrind",
@@ -3324,11 +3324,11 @@ dependencies = [
 
 [[package]]
 name = "varpulis-simd"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "varpulis-wasm"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "varpulis-zdd"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "criterion",
  "rustc-hash",

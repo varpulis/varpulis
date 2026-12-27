@@ -110,23 +110,3 @@ pub use error::{ParseError, RichParseError};
 pub use lexer::Token;
 pub use optimizer::optimize_plan;
 pub use pest_parser::parse;
-
-#[cfg(test)]
-mod semver {
-    /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows the removal of the `pest_parser` module (and the generated
-    /// `Rule` and `VarpulisParser` with it) from the public API, taken against
-    /// the 0.11.0 baseline. Once the version moves past 0.11.x the baseline
-    /// no longer has them and the block must go.
-    #[test]
-    fn semver_exceptions_expire_with_their_baseline() {
-        let version = env!("CARGO_PKG_VERSION");
-        assert!(
-            version.starts_with("0.11."),
-            "varpulis-parser is now {version}, past the 0.11.0 baseline the \
-             cargo-semver-checks lint exceptions were taken against. Delete the \
-             [package.metadata.cargo-semver-checks.lints] block in \
-             crates/varpulis-parser/Cargo.toml and this test with it."
-        );
-    }
-}

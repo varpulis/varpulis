@@ -11,7 +11,7 @@ inputs:
     default: '**/*.vpl'
   version:
     description: >-
-      Varpulis CLI version to use (e.g. "0.11.0"). Defaults to latest.
+      Varpulis CLI version to use (e.g. "0.12.0"). Defaults to latest.
       Ignored when `binary` is set. Requires >= 0.5.0: older CLIs took the
       file as `-f <FILE>`, current ones take it positionally.
     required: false

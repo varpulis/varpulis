@@ -8,64 +8,6 @@ homepage.workspace = true
 documentation.workspace = true
 description = "Core types and AST for VPL"
 
-# `SasePatternExpr` gains `FollowedBy`, `And` and `Or`: a named pattern's
-# steps can now be combined with `and` and `or`, and the AST says how. A
-# variant added to an exhaustive public enum is reported as a breaking change;
-# it is taken against the 0.11.0 baseline, as the runtime's are (and without
-# `#[non_exhaustive]`, which would break every exhaustive match outside this
-# crate once more). `Expr` gains `Constant` in the same way: the name of a
-# constant and what it holds, which every place that reads it shares.
-#
-# `WindowArgs` gains `lag`, the lag a join's window sets
-# (`.window(1m, lag: 5m)`): the AST holds what the program writes. A field
-# added to a struct that any crate can build with a literal is reported as a
-# breaking change; it is taken against the 0.11.0 baseline too, and without
-# `#[non_exhaustive]`, since the parser builds `WindowArgs` from its own
-# crate.
-#
-# `Event` has the events a match is made of beside its fields, which its
-# methods alone read (`constructible_struct_adds_private_field`): an event is
-# built by `Event::new` and the constructors beside it, not by a literal.
-#
-# Items that nothing calls are gone: the modules `security` and `pagination`
-# with what they held (`module_missing`, `struct_missing`, `function_missing`,
-# `inherent_method_missing`), `validate::RichDiagnostic`, the statics
-# `FORECAST_PARAMS` and `ENRICH_PARAMS` (`pub_static_missing`),
-# `limits::MAX_EVENT_PAYLOAD_BYTES` (`pub_module_level_const_missing`), which
-# no code enforced, and `Value::to_partition_key` (`inherent_method_missing`),
-# deprecated in favour of `PartitionKey`.
-#
-# `validate::names::emitted_types` is gone: an output of the engine says which
-# stream gives it. The function came after 0.11.0, and is missing against
-# `main` alone.
-#
-# `.forecast()` is refused until it is rewritten, and the AST and the plan keep
-# its name alone: `StreamOp::Forecast` and `LogicalOp::Forecast` hold no
-# arguments (`enum_tuple_variant_changed_kind`), and `ForecastSpec`
-# (`struct_missing`) and `FORECAST_BUILTIN_VARS` (`pub_static_missing`) are
-# gone.
-#
-# `validate::support::TimerSupport::Never` (`enum_variant_missing`) and
-# `EngineSupport::WITHOUT_TIMERS` (`inherent_associated_pub_const_missing`) are
-# gone: every engine that ships has a clock for its timers. Both came after
-# 0.11.0, and are missing against `main` alone.
-#
-# `semver_exceptions_expire_with_their_baseline` in src/lib.rs turns red the
-# moment the version moves past 0.11.x, which is when this block must go.
-[package.metadata.cargo-semver-checks.lints]
-enum_variant_added = "allow"
-constructible_struct_adds_field = "allow"
-constructible_struct_adds_private_field = "allow"
-module_missing = "allow"
-struct_missing = "allow"
-function_missing = "allow"
-inherent_method_missing = "allow"
-pub_static_missing = "allow"
-pub_module_level_const_missing = "allow"
-enum_tuple_variant_changed_kind = "allow"
-enum_variant_missing = "allow"
-inherent_associated_pub_const_missing = "allow"
-
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }
