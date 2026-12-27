@@ -1329,9 +1329,12 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
         ),
     ];
     for (pattern, read, matches) in rows {
-        let last = if pattern.contains("-> C") { ", c: c.n" } else { "" };
-        let vpl =
-            |mode: &str| format!("{pattern}{mode}\n    .emit(a: a.n, b: b.n{last})\n");
+        let last = if pattern.contains("-> C") {
+            ", c: c.n"
+        } else {
+            ""
+        };
+        let vpl = |mode: &str| format!("{pattern}{mode}\n    .emit(a: a.n, b: b.n{last})\n");
         let found = |mode: &str| {
             let found = given(&vpl(mode), &seen(read), "Alerts");
             let without = |found: String| {
@@ -1341,7 +1344,11 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
             found.into_iter().map(without).collect::<Vec<_>>()
         };
         for key in ["", "\n    .partition_by(host)"] {
-            assert_eq!(found(&format!("{key}\n    .latest()")), *matches, "{read:?}");
+            assert_eq!(
+                found(&format!("{key}\n    .latest()")),
+                *matches,
+                "{read:?}"
+            );
         }
         // Without it, the match of each run is there too.
         let all = found("");

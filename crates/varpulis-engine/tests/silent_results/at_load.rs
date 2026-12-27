@@ -1775,7 +1775,8 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
     };
     let starts = "error[E094] `.latest()` on a pattern that starts with `all A` would keep the \
                   last `A` alone: each begins a match of its own, with those that follow it";
-    let named = |steps: &str| format!("pattern P = {steps} within 5s\n\nstream S = P\n    .latest()");
+    let named =
+        |steps: &str| format!("pattern P = {steps} within 5s\n\nstream S = P\n    .latest()");
     for (stream, message) in [
         (named("A as a -> NOT B"), by_time("NOT B")),
         (
