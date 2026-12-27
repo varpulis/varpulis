@@ -73,6 +73,28 @@ Make the second batch `BATCH 180000` — three minutes — and nothing is
 emitted: `.within(2m)` is judged in the events' own time, never against
 the wall clock, so the same file gives the same answer every run.
 
+## Watch a live log
+
+`varpulis run` takes events as they come, one JSON object per line on its
+standard input. In one terminal:
+
+```bash
+touch app.jsonl
+tail -F app.jsonl | varpulis run -p lateral.vpl
+```
+
+In another:
+
+```bash
+echo '{"event_type": "SmbConnect", "host": "ws-1", "target": "srv-9"}' >> app.jsonl
+echo '{"event_type": "ServiceStart", "host": "srv-9", "image": "svcupdate.exe"}' >> app.jsonl
+```
+
+The first terminal prints the alert at once. These events carry no time, so
+each is at the time it came. With `--state lateral.state`, a sequence that is
+open when the command stops goes on when it starts again
+([the command's page](../reference/cli-reference.md)).
+
 ## Embed it
 
 ```toml

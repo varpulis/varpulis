@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`varpulis run`**: a program over the events that come on the standard
+  input, one JSON object per line, each alert printed as it comes. `tail -F
+  app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
+  install. `--state <file>` keeps what is open from one run to the next
+  ([reference](docs/reference/cli-reference.md)).
+- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
+  that names its own type, with the time it came.
+
 ## [0.12.0] - 2026-12-27
 
 Varpulis 0.12 is an engine: a library (`varpulis-engine`), a command
