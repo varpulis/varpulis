@@ -100,7 +100,9 @@ writes.
 - **Snapshots**: `Program::snapshot` and `restore` keep the state over a
   restart. A snapshot that does not fit the program is refused, with the
   reason.
-- **A browser build** of the engine (`varpulis-engine-wasm`).
+- **The browser build** (`varpulis-engine-wasm`) reads events and gives results
+  as a host does
+  ([what changes for its users](https://github.com/varpulis/varpulis/blob/v0.12.0/changes/0.12.0.md#changed-breaking-the-browser-builds-class-reads-events-as-a-host-does)).
 - **`timer()` sources**, on a clock that the host names.
 - **Sigma rules** are converted to VPL by
   [pysigma-backend-varpulis](https://github.com/varpulis/pySigma-backend-varpulis)
