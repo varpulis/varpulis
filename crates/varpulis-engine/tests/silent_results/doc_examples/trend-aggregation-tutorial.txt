@@ -58,7 +58,7 @@ example: stream PriceSpikes = StockTick as t1
 says: When to Use Which Mode: "Good use of detection mode: few matches
   expected"; Step 1: detection mode "finds individual event sequences that
   match a pattern and returns the actual matched events". sase-patterns.md,
-  Skip-Till-Any-Match: "Every event that can start the pattern opens a run
+  Skip-Till-Next-Match: "Every event that can start the pattern opens a run
   ... A run that has completed is closed"; Per-Transition Constraints: the
   `within` is "counted from its first event". 112 is above 100 * 1.1 and
   below 104 * 1.1; 115 is above 104 * 1.1; MSFT 250 comes 100 s after

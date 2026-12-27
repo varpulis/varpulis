@@ -56,7 +56,7 @@ says: The time of an event: "`timestamp` reads it, in epoch milliseconds, and
   `alias.timestamp` reads a captured event's, in a `.where()`, a step's
   condition, an `.emit()`"; "In an event file, `@5s` gives the time."
   sase-patterns.md, Per-Transition Constraints: a pattern's `within` "bounds
-  the whole sequence, counted from its first event"; Skip-Till-Any-Match: "A
+  the whole sequence, counted from its first event"; Skip-Till-Next-Match: "A
   run that has completed is closed." r1's responses come 1000 ms, then 4000 ms
   after it; r2's only one 1500 ms after it; r3's 90 s after it.
 events:

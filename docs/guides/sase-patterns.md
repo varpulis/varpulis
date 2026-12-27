@@ -4,7 +4,7 @@ Advanced guide to SASE+ pattern matching in Varpulis for detecting complex event
 
 ## Overview
 
-SASE+ (Sequence Algebra for Stream Events) is a pattern matching algorithm for Complex Event Processing. Varpulis implements SASE+ based on the SIGMOD 2006 paper "High-Performance Complex Event Processing over Streams" by Wu, Diao, and Rizvi.
+SASE+ is a language of patterns over event streams, run by a finite automaton that keeps the events each partial match has taken. It comes from two papers: SASE (Wu, Diao and Rizvi, SIGMOD 2006) and SASE+ (Agrawal, Diao, Gyllstrom and Immerman, SIGMOD 2008), both listed [at the end](#see-also). Varpulis follows their model. One difference matters for what you get: Varpulis has no skip-till-any-match. Each step of a run takes [the next event that fits it](#the-default-skip-till-next-match).
 
 ### Key Features
 
@@ -252,21 +252,40 @@ Pattern matching has **two orthogonal axes** that control how matches are produc
 
 ```vpl
 stream X = ... pattern ...
-    .stam()  # selection: how runs are spawned (default)
-    .each()  # emission: how matches are produced (default)
+    .stnm()     # selection: which events open a run
+    .longest()  # emission: how many matches a run gives
     .emit(...)
 ```
 
 | Axis | Operators | Default |
 |---|---|---|
-| **Selection strategy** | `.strict()`, `.stnm()`, `.stam()` | `.stam()` |
+| **Selection strategy** | `.strict()`, `.stnm()` | every event that can start opens a run, and each step takes the next event that fits it |
 | **Emission mode** | `.each()`, `.longest()`, `.subsets()` | `.each()` (or `.longest()` for monotonic) |
 
 ### Selection Strategies
 
 Selection controls **how runs are spawned and which events extend them** when multiple events of the same type arrive.
 
-#### `.strict()` — Strict Contiguity
+#### The default: skip-till-next-match
+
+Every event that can start the pattern opens a run, in addition to extending the runs that are open. Each run then takes the **next event that fits its step**, and passes over the others:
+
+```vpl
+# Multiple overlapping runs, each anchored at a different Login
+stream OverlappingFraud = Login as l -> Transaction as t
+    .where(t.amount > 5000)
+    .emit(...)
+```
+
+With events `Login1, Login2, Transaction1`, you get **two matches**: `(Login1, Transaction1)` and `(Login2, Transaction1)`. With `Login1, Transaction1, Transaction2`, you get **one**, `(Login1, Transaction1)`: a run never leaves out an event that fits to wait for a later one.
+
+This is the *skip till next match* of the SASE+ paper (SIGMOD 2008, section 2). Under its *skip till any match*, a run may also leave out an event that fits, so the second case would give two matches, and a closure every subset of its events. Varpulis has no such mode. [`.subsets()`](#subsets-one-match-per-subset) gives the subsets of what the closures of a run took, and the other steps still take the next event.
+
+A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
+
+`.stam()` writes the default out, and changes nothing. The word stands for skip-till-any-match, which the default is not. It is kept so that the programs that hold it still load.
+
+#### `.strict()`: Strict Contiguity
 
 Each step must take the **very next event the pattern receives**. A pattern receives only the event types it names, so contiguity is judged among those: in `A -> B`, a `C` between the A and the B does not break it, while a B that fails the step's condition does, written in the step or in [a stream that only filters](#steps-that-name-streams). Use for regex-like matching where order and adjacency both matter.
 
@@ -282,9 +301,9 @@ An event that the run hides as [out of order](#sequence) breaks nothing. In an [
 
 In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does. A closure that ends the pattern under `.longest()` or `.subsets()` gives its matches at the `within` once the clock of every type of the pattern has passed it, since an event of any of them ends the closure.
 
-#### `.stnm()` — Skip-Till-Next-Match
+#### `.stnm()`: One Role per Event
 
-An event that a run takes, to extend it or to complete it, does **not also open a new run**, whichever alternative of an `or` takes it. That is the only difference from the default. An event that [waits in an `and`](#both-in-any-order-and) is not taken yet, and opens one. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
+An event that a run takes, to extend it or to complete it, does **not also open a new run**, whichever alternative of an `or` takes it. That is the only difference from the default. The rule is Varpulis's own: the word stands for skip-till-next-match, which the default already is. An event that [waits in an `and`](#both-in-any-order-and) is not taken yet, and opens one. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
 
 It matters when one event type both starts and extends a pattern, as failed logins do in a brute-force rule. Under the default every failure also opens a run of its own; under `.stnm()` a failure that a run takes does not, so with `.longest()` an attack gives one alert:
 
@@ -304,27 +323,9 @@ Four failures and a success give one alert with `failures: 4`; two attacks give 
 
 The event that ends a trend is not in the trend, so under `.stnm()` it opens the next run, as under the default (see [One run per trend](#one-run-per-trend)).
 
-#### `.stam()` — Skip-Till-Any-Match (default)
-
-Skip irrelevant events with **non-deterministic** branching: any event that could start a new pattern instance does so, in addition to extending existing runs. This is the SASE+ paper's most permissive mode.
-
-```vpl
-# Multiple overlapping runs, each anchored at a different Login
-stream OverlappingFraud = Login as l -> Transaction as t
-    .stam()
-    .where(t.amount > 5000)
-    .emit(...)
-```
-
-With events `Login1, Login2, Transaction1`, you get **two matches**: `(Login1, Transaction1)` and `(Login2, Transaction1)`.
-
-A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
-
-> **Default**: `.stam()` is the default. Most CEP use cases want overlapping matches.
-
 ### Emission Modes
 
-Emission controls **how many `MatchResult`s a completed run produces**. This is the axis the SASE+ paper conflates with selection — separating them gives finer control.
+Emission controls **how many `MatchResult`s a completed run produces**. In the SASE+ paper a run gives one match; these modes are Varpulis's own.
 
 #### `.each()` — Fire on Each Kleene Event (default)
 
@@ -389,7 +390,7 @@ stream Alert = BruteForce
     .emit(user: first.user_id, num_fails: count(fails) + 1)
 ```
 
-For `Start -> all B as b -> End` with 5 Bs, `.longest()` emits **1 match** at `End` with `b` bound to B5. That is one match per run: in `BruteForce` every failure can start a run (skip-till-any-match, the default), so three failures then a success give two alerts at the success, with `num_fails` 3 and 2, and failures with no success give none. Add `.stnm()` for one alert per attack: a failure that a run takes then opens no run of its own (see [Selection Strategies](#selection-strategies)).
+For `Start -> all B as b -> End` with 5 Bs, `.longest()` emits **1 match** at `End` with `b` bound to B5. That is one match per run: in `BruteForce` every failure can start a run (the default), so three failures then a success give two alerts at the success, with `num_fails` 3 and 2, and failures with no success give none. Add `.stnm()` for one alert per attack: a failure that a run takes then opens no run of its own (see [Selection Strategies](#selection-strategies)).
 
 A closure that ends the pattern has no step to complete it:
 
@@ -406,13 +407,13 @@ Its match comes out when the `within` passes, holding every transfer the run too
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
-#### `.subsets()` — Paper-Correct STAM Verbose (expert mode)
+#### `.subsets()`: One Match per Subset
 
-Emit **one match per non-empty subset** of the Kleene capture. For N captured Kleene events, this produces **2^N − 1** matches. This is the textbook SASE+ STAM verbose output (SIGMOD 2008 §4.2).
+Emit **one match per non-empty subset** of the Kleene capture. For N captured Kleene events, this produces **2^N − 1** matches. The subsets are of the events that the closure took: one that it passed over is in none of them.
 
 ```vpl
-# Academic mode: enumerate every subset of the captured Bs
-stream PaperMode = A -> all B as b -> C
+# Enumerate every subset of the captured Bs
+stream EverySubset = A -> all B as b -> C
     .subsets()
     .emit(...)
 ```
@@ -433,16 +434,16 @@ field that has [one value in all of them](#each-event-waits-for-its-own). Write
 `.each()`, `.longest()`, or the condition in a `.where()` after the last step, which
 filters each match by the last event of its subset.
 
-**Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use only when you specifically need formal SASE+ verbose semantics or to feed downstream consumers expecting subset enumeration.
+**Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use it only when you need every subset.
 
-> **Warning**: `.subsets()` is for spec compliance and academic correctness. For practical use cases, prefer `.each()` (linear) or `.longest()` (constant).
+> **Warning**: unless you need every subset, prefer `.each()` (linear) or `.longest()` (constant).
 
 ### Combining Modes
 
 Modes are independent and can be combined:
 
 ```vpl
-# STNM selection + Each emission
+# One role per event, one match per event of the closure
 stream X = A -> all B as b -> C
     .stnm()
     .each()
@@ -534,7 +535,7 @@ For pattern `A -> all B as b -> NOT C within 1m`, with the same events and no C:
 | "For each event, do X" | `.each()` (default) | One emit per Kleene step is most intuitive |
 | "Alert when pattern completes, summarize" | `.longest()` | One consolidated emit with bound aggregates |
 | "Detect rising/falling trends" | `.increasing()` / `.decreasing()` | Auto-resolves to `.longest()` |
-| "Enumerate every match per SASE+ paper" | `.subsets()` | Spec-compliant verbose mode |
+| "Every subset of what the closure took" | `.subsets()` | 2^N − 1 matches for N events |
 | "Strict log line parsing" | `.strict()` selection | No skipping allowed |
 | "One alert per attack, not per event that could start one" | `.stnm().longest()` | An event a run takes opens no run of its own |
 
@@ -716,7 +717,7 @@ result at the first `ok`, with `failures: 2`.
 
 ### Zero or More
 
-There is no `X*`. Under the default skip-till-any-match, a step skips whatever
+There is no `X*`. Under the default selection, a step skips whatever
 comes before its event, so `SessionStart -> SessionEnd` already matches a
 session with or without activity in between. Add `-> all Activity as acts` when
 you need the activity itself, and then at least one is required.
@@ -1508,9 +1509,9 @@ pattern GlobalPattern =
 
 SASE+ supports different strategies for selecting events when multiple matches are possible.
 
-### Skip-Till-Any-Match (Default)
+### Skip-Till-Next-Match (Default)
 
-Every event that can start the pattern opens a run, including one that an open run also takes. A run that has completed is closed. A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
+Every event that can start the pattern opens a run, including one that an open run also takes. Each step takes the next event that fits it. A run that has completed is closed. A pattern with a trend keeps one run per group instead (see [One run per trend](#one-run-per-trend)).
 
 ```vpl
 # Given events: A1, B1, A2, B2
@@ -1520,15 +1521,19 @@ Every event that can start the pattern opens a run, including one that an open r
 
 # Given events: A1, A2, B1
 # Matches: (A1, B1), (A2, B1)
+
+# Given events: A1, B1, B2
+# Matches: (A1, B1)
+#   skip-till-any-match, which Varpulis does not have, would add (A1, B2)
 ```
 
-### Skip-Till-Next-Match
+### One Role per Event (`.stnm()`)
 
 An event that a run takes does not open a new run. With `A -> B` that changes nothing, since a B never starts the pattern and an A is never taken by a run waiting for a B:
 
 ```vpl
 # Given events: A1, A2, B1
-# Pattern: A -> B (stnm)
+# Pattern: A -> B, with .stnm()
 # Matches: (A1, B1), (A2, B1): both runs were open, and both take B1
 ```
 
@@ -1598,7 +1603,7 @@ pattern Debug2 = A where field > 0 -> B within 1h
 
 **Possible causes:**
 - Missing predicates to constrain matches
-- Skip-till-any-match creating overlapping matches
+- Every event that can start the pattern opens a run, so matches overlap ([`.stnm()`](#stnm-one-role-per-event) keeps an event that a run takes from opening another)
 - Missing `partition by` causing cross-user matches
 
 **Solution:**
@@ -1781,4 +1786,5 @@ See [Trend Aggregation Reference](../reference/trend-aggregation.md) and [Trend 
 - [Language Tutorial](../tutorials/language-tutorial.md) - VPL basics
 - [Windows & Aggregations](../reference/windows-aggregations.md) - Windowed pattern matching
 - [Trend Aggregation](../reference/trend-aggregation.md) - `.trend_aggregate()` reference
-- [SIGMOD 2006 Paper](https://dl.acm.org/doi/10.1145/1142473.1142520) - Original SASE+ research
+- SASE: Wu, Diao, Rizvi, [High-Performance Complex Event Processing over Streams](https://doi.org/10.1145/1142473.1142520), SIGMOD 2006
+- SASE+: Agrawal, Diao, Gyllstrom, Immerman, [Efficient Pattern Matching over Event Streams](https://doi.org/10.1145/1376616.1376634), SIGMOD 2008. Its section 2 defines the selection strategies

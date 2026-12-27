@@ -466,7 +466,7 @@ struct SeqRun {
     key: Option<Val>,
 }
 
-/// sase-patterns.md, "Skip-Till-Any-Match (Default)": "Every event that can
+/// sase-patterns.md, "Skip-Till-Next-Match (Default)": "Every event that can
 /// start the pattern opens a run, including one that an open run also
 /// takes. A run that has completed is closed." A1, B1, A2, B2 on `A -> B`
 /// gives (A1, B1) and (A2, B2); A1, A2, B1 gives (A1, B1) and (A2, B1).

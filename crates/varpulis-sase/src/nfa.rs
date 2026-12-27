@@ -81,8 +81,8 @@ pub struct State {
     /// Greedy emission mode for Kleene states with self-referencing predicates
     /// (e.g., `.increasing(field)` / `.decreasing(field)`). When true, the run
     /// accumulates events silently and emits the longest match when the self-loop
-    /// predicate breaks. When false (default), follows standard SASE+ STAM
-    /// semantics: emit on every Kleene match.
+    /// predicate breaks. When false (default), the closure gives
+    /// its matches as the emission mode of the pattern says.
     pub is_greedy: bool,
     /// For a trend (`is_greedy`), what its condition makes of its groups
     /// and which fields it compares, read once at load ([`TrendGroup`]).
@@ -539,7 +539,7 @@ impl Nfa {
 
     /// Returns true if the NFA contains any greedy Kleene state (i.e., the
     /// pattern uses .increasing() / .decreasing() or a self-ref Kleene alias).
-    /// Used by the engine to disable overlapping runs via skip-till-any-match.
+    /// Used by the engine to disable overlapping runs.
     pub fn has_greedy_kleene(&self) -> bool {
         self.states.iter().any(|s| s.is_greedy)
     }

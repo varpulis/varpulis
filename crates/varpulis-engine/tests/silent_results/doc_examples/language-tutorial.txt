@@ -505,7 +505,7 @@ example: stream UserAttacks = UserFailures
 says: sase-patterns.md, `.each()`: "For `Start -> all B as b -> End` with 5
   Bs, `.each()` emits 5 matches when `End` arrives, one per B: each binds
   `b` to its own B and holds the closure as it stood at that B";
-  Skip-Till-Any-Match: every failure opens a run. Three failures then a
+  Skip-Till-Next-Match: every failure opens a run. Three failures then a
   success: the run of the first gives `failures` 2 and 3, the run of the
   second 2, the third has an empty closure.
 events:

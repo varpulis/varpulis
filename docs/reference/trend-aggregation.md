@@ -297,7 +297,7 @@ The trend aggregation implementation is based on the following research:
 
 - **GRETA**: Olga Poppe, Chuan Lei, Elke A. Rundensteiner, and David Maier. "GRETA: Graph-based Real-time Event Trend Aggregation." Proceedings of the VLDB Endowment, Vol. 11, No. 1, pp. 80-92, 2017. DOI: [10.14778/3151113.3151120](https://doi.org/10.14778/3151113.3151120)
 
-- **Hamlet**: Olga Poppe, Chuan Lei, Elke A. Rundensteiner, and David Maier. "To Share or Not to Share: Online Event Trend Aggregation Over Bursty Event Streams." Proceedings of the ACM SIGMOD International Conference on Management of Data, 2021. DOI: [10.1145/3448016.3457310](https://doi.org/10.1145/3448016.3457310)
+- **Hamlet**: Olga Poppe, Chuan Lei, Lei Ma, Allison Rozet, and Elke A. Rundensteiner. "To Share, or not to Share: Online Event Trend Aggregation Over Bursty Event Streams." Proceedings of the ACM SIGMOD International Conference on Management of Data, 2021. DOI: [10.1145/3448016.3452785](https://doi.org/10.1145/3448016.3452785)
 
 ## See Also
 

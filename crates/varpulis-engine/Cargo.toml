@@ -14,9 +14,9 @@ categories = ["data-structures"]
 # taken with its default features off, which is what its WASM build already
 # does; scripts/check-engine-deps.py keeps the dependency tree that way in CI.
 [dependencies]
-varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
-varpulis-parser = { version = "0.11.0", path = "../varpulis-parser" }
-varpulis-runtime = { version = "0.11.0", path = "../varpulis-runtime", default-features = false }
+varpulis-core = { version = "0.12.0", path = "../varpulis-core" }
+varpulis-parser = { version = "0.12.0", path = "../varpulis-parser" }
+varpulis-runtime = { version = "0.12.0", path = "../varpulis-runtime", default-features = false }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }

@@ -10,167 +10,13 @@ description = "Runtime execution engine for Varpulis — Rust stream processing 
 keywords = ["stream-processing", "streaming", "runtime", "real-time", "detection"]
 categories = ["science", "development-tools", "data-structures"]
 
-# Deliberate breaks against the 0.11.0 baseline. Every lint below is correct;
-# they are allowed only because the break is intended for the next minor.
-#
-#   enum_marked_non_exhaustive
-#       `EngineError` was marked `#[non_exhaustive]`, so that adding an engine
-#       failure mode is not a breaking change again. `TraceEntry` too: a trace
-#       can then say one more kind of thing without breaking a host.
-#
-#   enum_variant_added / enum_marked_non_exhaustive
-#       `persistence::StoreError` gained `Unfit`, for a snapshot that the
-#       program has no place for, and was marked `#[non_exhaustive]` in the
-#       same change, so that one more reason to refuse a snapshot is not a
-#       breaking change again.
-#
-#   feature_missing
-#       The platform is retired (ADR-008) and the crate has one engine, the
-#       synchronous one. The features `async-runtime`, `persistence`,
-#       `s3-state`, `checkpoint-compression` and `encryption` went with the
-#       asynchronous one, and so did the implicit features of the optional
-#       dependencies behind them. That of `rayon` went with `.concurrent()`.
-#       `arrow` went with the columnar aggregation, which no shipped build
-#       turned on, and `wasm` named nothing a build compiled.
-#
-#   module_missing / function_missing
-#       `backpressure`, `context`, `health`, `interactive`, `metrics`,
-#       `simulator`, `sink`, `stream`, `tenant`, `testing`, `timer` and
-#       `worker_pool`, with their functions. `arrow_bridge`, `columnar` and
-#       `engine::physical_plan`, and the functions nothing calls:
-#       `graph_to_vpl`, `compile_agg_expr_with_udfs` and those of `simd` that
-#       read events. `pst`, the name this crate gave `varpulis-pst`, went with
-#       that crate: `.forecast()` is refused until it is rewritten.
-#
-#   struct_missing / enum_missing
-#       The types of those modules, the Kafka sink adapters, `EngineBuilder`,
-#       `ReloadReport`, `EventFilePlayer`, and in `persistence` the stores,
-#       the managers of checkpoints and what these held.
-#
-#   trait_missing / trait_method_missing
-#       `StateStore`, `HealthReporter` and `SourceCommitCoordinator`: what a
-#       store, a health probe and the source of a broker implement.
-#       `ColumnarAccess`, and `apply_columnar` and `apply_arrow` of
-#       `AggregateFunc`: an aggregate reads events.
-#
-#   pub_module_level_const_missing
-#       In `persistence`, the names of the environment variables that gave
-#       the encrypted store its key.
-#
-#   enum_variant_missing
-#       `StoreError::IoError`, `NotFound` and `NotInitialized`, which only a
-#       store gave, and `EngineError::Sink` and `Enrichment`, which a sink
-#       and a lookup gave. `EngineError::Fenced`, which only a cluster gave,
-#       came after 0.11.0 and is missing against `main` alone.
-#
-#   inherent_method_missing
-#       The asynchronous calls of `Engine` (`process`, `process_batch`, the
-#       flushes without `_sync`), and those for reloads, sinks, sources,
-#       stores and contexts. Then those nothing calls: `Engine`'s
-#       `event_counters` (`metrics` gives the same), `is_stateless`,
-#       `is_trace_enabled` and `physical_plan_summary`, the columnar calls of
-#       the windows and of `Aggregator`, `EventFileParser::parse_file`,
-#       `PartitionedSessionWindow::check_expired` and the deprecated
-#       `advance_watermark` and `close_past` of `SessionWindow`,
-#       `evaluator::EvalContext` and `eval_expr_ctx`. In `sase`, the calls of
-#       `KleeneCapture` that read the diagram of its subsets
-#       (`combination_count`, `node_count`, `iter_combinations`) and
-#       `event_count`: `sase::Matches` makes the matches of a run, one at a
-#       time.
-#
-#       Nothing that ships calls what went. The `varpulis` command, Vejas and
-#       the browser build run `varpulis-engine`, each without the default
-#       features. Of what `varpulis-engine` shows its hosts, one thing went:
-#       the variant `EngineError::Fenced`.
-#
-#   struct_marked_non_exhaustive
-#       `LossCounters` gained `timer_periods_skipped` and was marked
-#       `#[non_exhaustive]` in the same change, so that the next counter a
-#       host must publish is not a breaking change again. Hosts read it; none
-#       had a reason to build one.
-#
-#   constructible_struct_adds_field / struct_marked_non_exhaustive
-#       `sase::NegationConstraint` (re-exported as `varpulis_runtime::sase`)
-#       gained `until_next`, for a negated step in the middle of a pattern,
-#       and was marked `#[non_exhaustive]` in the same change. The engine
-#       builds it from the pattern; nothing outside it had a reason to.
-#
-#   constructible_struct_adds_field
-#       `persistence::EngineCheckpoint` gained `source_clocks`, `timers`,
-#       `latest_event_time` and `latest_event_time_by_type`, each
-#       `#[serde(default)]` so that an older snapshot still loads. The engine
-#       builds it (`Engine::create_checkpoint`); code that builds one by hand
-#       names the new fields. So it is for what a restore compares with the
-#       program: `WindowCheckpoint` and `JoinCheckpoint` gained `shape`, and
-#       `SaseCheckpoint` gained `layout`.
-#
-#   struct_pub_field_missing
-#       `engine::compiler::DerivedStreamInfo` has `let_through`, the number of
-#       the stream that a step asks whether it lets an event through, in the
-#       place of `filter`: a step holds no copy of the stream's condition.
-#       The engine builds it, for the steps it compiles.
-#       `sase::State::postponed_predicate` and
-#       `sase::KleeneCapture::deferred_predicate`: a condition is judged as an
-#       event reaches its step, and nothing holds one for later.
-#       `persistence::RunCheckpoint` has no `kleene_truncated`: each of its
-#       `closures` has its own. The field came after 0.11.0 and is missing
-#       against `main` alone.
-#
-#   struct_pub_field_missing / enum_missing / inherent_method_missing
-#       A snapshot has one list of events, and what holds one names its place:
-#       `persistence::SerializableEvent` has no `taken`, `ClosureCheckpoint` no
-#       `listed` and `UnmatchedCheckpoint` no `key`, `UnmatchedEvent` is gone,
-#       and so are `EngineCheckpoint::check_partition_texts`, which
-#       `validate_and_migrate` does, and `sase::KleeneCapture::with_truncated`.
-#       They came after 0.11.0 and are missing against `main` alone.
-#
-#   method_parameter_count_changed / trait_method_parameter_count_changed
-#       For the same list, `checkpoint()` of a window, of a join, of
-#       `RunCheckpointExt` and of `SaseCheckpointExt` takes the
-#       `persistence::EventList` that the parts of a snapshot share, and
-#       `restore()` and `from_checkpoint()` the events that it gives back.
-#       `Engine::create_checkpoint` and `restore_checkpoint` call them.
-#
-#   inherent_method_const_removed
-#       `persistence::EngineCheckpoint::validate_and_migrate` reads all that the
-#       snapshot holds.
-#
-#   type_mismatched_generic_lifetimes
-#       `sequence::SequenceContext` takes the lifetime of the events a run
-#       lends to a condition of its step. `varpulis-engine` does not show it to
-#       its hosts.
-#
-# `semver_exceptions_expire_with_their_baseline` in src/engine/error.rs turns
-# red the moment the version moves past 0.11.x, which is when this whole
-# block must be deleted.
-[package.metadata.cargo-semver-checks.lints]
-constructible_struct_adds_field = "allow"
-enum_marked_non_exhaustive = "allow"
-struct_marked_non_exhaustive = "allow"
-feature_missing = "allow"
-module_missing = "allow"
-trait_missing = "allow"
-trait_method_missing = "allow"
-struct_missing = "allow"
-struct_pub_field_missing = "allow"
-enum_missing = "allow"
-enum_variant_added = "allow"
-enum_variant_missing = "allow"
-pub_module_level_const_missing = "allow"
-function_missing = "allow"
-inherent_method_missing = "allow"
-inherent_method_const_removed = "allow"
-method_parameter_count_changed = "allow"
-trait_method_parameter_count_changed = "allow"
-type_mismatched_generic_lifetimes = "allow"
-
 [dependencies]
-varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
-varpulis-parser = { version = "0.11.0", path = "../varpulis-parser" }
-varpulis-sase = { version = "0.11.0", path = "../varpulis-sase" }
-varpulis-zdd = { version = "0.11.0", path = "../varpulis-zdd" }
-varpulis-hamlet = { version = "0.11.0", path = "../varpulis-hamlet" }
-varpulis-simd = { version = "0.11.0", path = "../varpulis-simd" }
+varpulis-core = { version = "0.12.0", path = "../varpulis-core" }
+varpulis-parser = { version = "0.12.0", path = "../varpulis-parser" }
+varpulis-sase = { version = "0.12.0", path = "../varpulis-sase" }
+varpulis-zdd = { version = "0.12.0", path = "../varpulis-zdd" }
+varpulis-hamlet = { version = "0.12.0", path = "../varpulis-hamlet" }
+varpulis-simd = { version = "0.12.0", path = "../varpulis-simd" }
 serde = { workspace = true }
 # `unbounded_depth`: a snapshot past serde_json's own limit of 128 levels
 # is read again with no limit, once the reader has checked its nesting
@@ -196,7 +42,7 @@ ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
 rmp-serde = { version = "1.3", optional = true }
 
 # WASM UDF support
-varpulis-wasm = { version = "0.11.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
+varpulis-wasm = { version = "0.12.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
 
 [features]
 default = []
@@ -242,4 +88,3 @@ harness = false
 
 [lints]
 workspace = true
-

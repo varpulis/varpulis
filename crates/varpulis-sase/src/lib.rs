@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! SASE+ Pattern Matching Engine
 //!
-//! Implementation of the SASE+ algorithm for Complex Event Processing.
-//! Based on the paper: "High-Performance Complex Event Processing over Streams"
-//! by Wu, Diao, Rizvi (SIGMOD 2006)
+//! Patterns over event streams, run by an NFA that keeps the events each
+//! partial match has taken, after SASE (Wu, Diao, Rizvi, "High-Performance
+//! Complex Event Processing over Streams", SIGMOD 2006) and SASE+ (Agrawal,
+//! Diao, Gyllstrom, Immerman, "Efficient Pattern Matching over Event Streams",
+//! SIGMOD 2008).
 //!
 //! Key features:
 //! - NFA-based pattern matching with stack for Kleene closure
-//! - Efficient event selection strategies (skip-till-any-match, skip-till-next-match)
+//! - Event selection ([`SelectionStrategy`]): each step takes the next event
+//!   that fits it, or the very next one; there is no skip-till-any-match
 //! - Negation support with temporal windows
-//! - Partition-by attribute optimization (SASEXT extension)
+//! - Runs kept apart by the value of a field (partition by)
 //!
 //! Pattern syntax supported:
 //! - SEQ(A, B, C): Sequence of events

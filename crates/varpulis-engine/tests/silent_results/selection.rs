@@ -3,9 +3,9 @@
 //! The rules, from sase-patterns.md ("Selection Strategies", "Both, in any
 //! order (`and`)") and operators.md ("Both and either"):
 //!
-//! - Default, `.stam()`: "any event that could start a new pattern instance
-//!   does so, in addition to extending existing runs"; a run takes the first
-//!   event that matches its next step, and "Each run completes once, with
+//! - Default, `.stam()`: "Every event that can start the pattern opens a run,
+//!   in addition to extending the runs that are open"; a run takes "the next
+//!   event that fits its step", and "Each run completes once, with
 //!   the first partner read after it": A, B1, B2 gives one match.
 //! - `.stnm()`: "An event that a run takes, to extend it or to complete it,
 //!   does not also open a new run. That is the only difference from the

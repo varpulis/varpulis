@@ -6,11 +6,11 @@
 //!
 //! This implementation is based on:
 //!
-//! > **Olga Poppe, Allison Rozet, Chuan Lei, Elke A. Rundensteiner, and David Maier.**
-//! > *To Share or Not to Share: Online Event Trend Aggregation Over Bursty Event Streams.*
+//! > **Olga Poppe, Chuan Lei, Lei Ma, Allison Rozet, and Elke A. Rundensteiner.**
+//! > *To Share, or not to Share: Online Event Trend Aggregation Over Bursty Event Streams.*
 //! > Proceedings of the 2021 International Conference on Management of Data (SIGMOD '21),
-//! > pp. 1453-1465, 2021.
-//! > DOI: [10.1145/3448016.3457310](https://doi.org/10.1145/3448016.3457310)
+//! > pp. 1452-1464, 2021.
+//! > DOI: [10.1145/3448016.3452785](https://doi.org/10.1145/3448016.3452785)
 //!
 //! Hamlet builds upon the GRETA framework:
 //!

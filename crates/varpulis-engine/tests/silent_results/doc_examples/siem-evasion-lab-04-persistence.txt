@@ -17,7 +17,7 @@ says: "It fires when: 1. A process creation event is observed 2. Followed by
   the same `ProcessId` on the same `Hostname` 4. Both events occur within a
   10-minute window"; Try It Yourself, the IFEO dataset: "Result: 1 alert
   (behavioral rule catches it)". Every process creation opens a run
-  (guides/sase-patterns.md, Skip-Till-Any-Match), the other one on WS05
+  (guides/sase-patterns.md, Skip-Till-Next-Match), the other one on WS05
   included; only the run of pid 4242 takes the write.
 events:
 @0s SysmonProcessCreate { Image: "C:/Windows/explorer.exe", CommandLine: "explorer.exe", User: "admin", Hostname: "WS05", ProcessId: 1000 }

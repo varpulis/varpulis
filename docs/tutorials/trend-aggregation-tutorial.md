@@ -430,4 +430,4 @@ The optimizer dynamically switches between shared and non-shared mode based on r
 ## References
 
 - **GRETA**: Poppe et al., "Graph-based Real-time Event Trend Aggregation," VLDB 2017. [DOI: 10.14778/3151113.3151120](https://doi.org/10.14778/3151113.3151120)
-- **Hamlet**: Poppe et al., "To Share or Not to Share: Online Event Trend Aggregation Over Bursty Event Streams," SIGMOD 2021. [DOI: 10.1145/3448016.3457310](https://doi.org/10.1145/3448016.3457310)
+- **Hamlet**: Poppe et al., "To Share, or not to Share: Online Event Trend Aggregation Over Bursty Event Streams," SIGMOD 2021. [DOI: 10.1145/3448016.3452785](https://doi.org/10.1145/3448016.3452785)

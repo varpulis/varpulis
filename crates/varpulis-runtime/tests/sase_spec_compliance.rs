@@ -1,14 +1,12 @@
-//! SASE+ spec-compliance oracle tests.
+//! The matches of each emission mode, counted.
 //!
-//! These tests verify Varpulis's SASE+ implementation against the formal
-//! semantics from the SASE+ paper (SIGMOD 2008) and SIGMOD 2014 paper on
-//! complexity and optimization. Each test asserts an EXACT match count and
-//! the EXACT bindings, not just `!is_empty()` like older tests.
+//! Each test asserts an EXACT match count and the EXACT bindings, not just
+//! `!is_empty()` like older tests.
 //!
 //! Modes under test:
 //! - **Each** (default): emit one match per Kleene event extension
 //! - **Longest**: emit one consolidated match at the terminator/break
-//! - **Subsets**: enumerate all 2^N - 1 non-empty subsets (paper-correct STAM)
+//! - **Subsets**: enumerate all 2^N - 1 non-empty subsets of what the closure took
 
 use std::sync::Arc;
 
@@ -192,13 +190,13 @@ fn test_longest_kleene_final_emits_when_it_ends() {
 }
 
 // =============================================================================
-// SUBSETS MODE (paper-correct STAM verbose)
+// SUBSETS MODE
 // =============================================================================
 
 #[test]
 fn test_subsets_cardinality_n3() {
-    // SASE+ paper STAM verbose: SEQ(A, B+, C) with 3 Bs produces 2^3 - 1 = 7
-    // matches, one per non-empty subset of {B1, B2, B3}.
+    // SEQ(A, B+, C) with 3 Bs gives 2^3 - 1 = 7 matches, one per non-empty
+    // subset of {B1, B2, B3}.
     let mut engine = SaseEngine::new(seq_a_bplus_c()).with_emission_mode(EmissionMode::Subsets);
 
     engine.process(&make_event("A", vec![]));
@@ -426,31 +424,6 @@ fn test_increasing_pattern_emits_one_per_break() {
         total >= 1,
         "Should produce at least one match for rising-then-break, got {}",
         total
-    );
-}
-
-#[test]
-fn test_paper_query3_subsets_mode() {
-    // SASE+ paper Figure 3 (stocks): SEQ(a, b+ as b, c) under STAM verbose.
-    // The paper explicitly shows that for events e1..e8 the pattern produces
-    // multiple results R1, R2, R3 with different subsets of e2..e7 bound to b.
-    //
-    // We use a simplified version: SEQ(A, B+, C) with 3 Bs → 7 subsets.
-    // (Already covered by test_subsets_cardinality_n3, but kept here as a
-    // direct paper-reference test.)
-    let mut engine = SaseEngine::new(seq_a_bplus_c()).with_emission_mode(EmissionMode::Subsets);
-
-    engine.process(&make_event("A", vec![]));
-    engine.process(&make_event("B", vec![]));
-    engine.process(&make_event("B", vec![]));
-    engine.process(&make_event("B", vec![]));
-    let results = engine.process(&make_event("C", vec![]));
-
-    // Per SASE+ paper §4.2 verbose mode + STAM, 2^3 - 1 = 7 matches
-    assert_eq!(
-        results.len(),
-        7,
-        "SASE+ paper STAM verbose: 7 matches for 3-element Kleene"
     );
 }
 

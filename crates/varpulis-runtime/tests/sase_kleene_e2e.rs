@@ -264,7 +264,7 @@ stream Alert = BruteForce
 }
 
 // =========================================================================
-// A -> all B without terminator — SASE+ STAM emits on each Kleene extension
+// A -> all B without terminator: a match each time the closure takes an event
 // =========================================================================
 
 #[test]

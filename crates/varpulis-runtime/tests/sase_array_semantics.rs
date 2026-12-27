@@ -1,8 +1,8 @@
 //! Array semantics tests for Kleene-bound aliases.
 //!
-//! Tests that `b.LEN`, `b[i]`, `b[i].field`, `first(b)`, `last(b)`, and
-//! `collect(b.field)` all work as documented in the SASE+ paper, where
-//! Kleene-bound variables are sequences/arrays.
+//! A Kleene-bound variable is an array of events, as in the SASE+ paper: tests
+//! of `b.LEN`, `b[i]`, `b[i].field`, `first(b)`, `last(b)` and
+//! `collect(b.field)`.
 #![allow(clippy::needless_raw_string_hashes)]
 #![allow(non_snake_case)]
 

@@ -3,6 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-02-17
 **Amended:** 2026-12-22, the load refuses `.forecast()` (E090) until it is rewritten; the forecasting module this record names, and `active_run_snapshots()`, which it read, are gone
+**Amended:** 2026-12-27, the default selection has its right name, skip-till-next-match, and the references are the papers this record draws on
 **Authors:** Varpulis Team
 
 ## Context
@@ -17,11 +18,11 @@ The core capability of Varpulis is **complex event processing (CEP)**: detecting
 - **Partition-by**: Patterns are tracked independently per key value (e.g., `session_id`)
 - **Cross-event predicates**: A predicate on event B can reference a captured value from event A (`b.price > a.threshold`)
 
-Additionally, the Kleene closure requirement raises a combinatorial challenge: if 100 events of type B match the `all B` Kleene clause between A and C, there are 2^100 - 1 possible B-subsequences to enumerate, each a valid match. This must be handled without exponential memory or time.
+Additionally, the Kleene closure requirement raises a combinatorial challenge: if 100 events of type B match the `all B` Kleene clause between A and C, there are 2^100 - 1 possible B-subsequences, each a match under skip-till-any-match. This must be handled without exponential memory or time.
 
 ## Decision
 
-Varpulis implements the **SASE+** algorithm for pattern matching, as described by Wu, Diao, and Rizvi (SIGMOD 2006), with several extensions specific to Varpulis's needs.
+Varpulis matches patterns as **SASE** (Wu, Diao, and Rizvi, SIGMOD 2006) and **SASE+** (Agrawal, Diao, Gyllstrom, and Immerman, SIGMOD 2008) do, with an NFA that keeps the events each run has taken, and with several extensions specific to Varpulis's needs.
 
 ### Core: NFA-based pattern matching
 
@@ -29,8 +30,11 @@ Each VPL stream with a sequence pattern (using `->`) is compiled to a Non-determ
 
 The `SaseEngine` maintains the set of active runs and the event skip strategy. Varpulis implements:
 
-- **Skip-till-any-match**: a new run can start on any event that matches the first NFA state, without waiting for previous runs to complete. This allows overlapping pattern matches.
-- **Skip-till-next-match**: (configurable) a run advances past events that don't match the current state, rather than requiring contiguous matching events.
+- **Skip-till-next-match** (the default): a new run starts on every event that matches the first NFA state, without waiting for previous runs to complete, so matches can overlap. A run passes over the events that do not fit its step, and takes the next one that does.
+- **One role per event** (`.stnm()`): as the default, and an event that a run takes opens no other run ([ADR-006](006-emission-modes.md)).
+- **Strict contiguity** (`.strict()`): each step takes the very next event that the pattern receives.
+
+Varpulis does not implement the **skip-till-any-match** of the SASE+ paper, under which a run may also leave out an event that fits its step. `.subsets()` gives the subsets of what the closures of a run took, up to the event that the next step takes.
 
 ### Extension 1: Kleene closure with ZDD enumeration
 
@@ -75,7 +79,7 @@ The `negation_info` field on a negation state stores the forbidden event type, t
 
 ### Extension 6: Partition-by
 
-The SASEXT extension stores separate NFA run sets per partition key. When a VPL stream uses `.partition_by(field)`, the `SaseEngine` shards `active_runs` into a `HashMap<PartitionKey, Vec<ActiveRun>>`. Runs in different partitions are completely independent and do not interfere.
+Varpulis stores separate NFA run sets per partition key, as the partitioned stacks of the SASE paper do. When a VPL stream uses `.partition_by(field)`, the `SaseEngine` shards `active_runs` into a `HashMap<PartitionKey, Vec<ActiveRun>>`. Runs in different partitions are completely independent and do not interfere.
 
 ### VPL syntax
 
@@ -128,7 +132,7 @@ Rejected because rule-based engines cannot express temporally-ordered patterns (
 
 ### Positive
 
-- The NFA model maps directly to the formal definitions in the SASE and SASE+ papers, making the implementation verifiable against the academic literature.
+- The NFA model is that of the SASE and SASE+ papers, so what a run does can be checked against their definitions.
 - ZDD-based enumeration makes Kleene patterns tractable for typical burst sizes (up to 20 events). The `MAX_KLEENE_EVENTS` and `MAX_ENUMERATION_RESULTS` safety caps prevent pathological memory consumption.
 - Predicate postponement (SIGMOD 2014 §5.2) allows cross-event predicates to coexist with Kleene accumulation: contiguous predicates prune early during accumulation, inconsistent predicates are deferred to enumeration. This avoids either incorrect early pruning or excessive state accumulation.
 - The NFA structure is inspectable at runtime via `SaseEngine::nfa()`. The PST forecasting module reads the NFA's states and transitions to build a Pattern Markov Chain, enabling pattern completion probability estimates without duplicating pattern structure.
@@ -144,9 +148,10 @@ Rejected because rule-based engines cannot express temporally-ordered patterns (
 
 ## References
 
-- **SASE (SIGMOD 2006)**: Wu, Diao, Rizvi. "High-Performance Complex Event Processing over Streams." ACM SIGMOD, 2006. The foundational paper for the NFA-based SASE algorithm implemented in `sase.rs`.
-- **SASE+ / Postponed Predicates (SIGMOD 2014)**: Mei and Madden. "ZStream: A Cost-based Query Processor for Adaptively Detecting Composite Events." *Related work on predicate classification and postponement for Kleene closures in CEP.*
-- **ZDD (BDD variant)**: Minato, S. "Zero-Suppressed BDDs for Set Manipulation in Combinatorial Problems." DAC 1993. The data structure used for Kleene closure enumeration.
+- **SASE (SIGMOD 2006)**: Eugene Wu, Yanlei Diao, Shariq Rizvi. "High-Performance Complex Event Processing over Streams." pp. 407-418. DOI: [10.1145/1142473.1142520](https://doi.org/10.1145/1142473.1142520). Sequences run by an NFA, negation, and stacks partitioned by a field.
+- **SASE+ (SIGMOD 2008)**: Jagrati Agrawal, Yanlei Diao, Daniel Gyllstrom, Neil Immerman. "Efficient Pattern Matching over Event Streams." pp. 147-160. DOI: [10.1145/1376616.1376634](https://doi.org/10.1145/1376616.1376634). Kleene closure, and the selection strategies (section 2).
+- **Postponed predicates (SIGMOD 2014)**: Haopeng Zhang, Yanlei Diao, Neil Immerman. "On Complexity and Optimization of Expensive Queries in Complex Event Processing." pp. 217-228. DOI: [10.1145/2588555.2593671](https://doi.org/10.1145/2588555.2593671). The classes of predicates on a closure (section 5.2).
+- **ZDD (DAC 1993)**: Shin-ichi Minato. "Zero-Suppressed BDDs for Set Manipulation in Combinatorial Problems." pp. 272-277. DOI: [10.1145/157485.164890](https://doi.org/10.1145/157485.164890).
 - `crates/varpulis-runtime/src/sase.rs` — SASE+ NFA implementation
 - `crates/varpulis-sase/src/kleene.rs`, `completed.rs` — what the closures of a run hold, and the matches made of it one at a time
 - `crates/varpulis-zdd/` — ZDD library, for the shared trends of several queries (`varpulis-runtime`, `zdd_unified/`)

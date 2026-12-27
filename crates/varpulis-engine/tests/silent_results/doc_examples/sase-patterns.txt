@@ -178,7 +178,7 @@ end
 example: -> all LoginFailed where user_id == f.user_id as fails
 says: `.each()` (the default): "emits **5 matches** when `End` arrives, one
   per B: each binds `b` to its own B and holds the closure as it stood at
-  that B"; Skip-Till-Any-Match (the default): "Every event that can start
+  that B"; Skip-Till-Next-Match (the default): "Every event that can start
   the pattern opens a run, including one that an open run also takes";
   Kleene Plus: `all` is "One or more", so the run opened by the last
   failure, and user 2's, give nothing.
@@ -243,7 +243,7 @@ example: stream FailedAttempts = LoginFailed as first
 says: `.each()`: "A closure that ends the pattern (`Start -> all B as b`,
   no step after it) is the case that emits as it grows: one match each time
   it takes a B. Like any step, it skips the Bs its condition refuses [and]
-  the run goes on until its `within` passes"; Skip-Till-Any-Match: each
+  the run goes on until its `within` passes"; Skip-Till-Next-Match: each
   failure also opens a run of its own; Timeout Handling: under `.each()` a
   run that times out "has already emitted one match per event it took".
 events:
@@ -279,7 +279,7 @@ end
 
 example: stream Alert = BruteForce
 says: `.longest()`: "in `BruteForce` every failure can start a run
-  (skip-till-any-match, the default), so three failures then a success give
+  (the default), so three failures then a success give
   two alerts at the success, with `num_fails` 3 and 2, and failures with no
   success give none." User 2's failures have no success.
 events:
@@ -554,7 +554,7 @@ example: stream BruteForceAlerts = LoginFailed as first
 says: Kleene Plus: "A closure that another step follows produces its
   matches when that step arrives, and none if it never does [...];
   `.longest()` brings one per run, carrying the whole closure"; every
-  failure opens a run (Skip-Till-Any-Match). The pattern `BruteForce`,
+  failure opens a run (Skip-Till-Next-Match). The pattern `BruteForce`,
   which no stream reads, emits nothing.
 events:
 @0s LoginFailed { user_id: 1 }
@@ -792,7 +792,7 @@ events:
 @602m Copy { user: 2, file: 600 }
 end
 
-statement: and, a run per event under skip-till-any-match
+statement: and, a run per event under the default
 program:
 pattern Both = A as a and B as b within 1h
 stream S = Both
@@ -1034,7 +1034,7 @@ end
 example: pattern Burst = all A as b within 1m
 ambiguous: Reference Comparisons, "Each `A` adds to the run and emits it
   (`n` is 1, 2, 3), until the minute is out and a new run starts", has one
-  run per minute; Skip-Till-Any-Match, "Every event that can start the
+  run per minute; Skip-Till-Next-Match, "Every event that can start the
   pattern opens a run, including one that an open run also takes" (and
   language-tutorial.md, Kleene Plus: "each failure can start a run"), has
   every A open a run, so three As in a minute give 1, 2, 1, 3, 2, 1.
@@ -1497,7 +1497,7 @@ says: `.each()`: "A closure that ends the pattern [...] emits as it grows:
   condition refuses"; Manual Self-Reference: the predicate "compares each
   new event against the **last captured Kleene event**"; Inline Stream
   Patterns: "A `.where()` that reads [...] `count(b)` [...] filters the
-  match". Every Alert opens a run (Skip-Till-Any-Match). Whether a closure
+  match". Every Alert opens a run (Skip-Till-Next-Match). Whether a closure
   that reads its own alias is "monotonic" and so `.longest()` by default is
   doc ambiguity 18: the input ends the escalation with a fall, so both modes
   give the same one alert (at the 4 under `.each()`, at the fall under
@@ -1558,12 +1558,12 @@ example: -> NOT Exactly_This_Type
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits (When to Use Which).
 
-statement: skip-till-any-match, A -> B over A1, B1, A2, B2
+statement: the default, A -> B over A1, B1, A2, B2
 program:
 stream S = A as a -> B as b
     .within(1h)
     .emit(a: a.id, b: b.id)
-says: Event Selection Strategies, Skip-Till-Any-Match: "Given events: A1,
+says: Event Selection Strategies, Skip-Till-Next-Match: "Given events: A1,
   B1, A2, B2 / Pattern: A -> B / Matches: (A1, B1), (A2, B2) / B2 does not
   also complete (A1, B2): that run closed with B1".
 events:
@@ -1575,13 +1575,13 @@ events:
 => S { a: "a2", b: "b2" }
 end
 
-statement: skip-till-any-match, A -> B over A1, A2, B1
+statement: the default, A -> B over A1, A2, B1
 program:
 stream S = A as a -> B as b
     .within(1h)
     .emit(a: a.id, b: b.id)
-says: Skip-Till-Any-Match: "Given events: A1, A2, B1 / Matches: (A1, B1),
-  (A2, B1)"; `.stam()`: "With events `Login1, Login2, Transaction1`, you get
+says: Skip-Till-Next-Match: "Given events: A1, A2, B1 / Matches: (A1, B1),
+  (A2, B1)"; The default: "With events `Login1, Login2, Transaction1`, you get
   **two matches**".
 events:
 @0s A { id: "a1" }
@@ -1591,14 +1591,29 @@ expect:
 S { a: "a1", b: "b1" }
 S { a: "a2", b: "b1" }
 
-statement: skip-till-next-match, A -> B over A1, A2, B1
+statement: the default, A -> B over A1, B1, B2
+program:
+stream S = A as a -> B as b
+    .within(1h)
+    .emit(a: a.id, b: b.id)
+says: Skip-Till-Next-Match: "Given events: A1, B1, B2 / Matches: (A1, B1)";
+  The default: "a run never leaves out an event that fits to wait for a later
+  one".
+events:
+@0s A { id: "a1" }
+@1s B { id: "b1" }
+@2s B { id: "b2" }
+expect:
+S { a: "a1", b: "b1" }
+
+statement: one role per event, A -> B over A1, A2, B1
 program:
 stream S = A as a -> B as b
     .within(1h)
     .stnm()
     .emit(a: a.id, b: b.id)
-says: Skip-Till-Next-Match: "Given events: A1, A2, B1 / Pattern: A -> B
-  (stnm) / Matches: (A1, B1), (A2, B1): both runs were open, and both take
+says: One Role per Event: "Given events: A1, A2, B1 / Pattern: A -> B,
+  with .stnm() / Matches: (A1, B1), (A2, B1): both runs were open, and both take
   B1".
 events:
 @0s A { id: "a1" }

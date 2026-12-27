@@ -22,7 +22,7 @@ says: "It fires when: 1. A network connection to port 445 is observed 2.
   (`PSEXESVC.exe`)" and starts it "via SCM" (Variant 3). So on each target
   `services.exe` starts PSEXESVC.exe, which starts cmd.exe: the run closes
   with the first of the two
-  (guides/sase-patterns.md, Skip-Till-Any-Match: "A run that has completed
+  (guides/sase-patterns.md, Skip-Till-Next-Match: "A run that has completed
   is closed").
 events:
 @0s SysmonNetworkConnect { Hostname: "WS01", DestinationIp: "10.0.0.10", DestinationPort: 445 }

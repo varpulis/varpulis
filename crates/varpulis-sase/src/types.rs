@@ -156,14 +156,22 @@ pub struct StackEntry {
     pub timestamp: Timestamp,
 }
 
-/// Event selection strategy
+/// Event selection strategy: which events open a run, and which a run takes.
+///
+/// The names of the first two are not those of the SASE+ paper (SIGMOD 2008,
+/// section 2): both take the next event that fits each step, which the paper
+/// calls skip-till-next-match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionStrategy {
-    /// Skip-till-any-match: most permissive, can skip irrelevant events
+    /// The default (`.stam()` in VPL): every event that can start the pattern
+    /// opens a run, and each step takes the next event that fits it. A run
+    /// never leaves out an event that fits, so this is not the paper's
+    /// skip-till-any-match.
     SkipTillAnyMatch,
-    /// Skip-till-next-match: contiguous matching for Kleene
+    /// `.stnm()`: as the default, and an event that a run takes, to extend or
+    /// to complete it, opens no other run.
     SkipTillNextMatch,
-    /// Strict contiguous: no skipping allowed
+    /// `.strict()`: each step takes the very next event the pattern receives.
     StrictContiguous,
 }
 
@@ -174,8 +182,8 @@ pub enum SelectionStrategy {
 /// each completed run produces.
 ///
 /// Default is `Each` for all Kleene patterns. Use `.longest()` for an
-/// aggregate-style emit-once-at-completion, or `.subsets()` for the
-/// paper-correct STAM verbose enumeration.
+/// aggregate-style emit-once-at-completion, or `.subsets()` for one match per
+/// subset of what the closures took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmissionMode {
     /// Emit on every Kleene event extension (linear in Kleene size).
@@ -186,7 +194,7 @@ pub enum EmissionMode {
     /// `.decreasing()` (monotonic) patterns.
     Longest,
     /// Emit one match per non-empty subset of the Kleene capture
-    /// (2^N − 1 matches). Paper-correct STAM verbose mode.
+    /// (2^N − 1 matches).
     /// Capped at `MAX_ENUMERATION_RESULTS` for safety.
     Subsets,
 }

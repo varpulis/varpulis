@@ -983,9 +983,10 @@ pub enum StreamOp {
 pub enum SelectionMode {
     /// Strict contiguity — events must be adjacent in the stream
     Strict,
-    /// Skip-till-next-match — one maximal non-overlapping match per anchor
+    /// As the default, and an event that a run takes opens no other run
     Stnm,
-    /// Skip-till-any-match — overlapping runs from every anchor (paper-correct)
+    /// The default, written out: every event that can start opens a run, and
+    /// each step takes the next event that fits it
     Stam,
 }
 
@@ -997,7 +998,7 @@ pub enum EmissionMode {
     Each,
     /// Emit once with the longest captured sequence (default for `.increasing()`/`.decreasing()`)
     Longest,
-    /// Emit one match per non-empty subset of the Kleene capture (paper-correct STAM verbose)
+    /// Emit one match per non-empty subset of the Kleene capture
     Subsets,
 }
 

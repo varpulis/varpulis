@@ -11,7 +11,7 @@ says: Detection Mode: "Without `.trend_aggregate()`, the engine runs the
   SASE+ NFA. Each complete pattern match produces an output event";
   sase-patterns.md, Kleene Plus: "A closure that another step follows
   produces its matches when that step arrives, and none if it never does";
-  Skip-Till-Any-Match: every failure opens a run; Per-Transition Constraints:
+  Skip-Till-Next-Match: every failure opens a run; Per-Transition Constraints:
   the `within` is "counted from its first event"; syntax.md: "`timestamp`
   reads it, in epoch milliseconds". u1's run from 10s holds one failure in
   its closure, so `.each()`, `.longest()` and `.subsets()` all give it one

@@ -81,9 +81,9 @@ pub struct SaseEngine {
     max_runs: usize,
     /// Event selection strategy
     strategy: SelectionStrategy,
-    /// Partition-by field (SASEXT optimization)
+    /// Partition-by field: the runs are kept apart by its value
     partition_by: Option<String>,
-    /// Partitioned runs for SASEXT. IDX-03: each partition may file its
+    /// The runs of each partition. IDX-03: each partition may file its
     /// waiting runs in its own predicate index (`Partition`).
     pub partitioned_runs: FxHashMap<PartitionKey, Partition>,
     /// The event-time deadlines the partitioned runs hold, each with its
@@ -3347,7 +3347,7 @@ impl SaseEngine {
         self.max_runs = max;
     }
 
-    /// Set the event selection strategy (skip-till-any-match, etc.).
+    /// Set the event selection strategy.
     pub fn with_strategy(mut self, strategy: SelectionStrategy) -> Self {
         self.strategy = strategy;
         self
@@ -3398,7 +3398,7 @@ impl SaseEngine {
         &mut self.nfa
     }
 
-    /// Enable SASEXT partition optimization
+    /// Keep the runs apart by the value of a field
     pub fn with_partition_by(mut self, field: String) -> Self {
         self.release_run_index();
         self.partition_by = Some(field);
@@ -5607,10 +5607,9 @@ impl SaseEngine {
         self.nfa.states[state_id].timeout
     }
 
-    /// Start a run for `event` unless, under skip-till-next-match, a run
-    /// already took it: `.stnm()` promises that an event participates in at
-    /// most one match: under it, four failed logins and a success make one
-    /// alert, not one per failure.
+    /// Start a run for `event` unless, under `.stnm()`, a run already took it:
+    /// four failed logins and a success then make one alert, not one per
+    /// failure.
     fn try_start_run_after(
         &self,
         event: SharedEvent,
@@ -5624,7 +5623,7 @@ impl SaseEngine {
     }
 
     /// Whether an event opens a run when a run has taken it (`consumed`):
-    /// not under skip-till-next-match.
+    /// not under `.stnm()`.
     fn opens_after(&self, consumed: bool) -> bool {
         !(consumed && self.strategy == SelectionStrategy::SkipTillNextMatch)
     }
