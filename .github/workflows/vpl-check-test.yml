@@ -135,7 +135,7 @@ jobs:
         with:
           repository: varpulis/pySigma-backend-varpulis
           ref: b3e1089fad8ad8c69e2c42c18a4cafbea1c15765
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v8
