@@ -3601,10 +3601,12 @@ stream Out = P{tail}
     }
 }
 
-/// An alternative of an `or` that goes on past its first step is a run of its
-/// own, which the cap counts: it makes room as a start does.
+/// An alternative of an `or` that goes on past its first step is a run of its own, which
+/// the cap counts. At the cap it takes the place of a run that nothing can complete any
+/// more. With none, it takes that of its run, which waits for the other alternatives no
+/// longer: that counts as a dropped run.
 #[test]
-fn an_alternative_makes_room_at_the_cap() {
+fn an_alternative_takes_a_place_at_the_cap() {
     let vpl = "pattern P = A as a
     -> (B where k == a.k as b or (D where k == a.k as d -> E where k == a.k as e))
     within 10s
@@ -3612,14 +3614,21 @@ fn an_alternative_makes_room_at_the_cap() {
 stream Out = P
     .emit(k: a.k)
 ";
-    let mut lines = "@0s B { k: 99 }\n@0s D { k: 99 }\n@0s E { k: 99 }\n".to_string();
-    for k in 0..4 {
-        lines += &format!("@{}s A {{ k: {k} }}\n", 50 + k);
+    let others = |at: i64| ["B", "D", "E"].map(|ty| format!("@{at}s {ty} {{ k: 99 }}\n")).concat();
+    // The other sources have been read past the end of the first four, or not.
+    for (read, by_b, dropped) in [(100, true, 0), (54, false, 1)] {
+        let mut lines = others(0);
+        for k in 0..4 {
+            lines += &format!("@{}s A {{ k: {k} }}\n", 50 + k);
+        }
+        lines += &others(read);
+        lines += "@150s A { k: 100 }\n@151s A { k: 101 }\n@152s D { k: 100 }\n";
+        lines += "@153s B { k: 100 }\n@154s E { k: 100 }\n";
+        let (given, losses) = given_at_most(Some(4), vpl, &lines, "Out");
+        let at = if by_b { 153 } else { 154 };
+        assert_eq!(given, [format!("{at}: Out k=100 @{at}")], "read to {read} s");
+        assert_eq!(losses.runs_dropped, dropped, "read to {read} s");
     }
-    lines += "@150s A { k: 100 }\n@151s A { k: 101 }\n@152s D { k: 100 }\n@153s B { k: 100 }\n";
-    let (given, losses) = given_at_most(Some(4), vpl, &lines, "Out");
-    assert_eq!(given, ["153: Out k=100 @153"]);
-    assert_eq!(losses.runs_dropped, 0);
 }
 
 /// At the cap, the runs that make room are past their end and wait for a step:
