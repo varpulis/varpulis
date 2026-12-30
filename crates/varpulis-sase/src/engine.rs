@@ -465,26 +465,20 @@ impl OrPass {
             let same = move |l: &&OrLeft| l.seq == all[at].seq;
             all[at..].iter().take_while(same).map(|l| l.rank)
         };
-        let mut winners: Vec<usize> = Vec::new();
-        for (at, left) in all.iter().enumerate() {
-            let same_or = |w: &OrLeft| (w.family, w.group) == (left.family, left.group);
-            match (winners.iter_mut()).find(|w| same_or(&all[**w])) {
-                Some(w) => {
-                    let by_seq = left.seq.cmp(&all[*w].seq);
-                    if ranks(at).cmp(ranks(*w)).then(by_seq).is_lt() {
-                        *w = at;
-                    }
-                }
-                None => winners.push(at),
-            }
-        }
-        let winners: Vec<OrLeft> = winners.into_iter().map(|at| all[at]).collect();
-        let losers: Vec<u64> = self
-            .left
-            .iter()
-            .filter(|l| !winners.contains(l))
-            .map(|l| l.seq)
-            .collect();
+        // The first of each `or`, in the order of the `or`s: many can be left at once.
+        let or = |left: &OrLeft| (left.family, left.group);
+        let mut winners: Vec<usize> = (0..all.len()).collect();
+        winners.sort_unstable_by(|&one, &other| {
+            let by_seq = || all[one].seq.cmp(&all[other].seq);
+            let in_the_or = || ranks(one).cmp(ranks(other)).then_with(by_seq);
+            or(&all[one]).cmp(&or(&all[other])).then_with(in_the_or)
+        });
+        winners.dedup_by_key(|at| or(&all[*at]));
+        let wins = |left: &OrLeft| {
+            let of_the_or = winners.binary_search_by_key(&or(left), |&at| or(&all[at]));
+            of_the_or.is_ok_and(|at| all[winners[at]].seq == left.seq)
+        };
+        let losers: Vec<u64> = (all.iter().filter(|l| !wins(l))).map(|l| l.seq).collect();
         for run in runs.iter_mut() {
             run.others_left(nfa, &self.left);
             run.invalidated |= losers.contains(&run.seq);
@@ -6552,6 +6546,57 @@ mod tests {
         assert!(engine.process(&ev("B")).is_empty());
         assert_eq!(engine.runs.len(), 2, "the run forked into B again");
         assert_eq!(engine.process(&ev("C")).len(), 1);
+    }
+
+    /// Of the runs that leave one `or` at one event, the one in the leftmost
+    /// alternative wins, those of the `or`s inside it told apart by these, then the
+    /// one created first: the others lose, in whichever order they are noted.
+    #[test]
+    fn one_run_wins_each_or_that_is_left() {
+        let mut drawn = 1_u64;
+        let mut below = |most: u64| {
+            drawn = drawn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (drawn >> 33) % most
+        };
+        let mut lost = 0;
+        for _ in 0..500 {
+            // Each run leaves the `or` of its family, and one inside it or not.
+            let mut runs: Vec<Vec<OrLeft>> = Vec::new();
+            for seq in 0..1 + below(8) {
+                let (family, inside) = (below(3), below(2));
+                let or = |group: u64, rank: u64| OrLeft {
+                    family,
+                    group: group as usize,
+                    seq,
+                    rank: rank as usize,
+                };
+                runs.push((0..=inside).map(|group| or(group, below(2))).collect());
+            }
+            let place = below(runs.len() as u64) as usize;
+            runs.rotate_left(place);
+            let ranks = |of: &[OrLeft]| of.iter().map(|l| l.rank).collect::<Vec<_>>();
+            let beaten = |(at, left): (usize, &OrLeft)| {
+                let of = |run: &Vec<OrLeft>, from: usize| (ranks(&run[from..]), run[0].seq);
+                let same = |l: &OrLeft| (l.family, l.group) == (left.family, left.group);
+                let one = |run: &&Vec<OrLeft>| run[0].seq == left.seq;
+                let own = of(runs.iter().find(one).unwrap(), at);
+                let there = |run: &Vec<OrLeft>| run.iter().position(same).map(|at| of(run, at));
+                runs.iter().filter_map(there).any(|other| other < own)
+            };
+            let each = |run: &Vec<OrLeft>| run.clone().into_iter().enumerate();
+            let all: Vec<(usize, OrLeft)> = runs.iter().flat_map(each).collect();
+            let expected = all.iter().filter(|(at, left)| beaten((*at, left)));
+            let expected: Vec<u64> = expected.map(|(_, left)| left.seq).collect();
+            let mut pass = OrPass {
+                left: all.iter().map(|&(_, left)| left).collect(),
+                ..OrPass::default()
+            };
+            assert_eq!(pass.settle(&Nfa::new(), &mut []), expected, "{runs:?}");
+            lost += expected.len();
+        }
+        assert!(lost > 500, "{lost} lost");
     }
 
     /// A base moves in place where the pattern starts with single steps
