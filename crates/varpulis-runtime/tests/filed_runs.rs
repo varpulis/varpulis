@@ -7,7 +7,8 @@
 //! At times both are saved: the snapshots are the same, and each goes on in the
 //! other's place.
 //!
-//! `VARPULIS_CASES=<how many>` draws more patterns, `VARPULIS_SEED=<from>` others.
+//! `VARPULIS_CASES=<how many>` draws more patterns (`VARPULIS_FLOODS`, more of those
+//! that are flooded), `VARPULIS_SEED=<from>` others.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use varpulis_runtime::persistence::{shared_events, EventList};
 use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 use varpulis_sase::{
     BackpressureStrategy, CompareOp, HeldAhead, MatchResult, Predicate, SaseEngine, SasePattern,
-    SelectionStrategy, StepClocks,
+    SelectionStrategy, StepClocks, INDEX_BY_TYPE_OFF_RUNS, INDEX_BY_TYPE_ON_RUNS,
 };
 
 /// xorshift64*: deterministic, no dependency.
@@ -431,16 +432,33 @@ fn number(name: &str, or: u64) -> u64 {
     std::env::var(name).map_or(or, |text| text.parse().expect("a number"))
 }
 
-#[test]
-fn a_pattern_gives_the_same_however_its_runs_are_filed() {
-    let from = number("VARPULIS_SEED", 1);
-    let (mut matches, mut filed_in_an_and, mut filed_at_a_step) = (0, 0, 0);
-    let (mut snapshots, mut out_of_order, mut made_room) = (0, 0, 0);
-    for seed in from..from + number("VARPULIS_CASES", 1_500) {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let program = Program::draw(&mut rng);
-        let events = stream(&mut rng, 70);
-        let filed = (!rng.once_in(5)).then_some(true);
+/// What the comparisons of a test have seen.
+#[derive(Default)]
+struct Seen {
+    matches: usize,
+    filed_in_an_and: usize,
+    filed_at_a_step: usize,
+    snapshots: usize,
+    /// Times that as many runs as the mark, then fewer than the one to go back
+    /// under, were filed or listed.
+    many_then_few: usize,
+    out_of_order: u64,
+    made_room: u64,
+}
+
+impl Seen {
+    /// Read `events` with an engine that files no run and one that files as `filed`
+    /// says, and hold each to the other after each event, saving both once in
+    /// `saves` events.
+    fn compare(
+        &mut self,
+        seed: u64,
+        rng: &mut Rng,
+        program: &Program,
+        events: &[Arc<Event>],
+        filed: Option<bool>,
+        saves: u64,
+    ) {
         let mut one = Host {
             engine: program.engine(Some(false)),
             clocks: HashMap::new(),
@@ -449,36 +467,124 @@ fn a_pattern_gives_the_same_however_its_runs_are_filed() {
             engine: program.engine(filed),
             clocks: HashMap::new(),
         };
+        let mut many = false;
         let said = |at: i64| format!("seed {seed}, event {at}, {:?}", program.pattern);
-        for (at, event) in (0..).zip(&events) {
+        for (at, event) in (0..).zip(events) {
             let (expected, given) = (one.feed(event), other.feed(event));
             assert_eq!(given, expected, "{}", said(at));
             assert_eq!(other.counts(), one.counts(), "{}", said(at));
-            matches += expected.len();
+            self.matches += expected.len();
             for run in other.engine.parked_runs() {
                 match run.and_state {
-                    Some(_) => filed_in_an_and += 1,
-                    None => filed_at_a_step += 1,
+                    Some(_) => self.filed_in_an_and += 1,
+                    None => self.filed_at_a_step += 1,
                 }
             }
-            if rng.once_in(40) {
-                let (saved, again) = one.restored(&program, filed);
-                let (as_saved, others) = other.restored(&program, Some(false));
+            let open = other.engine.extended_stats().active_runs;
+            if open >= INDEX_BY_TYPE_ON_RUNS && other.engine.parked_run_count() > 0 {
+                many = true;
+            } else if many && open < INDEX_BY_TYPE_OFF_RUNS {
+                many = false;
+                self.many_then_few += 1;
+            }
+            if rng.once_in(saves) {
+                let (saved, again) = one.restored(program, filed);
+                let (as_saved, others) = other.restored(program, Some(false));
                 assert_eq!(as_saved, saved, "{}", said(at));
                 (one, other) = (others, again);
-                snapshots += 1;
+                self.snapshots += 1;
             }
         }
-        out_of_order += one.engine.total_steps_out_of_order;
+        self.out_of_order += one.engine.total_steps_out_of_order;
         let stats = one.engine.extended_stats();
-        made_room += stats.total_runs_evicted + stats.total_runs_dropped;
+        self.made_room += stats.total_runs_evicted + stats.total_runs_dropped;
     }
-    println!(
-        "{matches} matches, {snapshots} snapshots, runs filed after the events: \
-         {filed_in_an_and} in an `and`, {filed_at_a_step} at a step; \
-         {out_of_order} events out of order, {made_room} runs made room"
-    );
-    let seen = [matches, filed_in_an_and, filed_at_a_step, snapshots];
-    assert!(seen.iter().all(|&seen| seen > 0), "{seen:?}");
-    assert!(out_of_order > 0 && made_room > 0);
+
+    fn print(&self) {
+        println!(
+            "{} matches, {} snapshots, runs filed after the events: {} in an `and`, {} at a \
+             step; {} times many runs then few; {} events out of order, {} runs made room",
+            self.matches,
+            self.snapshots,
+            self.filed_in_an_and,
+            self.filed_at_a_step,
+            self.many_then_few,
+            self.out_of_order,
+            self.made_room
+        );
+        let seen = [self.matches, self.filed_in_an_and, self.filed_at_a_step];
+        assert!(seen.iter().all(|&seen| seen > 0), "{seen:?}");
+        assert!(self.snapshots > 0 && self.out_of_order > 0 && self.made_room > 0);
+    }
+}
+
+#[test]
+fn a_pattern_gives_the_same_however_its_runs_are_filed() {
+    let from = number("VARPULIS_SEED", 1);
+    let mut seen = Seen::default();
+    for seed in from..from + number("VARPULIS_CASES", 1_500) {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let program = Program::draw(&mut rng);
+        let events = stream(&mut rng, 70);
+        let filed = (!rng.once_in(5)).then_some(true);
+        seen.compare(seed, &mut rng, &program, &events, filed, 40);
+    }
+    seen.print();
+}
+
+/// Four floods of one type each, which open many runs, each followed by a few
+/// events of all types and then, one time in four excepted, by a silence longer
+/// than any `within`.
+fn floods(rng: &mut Rng) -> Vec<Arc<Event>> {
+    let mut events = Vec::new();
+    let mut now = 1_700_000_000_000;
+    let mut id = 0;
+    for _ in 0..4 {
+        let flood = rng.of(&TYPES);
+        let (many, few) = (100 + rng.below(120), 5 + rng.below(20));
+        for nth in 0..many + few {
+            now += rng.below(30) as i64;
+            let ty = if nth < many && !rng.once_in(40) {
+                flood
+            } else {
+                rng.of(&ALL)
+            };
+            let mut at = now;
+            if rng.once_in(30) {
+                at -= rng.below(3_000) as i64;
+            }
+            let mut event = Event::new(ty)
+                .with_field("id", Value::Int(id))
+                .with_field("p", Value::Int(rng.below(2) as i64));
+            for (field, values) in [("k", 40), ("v", 6)] {
+                if !rng.once_in(50) {
+                    event = event.with_field(field, Value::Int(rng.below(values) as i64));
+                }
+            }
+            event.timestamp = DateTime::from_timestamp_millis(at).unwrap();
+            events.push(Arc::new(event));
+            id += 1;
+        }
+        if !rng.once_in(4) {
+            now += 60_000;
+        }
+    }
+    events
+}
+
+/// The same where the engine decides by itself, from the runs it holds, whether
+/// to file them: they are many, then few, several times in one stream.
+#[test]
+fn a_pattern_gives_the_same_as_its_runs_grow_many_and_few() {
+    let from = number("VARPULIS_SEED", 1);
+    let mut seen = Seen::default();
+    for seed in from..from + number("VARPULIS_FLOODS", 50) {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut program = Program::draw(&mut rng);
+        program.most = rng.of(&[150, 300]);
+        let events = floods(&mut rng);
+        seen.compare(seed, &mut rng, &program, &events, None, 100);
+    }
+    seen.print();
+    assert!(seen.many_then_few > 0);
 }
