@@ -9,14 +9,15 @@
 //! Each case here runs with the index of the open runs always on, never on and in its
 //! default, partitioned by a field and not: the matches are the same, in the same order.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use varpulis_core::{Event, Value};
 use varpulis_sase::{
-    BackpressureStrategy, CompareOp, EmissionMode, MatchResult, PatternBuilder as P, Predicate,
-    SaseEngine, SasePattern, SelectionStrategy,
+    BackpressureStrategy, CompareOp, EmissionMode, HeldAhead, MatchResult, PatternBuilder as P,
+    Predicate, SaseEngine, SasePattern, SelectionStrategy, StepClocks,
 };
 
 /// The events of `text`, a second apart from 1 s on: `B2:3@5` is of type `B` and called
@@ -547,6 +548,72 @@ fn at_the_bound_a_run_takes_the_event_itself() {
         "A1 A2 B1 B2",
         &["b1: a1b1", "b2: a1b2"],
     );
+}
+
+/// An engine that knows the clock of each type, the latest time read of it: a run past its
+/// end waits on for the types that it needs, where they lag.
+struct Lagging {
+    engine: SaseEngine,
+    clocks: HashMap<String, DateTime<Utc>>,
+}
+
+impl Lagging {
+    fn new(mut engine: SaseEngine) -> Self {
+        engine.follow_host_clock();
+        engine.follow_step_clocks(&HeldAhead::default());
+        Self {
+            engine,
+            clocks: HashMap::new(),
+        }
+    }
+
+    /// What the engine gives for `event`.
+    fn give(&mut self, event: Event) -> Vec<String> {
+        let clock = self.clocks.entry(event.event_type.to_string());
+        let clock = clock.or_insert(event.timestamp);
+        *clock = event.timestamp.max(*clock);
+        let steps = self.engine.asked_types().to_vec();
+        let of = |step: usize| self.clocks.get(&*steps[step]).copied();
+        let clocks = StepClocks::new(&of);
+        let found = self.engine.process_shared_by(Arc::new(event), &clocks);
+        found.map(|found| shown(&found)).collect()
+    }
+}
+
+/// At the bound, a run that waits past its end for a type that lags goes on with the event
+/// itself too: each match that the sequence gives without the word is there.
+#[test]
+fn at_the_bound_a_run_past_its_end_takes_the_event_itself() {
+    let logons = "A1@10 A2@11 A3@12 A4@13 A5@14 A6@15 A7@16 A8@100 A9@101";
+    // The sources of B and C are read ninety seconds behind that of A.
+    let behind = "B1@7 C1@7 B2@8 C2@8 B3@17 C3@18 B4@19 C4@20";
+    let text = format!("{logons} {behind}");
+    let pattern = |step| {
+        P::within(
+            P::seq(vec![on("A"), step, on("C")]),
+            Duration::from_secs(10),
+        )
+    };
+    for max in 2..=40 {
+        let all = |step: SasePattern| -> Vec<(String, Vec<String>)> {
+            let engines = engines(&pattern(step)).into_iter();
+            let play = |(which, engine): (String, SaseEngine)| {
+                let mut engine = Lagging::new(engine.with_max_runs(max));
+                let found = events(&text)
+                    .into_iter()
+                    .flat_map(|event| engine.give(event));
+                (which, found.collect())
+            };
+            engines.map(play).collect()
+        };
+        for ((which, with), (_, without)) in all(each(on("B"))).into_iter().zip(all(on("B"))) {
+            let missing: Vec<_> = without.iter().filter(|m| !with.contains(m)).collect();
+            assert!(
+                missing.is_empty() && !(max > 8 && without.is_empty()),
+                "{which}, {max} runs: {missing:?} missing of {without:?} in {with:?}"
+            );
+        }
+    }
 }
 
 /// Under `.latest()`, of the matches that one event completes, that of the run that began

@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use chrono::{DateTime, Utc};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashSet, FxHasher};
 use varpulis_core::{Event, PartitionKey};
 
 use super::advance::OrLeft;
@@ -518,6 +518,14 @@ impl KeptRuns {
         kept.run
     }
 
+    /// Those of the runs numbered `seqs` that are here leave.
+    pub(crate) fn take_numbered(&mut self, seqs: &FxHashSet<u64>) -> Vec<Run> {
+        let turns = self.turns.iter().enumerate();
+        let those = turns.filter(|(_, turn)| **turn != NO_RUN && seqs.contains(&(**turn as u64)));
+        let those: Vec<Slot> = those.map(|(slot, _)| slot as Slot).collect();
+        those.into_iter().map(|slot| self.remove(slot)).collect()
+    }
+
     /// No run is kept any more. The room of a few stays.
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
@@ -646,12 +654,13 @@ impl KeptRuns {
     }
 
     /// Make room under a bound of `most` runs ([`Room`]). Those at a state that end
-    /// at `awaited_from` it or later are awaited; of the others, some are `over`.
-    /// Returns the runs that left.
+    /// at `awaited_from` it or later are awaited, as those that `stays` holds by their
+    /// numbers are; of the others, some are `over`. Returns the runs that left.
     pub(crate) fn make_room(
         &mut self,
         awaited_from: impl Fn(usize) -> DateTime<Utc>,
         over: impl Fn(&Run) -> bool,
+        stays: impl Fn(u64) -> bool,
         most: usize,
     ) -> Vec<Run> {
         self.asked = true;
@@ -665,6 +674,9 @@ impl KeptRuns {
         for state in 0..states {
             let awaited = (state, turn(instant(awaited_from(state)), 0), 0);
             for &(_, turn, slot) in by_turn.range((state, 0, 0)..awaited) {
+                if stays(turn as u64) {
+                    continue;
+                }
                 room.count(turn, over(&self.kept(slot).run), slot as usize);
             }
         }
@@ -999,7 +1011,7 @@ mod tests {
         assert_eq!(to_the_next(&mut kept), FEW);
         kept.sort_out(None, none);
         assert_eq!(to_the_next(&mut kept), 25);
-        assert_eq!(kept.make_room(never, none, 100).len(), 12);
+        assert_eq!(kept.make_room(never, none, |_| false, 100).len(), 12);
         assert_eq!(kept.len(), 88);
         assert_eq!(to_the_next(&mut kept), 22);
         kept.sort_out(Some(at(99)), |run| end_of(run) < 99);
@@ -1026,26 +1038,26 @@ mod tests {
         };
         let odd = |run: &Run| end_of(run) % 2 == 1;
         let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
-        assert_eq!(kept.make_room(never, odd, 24).len(), 4);
+        assert_eq!(kept.make_room(never, odd, |_| false, 24).len(), 4);
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
-        assert_eq!(kept.make_room(never, odd, 24).len(), 1);
+        assert_eq!(kept.make_room(never, odd, |_| false, 24).len(), 1);
         assert_eq!(ends(&kept), [4, 6, 8], "none was");
         let mut many = filled(&[24, 22, 20, 18, 17, 16, 14, 12, 10, 8, 6, 4, 2, 0, 26, 28]);
-        assert_eq!(many.make_room(never, odd, 24).len(), 2);
+        assert_eq!(many.make_room(never, odd, |_| false, 24).len(), 2);
         assert_eq!(ends(&many)[..2], [2, 4], "one was, and one more leaves");
-        assert_eq!(kept.make_room(never, none, 1).len(), 2);
+        assert_eq!(kept.make_room(never, none, |_| false, 1).len(), 2);
         assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
         let mut kept = filled(&[5; 9]);
         let mut seqs: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         seqs.sort_unstable();
-        assert_eq!(kept.make_room(never, none, 9).len(), 1);
+        assert_eq!(kept.make_room(never, none, |_| false, 9).len(), 1);
         let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         left.sort_unstable();
         assert_eq!(left, seqs[1..]);
-        assert_eq!(kept.make_room(never, none, 0).len(), 8);
-        assert!(kept.is_empty() && kept.make_room(never, none, 0).is_empty());
+        assert_eq!(kept.make_room(never, none, |_| false, 0).len(), 8);
+        assert!(kept.is_empty() && kept.make_room(never, none, |_| false, 0).is_empty());
     }
 
     /// At each state the runs are awaited from an end of its own on. They stay:
@@ -1069,12 +1081,15 @@ mod tests {
             ends.sort_unstable();
             ends
         };
-        assert!(kept.make_room(from(0, 100), none, 40).is_empty());
-        assert_eq!(left(kept.make_room(from(16, 100), none, 40)), [0, 1]);
-        assert_eq!(left(kept.make_room(from(4, 103), none, 40)), [2]);
+        assert!(kept.make_room(from(0, 100), none, |_| false, 40).is_empty());
+        assert_eq!(
+            left(kept.make_room(from(16, 100), none, |_| false, 40)),
+            [0, 1]
+        );
+        assert_eq!(left(kept.make_room(from(4, 103), none, |_| false, 40)), [2]);
         let over = |run: &Run| end_of(run) > 99;
         assert_eq!(
-            left(kept.make_room(from(5, 103), over, 40)),
+            left(kept.make_room(from(5, 103), over, |_| false, 40)),
             [100, 101, 102]
         );
         assert_eq!(kept.len(), 34);
@@ -1086,10 +1101,10 @@ mod tests {
         kept.run_mut(moved).current_state = for_c;
         assert_eq!(end_of(&kept.remove(moved)), 3);
         kept.insert(waiting(&nfa, 1, 1), None);
-        assert_eq!(left(kept.make_room(from(5, 103), none, 40)), [1]);
-        assert_eq!(left(kept.make_room(from(5, 103), none, 32)), [4]);
+        assert_eq!(left(kept.make_room(from(5, 103), none, |_| false, 40)), [1]);
+        assert_eq!(left(kept.make_room(from(5, 103), none, |_| false, 32)), [4]);
         assert!(
-            kept.make_room(from(5, 103), none, 1).is_empty(),
+            kept.make_room(from(5, 103), none, |_| false, 1).is_empty(),
             "each is awaited"
         );
     }
