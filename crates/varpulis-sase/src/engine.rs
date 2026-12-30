@@ -5171,6 +5171,7 @@ impl SaseEngine {
                 {
                     continue;
                 }
+                // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
                 if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
                 {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
@@ -5666,6 +5667,7 @@ impl SaseEngine {
             {
                 continue;
             }
+            // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
             if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 hidden = hidden
                     || could_take(
