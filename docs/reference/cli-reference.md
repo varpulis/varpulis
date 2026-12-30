@@ -227,4 +227,6 @@ the line has:
 4. the clock.
 
 So a file of events that carry their time needs no `BATCH`, and an event
-without one, in either form, is at the time of the event before it.
+without one, in either form, is at the time of the event before it. At its end,
+`simulate` says on stderr how many events of JSON lines took that time for having
+none of those fields.

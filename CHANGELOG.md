@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
   install. `--state <file>` keeps what is open from one run to the next
   ([reference](docs/reference/cli-reference.md)).
+- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
+  have none of the fields a time is read from, and what time they took.
 - `Program::read_json_at` in `varpulis-engine`: an event read from a payload
   that names its own type, or takes the one the host gives, with the time it
   came.

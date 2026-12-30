@@ -19,6 +19,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::engine::{PROGRAM_LOG_TARGET, VALIDATOR_LOG_TARGET};
+use varpulis_runtime::event_file::TIME_FIELDS;
 use varpulis_runtime::{LossCounters, StreamingEventReader};
 
 mod run;
@@ -152,6 +153,18 @@ fn say_losses(losses: &LossCounters) {
     }
 }
 
+/// Say on stderr how many of the `fed` events had no time to be read.
+fn say_without_time(n: u64, fed: usize) {
+    if n > 0 {
+        let fields = TIME_FIELDS.join(", ");
+        let _ = writeln!(
+            io::stderr(),
+            "events without a time: {n} of {fed} (none of the fields read for one: {fields}). \
+             Each took the time of the line before it, 1970-01-01 until a line gives one"
+        );
+    }
+}
+
 fn command() -> Result<(), String> {
     log_to_stderr();
     match Cli::parse().command {
@@ -219,6 +232,7 @@ fn command() -> Result<(), String> {
             let mut losses = program.losses();
             losses.inputs_cut += read.inputs_cut();
             say_losses(&losses);
+            say_without_time(read.events_without_time(), fed);
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
         }
