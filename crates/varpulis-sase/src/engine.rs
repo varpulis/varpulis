@@ -1845,13 +1845,13 @@ impl SaseEngine {
     /// no more than one cap of the runs past it stay in all, the awaited ones
     /// among them. The host sets it once the pattern has its modes.
     ///
-    /// A pattern that is a sequence of steps, each of one event, with absences at
-    /// its end or none, holds what it has read for a step, or that such an absence
-    /// forbids, while an event of an earlier step can still come before it, in the
-    /// `room` that it shares with the host's other patterns. An absence waits for
-    /// the type that it forbids too, where a step takes it. Where the steps take no
-    /// other, the host says whether that type can come behind its own events
-    /// ([`Self::follow_types_that_lag`]).
+    /// A pattern that is a sequence of steps, each of one event or an `and` of such
+    /// steps, with absences at its end or none, holds what it has read for a step, or
+    /// that such an absence forbids, while an event of an earlier step, or of another
+    /// operand, can still come before it, in the `room` that it shares with the host's
+    /// other patterns. An absence waits for the type that it forbids too, where a step
+    /// takes it. Where the steps take no other, the host says whether that type can come
+    /// behind its own events ([`Self::follow_types_that_lag`]).
     pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();

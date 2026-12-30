@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
   that began last of those that it completes. Three logons on a host and a service
   installed there give one alert, with the last logon. In a sequence whose steps each
-  take one event, the events that end a match are the same however late each source is.
+  take one event, or are an `and` of such steps, the events that end a match are the
+  same however late each source is.
   It goes with every selection and emission mode, and is refused (E094) where it cannot
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
@@ -24,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A pattern with an `and` gives the matches of time order whichever of its sources is
+  read behind the others, as a sequence of steps does: alone, after a step, before one,
+  or before an absence at the end. In `A and B`, an event read late finds the first
+  partner after it, though that one was read before. A run takes nothing stamped before
+  the event that opened it: that event opens a run of its own. An `and` stays as it was
+  where which type comes first decides what an operand takes: one that takes either of
+  two types, or two operands for one type, the first of which reads a sibling that the
+  second does not.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results
   (more wait in a temporary file); it takes less time too. It prints the results

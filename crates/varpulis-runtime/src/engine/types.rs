@@ -417,10 +417,11 @@ pub struct LossCounters {
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
     /// Runs of a sequence that may miss an event which had left for want of room.
-    /// A sequence whose steps each take one event keeps what it reads for a later
-    /// step, or that an absence at its end forbids, until the sources of the steps
-    /// before that one have come to its time: about 100,000 events for a program,
-    /// and 10,000 for a step. The bound is counted as each step takes an event, so
+    /// A sequence whose steps each take one event, or are an `and` of such steps,
+    /// keeps what it reads for a later step, or that an absence at its end forbids,
+    /// until the sources of the steps before that one, and of the other operands of an
+    /// `and`, have come to its time: about 100,000 events for a program, and 10,000 for
+    /// a step or an operand. The bound is counted as each step takes an event, so
     /// where the types are read one after another several times that can be held.
     /// Past it the earliest leave. An event stamped before one that left opens or
     /// moves on a run that no longer finds it: its match takes a later event, or is

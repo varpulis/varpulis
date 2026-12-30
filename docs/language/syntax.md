@@ -430,10 +430,12 @@ before the latest event the run holds counts in
 once per event at each pattern, however many of its runs hid it. See
 [Sequence](../guides/sase-patterns.md#sequence).
 
-What a sequence whose steps each take one event reads for a step, or for an absence
-at its end, stays until the sources of the steps before have come as far: about
-100,000 events for a program, and 10,000 for a step, several times the first where
-the types are read one after another. Past that, the earliest go. A run that comes
+What a sequence whose steps each take one event, or are an `and` of such steps,
+reads for a step, or for an absence at its end, stays until the sources of the steps
+before, and of the other operands of an `and`, have come as far: about
+100,000 events for a program, and 10,000 for a step or an operand, several times the
+first where the types are read one after another. Past that, the earliest go. A run
+that comes
 from before one that has gone may take a later event, find none, or give the alert of
 an absence that was answered. It counts in `late_runs_cut`. See [Timeout
 Handling](../guides/sase-patterns.md#timeout-handling).
