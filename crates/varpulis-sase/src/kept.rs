@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use rustc_hash::{FxHashSet, FxHasher};
 use varpulis_core::{Event, PartitionKey};
 
-use super::advance::OrLeft;
+use super::advance::OrsLeft;
 use super::interval_tree::Slot;
 use super::nfa::Nfa;
 use super::run::Run;
@@ -755,11 +755,11 @@ impl KeptRuns {
 
     /// Settle the families of the `or`s of `left`, which another member has
     /// left ([`Run::others_left`]), and drop the runs that this ends.
-    pub(crate) fn end_families(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+    pub(crate) fn end_families(&mut self, nfa: &Nfa, left: &OrsLeft) {
         if self.families.is_empty() {
             return;
         }
-        for &OrLeft { family, .. } in left {
+        for family in left.families() {
             let members = self.families.range((family, 0)..=(family, Slot::MAX));
             let members: Vec<Slot> = members.map(|&(_, slot)| slot).collect();
             for slot in members {
@@ -825,6 +825,7 @@ mod tests {
     use varpulis_core::Value;
 
     use super::*;
+    use crate::advance::OrLeft;
     use crate::nfa::NfaCompiler;
     use crate::run::OrFamily;
     use crate::types::{CompareOp, Predicate, SasePattern};
@@ -1022,7 +1023,7 @@ mod tests {
             rank: 0,
             way: 0,
         });
-        kept.end_families(&nfa, &left);
+        kept.end_families(&nfa, &OrsLeft::new(left.to_vec()));
         assert_eq!(ends(&kept), [30, 42, 50]);
     }
 

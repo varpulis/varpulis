@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use varpulis_core::beside::Time;
@@ -729,6 +730,54 @@ pub(crate) struct OrLeft {
     pub rank: usize,
     /// The member's [`OrFamily::way`]: one of each wins.
     pub way: u64,
+}
+
+impl OrLeft {
+    /// Its place in [`OrsLeft`].
+    const fn place(&self) -> (u64, usize, usize, u64) {
+        (self.family, self.group, self.rank, self.way)
+    }
+}
+
+/// What members left of their `or`s on one event, by family, then by `or`, by alternative
+/// and by way: what counts for a run is found without a look at the other families.
+#[derive(Debug, Default)]
+pub(crate) struct OrsLeft(Vec<OrLeft>);
+
+impl OrsLeft {
+    pub fn new(mut left: Vec<OrLeft>) -> Self {
+        left.sort_unstable_by_key(OrLeft::place);
+        Self(left)
+    }
+
+    /// The families, each once.
+    pub fn families(&self) -> impl Iterator<Item = u64> + '_ {
+        let by_family = self.0.chunk_by(|one, next| one.family == next.family);
+        by_family.map(|left| left[0].family)
+    }
+
+    /// What was left in `family`.
+    pub fn of(&self, family: u64) -> &[OrLeft] {
+        self.between(|l| l.family.cmp(&family))
+    }
+
+    /// What was left of the `or` numbered `group` in `family`.
+    pub fn of_the_or(&self, family: u64, group: usize) -> &[OrLeft] {
+        self.between(|l| (l.family, l.group).cmp(&(family, group)))
+    }
+
+    /// Whether `left` is among them.
+    pub fn holds(&self, left: &OrLeft) -> bool {
+        let at = self.0.binary_search_by_key(&left.place(), OrLeft::place);
+        at.is_ok_and(|at| self.0[at] == *left)
+    }
+
+    /// Those that `side` puts neither before nor after what is asked for.
+    fn between(&self, side: impl Fn(&OrLeft) -> Ordering) -> &[OrLeft] {
+        let from = self.0.partition_point(|l| side(l).is_lt());
+        let to = self.0.partition_point(|l| side(l).is_le());
+        &self.0[from..to]
+    }
 }
 
 impl Effects {

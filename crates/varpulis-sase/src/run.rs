@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
-use super::advance::OrLeft;
+use super::advance::{OrLeft, OrsLeft};
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
@@ -195,10 +195,15 @@ impl OrFamily {
     /// Whether this `or` is over for the member, by those that have `left` it: all but
     /// one that went another way through the alternative that the member follows. The run
     /// before the `or`, which has forked into some, follows none.
-    pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
-        let beside =
-            |l: &OrLeft| self.forked.is_empty() && l.rank == self.rank && l.way != self.way;
-        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group) && !beside(l))
+    pub(crate) fn is_left(&self, left: &OrsLeft) -> bool {
+        let left = left.of_the_or(self.family, self.group);
+        let (Some(first), Some(last)) = (left.first(), left.last()) else {
+            return false;
+        };
+        // In the order of the alternatives, so between these two all are of one.
+        let of_its_own = [first, last].iter().all(|l| l.rank == self.rank);
+        let beside = self.forked.is_empty() && of_its_own;
+        !beside || left.binary_search_by_key(&self.way, |l| l.way).is_ok()
     }
 }
 
@@ -207,13 +212,13 @@ impl Run {
     /// ends if it is in one of them. Before an `or` whose alternative starts
     /// with one, it starts no more alternatives of that one, and ends once
     /// none is open to it.
-    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &OrsLeft) {
         if self.or_families.iter().any(|m| m.is_left(left)) {
             self.invalidated = true;
             return;
         }
         for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
-            for inner in left.iter().filter(|l| l.family == m.family) {
+            for inner in left.of(m.family) {
                 let closed = &nfa.or_groups[inner.group].entries;
                 m.forked.retain(|e| !closed.contains(e));
                 m.forked.extend(closed);

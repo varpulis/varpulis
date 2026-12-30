@@ -350,6 +350,31 @@ fn a_copy_ends_no_other_way_through_its_alternative() {
     );
 }
 
+/// One event that members of several families leave their `or` on settles each family by its
+/// own members: every way through the alternative goes on, and a family that another
+/// alternative holds goes on too.
+#[test]
+fn one_event_settles_each_family_apart() {
+    let first = P::seq(vec![on("B"), each(on("C")), of("D", "a")]);
+    let second = P::seq(vec![on("X"), of("D", "a")]);
+    gives(
+        vec![on("A"), P::or(first, second), of("E", "a")],
+        "A1:1 A2:2 B1 C1 C2 D1:1 X1 E1:1 E2:2 D2:2 E3:2",
+        &["e1: a1b1c1d1e1 a1b1c2d1e1", "e3: a2b1c1d2e3 a2b1c2d2e3"],
+    );
+    // Both leave on one event, by the same alternative and by another.
+    let first = P::seq(vec![on("B"), each(on("C")), on("D")]);
+    gives(
+        vec![
+            on("A"),
+            P::or(first, P::seq(vec![on("X"), on("D")])),
+            on("E"),
+        ],
+        "A1 B1 C1 C2 X1 A2 X2 D1 E1",
+        &["e1: a1b1c1d1e1 a1b1c2d1e1 a2d1e1x2"],
+    );
+}
+
 /// An alternative whose run an absence ended is open again to the run before the `or`, but
 /// not while a copy that the step made goes through it.
 #[test]

@@ -12,7 +12,8 @@ use super::advance::{
     absence_follows_closure, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
-    takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
+    takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, OrsLeft, RunAdvanceResult, Step,
+    Uncounted,
 };
 use super::ahead::{apart, offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
@@ -431,6 +432,8 @@ fn sync_index(
 struct OrPass {
     forks: Vec<Fork>,
     left: Vec<OrLeft>,
+    /// From where on `left` is what the last run to have left an `or` left, and its copies.
+    last: usize,
     released: Vec<Followed>,
 }
 
@@ -449,6 +452,7 @@ impl OrPass {
     /// of it in `effects` for the next run.
     fn take(&mut self, effects: &mut Effects) {
         self.forks.append(&mut effects.forks);
+        self.last = self.left.len();
         self.left.append(&mut effects.left);
     }
 
@@ -458,7 +462,7 @@ impl OrPass {
     /// `or` inside it, which they leave too, then by the order the pass visited them in.
     /// So the outcome does not depend on how the run forked, and one alternative wins
     /// every `or` that its members left.
-    fn winners(&self) -> Vec<OrLeft> {
+    fn winners(&self) -> OrsLeft {
         let all = &self.left;
         // The ranks of a member from an `or` it left inwards: what it left on
         // one event stands together, outermost first.
@@ -466,22 +470,22 @@ impl OrPass {
             let same = move |l: &&OrLeft| l.seq == all[at].seq;
             all[at..].iter().take_while(same).map(|l| l.rank)
         };
-        let of = |l: &OrLeft| (l.family, l.group);
-        let mut first: Vec<usize> = Vec::new();
-        for (at, left) in all.iter().enumerate() {
-            let same_way = |w: &OrLeft| of(w) == of(left) && w.way == left.way;
-            match (first.iter_mut()).find(|w| same_way(&all[**w])) {
-                Some(w) => {
-                    if ranks(at).cmp(ranks(*w)).is_lt() {
-                        *w = at;
-                    }
-                }
-                None => first.push(at),
-            }
+        let or = |at: &usize| (all[*at].family, all[*at].group);
+        let way = |at: &usize| (or(at), all[*at].way);
+        // The first on each way, the ways of one `or` together.
+        let mut first: Vec<usize> = (0..all.len()).collect();
+        first.sort_by(|one, other| {
+            let by_rank = || ranks(*one).cmp(ranks(*other));
+            way(one).cmp(&way(other)).then_with(by_rank)
+        });
+        first.dedup_by_key(|at| way(at));
+        let mut winners = Vec::with_capacity(first.len());
+        for ways in first.chunk_by(|one, next| or(one) == or(next)) {
+            let ways = ways.iter().map(|&at| all[at]);
+            let leftmost = ways.clone().map(|l| l.rank).min();
+            winners.extend(ways.filter(|l| Some(l.rank) == leftmost));
         }
-        let first: Vec<OrLeft> = first.into_iter().map(|at| all[at]).collect();
-        let wins = |w: &&OrLeft| !first.iter().any(|o| of(o) == of(w) && o.rank < w.rank);
-        first.iter().filter(wins).copied().collect()
+        OrsLeft::new(winners)
     }
 
     /// End the families that the `winners` left ([`Self::winners`]). Every member that
@@ -489,16 +493,12 @@ impl OrPass {
     /// sweeps them out), or dropped from the forks, where the copy that a loser left to
     /// wait goes with it. Returns the `seq` of the members whose matches this pass must
     /// take back, the losers of a tie.
-    fn settle(&mut self, nfa: &Nfa, runs: &mut [Run], winners: &[OrLeft]) -> Vec<u64> {
+    fn settle(&mut self, nfa: &Nfa, runs: &mut [Run], winners: &OrsLeft) -> FxHashSet<u64> {
         if self.left.is_empty() {
-            return Vec::new();
+            return FxHashSet::default();
         }
-        let losers: Vec<u64> = self
-            .left
-            .iter()
-            .filter(|l| !winners.contains(l))
-            .map(|l| l.seq)
-            .collect();
+        let losers = self.left.iter().filter(|l| !winners.holds(l));
+        let losers: FxHashSet<u64> = losers.map(|l| l.seq).collect();
         for run in runs.iter_mut() {
             run.others_left(nfa, winners);
             run.invalidated |= losers.contains(&run.seq);
@@ -509,6 +509,7 @@ impl OrPass {
         };
         self.forks.retain(|fork| !lost(fork));
         self.left.clear();
+        self.last = 0;
         losers
     }
 
@@ -517,9 +518,9 @@ impl OrPass {
     /// tie there, and the settle only sweeps the listed runs. The pass then
     /// files it if it can be (`file_settled`), so that between two events a
     /// run is filed exactly when its index is on and it has a key, as a
-    /// restore files it.
+    /// restore files it. Asked right after the visit of the run.
     fn left_now(&self, seq: u64) -> bool {
-        self.left.iter().any(|l| l.seq == seq)
+        self.left[self.last..].iter().any(|l| l.seq == seq)
     }
 
     /// The `seq` of each run that left an `or` during this pass, sorted.
@@ -587,11 +588,22 @@ fn reopen_alternatives(nfa: &Nfa, runs: &mut [Run], forks: &[Fork], released: &[
         }
     }
     let of = |a: &Followed| (a.family, a.entry);
-    let is_free = |a: &&Followed| !(followed.iter()).any(|f| of(f) == of(a) && f.way != a.way);
-    let released: Vec<_> = released.iter().filter(is_free).map(of).collect();
+    followed.sort_unstable_by_key(|f| (of(f), f.way));
+    // Its ways in their order: all are that of `a`, or the first or the last is not.
+    let is_free = |a: &&Followed| {
+        let ways = &followed[followed.partition_point(|f| of(f) < of(a))..];
+        let ways = &ways[..ways.partition_point(|f| of(f) == of(a))];
+        [ways.first(), ways.last()]
+            .into_iter()
+            .flatten()
+            .all(|f| f.way == a.way)
+    };
+    let mut released: Vec<_> = released.iter().filter(is_free).map(of).collect();
+    released.sort_unstable();
     for run in runs.iter_mut() {
         for m in &mut run.or_families {
-            m.forked.retain(|&t| !released.contains(&(m.family, t)));
+            m.forked
+                .retain(|&t| released.binary_search(&(m.family, t)).is_err());
         }
     }
 }
@@ -6324,7 +6336,7 @@ impl SaseEngine {
             }
         }
         if !settled.is_empty() {
-            self.kept.end_families(&self.nfa, &settled);
+            self.kept.end_families(&self.nfa, &OrsLeft::new(settled));
         }
         if visited {
             self.check_deadlines();
@@ -6681,6 +6693,72 @@ mod tests {
         assert!(engine.process(&ev("B")).is_empty());
         assert_eq!(engine.runs.len(), 2, "the run forked into B again");
         assert_eq!(engine.process(&ev("C")).len(), 1);
+    }
+
+    /// The members that win the `or`s left on one event, and those that this ends, are found
+    /// by family: they are those that a walk over all of them finds.
+    #[test]
+    fn families_are_settled_as_a_walk_over_all_settles_them() {
+        let mut state = 1u64;
+        let mut draw = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005);
+            state = state.wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let mut ended = 0;
+        for _ in 0..3000 {
+            // Each member leaves an `or`, or the one inside it too, the outer one first.
+            let mut pass = OrPass::default();
+            for seq in 0..draw(9) {
+                let (family, way) = (draw(3), draw(3));
+                for group in 0..=draw(2) as usize {
+                    let rank = draw(3) as usize;
+                    pass.left.push(OrLeft {
+                        family,
+                        group,
+                        seq,
+                        rank,
+                        way,
+                    });
+                }
+            }
+            let all = &pass.left;
+            let or = |l: &OrLeft| (l.family, l.group);
+            let turn = |l: &OrLeft| -> (Vec<usize>, u64) {
+                let inwards = all.iter().filter(|o| o.seq == l.seq && o.group >= l.group);
+                (inwards.map(|o| o.rank).collect(), l.seq)
+            };
+            let is_first = |l: &OrLeft| {
+                let mut same = all.iter().filter(|o| or(o) == or(l) && o.way == l.way);
+                same.all(|o| turn(o) >= turn(l))
+            };
+            let wins = |l: &OrLeft| {
+                let mut first = all.iter().filter(|o| or(o) == or(l) && is_first(o));
+                is_first(l) && first.all(|o| o.rank >= l.rank)
+            };
+            let winners = pass.winners();
+            assert!(all.iter().all(|l| winners.holds(l) == wins(l)), "{all:?}");
+            let won: Vec<OrLeft> = all.iter().filter(|l| wins(l)).copied().collect();
+            for (left, found) in [(&won, &winners), (all, &OrsLeft::new(all.clone()))] {
+                for n in 0..4 * 2 * 3 * 4 * 2 {
+                    let member = OrFamily {
+                        family: n % 4,
+                        group: (n / 4 % 2) as usize,
+                        rank: (n / 8 % 3) as usize,
+                        way: n / 24 % 4,
+                        forked: vec![7; (n / 96) as usize],
+                    };
+                    let beside = |l: &OrLeft| {
+                        member.forked.is_empty() && l.rank == member.rank && l.way != member.way
+                    };
+                    let own = |l: &&OrLeft| or(l) == (member.family, member.group);
+                    let ends = left.iter().filter(own).any(|l| !beside(l));
+                    assert_eq!(member.is_left(found), ends, "{member:?} {left:?}");
+                    ended += u32::from(ends);
+                }
+            }
+        }
+        assert!(ended > 100_000, "{ended} members end");
     }
 
     /// At the bound, the copies of one event have the open runs looked over once for them all:
