@@ -616,6 +616,9 @@ impl Ahead {
                 Some(and) => and.options().map(|(of, _)| Place::option(at, of)).collect(),
                 None => vec![Place::step(at)],
             };
+            // The operands of a later `and` wait for one another too: where one takes the
+            // type of a step before, that is what holds an event of it that is read
+            // ahead of the one that opens the run.
             let all = before_the_last + places.len();
             for place in places {
                 takes.push((type_at(place)?, place));

@@ -626,6 +626,17 @@ fn a_run_goes_on_from_an_and_after_the_last_event_that_it_took() {
     }
 }
 
+/// An operand of a later `and` that takes the type of a step before holds what is
+/// read ahead of the event that opens its run: it waits for the other operand.
+#[test]
+fn an_operand_of_a_later_and_holds_what_is_read_before_the_opener_of_its_type() {
+    let vpl = "pattern P = A as a -> (A as b and B as c) within 10s\n\n\
+               stream Out = P\n    .watermark(out_of_order: 8s)\n    \
+               .emit(a: a.n, b: b.n, c: c.n)\n";
+    let input = events("@13s B { n: 3 }\n@11s A { n: 2 }\n@9s A { n: 1 }");
+    assert_eq!(found(vpl, &input, "Out"), ["Out a=1 b=2 c=3 @13"]);
+}
+
 /// An event that comes behind the first of a run is not that run's: it opens one of its
 /// own, which goes on to what was read before it. A run that was there takes it once,
 /// and what it has been offered already is not offered to it again.
