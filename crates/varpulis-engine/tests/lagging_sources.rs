@@ -491,7 +491,7 @@ fn a_run_goes_on_from_an_and_after_the_last_event_that_it_took() {
         "a: a.n, b: b.n, c: c.n",
     );
     let the_next: Found = &["Out a=5 b=6 c=1 d=6 @6"];
-    let rows: [(String, Read, Found); 8] = [
+    let rows: [(String, Read, Found); 9] = [
         (
             to_c("A as a and B as b"),
             &[
@@ -548,6 +548,26 @@ fn a_run_goes_on_from_an_and_after_the_last_event_that_it_took() {
                 ("B", 6, 1),
                 ("C", 6, 1),
                 ("C", 8, 1),
+                ("A", 6, 1),
+            ],
+            &["Out a=6 b=6 c=1 d=8 @8"],
+        ),
+        // So it is where the `C` of that time is held: the clock of the first step has
+        // not come to it.
+        (
+            format!(
+                "event X:\n    k: int\n    n: int\n\n{}",
+                pattern(
+                    "X as c -> (A where k == c.k as a and B as b) -> C as d",
+                    "a: a.n, b: b.n, c: c.n, d: d.n",
+                ),
+            ),
+            &[
+                ("X", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("C", 8, 1),
+                ("A", 5, 2),
                 ("A", 6, 1),
             ],
             &["Out a=6 b=6 c=1 d=8 @8"],
