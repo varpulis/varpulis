@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.9,<2"]
+requires = ["maturin>=1.9.4,<2"]
 build-backend = "maturin"
 
 [project]
@@ -28,4 +28,4 @@ Changelog = "https://github.com/varpulis/varpulis/blob/main/CHANGELOG.md"
 [tool.maturin]
 module-name = "varpulis._varpulis"
 python-source = "python"
-features = ["extension-module"]
+features = ["python"]

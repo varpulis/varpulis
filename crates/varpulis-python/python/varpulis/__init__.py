@@ -17,9 +17,10 @@ The language of the rules is VPL: https://www.varpulis-cep.com/docs/.
 
 from __future__ import annotations
 
+import codecs
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Union
 
 from ._varpulis import Engine as _Engine
@@ -29,6 +30,11 @@ __all__ = ["Error", "Program", "check", "__version__"]
 
 #: An event: a mapping of its fields, or the text of a JSON object.
 Event = Union[Mapping[str, Any], str, bytes]
+
+#: The fields an event's time is read from, in the engine's order.
+_TIME_FIELDS = ("@timestamp", "timestamp", "ts", "UtcTime", "TimeCreated")
+
+_BOM = codecs.BOM_UTF8
 
 
 class Program:
@@ -40,6 +46,10 @@ class Program:
     waits for an absence or for the end of a window does not wait for the next
     event. ``idle`` is then how many seconds an event type sends nothing before
     its clock goes on without it (10 unless given; 0 waits for its next event).
+
+    What ``.log()`` and ``.alert()`` write, and the engine's own warnings, go
+    to the ``logging`` logger ``varpulis``. ``.print()`` writes on the standard
+    error of the process, past ``sys.stderr``.
 
     A program that is not right raises :class:`Error`, with the place and what
     to write. Its :attr:`warnings` say what is allowed and looks wrong.
@@ -63,22 +73,39 @@ class Program:
     def feed(self, event: Event, event_type: str | None = None) -> list[dict[str, Any]]:
         """Feed one event, and return the results that it gives.
 
-        The event names its type in ``event_type`` (or ``type``) and its time in
-        ``timestamp``, ``@timestamp`` or ``ts``, as text or as a ``datetime``;
-        without a time, it is of now. ``event_type=`` gives the type of an event
-        that names none.
+        The event names its type in ``event_type``. ``event_type=`` gives the
+        type of an event that has no such field, whatever its ``type`` says;
+        without it, the event is read as a line of a file, by its ``type`` or
+        its ``EventID`` and ``Channel``.
+
+        Its time is in ``timestamp`` or ``@timestamp``, as RFC 3339 text or as a
+        ``datetime`` with a time zone (``timestamp`` takes milliseconds since
+        1970 too), or in ``ts``, in milliseconds since 1970. A ``datetime``
+        without a time zone, or a ``date``, raises :class:`Error`: no time zone
+        is guessed. Without a time, an event is at the time of the last one that
+        gave one, and at the machine's while none has; in a live program it is
+        of now.
         """
         return _results(self._engine.feed(_payload(event), event_type))
 
     def run(self, events: Iterable[Event], event_type: str | None = None) -> Iterator[dict[str, Any]]:
         """The results of all the events, as they come, then those of their end.
 
-        ``events`` can be a file of JSON lines, opened as it is.
+        ``events`` can be a file of JSON lines, opened as it is. An event that
+        cannot be read raises :class:`Error` with its number, from 1: the number
+        of its line in a file.
         """
-        for event in events:
-            if isinstance(event, (str, bytes)) and not event.strip():
-                continue
-            yield from self.feed(event, event_type)
+        for number, event in enumerate(events, 1):
+            if isinstance(event, (str, bytes)):
+                if number == 1:
+                    event = event.removeprefix(_BOM if isinstance(event, bytes) else _BOM.decode())
+                if not event.strip():
+                    continue
+            try:
+                results = self.feed(event, event_type)
+            except Error as error:
+                raise Error(f"event {number}: {error}") from error
+            yield from results
         yield from self.end()
 
     def tick(self) -> list[dict[str, Any]]:
@@ -115,7 +142,32 @@ def _payload(event: Event) -> bytes:
         return event
     if isinstance(event, str):
         return event.encode()
+    if isinstance(event, Mapping):
+        _check_time(event)
     return json.dumps(event, default=_plain, ensure_ascii=False).encode()
+
+
+def _check_time(event: Mapping[str, Any]) -> None:
+    """Refuse a time that does not say when: the first time field decides."""
+    for name in _TIME_FIELDS:
+        value = event.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, date):
+            return  # the engine reads it, or counts it as unreadable
+        if name == "ts":
+            raise Error(
+                "ts is a whole number of milliseconds since 1970: "
+                "a datetime, with its time zone, goes in timestamp"
+            )
+        if not isinstance(value, datetime):
+            raise Error(f"{name} is a date, which has no time of day: give a datetime with a time zone")
+        if value.utcoffset() is None:
+            raise Error(
+                f"{name} is a datetime without a time zone: give t.replace(tzinfo=timezone.utc) "
+                "if it is in UTC, or t.astimezone() if it is in local time"
+            )
+        return
 
 
 def _plain(value: Any) -> Any:
