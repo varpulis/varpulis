@@ -1603,7 +1603,7 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
     }
     let state = &nfa.states[run.current_state];
     match state.state_type {
-        StateType::And => options_waiting(state, run.and_state.as_deref(), event_type, wait),
+        StateType::And => options_waiting(state, matched_in(run), event_type, wait),
         StateType::Negation => {
             if let Some(info) = state
                 .negation_info
@@ -1677,25 +1677,52 @@ fn steps_waiting(
         match next.state_type {
             // Entered without reading: its absence is watched.
             StateType::Negation => {}
-            StateType::And => options_waiting(next, None, event_type, wait),
+            StateType::And => options_waiting(next, |_| false, event_type, wait),
             _ => wait(Waiting::Step(next_id)),
         }
     }
 }
 
+/// [`waits_at`] for runs that the index files at `state`
+/// ([`crate::run_index`]): at an `and`, for its operands in `lacked`, a bit
+/// each, those that a run there has not matched.
+pub(crate) fn filed_waits_at(
+    nfa: &Nfa,
+    state: usize,
+    lacked: u64,
+    event_type: &str,
+    wait: &mut impl FnMut(Waiting),
+) {
+    let state = &nfa.states[state];
+    if state.and_config.is_some() {
+        return options_waiting(state, |i| lacked >> i & 1 == 0, event_type, wait);
+    }
+    if let [next] = state.transitions[..] {
+        match nfa.states[next].and_config {
+            Some(_) => options_waiting(&nfa.states[next], |_| false, event_type, wait),
+            None => wait(Waiting::Step(next)),
+        }
+    }
+}
+
+/// Whether a run has matched an operand of its `and`, by its place.
+fn matched_in(run: &Run) -> impl Fn(usize) -> bool + '_ {
+    let and_state = run.and_state.as_deref();
+    move |i| and_state.is_some_and(|and| and.is_branch_completed(i))
+}
+
 /// The options of the AND state `state` that [`offer_to_and`] reads an
-/// event of type `event_type` with, the run's `and` being `and_state`
-/// (`None`: entering it): each in a branch not matched.
+/// event of type `event_type` with: each in a branch that is not `matched`
+/// (none is as a run enters the `and`).
 fn options_waiting(
     state: &State,
-    and_state: Option<&AndState>,
+    matched: impl Fn(usize) -> bool,
     event_type: &str,
     wait: &mut impl FnMut(Waiting),
 ) {
     let Some(config) = state.and_config.as_ref() else {
         return;
     };
-    let matched = |i: usize| and_state.is_some_and(|and| and.is_branch_completed(i));
     for (idx, branch) in config.branches.iter().enumerate() {
         if matched(idx) {
             continue;
@@ -1717,7 +1744,8 @@ fn other_type_named(state: &State, event_type: &str) -> bool {
 /// Whether `event` cannot move, end or complete `run`, which advancing it
 /// would only report as [`RunAdvanceResult::NoMatch`]: the run waits in a
 /// plain step, with no absence to watch and no closure exit, and each step
-/// it could take next is for another event type. Checked before advancing,
+/// it could take next is for another event type, or it is in an `and`, with
+/// no absence to watch, and no operand that it lacks takes this type. Checked before advancing,
 /// it spares most of the runs an event visits the whole advance (under
 /// strict contiguity such an event ends the run, so it is advanced).
 #[inline]
@@ -1731,6 +1759,13 @@ pub(crate) fn passes_over(
         return false;
     }
     let state = &nfa.states[run.current_state];
+    if state.state_type == StateType::And {
+        let mut waits = false;
+        options_waiting(state, matched_in(run), &event.event_type, &mut |_| {
+            waits = true;
+        });
+        return !waits;
+    }
     state.state_type == StateType::Normal
         && state.epsilon_transitions.is_empty()
         && state
@@ -1753,7 +1788,7 @@ pub(crate) fn passes_over(
 /// alone are those the engine read once for the event ([`EventParts`]),
 /// which counted them, the run hiding the event or not. An event it says yes to counts in
 /// `SaseEngine::total_steps_out_of_order`. A run at a closure, an
-/// `and`, an absence or under strict contiguity is offered every event
+/// absence or under strict contiguity is offered every event
 /// ([`passes_over`]), and a run waits for the event of its own key in a
 /// `where`: an `A` hidden from a run at `all B`, a `C` hidden as an
 /// absence, an event hidden instead of breaking a run's contiguity, or a

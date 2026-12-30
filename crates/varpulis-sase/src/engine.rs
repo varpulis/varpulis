@@ -5103,7 +5103,8 @@ impl SaseEngine {
                 {
                     continue;
                 }
-                if ordered && run.hides(event.timestamp) {
+                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
@@ -5589,7 +5590,7 @@ impl SaseEngine {
             {
                 continue;
             }
-            if event_time && run.hides(event.timestamp) {
+            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 hidden = hidden
                     || could_take(
                         &self.nfa,

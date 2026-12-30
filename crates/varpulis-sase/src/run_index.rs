@@ -40,10 +40,20 @@
 //! - its state has exactly one outgoing transition and no epsilon
 //!   transition, to a plain (`Normal` or `Accept`, non-Kleene) step with an
 //!   event type, so the event's type and that step's predicate decide alone
-//!   whether the run can move;
-//! - the run has no pending negation, AND state or Kleene capture, any of
-//!   which can react to events the predicate does not mention;
+//!   whether the run can move; or to an `and`; or it is the state of an `and`,
+//!   where an event is for the operands that take its type and that the run
+//!   lacks;
+//! - the run has no pending negation, whose event ends it, no closure under
+//!   way, which takes events of its own, and is in no `or` family, which ends
+//!   the others as one leaves the `or`: each can react to events that the step
+//!   does not mention. Nor does it hold an event that waits in its `and` for a
+//!   sibling;
 //! - the values it is filed under are scalars the comparison understands.
+//!
+//! A step that compares nothing with an earlier event has its runs filed by its
+//! type alone. A run in an `and` is filed by the operands that it has, and again
+//! as it takes one: an event of a type wakes the runs that lack an operand that
+//! takes it.
 //!
 //! Every other run stays in the engine's list and is visited as before. The
 //! engine also keeps the index off when the shape of the whole pattern rules
@@ -576,6 +586,16 @@ impl Bucket {
         }
     }
 
+    /// The slots of the runs filed here with no ordered dimension, from the last
+    /// that came, but for those that took the place of one that left.
+    fn latest_first(&self) -> impl Iterator<Item = Slot> + '_ {
+        let plain = match self {
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Many(body) => &body.plain,
+        };
+        plain.iter().rev().copied()
+    }
+
     /// The body, made from a lone run first if needed.
     fn body(&mut self) -> &mut BucketBody {
         if let Self::One(slot) = *self {
@@ -604,6 +624,9 @@ struct Parked {
     plain_pos: usize,
     /// See [`ParkKey::text_bounds`].
     text_bounds: u64,
+    /// Its event-time deadline as it was filed ([`Filed::ends`]). An `and` that
+    /// takes an event stamped before the run's first moves the run's own.
+    end: Option<DateTime<Utc>>,
 }
 
 /// The runs filed in one NFA state, the kind of their bounds, and their ends.
@@ -693,8 +716,10 @@ pub(crate) struct RunIndex {
 pub(crate) struct IndexPlan {
     /// Per NFA state: how its runs are filed, if they can be.
     plans: Vec<Option<StatePlan>>,
-    /// Event type -> the states whose runs wait for it.
-    by_type: FxHashMap<String, Vec<usize>>,
+    /// Event type -> the states whose runs wait for it, each with the operands
+    /// that take it of the `and` that the runs there are in, a bit each: none
+    /// where they are in no `and`.
+    by_type: FxHashMap<String, Vec<(usize, u64)>>,
 }
 
 impl IndexPlan {
@@ -709,12 +734,15 @@ impl IndexPlan {
     /// from here.
     pub(crate) fn new(nfa: &Nfa, expressions: bool) -> Option<Arc<Self>> {
         let mut plans = Vec::with_capacity(nfa.states.len());
-        let mut by_type: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut by_type: FxHashMap<String, Vec<(usize, u64)>> = FxHashMap::default();
         let before = crate::nfa::aliases_before(nfa);
         for state_id in 0..nfa.states.len() {
             match plan_state(nfa, state_id, expressions, &before) {
-                Some((event_type, plan)) => {
-                    by_type.entry(event_type).or_default().push(state_id);
+                Some((types, plan)) => {
+                    for (event_type, operands) in types {
+                        let states = by_type.entry(event_type).or_default();
+                        states.push((state_id, operands));
+                    }
                     plans.push(Some(plan));
                 }
                 None => plans.push(None),
@@ -798,19 +826,20 @@ impl RunIndex {
     /// Where `run` would be filed, or `None` if it has to stay with the
     /// runs every event visits.
     ///
-    /// A filed run keeps its deadlines while it is filed, and leaves the
-    /// index under them ([`RunIndex::remove`]). Only an `and` moves them
-    /// (`advance::admit_event_time`, for an event stamped before the run's
-    /// first), and no run in an `and` is filed here. The event that takes
-    /// a filed run into an `and` is stamped at or after the run's latest
-    /// event, as the run hides any other, so it moves neither.
+    /// A filed run leaves the index under the deadlines that it was filed
+    /// under ([`RunIndex::remove`]). Only an `and` moves one, that of event
+    /// time, as it takes an event stamped before the run's first
+    /// (`advance::admit_event_time`): the run leaves with that event, and is
+    /// filed again under its new end.
     pub(crate) fn key_for(&self, run: &Run) -> Option<ParkKey> {
         let plan = self.plan.plans.get(run.current_state)?.as_ref()?;
         let mut hasher = FxHasher::default();
         if !waits_for_its_step_alone(run) || !hash_captured(&plan.eq, run, &mut hasher) {
             return None;
         }
-        let eq_hash = hasher.finish();
+        // In an `and`, under the operands that it has.
+        let in_and = run.and_state.as_ref().map(|and| and.matched());
+        let eq_hash = in_and.unwrap_or_else(|| hasher.finish());
 
         // Each other comparison needs the run's side to have a value, and
         // an ordering one that orders: a number or a string. A run without
@@ -894,6 +923,7 @@ impl RunIndex {
             range: range.clone(),
             plain_pos: 0,
             text_bounds,
+            end: event_time_deadline,
         });
         self.filed[state].add(text_bounds);
 
@@ -984,7 +1014,7 @@ impl RunIndex {
 
         let mut slots = std::mem::take(&mut self.scratch);
         slots.clear();
-        for &state in states {
+        for &(state, operands) in states {
             let Some(plan) = self.plan.plans[state].as_ref() else {
                 continue;
             };
@@ -993,6 +1023,13 @@ impl RunIndex {
                 continue;
             }
             let buckets = &self.buckets[state];
+
+            // In an `and`: the runs that lack one of these operands.
+            if operands != 0 {
+                let lack = buckets.iter().filter(|(has, _)| operands & !**has != 0);
+                lack.for_each(|(_, bucket)| bucket.slots(&mut slots));
+                continue;
+            }
 
             // The equalities, read first.
             let mut hasher = FxHasher::default();
@@ -1078,15 +1115,42 @@ impl RunIndex {
 
     /// The states where a filed run waits for `event`: one that is not past
     /// its end, or one of those `left` there that the event finds ([`Left`]).
-    /// None of those whose `within` ends before the event.
+    /// None of those whose `within` ends before the event. With the state of
+    /// an `and`, the operands that take its type and that such a run lacks, a
+    /// bit each.
     pub(crate) fn filed_states<'a>(
         &'a self,
         event: &'a Event,
         left: Option<&'a Left<'a>>,
-    ) -> impl Iterator<Item = usize> + 'a {
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
         let states = self.plan.by_type.get(&*event.event_type);
-        let states = states.into_iter().flatten().copied();
-        states.filter(move |&state| self.one_waits(state, event, left))
+        states
+            .into_iter()
+            .flatten()
+            .filter_map(move |&(state, operands)| {
+                if operands == 0 {
+                    return self.one_waits(state, event, left).then_some((state, 0));
+                }
+                let lacked = self.lacked(state, operands, event, left);
+                (lacked != 0).then_some((state, lacked))
+            })
+    }
+
+    /// The operands, of `operands` of the `and` at `state`, that a run filed there
+    /// lacks which waits for `event` ([`Self::filed_states`]).
+    fn lacked(&self, state: usize, operands: u64, event: &Event, left: Option<&Left<'_>>) -> u64 {
+        let waits = |slot: Slot| {
+            let run = self.run(slot);
+            !run.event_time_excludes(event.timestamp) && !left.is_some_and(|left| left.misses(run))
+        };
+        let mut lacked = 0;
+        for (has, bucket) in &self.buckets[state] {
+            let more = operands & !has & !lacked;
+            if more != 0 && bucket.latest_first().any(waits) {
+                lacked |= more;
+            }
+        }
+        lacked
     }
 
     /// Whether a run filed at `state`, whose step takes events of the type of
@@ -1308,19 +1372,16 @@ impl RunIndex {
             }
         }
 
-        // The run leaves under the deadlines it was filed under, which are
-        // its own (see `RunIndex::key_for`).
+        // The run leaves under the deadlines it was filed under (see
+        // `RunIndex::key_for`).
         if let Some(deadline) = parked.run.deadline {
             let found = self.deadlines.remove(&(deadline, slot));
             debug_assert!(found, "a filed run's deadline moved while it was filed");
         }
-        if let Some(deadline) = parked.run.event_time_deadline {
+        if let Some(deadline) = parked.end {
             let ends = &mut self.filed[parked.state].ends;
             let found = ends.remove(&(deadline, slot));
-            debug_assert!(
-                found,
-                "a filed run's event-time deadline moved while it was filed"
-            );
+            debug_assert!(found, "a filed run has the end it was filed under");
         }
         parked.run
     }
@@ -1765,13 +1826,14 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
 }
 
 /// Whether the step `run` waits for decides alone what an event does to it,
-/// where that step is a plain one ([`plain_step`]): it watches no absence, is
-/// in no `and` or closure, and follows no alternative of an `or`, where the
-/// member of its family that leaves the `or` first ends it.
+/// where that step is a plain one ([`plain_step`]), or the operands of an `and`
+/// that it lacks: it watches no absence, holds no event that waits in the `and`,
+/// is in no closure, and follows no alternative of an `or`, where the member of
+/// its family that leaves the `or` first ends it.
 fn waits_for_its_step_alone(run: &Run) -> bool {
     !run.invalidated
         && run.pending_negations.is_empty()
-        && run.and_state.is_none()
+        && !(run.and_state.as_ref()).is_some_and(|and| !and.waiting.is_empty())
         && run.kleene_capture.is_none()
         && run.or_families.is_empty()
 }
@@ -1816,20 +1878,28 @@ pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
     next.event_type.is_some().then_some(next_id)
 }
 
-/// How runs waiting in `state_id` can be filed, and the event type they
-/// wait for; `None` when they cannot be. Where the step compares nothing with
-/// an earlier event, or nothing that finds a run, they are filed by that type
-/// alone.
+/// How runs waiting in `state_id` can be filed, and the event types they wait
+/// for, each with the operands that take it of the `and` they are in, a bit
+/// each; `None` when they cannot be. Where the step compares nothing with an
+/// earlier event, or nothing that finds a run, they are filed by that type
+/// alone, and where an `and` follows, by those of its operands.
 fn plan_state(
     nfa: &Nfa,
     state_id: usize,
     expressions: bool,
     before: &[Vec<String>],
-) -> Option<(String, StatePlan)> {
-    let next_id = plain_step(nfa, state_id)?;
+) -> Option<(Vec<(String, u64)>, StatePlan)> {
+    if let Some(config) = &nfa.states[state_id].and_config {
+        return Some((config.types()?, StatePlan::default()));
+    }
+    let next_id = step_or_and(nfa, state_id)?;
+    if let Some(config) = &nfa.states[next_id].and_config {
+        let types = config.types()?.into_iter().map(|(ty, _)| (ty, 0));
+        return Some((types.collect(), StatePlan::default()));
+    }
     let (event_type, condition) = nfa.states[next_id].reads()?;
     let plan = condition.and_then(|of| plan_condition(of, expressions, &before[next_id]));
-    Some((event_type.to_string(), plan.unwrap_or_default()))
+    Some((vec![(event_type.to_string(), 0)], plan.unwrap_or_default()))
 }
 
 /// How the runs that `condition` judges can be filed by the values that it compares
@@ -2533,7 +2603,10 @@ mod tests {
         // Inequality says nothing about where to look.
         let other = cref("k", CompareOp::NotEq, "a", "k");
         assert!(by_the_type_alone(&seq(other), true));
-        assert!(!by_the_type_alone(&seq(cref("k", CompareOp::Eq, "a", "k")), true));
+        assert!(!by_the_type_alone(
+            &seq(cref("k", CompareOp::Eq, "a", "k")),
+            true
+        ));
     }
 
     /// A condition that reads the event alone.
