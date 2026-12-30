@@ -6632,14 +6632,17 @@ mod tests {
     #[test]
     fn an_event_visits_the_runs_that_wait_for_its_type() {
         use crate::builder::PatternBuilder;
+        const OPEN: u64 = INDEX_BY_TYPE_ON_RUNS as u64;
+        // A pattern, the type that opens its runs, and each event after those with
+        // the runs that it visits.
+        type Row = (SasePattern, &'static str, &'static [(&'static str, u64)]);
+
         let step = |ty: &str| PatternBuilder::event_as(ty, &ty.to_lowercase());
         let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
         let steps = PatternBuilder::seq(vec![step("A"), step("B"), step("C")]);
         let before = PatternBuilder::seq(vec![step("X"), and(step("A"), step("B"))]);
         let three = and(and(step("A"), step("B")), step("C"));
-        let open = INDEX_BY_TYPE_ON_RUNS as u64;
-        // Each event after those that open the runs, with the runs that it visits.
-        let rows: [(SasePattern, &str, &[(&str, u64)]); 3] = [
+        let rows: [Row; 3] = [
             // The second `B` comes once no run waits for it.
             (
                 steps,
@@ -6647,10 +6650,10 @@ mod tests {
                 &[
                     ("A", 0),
                     ("C", 0),
-                    ("B", open + 1),
+                    ("B", OPEN + 1),
                     ("B", 0),
                     ("A", 0),
-                    ("C", open + 1),
+                    ("C", OPEN + 1),
                 ],
             ),
             // The last visits those that have an `A`, and the one that waits for the `and`.
@@ -6659,10 +6662,10 @@ mod tests {
                 "X",
                 &[
                     ("X", 0),
-                    ("A", open + 1),
+                    ("A", OPEN + 1),
                     ("A", 0),
                     ("X", 0),
-                    ("B", open + 2),
+                    ("B", OPEN + 2),
                 ],
             ),
             // Each `B` opens a run as well, which lacks an `A`.
@@ -6671,10 +6674,10 @@ mod tests {
                 "A",
                 &[
                     ("A", 0),
-                    ("B", open + 1),
+                    ("B", OPEN + 1),
                     ("B", 0),
                     ("A", 2),
-                    ("C", open + 4),
+                    ("C", OPEN + 4),
                 ],
             ),
         ];
@@ -6692,7 +6695,7 @@ mod tests {
                     engine.visited - before
                 };
                 // One at a time until they are many.
-                for already in 0..open {
+                for already in 0..OPEN {
                     assert_eq!(visits(first), already, "{pattern:?}, by {keyed_by:?}");
                 }
                 for (nth, &(ty, expected)) in events.iter().enumerate() {
@@ -6769,7 +6772,7 @@ mod tests {
         for _ in 0..500 {
             // Each run leaves the `or` of its family, and one inside it or not.
             let mut runs: Vec<Vec<OrLeft>> = Vec::new();
-            for seq in 0..1 + below(8) {
+            for seq in 0..=below(8) {
                 let (family, inside) = (below(3), below(2));
                 let or = |group: u64, rank: u64| OrLeft {
                     family,
