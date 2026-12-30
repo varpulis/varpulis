@@ -603,7 +603,7 @@ fn a_snapshot_has_no_time_for_a_run_that_hides_nothing_any_more() {
     let and = operands.into_iter().map(|(ty, name)| step(ty, name));
     let steps = SasePattern::Seq(vec![and.reduce(both).unwrap(), step("C", "e5")]);
     let program = Program {
-        pattern: SasePattern::Within(Box::new(steps), Duration::from_secs(60)),
+        pattern: SasePattern::Within(Box::new(steps), Duration::from_mins(1)),
         strategy: SelectionStrategy::SkipTillAnyMatch,
         partitioned: false,
         latest: false,
