@@ -337,6 +337,12 @@ takes the next event that fits it (skip-till-next-match).
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
 | `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
+### One match per event
+
+| Operator | Description | Example |
+|----------|-------------|---------|
+| `.latest()` | Of the matches that one event completes, keep [the one that began last](../guides/sase-patterns.md#latest-one-match-per-event) | `stream X = A -> B.latest().emit(...)` |
+
 ### The Kleene event cap
 
 A Kleene closure (`all X`) lists **at most 20 events per match**, each closure of

@@ -2407,7 +2407,8 @@ impl<'p> Shapes<'p> {
                 | StreamOp::Score(_)
                 | StreamOp::Forecast
                 | StreamOp::SelectionMode(_)
-                | StreamOp::EmissionMode(_) => Reads::AtLoad,
+                | StreamOp::EmissionMode(_)
+                | StreamOp::Latest => Reads::AtLoad,
             });
             // A window and an aggregate by a key find each event by it.
             let reader = match op {
@@ -2707,7 +2708,8 @@ pub(super) fn naming(op: &StreamOp) -> Naming {
         | StreamOp::AllowedLateness(_)
         | StreamOp::Alert(_)
         | StreamOp::SelectionMode(_)
-        | StreamOp::EmissionMode(_) => Naming::Keeps,
+        | StreamOp::EmissionMode(_)
+        | StreamOp::Latest => Naming::Keeps,
     }
 }
 

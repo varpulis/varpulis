@@ -405,7 +405,7 @@ const OPERATORS: &[(&str, Refused)] = &[
         Each,
     ),
     (
-        "A as a -> B as b\n    .stnm()\n    .each()\n    .within(1m)",
+        "A as a -> B as b\n    .stnm()\n    .each()\n    .latest()\n    .within(1m)",
         Nothing,
     ),
 ];

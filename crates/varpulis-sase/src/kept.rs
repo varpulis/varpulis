@@ -121,7 +121,8 @@ const fn end_of(turn: u128) -> u64 {
 /// Of the runs past their end, those that make room at a bound. The awaited ones
 /// ([`Steps::awaited_from`]) are not among them. Of the others, those that are over
 /// leave, then the first to end, an eighth of them all: a pass over them would else
-/// come with each new run.
+/// come with each new run. Under `.latest()`, runs that are not past their end make
+/// room too, the first to have begun before the others ([`Room::began`]).
 #[derive(Default)]
 pub(crate) struct Room {
     /// Where those that are over are, as their holder numbers them.
@@ -136,6 +137,18 @@ impl Room {
         if let Some(end) = run.event_time_deadline {
             self.count(turn(instant(end), run.seq), is_over, at);
         }
+    }
+
+    /// Count in `run`, which is at `at`: the first to begin leave first.
+    pub(crate) fn began(&mut self, run: &Run, at: usize) {
+        let began = run.earliest_event_time;
+        let began = instant(began.unwrap_or(DateTime::<Utc>::MIN_UTC));
+        self.count(turn(began, run.seq), false, at);
+    }
+
+    /// How many runs are counted in.
+    pub(crate) const fn len(&self) -> usize {
+        self.over.len() + self.others.len()
     }
 
     #[inline]

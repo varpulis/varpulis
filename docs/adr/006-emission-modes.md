@@ -269,6 +269,29 @@ The names given to the strategies above are not those of the SASE+ paper.
 What each does is unchanged, and so are the operators, so that the programs
 that hold them still load. The guides describe the default by what it does.
 
+### Amendment (2026-12-27): `.latest()`, one match per event
+
+The two axes say which events a run takes, and how many matches it gives. Runs
+that wait for the same event still give a match each: three logons and a service
+make three alerts. A rule that wants one, for the service, had no word for it.
+
+`.latest()` is a setting beside the two axes: of the runs that one event
+completes, only the one that began last gives its matches. It was chosen over:
+
+- **`.not(A)` after the pattern**, by which a later start ends the runs of the
+  earlier ones. It reads as an exclusion, takes one clause for each step, and a
+  pattern that has one holds nothing that it reads ahead of a source that lags,
+  where a sequence alone does.
+- **Reading all the sources of a pattern back in time order.** The matches would
+  be those of time order, and each would come as late as the slowest source.
+
+A match comes as soon as an event completes a run. Where a source lags, a run that
+began later can come behind the event: it has given its match, and gives no other.
+So the events that end a match are those of time order, each once, and the start
+that the match shows can differ. It is refused (E094) where no event completes the
+matches, where the last start is a closure's last event alone, and beside a
+condition on the whole match, which would judge the last start's alone.
+
 ## Consequences
 
 ### Positive

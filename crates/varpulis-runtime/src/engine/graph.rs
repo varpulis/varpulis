@@ -613,6 +613,11 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
             "emission_mode".to_string(),
             serde_json::json!({ "mode": format!("{m:?}") }),
         ),
+        StreamOp::Latest => (
+            ".latest()".to_string(),
+            "latest".to_string(),
+            serde_json::Value::Null,
+        ),
     }
 }
 

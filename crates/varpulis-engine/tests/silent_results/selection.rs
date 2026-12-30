@@ -13,6 +13,8 @@
 //! - `.strict()`: "Each step must take the very next event the pattern
 //!   receives. A pattern receives only the event types it names ... a B that
 //!   fails the step's condition does [break it]": the run fails.
+//! - `.latest()`: "An event gives one match at most: of those that it completes, the
+//!   one that began last", under each of the three.
 //! - `A and B` "matches when both events have come, in either order, within
 //!   the pattern's `within`"; "Each operand takes a different event. ... An
 //!   event takes the first operand, in source order, that it satisfies";
@@ -69,6 +71,7 @@ struct Case {
     strategy: Strategy,
     within: i64,
     partitioned: bool,
+    latest: bool,
     events: Vec<Ev>,
 }
 
@@ -112,6 +115,9 @@ impl Case {
             Strategy::Stam => {}
             Strategy::Stnm => out.push_str("    .stnm()\n"),
             Strategy::Strict => out.push_str("    .strict()\n"),
+        }
+        if self.latest {
+            out.push_str("    .latest()\n");
         }
         let fields: Vec<String> = self
             .positions
@@ -181,7 +187,7 @@ fn oracle(case: &Case) -> Vec<Vec<String>> {
     for ev in &case.events {
         let mut out = Vec::new();
         if !case.names(&ev.ty) {
-            trace.push(out);
+            trace.push(Vec::new());
             continue;
         }
         let key = if case.partitioned { key_of(ev) } else { None };
@@ -212,7 +218,7 @@ fn oracle(case: &Case) -> Vec<Vec<String>> {
             if run.taken.iter().all(|t| *t) {
                 run.next += 1;
                 if run.next == last {
-                    out.push(record(case, &run.bound));
+                    out.push((run.start, record(case, &run.bound)));
                     continue;
                 }
                 run.taken = vec![false; case.positions[run.next].len()];
@@ -245,7 +251,11 @@ fn oracle(case: &Case) -> Vec<Vec<String>> {
                 });
             }
         }
-        trace.push(out);
+        if case.latest {
+            // No two events have one time.
+            out = out.into_iter().max().into_iter().collect();
+        }
+        trace.push(out.into_iter().map(|(_, record)| record).collect());
     }
     trace.push(Vec::new());
     trace
@@ -336,6 +346,7 @@ fn gen(rng: &mut Rng) -> Case {
         strategy,
         within,
         partitioned,
+        latest: rng.chance(30),
         events,
     }
 }
@@ -376,8 +387,9 @@ fn strategies_and_and_match_as_documented() {
     for seed in first..first + total {
         let case = gen(&mut Rng::new(seed));
         let label = format!(
-            "{:?}{}",
+            "{:?}{}{}",
             case.strategy,
+            if case.latest { ", latest" } else { "" },
             if case.positions.iter().any(|p| p.len() > 1) {
                 " with and"
             } else {
@@ -392,9 +404,10 @@ fn strategies_and_and_match_as_documented() {
         }
         let stam = Case {
             strategy: Strategy::Stam,
+            latest: false,
             ..case.clone()
         };
-        if case.strategy != Strategy::Stam && oracle(&stam) != want {
+        if oracle(&stam) != want {
             decisive += 1;
         }
         if let Some(why) = differs(&case) {
@@ -422,7 +435,7 @@ fn strategies_and_and_match_as_documented() {
         .collect();
     println!(
         "{total} cases from seed {first}, {matched} with a match, {decisive} where the strategy \
-         changes the matches; {}",
+         or `.latest()` changes the matches; {}",
         counts.join("; ")
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

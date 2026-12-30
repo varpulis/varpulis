@@ -365,7 +365,7 @@ fn a_printed_condition_reads_as_it_was() {
 }
 
 /// The operators the grammar has after a dot, each with arguments it reads.
-const OPERATORS: [(&str, &str); 42] = [
+const OPERATORS: [(&str, &str); 43] = [
     ("aggregate", "n: count()"),
     ("alert", "message: \"m\""),
     ("all", ""),
@@ -383,6 +383,7 @@ const OPERATORS: [(&str, &str); 42] = [
     ("forecast", ""),
     ("fork", "p: .emit(z: z)"),
     ("having", "z > 1"),
+    ("latest", ""),
     ("limit", "2"),
     ("log", "message: \"m\""),
     ("longest", ""),
@@ -633,7 +634,7 @@ fn the_operators_a_hint_names_are_accepted() {
                 "A\n    .watermark(out_of_order: 5s)\n    .allowed_lateness(5s)\n    .window(5m)\n    \
                  .aggregate(n: count())"
             }
-            "strict" | "stnm" | "stam" => &format!("{sequence}\n    .{name}()"),
+            "strict" | "stnm" | "stam" | "latest" => &format!("{sequence}\n    .{name}()"),
             "each" | "longest" | "subsets" => {
                 &format!("A as a -> all B as b\n    .within(5m)\n    .{name}()")
             }

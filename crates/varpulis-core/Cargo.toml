@@ -8,6 +8,19 @@ homepage.workspace = true
 documentation.workspace = true
 description = "Core types and AST for VPL"
 
+# `StreamOp` gains `Latest` (`.latest()`). A variant added to an exhaustive
+# public enum is reported as a breaking change. It is one, for the next minor
+# version, and it is taken without `#[non_exhaustive]`, which would let a crate
+# that reads the operations of a stream leave a new one out unseen.
+#
+# CI compares a pull request with its base: once `Latest` is in it, this block
+# serves nothing and would hide the next variant. The next change to an enum of
+# this crate removes it or says what it is for; the test
+# `semver_exceptions_expire_with_their_baseline` in src/lib.rs turns red if it
+# is still here when the version moves past 0.12.x.
+[package.metadata.cargo-semver-checks.lints]
+enum_variant_added = "allow"
+
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }

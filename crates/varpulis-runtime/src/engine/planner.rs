@@ -224,7 +224,8 @@ fn translate_ops(ops: &[StreamOp]) -> Result<Vec<LogicalOp>, String> {
             | StreamOp::First
             // SASE+ mode operators are applied to the SaseEngine at compile time
             | StreamOp::SelectionMode(_)
-            | StreamOp::EmissionMode(_) => continue,
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Latest => continue,
         };
 
         logical_ops.push(logical_op);

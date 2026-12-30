@@ -345,6 +345,10 @@ impl Engine {
     pub fn set_idle_grace(&mut self, grace: Option<std::time::Duration>) {
         self.idle_grace = grace;
         if grace.is_none() {
+            // The clock of the types not read yet goes back to none.
+            if self.unread_clock.is_some() {
+                self.end_runs_over();
+            }
             self.forget_silence();
             self.first_behind.clear();
         } else if let Some(kept) = self.silence_kept.take() {

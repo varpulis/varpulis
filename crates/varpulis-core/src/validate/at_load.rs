@@ -44,6 +44,8 @@ const NOT_OUTPUT: &str = "W004";
 const NEVER_ENDS: &str = "E045";
 /// A sequence whose starts nothing ends but the step they wait for.
 const NO_BOUND: &str = "W045";
+/// `.latest()` where it cannot keep the match that is meant.
+pub(super) const NOT_THE_LATEST: &str = "E094";
 /// An operator or a type that would act on nothing the stream reads.
 const NOT_APPLIED: &str = "E024";
 
@@ -228,7 +230,9 @@ pub(super) fn check_stream<'p>(
                         .to_string(),
                 );
             }
-            StreamOp::SelectionMode(_) | StreamOp::EmissionMode(_) if !has_sequence => {
+            StreamOp::SelectionMode(_) | StreamOp::EmissionMode(_) | StreamOp::Latest
+                if !has_sequence =>
+            {
                 let name = read_once(op).map(|(_, n)| n).unwrap_or_default();
                 v.emit_with_hint(
                     Severity::Error,
@@ -524,6 +528,81 @@ pub(super) fn check_closure_end<'p>(
     );
 }
 
+/// E094 on a `.latest()` that has nothing to choose from, or that would keep the last
+/// event alone of the closure that the pattern starts with.
+///
+/// It keeps one match for each event that completes some: where time completes them,
+/// each has its own deadline. And each event of a closure that starts a pattern
+/// begins a match, the last of them with that event alone.
+pub(super) fn check_latest(
+    v: &mut Validator,
+    program: &crate::ast::Program,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let Some(at) = ops.iter().position(|op| matches!(op, StreamOp::Latest)) else {
+        return;
+    };
+    let declared = |name: &str| {
+        program.statements.iter().find_map(|s| match &s.node {
+            Stmt::PatternDecl { name: n, expr, .. } if n == name => Some(expr),
+            _ => None,
+        })
+    };
+    let Some(pattern) = Compiled::of(source, ops, &declared) else {
+        return;
+    };
+    let absent = match &pattern {
+        Compiled::Named { expr, .. } => ending_absence(expr),
+        Compiled::Written { .. } => None,
+    };
+    let by_time = match absent {
+        Some(absent) => Some((
+            format!("ends with `NOT {absent}`"),
+            "remove it: each start that nothing answers gives its own match",
+        )),
+        None => pattern
+            .ends_on_closure(&|_| pattern.emits_at_end(ops))
+            .map(|closure| {
+                (
+                    format!("ends with `all {}`", closure.event_type),
+                    "remove it, or write `.each()`: each event of the closure then completes a \
+                     match",
+                )
+            }),
+    };
+    // Under `.stnm()` the events that a run takes begin none.
+    let one_role = ops.contains(&StreamOp::SelectionMode(SelectionMode::Stnm));
+    let closure = pattern.starts_on_closure().filter(|_| !one_role);
+    let (message, hint) = match (by_time, closure) {
+        (Some((ends, hint)), _) => (
+            format!(
+                "`.latest()` keeps one match for each event that completes some, and no event \
+                 completes those of a pattern that {ends}: time does"
+            ),
+            hint,
+        ),
+        (None, Some(closure)) => (
+            format!(
+                "`.latest()` on a pattern that starts with `all {closure}` would keep the last \
+                 `{closure}` alone: each begins a match of its own, with those that follow it"
+            ),
+            "write `.stnm()` in its place: one match holds them all, and `.longest()` gives it once",
+        ),
+        (None, None) => return,
+    };
+    let span = op_spans.get(at).copied().unwrap_or(span);
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        NOT_THE_LATEST,
+        message,
+        hint.to_string(),
+    );
+}
+
 /// The type of the absence that ends `expr`, `B` in `A -> NOT B`. An absence
 /// inside an `and` or an `or` is refused (E035).
 fn ending_absence(expr: &SasePatternExpr) -> Option<&str> {
@@ -731,6 +810,7 @@ fn read_once(op: &StreamOp) -> Option<(&'static str, String)> {
             }
             .to_string(),
         ),
+        StreamOp::Latest => ("latest", ".latest()".to_string()),
         _ => return None,
     })
 }
@@ -790,6 +870,7 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         | StreamOp::AllowedLateness(_)
         | StreamOp::SelectionMode(_)
         | StreamOp::EmissionMode(_)
+        | StreamOp::Latest
         | StreamOp::Context(_)
         | StreamOp::Forecast => return None,
         StreamOp::Emit { .. } => ".emit()",
