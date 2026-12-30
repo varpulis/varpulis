@@ -16,11 +16,16 @@
 //!   Under `.each()` what comes after the closure "is asked of each" of its events.
 //! - "The first alternative to be complete ends the others", the leftmost "when one event
 //!   completes several", and "every way through it goes on".
-//! - "A copy counts as a run that began when it was made": the matches of one event come in
-//!   the order that the runs were made, and under `.latest()` "the one that began last" is
-//!   that of the last start, then the last copy.
+//! - "The matches of one event come in the order the copies were made", and those of runs
+//!   without a copy in the order that they began. Under `.latest()` "a copy began when its run
+//!   did": an event "gives the match of the run that began last and, of its copies, the last
+//!   one made".
 //! - "A run takes a step only with an event stamped at or after the latest event it holds",
 //!   and a pattern with `each` takes what is read after the event that opens its run.
+//!
+//! The page does not say how the runs that an `or` divides are counted. They count as every
+//! copy does: an event that starts an alternative of several steps while another is still to
+//! start is taken by a copy, and the run starts the last one itself.
 //!
 //! The model is a recursion: for each event that can start the pattern, every way through the
 //! steps. No event is stamped at a `within` deadline, and what a `.not()` names is of a type
@@ -390,13 +395,8 @@ impl Case {
                 ways
             }
             Part::Either(no, alternatives) => {
-                let through = |steps: &Vec<Step>| {
-                    let mut steps = steps.clone();
-                    steps[0].no.clone_from(no);
-                    let ends = rest.is_empty() && self.last.is_none();
-                    self.alternative(closure, &steps, way, ends)
-                };
-                first_complete(alternatives.iter().map(through).collect())
+                let ends = rest.is_empty() && self.last.is_none();
+                self.either(closure, no.as_ref(), alternatives, way, ends)
             }
             Part::Both(two) => self.both(two, way).into_iter().collect(),
         };
@@ -404,16 +404,32 @@ impl Case {
         ways.iter().flat_map(on).collect()
     }
 
-    /// Every way through the steps of an alternative. A copy goes through one that needs more
-    /// than an event.
-    fn alternative(&self, closure: Closure<'_>, steps: &[Step], way: &Way, ends: bool) -> Vec<Way> {
-        let (first, others) = steps.split_first().unwrap();
-        let mut ways = self.step(closure, first.no.as_ref(), Some(first), way).0;
-        if !others.is_empty() {
-            ways.iter_mut().for_each(Way::copied);
-        }
-        let on = |way: &Way| self.past_the_first(others, way, ends);
-        ways.iter().flat_map(on).collect()
+    /// Every way through the alternative that is complete first. An event that starts one of
+    /// several steps while another is still to start is taken by a copy: the run starts the
+    /// last itself, of those that one event starts the last written.
+    fn either(
+        &self,
+        closure: Closure<'_>,
+        no: Option<&Filter>,
+        alternatives: &[Vec<Step>],
+        way: &Way,
+        ends: bool,
+    ) -> Vec<Way> {
+        let into = |steps: &Vec<Step>| self.step(closure, no, Some(&steps[0]), way).0;
+        let mut into: Vec<Vec<Way>> = alternatives.iter().map(into).collect();
+        // Where a closure has several events, one run holds them all: they start it as one.
+        let start = |ways: &Vec<Way>| ways.iter().map(|way| way.last).min();
+        let starts: Vec<Option<usize>> = into.iter().map(start).collect();
+        let last = (0..starts.len()).max_by_key(|&i| (starts[i].is_none(), starts[i], i));
+        let through = |(i, (ways, steps)): (usize, (&mut Vec<Way>, &Vec<Step>))| {
+            if steps.len() > 1 && Some(i) != last {
+                ways.iter_mut().for_each(Way::copied);
+            }
+            let on = |way: &Way| self.past_the_first(&steps[1..], way, ends);
+            ways.iter().flat_map(on).collect()
+        };
+        let alternatives = into.iter_mut().zip(alternatives).enumerate();
+        first_complete(alternatives.map(through).collect())
     }
 
     /// Every way on from `way` through these steps of an alternative. `ends`: the pattern
@@ -852,13 +868,9 @@ fn differs(case: &Case) -> Option<String> {
     });
     let at_the_deadline =
         case.last.is_some() || case.longest && matches!(case.parts.last(), Some(Part::All(..)));
-    // The page gives no order to the runs that an `or` divides, nor to the events of a closure
-    // that wait each for its own, which leave it one by one.
-    let either = case
-        .parts
-        .iter()
-        .any(|part| matches!(part, Part::Either(..)));
-    let ordered = !(case.lagging || either || asks_each || at_the_deadline);
+    // The page gives no order to the events of a closure that wait each for its own, which
+    // leave it one by one.
+    let ordered = !(case.lagging || asks_each || at_the_deadline);
     let mut out = String::new();
     for feeding in [
         Feeding::OneByOne,
@@ -1048,13 +1060,15 @@ fn the_model_gives_what_the_page_says() {
 #[test]
 fn every_event_that_a_step_after_each_takes_continues_the_match() {
     let total = crate::cases();
-    // Seeds from 59500 on.
+    // Seeds from 59500 on, and one where a copy that starts an alternative is the last made,
+    // of a run that is not.
     let first = std::env::var("VARPULIS_SILENT_SEED").map_or(59_500, |_| crate::first_seed(0));
+    let seeds = (first..first + total).chain([81_624]);
     let mut wrong = Vec::new();
     // Of each form, its cases, those that differ, and those where the word decides.
     let mut by: BTreeMap<&str, [u64; 4]> = BTreeMap::new();
     let (mut matched, mut differ) = (0u64, 0u64);
-    for seed in first..first + total {
+    for seed in seeds {
         let case = gen(&mut Rng::new(seed));
         let shown = |case: &Case| -> Vec<String> {
             case.matches()
