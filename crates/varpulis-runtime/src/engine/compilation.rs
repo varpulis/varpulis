@@ -488,8 +488,7 @@ impl Engine {
         let mut within_expr_for_hamlet: Option<varpulis_core::ast::Expr> = None;
 
         // For SASE+ explicit selection / emission mode operators
-        let mut selection_mode_override: Option<varpulis_core::ast::SelectionMode> = None;
-        let mut emission_mode_override: Option<varpulis_core::ast::EmissionMode> = None;
+        let mut modes = Modes::default();
 
         // Prepend inline filter from IdentWithFilterAndAlias source — but ONLY
         // for non-sequence streams. For sequence patterns, the filter becomes a
@@ -575,11 +574,15 @@ impl Engine {
                     continue;
                 }
                 StreamOp::SelectionMode(mode) => {
-                    selection_mode_override = Some(*mode);
+                    modes.selection = Some(*mode);
                     continue;
                 }
                 StreamOp::EmissionMode(mode) => {
-                    emission_mode_override = Some(*mode);
+                    modes.emission = Some(*mode);
+                    continue;
+                }
+                StreamOp::Latest => {
+                    modes.latest = true;
                     continue;
                 }
                 StreamOp::Score(spec) => {
@@ -1148,8 +1151,7 @@ impl Engine {
             around,
             &mut partition_key,
             &mut runtime_ops,
-            selection_mode_override,
-            emission_mode_override,
+            modes,
             sase_time,
         )?;
 
@@ -1469,8 +1471,7 @@ impl Engine {
         around: &Around<'_>,
         partition_key: &mut Option<String>,
         runtime_ops: &mut Vec<RuntimeOp>,
-        selection_mode: Option<varpulis_core::ast::SelectionMode>,
-        emission_mode: Option<varpulis_core::ast::EmissionMode>,
+        modes: Modes,
         time_semantics: SaseTimeSemantics,
     ) -> Result<Option<SaseEngine>, super::error::EngineError> {
         let is_pattern_ref =
@@ -1525,7 +1526,7 @@ impl Engine {
                 }
 
                 // Apply explicit selection / emission mode operators
-                engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = apply_sase_modes(engine, modes);
                 engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
@@ -1601,7 +1602,7 @@ impl Engine {
                 }
 
                 // Apply explicit selection / emission mode operators
-                engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = apply_sase_modes(engine, modes);
                 engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
@@ -1761,14 +1762,19 @@ fn refuse_never_ending(engine: &SaseEngine) -> Result<(), super::error::EngineEr
     Ok(())
 }
 
-/// Apply user-specified SASE+ selection and emission modes to a freshly-built
-/// engine. AST-level enums are mapped to runtime-level enums.
-fn apply_sase_modes(
-    mut engine: SaseEngine,
+/// How a stream says that its pattern matches (`.stnm()`, `.longest()`,
+/// `.latest()`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Modes {
     selection: Option<varpulis_core::ast::SelectionMode>,
     emission: Option<varpulis_core::ast::EmissionMode>,
-) -> SaseEngine {
-    if let Some(s) = selection {
+    latest: bool,
+}
+
+/// Apply user-specified SASE+ selection and emission modes to a freshly-built
+/// engine. AST-level enums are mapped to runtime-level enums.
+fn apply_sase_modes(mut engine: SaseEngine, modes: Modes) -> SaseEngine {
+    if let Some(s) = modes.selection {
         let runtime_strategy = match s {
             varpulis_core::ast::SelectionMode::Strict => {
                 crate::sase::SelectionStrategy::StrictContiguous
@@ -1782,13 +1788,16 @@ fn apply_sase_modes(
         };
         engine = engine.with_strategy(runtime_strategy);
     }
-    if let Some(e) = emission {
+    if let Some(e) = modes.emission {
         let runtime_mode = match e {
             varpulis_core::ast::EmissionMode::Each => crate::sase::EmissionMode::Each,
             varpulis_core::ast::EmissionMode::Longest => crate::sase::EmissionMode::Longest,
             varpulis_core::ast::EmissionMode::Subsets => crate::sase::EmissionMode::Subsets,
         };
         engine = engine.with_emission_mode(runtime_mode);
+    }
+    if modes.latest {
+        engine = engine.with_latest();
     }
     engine
 }
@@ -1835,6 +1844,7 @@ pub(super) const fn stream_op_name(op: &StreamOp) -> &'static str {
         StreamOp::Alert(_) => ".alert()",
         StreamOp::SelectionMode(_) => ".selection_mode()",
         StreamOp::EmissionMode(_) => ".emission_mode()",
+        StreamOp::Latest => ".latest()",
     }
 }
 

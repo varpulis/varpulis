@@ -1051,7 +1051,7 @@ fn locate_error(error: ParseError, source: &str, map: &SourceMap) -> ParseError 
 const STREAM_OPERATORS: &str = ".where(), .select(), .emit(), .window(), .aggregate(), \
      .partition_by(), .on(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), \
      .print(), .alert(), .watermark(), .allowed_lateness(), .strict(), .stnm(), .stam(), \
-     .each(), .longest(), .subsets()";
+     .each(), .longest(), .subsets(), .latest()";
 
 /// What a block is, for a hint where one is missing.
 const BLOCK_HINT: &str = "a block is the lines under the one that opens it, indented further than \
@@ -1358,6 +1358,7 @@ fn is_stream_op_error(positives: &[Rule]) -> bool {
         Rule::each_op,
         Rule::longest_op,
         Rule::subsets_op,
+        Rule::latest_op,
     ];
     positives.len() >= 10 && positives.iter().all(|r| STREAM_OP_RULES.contains(r))
 }
@@ -2356,6 +2357,7 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
         Rule::each_op => Ok(StreamOp::EmissionMode(AstEmissionMode::Each)),
         Rule::longest_op => Ok(StreamOp::EmissionMode(AstEmissionMode::Longest)),
         Rule::subsets_op => Ok(StreamOp::EmissionMode(AstEmissionMode::Subsets)),
+        Rule::latest_op => Ok(StreamOp::Latest),
         Rule::concurrent_op => {
             let args = pair
                 .into_inner()

@@ -195,6 +195,7 @@ stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
                   | '.not' '(' IDENTIFIER ('where' expr)? ')'
                   | '.strict' '(' ')' | '.stnm' '(' ')' | '.stam' '(' ')'
                   | '.each' '(' ')' | '.longest' '(' ')' | '.subsets' '(' ')'
+                  | '.latest' '(' ')'
                   | '.watermark' '(' named_args ')'
                   | '.allowed_lateness' '(' expr ')'
                   | '.pattern' '(' IDENTIFIER ':' lambda ')'

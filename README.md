@@ -103,7 +103,13 @@ Linux, macOS and Windows. The two files are in this repository, and
 
 `check` loads the program into the engine and says `ok` or why not;
 `simulate` runs it over an `.evt` file and prints every emit as a JSON line.
-There is no `run`: a program runs on a bus as a Vejas detect unit.
+`run` does so over the events that come on its standard input, as they come:
+
+```bash
+tail -n 0 -F app.jsonl | varpulis run -p rule.vpl
+```
+
+On a bus, a program runs as a Vejas detect unit.
 
 ## Crates
 
@@ -115,7 +121,7 @@ There is no `run`: a program runs on a bus as a Vejas detect unit.
 | `varpulis-sase`, `varpulis-hamlet`, `varpulis-zdd`, `varpulis-simd` | pattern matching and Kleene closures, trend aggregation and its decision diagrams (not reachable from VPL until rewritten), SIMD kernels |
 | `varpulis-lsp`, `varpulis-wasm`, `varpulis-engine-wasm` | the language server, the parser and the engine for WebAssembly |
 | [`varpulis-python`](crates/varpulis-python/README.md) | the engine as a Python package, built with `maturin` |
-| `varpulis-cli` | `varpulis check`, `parse`, `simulate` |
+| `varpulis-cli` | `varpulis check`, `parse`, `simulate`, `run` |
 
 ## Performance
 

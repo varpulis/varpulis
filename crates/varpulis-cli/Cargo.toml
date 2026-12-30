@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
-description = "The varpulis command: check, parse and simulate VPL programs with the Varpulis CEP engine"
+description = "The varpulis command: check, simulate and run VPL programs with the Varpulis CEP engine"
 readme = "README.md"
 
 [[bin]]
@@ -18,6 +18,10 @@ varpulis-engine = { version = "0.12.0", path = "../varpulis-engine" }
 varpulis-parser = { version = "0.12.0", path = "../varpulis-parser" }
 varpulis-runtime = { version = "0.12.0", path = "../varpulis-runtime", default-features = false }
 clap = { workspace = true }
+# `run` ends well when it is asked to stop: its state is written first.
+signal-hook = { version = "0.3.18", default-features = false }
+# The results that a run holds until its file is read to the end.
+tempfile = "3"
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]

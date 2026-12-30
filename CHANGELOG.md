@@ -9,11 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`varpulis run`**: a program over the events that come on the standard
+  input, one JSON object per line, each alert printed as it comes. `tail -F
+  app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
+  install. `--state <file>` keeps what is open from one run to the next
+  ([reference](docs/reference/cli-reference.md)).
+- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
+  that names its own type, or takes the one the host gives, with the time it
+  came.
+- `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
+  that began last of those that it completes. Three logons on a host and a service
+  installed there give one alert, with the last logon. In a sequence whose steps each
+  take one event, the events that end a match are the same however late each source is.
+  It goes with every selection and emission mode, and is refused (E094) where it cannot
+  keep the match that is meant. A flood of logons past the 10,000 open runs of a key
+  leaves the last ones open.
+  [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
+- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
+  a condition compares with it or looks for it (W064): a string has no escapes,
+  so it holds each backslash twice and no path does. The warning has the text to
+  write.
 - The engine as a Python package, in `crates/varpulis-python`: a program takes
   events as `dict`s or JSON and gives its results as `dict`s, on the time of
   the events or, with `live=True`, on the clock of the machine; its state goes
   out and back in as bytes. One package for each system serves Python 3.10 and
   later. It is built from the sources for now.
+
+### Changed
+
+- `varpulis simulate` reads its file as it goes. Whatever the size of the file,
+  a run holds in memory what the program keeps open and up to 16 MiB of results
+  (more wait in a temporary file); it takes less time too. It prints the results
+  at the end of the file and, as before, none of a file that has a line it
+  cannot read.
 
 ## [0.12.0] - 2026-12-27
 

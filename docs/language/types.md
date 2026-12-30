@@ -51,6 +51,11 @@ tab.
   only a backslash, even last, and `''` stands for one quote. Windows paths
   that end in a separator are written this way.
 
+So a path is written with one backslash where it has one. Copied from JSON, C or
+Python, `"C:\\Windows\\cmd.exe"` holds two in a row, twice, and
+`Image == "C:\\Windows\\cmd.exe"` is true of no path: `varpulis check` gives a
+warning (W064) with the text to write.
+
 ```vpl
 stream TempExec = SysmonProcessCreate
     .where(contains(lower(Image), '\appdata\local\temp\'))

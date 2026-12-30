@@ -101,8 +101,11 @@ pub struct LossCounters {
     /// So does one that is awaited, where the runs past their deadline are more
     /// than the maximum over all the keys of a `.partition_by()`.
     pub runs_dropped: u64,
-    /// Open pattern runs closed early to make room for a new one, under an
-    /// eviction backpressure strategy. Not used by the default strategy.
+    /// Open pattern runs closed early to make room for a new one: under
+    /// `.latest()`, the first to have begun of those that wait for the same step,
+    /// since an event that completes them all is for the last; and under an
+    /// eviction backpressure strategy. A pattern without either refuses the new
+    /// run instead (`runs_dropped`).
     pub runs_evicted: u64,
     /// Events a join let go of while a match could still take them. It holds
     /// at most 1,000 events of a key for each of its sources: past them, it

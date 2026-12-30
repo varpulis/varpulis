@@ -1,30 +1,33 @@
 //! `varpulis` — the engine's command line.
 //!
-//! Three things, all offline: check a program, print its syntax tree, run it
-//! over an event file and print what it emits. Running a program on a bus
-//! is a host's job; the reference host is Vejas, where a program is a
-//! `detect` unit.
+//! Check a program, print its syntax tree, run it over an event file or over
+//! the events that come on the standard input, and print what it emits.
+//! Running a program on a bus is a host's job; the reference host is Vejas,
+//! where a program is a `detect` unit.
 //!
 //! Stdout holds the results and nothing else. What there is to say of them
 //! goes to stderr: diagnostics, what the program itself prints and logs, what
 //! the run lost.
 
-use std::io::Write;
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tempfile::spooled_tempfile;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
-use varpulis_engine::{CompileOptions, Program, TimerClock};
+use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::engine::{PROGRAM_LOG_TARGET, VALIDATOR_LOG_TARGET};
-use varpulis_runtime::{Event, StreamingEventReader};
+use varpulis_runtime::{LossCounters, StreamingEventReader};
+
+mod run;
 
 #[derive(Parser)]
 #[command(
     name = "varpulis",
     version,
-    about = "The Varpulis CEP engine: check, parse and simulate VPL programs"
+    about = "The Varpulis CEP engine: check, simulate and run VPL programs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -59,17 +62,24 @@ enum Command {
         #[arg(short = 'w', long, hide = true)]
         workers: Option<usize>,
     },
+    /// Run a VPL program over the events that come on the standard input, one
+    /// JSON object per line, and print what it emits as it comes
+    Run(run::Args),
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match command() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(io::stderr(), "error: {e}");
             ExitCode::FAILURE
         }
     }
 }
+
+/// How many bytes of results a run of `simulate` holds in memory. Past them,
+/// they wait in a file that has no name and ends with the run.
+const HELD_IN_MEMORY: usize = 16 << 20;
 
 /// What the CLI compiles with: `simulate` is a replay, so its timers fire on
 /// the events' own time, and `check` gives the verdict `simulate` would.
@@ -79,16 +89,6 @@ fn replay_options() -> CompileOptions {
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The events of an event file, and how many of them were cut to the limits
-/// of an input. All are read before the first is fed: a line that cannot be
-/// read stops the run before it prints a result.
-fn read_events(path: &Path) -> Result<(Vec<Event>, u64), String> {
-    let in_file = |e: String| format!("{}: {e}", path.display());
-    let mut reader = StreamingEventReader::from_file(path).map_err(in_file)?;
-    let events = reader.by_ref().collect::<Result<_, _>>().map_err(in_file)?;
-    Ok((events, reader.inputs_cut()))
 }
 
 /// Print on stderr what the engine logs: its warnings, and every line the
@@ -144,7 +144,15 @@ fn meaning(counter: &str) -> &'static str {
     }
 }
 
-fn run() -> Result<(), String> {
+/// Say on stderr what was lost: a line for each counter that is not zero.
+fn say_losses(losses: &LossCounters) {
+    for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
+        // Whether anybody reads stderr changes nothing of the run.
+        let _ = writeln!(io::stderr(), "{counter}: {n} ({})", meaning(counter));
+    }
+}
+
+fn command() -> Result<(), String> {
     log_to_stderr();
     match Cli::parse().command {
         Command::Check { file } => {
@@ -183,31 +191,38 @@ fn run() -> Result<(), String> {
             for warning in program.warnings() {
                 eprintln!("{warning}");
             }
-            let (events, inputs_cut) = read_events(&events)?;
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            let (fed, mut emitted) = (events.len(), 0usize);
-            for event in events {
+            let in_file = |e: String| format!("{}: {e}", events.display());
+            let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
+            // The results wait for the end of the file: a line that cannot be
+            // read stops the run before it prints one.
+            let unheld = |e: io::Error| format!("the results cannot wait in a temporary file: {e}");
+            let mut results = BufWriter::new(spooled_tempfile(HELD_IN_MEMORY));
+            let (mut fed, mut emitted) = (0usize, 0usize);
+            let mut keep = |emits: Vec<Emit>| {
+                emitted += emits.len();
+                (emits.iter())
+                    .try_for_each(|emit| writeln!(results, "{}", emit.to_json()))
+                    .map_err(unheld)
+            };
+            for event in read.by_ref() {
+                let event = event.map_err(in_file)?;
                 if verbose {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
-                for emit in program.feed(event).map_err(|e| e.to_string())? {
-                    emitted += 1;
-                    writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
-                }
+                fed += 1;
+                keep(program.feed(event).map_err(|e| e.to_string())?)?;
             }
-            for emit in program.end_of_input().map_err(|e| e.to_string())? {
-                emitted += 1;
-                writeln!(out, "{}", emit.to_json()).map_err(|e| e.to_string())?;
-            }
+            keep(program.end_of_input().map_err(|e| e.to_string())?)?;
+            let mut results = results.into_inner().map_err(|e| unheld(e.into_error()))?;
+            results.rewind().map_err(unheld)?;
+            io::copy(&mut results, &mut io::stdout().lock()).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
-            losses.inputs_cut += inputs_cut;
-            for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
-                eprintln!("{counter}: {n} ({})", meaning(counter));
-            }
+            losses.inputs_cut += read.inputs_cut();
+            say_losses(&losses);
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
         }
+        Command::Run(args) => run::run(&args),
     }
 }
 

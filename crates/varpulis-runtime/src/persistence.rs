@@ -1958,6 +1958,11 @@ pub struct ReadAheadCheckpoint {
     /// What each step that can hold some does, and each absence that ends the
     /// pattern, in its order.
     pub steps: Vec<StepAheadCheckpoint>,
+    /// Those of [`Self::events`] that have completed a match, by their places, in
+    /// order. Left out when there is none, as in a pattern without `.latest()`.
+    // The last field, as `SaseCheckpoint::read_ahead` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<usize>,
 }
 
 /// What a pattern holds for one step.

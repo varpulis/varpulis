@@ -549,6 +549,18 @@ impl<'a> Compiled<'a> {
         }
     }
 
+    /// The type of the closure that the pattern starts with, if it does.
+    pub(super) fn starts_on_closure(&self) -> Option<&'a str> {
+        match self {
+            Self::Written {
+                source: StreamSource::AllWithAlias { name, .. },
+                ..
+            } => Some(name),
+            Self::Written { .. } => None,
+            Self::Named { expr, .. } => starts_on_closure(expr),
+        }
+    }
+
     /// Whether the engine emits a match when its closure ends, as under
     /// `.longest()` or `.subsets()` (`resolved_emission_mode`): the mode
     /// written, or with none, `.longest()` when one of its closures is a
@@ -658,6 +670,19 @@ fn ends_on_closure<'a>(
             .iter()
             .find_map(|alternative| ends_on_closure(alternative, before, pick)),
         // Its operands are single events, and it ends in a state of its own.
+        SasePatternExpr::And(_) => None,
+    }
+}
+
+/// The type of the closure that `expr` starts with, if it does.
+fn starts_on_closure(expr: &SasePatternExpr) -> Option<&str> {
+    match expr {
+        SasePatternExpr::Seq(items) => {
+            let first = items.first().filter(|item| is_closure(item))?;
+            Some(&first.event_type)
+        }
+        SasePatternExpr::FollowedBy(parts) => starts_on_closure(parts.first()?),
+        SasePatternExpr::Or(alternatives) => alternatives.iter().find_map(starts_on_closure),
         SasePatternExpr::And(_) => None,
     }
 }

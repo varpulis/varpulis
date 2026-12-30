@@ -875,6 +875,50 @@ impl Program {
         Ok(self.stamped(event, taken))
     }
 
+    /// [`Program::read_json`], for a payload whose host knows when it came: an
+    /// event with no time takes `arrival`. The type is the payload's
+    /// `event_type`, else `default_event_type`, else what
+    /// [`Program::read_json`] gives it. The host then feeds the event with the
+    /// same arrival ([`Program::feed_at`]). An arrival outside the range the
+    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing of
+    /// the payload is read.
+    ///
+    /// ```
+    /// use varpulis_engine::{DateTime, Program};
+    ///
+    /// let mut program = Program::compile("stream Logins = Login\n    .emit(user: user)\n").unwrap();
+    /// let came = DateTime::from_timestamp_millis(1_764_583_200_000).unwrap();
+    /// let event = program
+    ///     .read_json_at(None, br#"{"event_type": "Login", "user": "ana"}"#, came)
+    ///     .unwrap();
+    /// assert_eq!(event.timestamp, came, "no time field: when it came");
+    /// assert_eq!(program.feed_at(event, came).unwrap().len(), 1);
+    /// let event = program
+    ///     .read_json_at(Some("Login"), br#"{"user": "bo"}"#, came)
+    ///     .unwrap();
+    /// assert_eq!(&*event.event_type, "Login");
+    /// ```
+    pub fn read_json_at(
+        &mut self,
+        default_event_type: Option<&str>,
+        json: &[u8],
+        arrival: DateTime<Utc>,
+    ) -> Result<Event, Error> {
+        in_range(arrival, "clocks")?;
+        let read = match default_event_type {
+            Some(default) => self
+                .decoder
+                .decode_at(default, json, TimeHint::None, arrival)
+                .map(Some),
+            None => self
+                .decoder
+                .decode_typed_at(json, TimeHint::None, arrival, other_event_type),
+        };
+        let read = read.map_err(|e| Error::Event(e.to_string()))?;
+        let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
+        Ok(event)
+    }
+
     /// `event`, read without its arrival: where its time was `taken` from
     /// nothing, it is that of the clock that silence goes by.
     fn stamped(&mut self, mut event: Event, taken: TimeTaken) -> Event {
@@ -1173,7 +1217,7 @@ impl Program {
     /// What can change between the two: a condition, a `.not()`, an `.emit()`,
     /// an aggregate, a constant, the selection mode of a pattern (`.strict()`,
     /// `.stnm()`, `.stam()`) or its emission mode (`.each()`, `.longest()`,
-    /// `.subsets()`), a `.within()`, the period of a timer, the `.watermark()`
+    /// `.subsets()`), `.latest()`, a `.within()`, the period of a timer, the `.watermark()`
     /// or the `.allowed_lateness()` of a pattern or of a window, a stream
     /// added, a rule that holds nothing, or nothing but what it has read ahead,
     /// removed or changed; what has been let
