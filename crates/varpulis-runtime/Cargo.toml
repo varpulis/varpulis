@@ -29,8 +29,8 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
-smallvec = "1.13"
-hashlink = "0.11"
+smallvec = "2.0"
+hashlink = "0.12"
 # Grows the stack on demand for nested user-function calls, so the call
 # depth limit is the same in every build and on every target.
 stacker = "0.1.25"

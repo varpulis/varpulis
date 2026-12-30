@@ -13,7 +13,7 @@ categories = ["science", "algorithms", "data-structures"]
 [dependencies]
 varpulis-core = { version = "0.12.0", path = "../varpulis-core" }
 rustc-hash = { workspace = true }
-smallvec = "1.13"
+smallvec = "2.0"
 tracing = { workspace = true }
 
 [dev-dependencies]

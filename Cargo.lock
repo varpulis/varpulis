@@ -521,7 +521,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2",
- "smallvec",
+ "smallvec 1.16.7",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -575,7 +575,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
  "log",
- "smallvec",
+ "smallvec 1.16.7",
  "target-lexicon",
 ]
 
@@ -1122,9 +1122,6 @@ name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "hashbrown"
@@ -1139,11 +1136,11 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.11.0"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea0b22561a9c04a7cb1a302c013e0259cd3b4bb619f145b32f72b8b4bcbed230"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -1277,7 +1274,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec",
 ]
 
@@ -1335,7 +1332,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -1878,7 +1875,7 @@ dependencies = [
  "libloading",
  "ndarray",
  "ort-sys",
- "smallvec",
+ "smallvec 1.16.7",
  "tracing",
  "ureq",
 ]
@@ -1923,7 +1920,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link",
 ]
 
@@ -2106,7 +2103,7 @@ dependencies = [
  "log",
  "nix",
  "once_cell",
- "smallvec",
+ "smallvec 1.16.7",
  "spin",
  "symbolic-demangle",
  "tempfile",
@@ -2347,7 +2344,7 @@ dependencies = [
  "log",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -2638,12 +2635,18 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "socket2"
@@ -3053,7 +3056,7 @@ dependencies = [
  "once_cell",
  "regex-automata",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.7",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -3205,7 +3208,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "tracing",
  "varpulis-parser",
 ]
@@ -3245,7 +3248,7 @@ version = "0.12.0"
 dependencies = [
  "proptest",
  "rustc-hash",
- "smallvec",
+ "smallvec 2.0.0",
  "tracing",
  "varpulis-core",
 ]
@@ -3297,7 +3300,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "stacker",
  "tempfile",
  "thiserror 2.0.18",
@@ -3509,7 +3512,7 @@ dependencies = [
  "indexmap",
  "log",
  "petgraph",
- "smallvec",
+ "smallvec 1.16.7",
  "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
  "wat",
@@ -3646,7 +3649,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "smallvec",
+ "smallvec 1.16.7",
  "target-lexicon",
  "tempfile",
  "wasm-compose",
@@ -3690,7 +3693,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2",
- "smallvec",
+ "smallvec 1.16.7",
  "target-lexicon",
  "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
@@ -3768,7 +3771,7 @@ dependencies = [
  "log",
  "object 0.39.1",
  "pulley-interpreter",
- "smallvec",
+ "smallvec 1.16.7",
  "target-lexicon",
  "thiserror 2.0.18",
  "wasmparser 0.254.2",

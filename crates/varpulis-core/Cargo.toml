@@ -16,7 +16,7 @@ regex-automata = { workspace = true }
 regex-syntax = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
-smallvec = "1.13"
+smallvec = "2.0"
 tracing = { workspace = true }
 miette = { workspace = true }
 # Named by `math.rs` alone. This version exactly: another may round a last
