@@ -71,7 +71,7 @@ fn main() -> ExitCode {
     match command() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(io::stderr(), "error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -101,6 +101,8 @@ fn log_to_stderr() {
         .with_target(VALIDATOR_LOG_TARGET, LevelFilter::OFF);
     let lines = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        // A line that stderr does not take is not said again on stderr.
+        .log_internal_errors(false)
         .with_ansi(false)
         .with_target(false)
         .without_time();
@@ -147,7 +149,8 @@ fn meaning(counter: &str) -> &'static str {
 /// Say on stderr what was lost: a line for each counter that is not zero.
 fn say_losses(losses: &LossCounters) {
     for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
-        eprintln!("{counter}: {n} ({})", meaning(counter));
+        // Whether anybody reads stderr changes nothing of the run.
+        let _ = writeln!(io::stderr(), "{counter}: {n} ({})", meaning(counter));
     }
 }
 

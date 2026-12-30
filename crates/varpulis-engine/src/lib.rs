@@ -876,10 +876,12 @@ impl Program {
     }
 
     /// [`Program::read_json`], for a payload whose host knows when it came: an
-    /// event with no time takes `arrival`. The host then feeds the event with
-    /// the same arrival ([`Program::feed_at`]). An arrival outside the range
-    /// the clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing
-    /// of the payload is read.
+    /// event with no time takes `arrival`. The type is the payload's
+    /// `event_type`, else `default_event_type`, else what
+    /// [`Program::read_json`] gives it. The host then feeds the event with the
+    /// same arrival ([`Program::feed_at`]). An arrival outside the range the
+    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing of
+    /// the payload is read.
     ///
     /// ```
     /// use varpulis_engine::{DateTime, Program};
@@ -887,17 +889,32 @@ impl Program {
     /// let mut program = Program::compile("stream Logins = Login\n    .emit(user: user)\n").unwrap();
     /// let came = DateTime::from_timestamp_millis(1_764_583_200_000).unwrap();
     /// let event = program
-    ///     .read_json_at(br#"{"event_type": "Login", "user": "ana"}"#, came)
+    ///     .read_json_at(None, br#"{"event_type": "Login", "user": "ana"}"#, came)
     ///     .unwrap();
     /// assert_eq!(event.timestamp, came, "no time field: when it came");
     /// assert_eq!(program.feed_at(event, came).unwrap().len(), 1);
+    /// let event = program
+    ///     .read_json_at(Some("Login"), br#"{"user": "bo"}"#, came)
+    ///     .unwrap();
+    /// assert_eq!(&*event.event_type, "Login");
     /// ```
-    pub fn read_json_at(&mut self, json: &[u8], arrival: DateTime<Utc>) -> Result<Event, Error> {
+    pub fn read_json_at(
+        &mut self,
+        default_event_type: Option<&str>,
+        json: &[u8],
+        arrival: DateTime<Utc>,
+    ) -> Result<Event, Error> {
         in_range(arrival, "clocks")?;
-        let read = self
-            .decoder
-            .decode_typed_at(json, TimeHint::None, arrival, other_event_type)
-            .map_err(|e| Error::Event(e.to_string()))?;
+        let read = match default_event_type {
+            Some(default) => self
+                .decoder
+                .decode_at(default, json, TimeHint::None, arrival)
+                .map(Some),
+            None => self
+                .decoder
+                .decode_typed_at(json, TimeHint::None, arrival, other_event_type),
+        };
+        let read = read.map_err(|e| Error::Event(e.to_string()))?;
         let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
         Ok(event)
     }

@@ -593,10 +593,7 @@ fn a_stop_takes_what_was_read() {
     assert!(command.ends_within(SOON).success(), "{said}");
     let at = usize::try_from(file.stream_position().unwrap()).unwrap();
     assert!(at < events.len(), "it stops midway: {at}");
-    let whole = events.as_bytes()[..at]
-        .iter()
-        .filter(|&&byte| byte == b'\n')
-        .count();
+    let whole = events[..at].matches('\n').count();
     assert!(
         said.contains(&format!("{whole} events in")),
         "{whole}: {said}"
@@ -637,9 +634,7 @@ fn lines_that_hold_no_event_do_not_hold_the_time() {
 fn a_stderr_that_nobody_reads_stops_nothing() {
     let dir = Dir::new(
         "stderr",
-        &format!(
-            "{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host)\n    .log(\"seen\")\n"
-        ),
+        &format!("{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host)\n    .print()\n"),
     );
     let mut command = Running::start(&dir, &["--state", "s"], Stdio::piped());
     drop(command.0.stderr.take());

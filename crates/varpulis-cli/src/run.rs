@@ -8,15 +8,15 @@
 //! connection (ADR-008).
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, StdoutLock, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
-use varpulis_engine::{CompileOptions, DateTime, Emit, Error, Program, TimeHint, TimerClock, Utc};
+use varpulis_engine::{CompileOptions, DateTime, Emit, Error, Program, TimerClock, Utc};
 
 /// How much is read of the input at once.
 const BLOCK: usize = 64 << 10;
@@ -29,6 +29,20 @@ const AHEAD: usize = 16;
 const LOOK: Duration = Duration::from_millis(200);
 /// How often what was lost is said while the command runs.
 const SAY: Duration = Duration::from_mins(1);
+/// How long the reader of the results has, in all, once somebody has asked the
+/// command to stop.
+const LEAVE: Duration = Duration::from_secs(5);
+/// How long a reader that is on time is given once [`LEAVE`] is over.
+const LAST: Duration = Duration::from_millis(50);
+/// The results held before they are handed to be printed, within a turn.
+const HELD: usize = 1 << 20;
+
+/// Say `line` on stderr. Whether anybody reads it changes nothing of the run.
+macro_rules! say {
+    ($($line:tt)*) => {{
+        let _ = writeln!(io::stderr(), $($line)*);
+    }};
+}
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -54,7 +68,7 @@ pub struct Args {
 enum Ended {
     /// The input is over.
     Input,
-    /// Someone asked, with Ctrl-C or a SIGTERM.
+    /// Someone asked, with Ctrl-C or a SIGTERM, or nobody reads the results.
     Asked,
 }
 
@@ -63,7 +77,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let options = CompileOptions::new().timer_clock(TimerClock::Host);
     let mut program = Program::compile_with(&source, &options).map_err(|e| e.to_string())?;
     for warning in program.warnings() {
-        eprintln!("{warning}");
+        say!("{warning}");
     }
     program.set_idle_grace((args.idle > 0).then(|| Duration::from_secs(args.idle)));
     let mut kept = match &args.state {
@@ -73,28 +87,28 @@ pub fn run(args: &Args) -> Result<(), String> {
 
     let asked = asked_to_stop().map_err(|e| format!("signals: {e}"))?;
     if io::stdin().is_terminal() {
-        eprintln!("reading events from the terminal, one JSON object per line");
+        say!("reading events from the terminal, one JSON object per line");
     }
     let (sender, input) = sync_channel(AHEAD);
-    std::thread::spawn(move || read_blocks(io::stdin().lock(), &sender));
+    let stop = asked.clone();
+    std::thread::spawn(move || read_blocks(io::stdin().lock(), &sender, &stop));
 
-    let mut live = Live::new(program, args.event_type.as_deref());
+    let mut live = Live::new(program, args.event_type.as_deref(), asked.clone());
     live.fire(Utc::now())?;
+    live.flush();
     let mut said = Instant::now();
     let ended = loop {
-        if asked.load(Ordering::Relaxed) {
+        live.look();
+        if asked.load(Ordering::Relaxed) || live.unread.is_some() {
             break Ended::Asked;
         }
         match input.recv_timeout(live.wait()) {
-            Ok(Came::Lines(block)) => {
-                for line in block.split_inclusive(|&byte| byte == b'\n') {
-                    live.line(line)?;
+            Ok(came) => {
+                if let Some(e) = live.take(came)? {
+                    live.keep(kept.as_mut())?;
+                    return Err(format!("standard input: {e}"));
                 }
-            }
-            Ok(Came::TooLong) => live.too_long(),
-            Ok(Came::Failed(e)) => {
-                live.keep(kept.as_mut())?;
-                return Err(format!("standard input: {e}"));
+                live.tell()?;
             }
             Err(RecvTimeoutError::Timeout) => live.tick()?,
             Err(RecvTimeoutError::Disconnected) if asked.load(Ordering::Relaxed) => {
@@ -102,11 +116,12 @@ pub fn run(args: &Args) -> Result<(), String> {
             }
             Err(RecvTimeoutError::Disconnected) => break Ended::Input,
         }
+        live.flush();
         if let Some(kept) = kept.as_mut().filter(|kept| kept.is_due()) {
             // The next write may do what this one could not: a full disk that
             // somebody makes room on.
             if let Err(e) = live.keep(Some(kept)) {
-                eprintln!("the state is not written: {e}");
+                say!("the state is not written: {e}");
             }
         }
         if said.elapsed() >= SAY {
@@ -115,6 +130,18 @@ pub fn run(args: &Args) -> Result<(), String> {
         }
     };
 
+    if matches!(ended, Ended::Asked) {
+        // What was read of the input is taken: nothing more is read, and what
+        // is on its way comes first. A reader that has gone stops the input as
+        // a signal does.
+        asked.store(true, Ordering::Relaxed);
+        while let Ok(came) = input.recv_timeout(LOOK) {
+            if let Some(e) = live.take(came)? {
+                say!("standard input: {e}");
+            }
+            live.flush();
+        }
+    }
     match (ended, &mut kept) {
         // What is open waits in the file for the next run.
         (_, Some(kept)) => live.keep(Some(kept))?,
@@ -122,8 +149,13 @@ pub fn run(args: &Args) -> Result<(), String> {
         (Ended::Input, None) => live.close()?,
         (Ended::Asked, None) => {}
     }
+    live.flush();
+    live.settle();
     live.say_the_end();
-    Ok(())
+    match &live.unread {
+        Some(e) => Err(format!("standard output: {e}")),
+        None => Ok(()),
+    }
 }
 
 /// Set once somebody asks the command to stop. Asked twice, it ends at once.
@@ -146,8 +178,9 @@ enum Came {
 }
 
 /// Read `input` to its end by blocks of whole lines: all that has come, so
-/// that a line waits for no other.
-fn read_blocks(mut input: impl Read, to: &SyncSender<Came>) {
+/// that a line waits for no other. Once `stop` is set, no more is read: what
+/// was read is handed over, and a line whose end was not read is not taken.
+fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
     let mut block = Vec::new();
     // Whether the line being read is too long: it is passed over to its end.
     let mut passing = false;
@@ -197,7 +230,11 @@ fn read_blocks(mut input: impl Read, to: &SyncSender<Came>) {
             }
             None => None,
         };
+        let handed = came.is_some();
         if came.is_some_and(|came| to.send(came).is_err()) || over {
+            return;
+        }
+        if handed && stop.load(Ordering::Relaxed) {
             return;
         }
     }
@@ -208,7 +245,22 @@ struct Live<'a> {
     program: Program,
     /// The type of a line that names none.
     event_type: Option<&'a str>,
-    out: BufWriter<StdoutLock<'static>>,
+    /// The results not yet handed to be printed.
+    out: Vec<u8>,
+    /// Where they go, to a thread that prints them, so that a reader that is
+    /// slow to take them holds no signal; and what became of the last handed.
+    to_print: SyncSender<Vec<u8>>,
+    printed: Receiver<io::Result<()>>,
+    /// Whether results have been handed over and not answered for.
+    printing: bool,
+    /// Why the results can no longer be read.
+    unread: Option<io::Error>,
+    /// Set once somebody asks the command to stop, and until when the reader
+    /// of the results is then waited for.
+    asked: Arc<AtomicBool>,
+    leave: Option<Instant>,
+    /// When the program was last told the time, by an event or without one.
+    told: Instant,
     /// The lines of the input, those that held an event, and those left out.
     lines: u64,
     events: u64,
@@ -221,12 +273,41 @@ struct Live<'a> {
     said: Vec<u64>,
 }
 
+impl Drop for Live<'_> {
+    /// What was given before an error ends the command is printed all the same.
+    fn drop(&mut self) {
+        self.flush();
+        self.settle();
+    }
+}
+
+/// Print each of the results that come on `from`, and say what became of it.
+fn print_results(from: &Receiver<Vec<u8>>, to: &Sender<io::Result<()>>) {
+    for results in from {
+        let mut out = io::stdout().lock();
+        let done = out.write_all(&results).and_then(|()| out.flush());
+        if to.send(done).is_err() {
+            return;
+        }
+    }
+}
+
 impl<'a> Live<'a> {
-    fn new(program: Program, event_type: Option<&'a str>) -> Self {
+    fn new(program: Program, event_type: Option<&'a str>, asked: Arc<AtomicBool>) -> Self {
+        let (to_print, results) = sync_channel(1);
+        let (done, printed) = channel();
+        std::thread::spawn(move || print_results(&results, &done));
         Self {
             program,
             event_type,
-            out: BufWriter::new(io::stdout().lock()),
+            out: Vec::new(),
+            to_print,
+            printed,
+            printing: false,
+            unread: None,
+            asked,
+            leave: None,
+            told: Instant::now(),
             lines: 0,
             events: 0,
             left_out: 0,
@@ -234,6 +315,29 @@ impl<'a> Live<'a> {
             moved: false,
             said: Vec::new(),
         }
+    }
+
+    /// Read what came on the input. Gives the error that ends it, if one did.
+    fn take(&mut self, came: Came) -> Result<Option<io::Error>, String> {
+        match came {
+            Came::Lines(block) => {
+                for line in block.split_inclusive(|&byte| byte == b'\n') {
+                    self.line(line)?;
+                }
+            }
+            Came::TooLong => self.too_long(),
+            Came::Failed(e) => return Ok(Some(e)),
+        }
+        Ok(None)
+    }
+
+    /// Tell the program the time, if what came has not told it for a while:
+    /// lines that hold no event say nothing of it.
+    fn tell(&mut self) -> Result<(), String> {
+        if self.told.elapsed() >= LOOK {
+            self.tick()?;
+        }
+        Ok(())
     }
 
     /// How long to wait for a line: until a timer is due, and never so long
@@ -249,6 +353,10 @@ impl<'a> Live<'a> {
     /// left out, and the next is read: the input does not end there.
     fn line(&mut self, line: &[u8]) -> Result<(), String> {
         self.lines += 1;
+        if line.strip_suffix(b"\n").unwrap_or(line).len() > LINE_MAX {
+            self.leave_out_long();
+            return Ok(());
+        }
         let line = match line.strip_prefix(b"\xef\xbb\xbf") {
             Some(rest) if self.lines == 1 => rest,
             _ => line,
@@ -258,18 +366,17 @@ impl<'a> Live<'a> {
         }
         let now = Utc::now();
         self.fire(now)?;
-        let emits = match self.event_type {
-            Some(named) => self.program.feed_json_at(named, line, TimeHint::None, now),
-            None => match self.program.read_json_at(line, now) {
-                Ok(event) => self.program.feed_at(event, now),
-                Err(e) => Err(e),
-            },
+        let emits = match self.program.read_json_at(self.event_type, line, now) {
+            Ok(event) => self.program.feed_at(event, now),
+            Err(e) => Err(e),
         };
         match emits {
             Ok(emits) => {
                 self.events += 1;
                 self.moved = true;
-                self.print(&emits)
+                self.told = Instant::now();
+                self.print(&emits);
+                Ok(())
             }
             Err(Error::Event(why)) => {
                 self.leave_out(&why);
@@ -279,8 +386,13 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// A line that was not kept, being too long.
     fn too_long(&mut self) {
         self.lines += 1;
+        self.leave_out_long();
+    }
+
+    fn leave_out_long(&mut self) {
         self.leave_out(&format!("it is longer than {} MiB", LINE_MAX >> 20));
     }
 
@@ -289,7 +401,7 @@ impl<'a> Live<'a> {
     fn leave_out(&mut self, why: &str) {
         self.left_out += 1;
         if self.left_out.is_power_of_two() {
-            eprintln!("line {} is left out: {why}", self.lines);
+            say!("line {} is left out: {why}", self.lines);
         }
     }
 
@@ -298,7 +410,9 @@ impl<'a> Live<'a> {
         let now = Utc::now();
         self.fire(now)?;
         let emits = self.program.tick_at(now).map_err(|e| e.to_string())?;
-        self.print(&emits)
+        self.told = Instant::now();
+        self.print(&emits);
+        Ok(())
     }
 
     /// Fire the timers that are due. The first call starts them.
@@ -308,33 +422,98 @@ impl<'a> Live<'a> {
         }
         let emits = self.program.fire_due(now).map_err(|e| e.to_string())?;
         self.moved = true;
-        self.print(&emits)
+        self.print(&emits);
+        Ok(())
     }
 
     /// Close what is open: nothing comes after.
     fn close(&mut self) -> Result<(), String> {
         let emits = self.program.end_of_input().map_err(|e| e.to_string())?;
-        self.print(&emits)
+        self.print(&emits);
+        Ok(())
     }
 
-    /// Print what the program emits, and see it out: whoever reads the alerts
-    /// has each one as it comes.
-    fn print(&mut self, emits: &[Emit]) -> Result<(), String> {
+    /// Hold what the program emits, to be printed at the end of the turn, or
+    /// at once when there is much of it.
+    fn print(&mut self, emits: &[Emit]) {
         if emits.is_empty() {
-            return Ok(());
+            return;
         }
         self.moved = true;
         self.emitted += emits.len() as u64;
-        emits
-            .iter()
-            .try_for_each(|emit| writeln!(self.out, "{}", emit.to_json()))
-            .and_then(|()| self.out.flush())
-            .map_err(|e| format!("standard output: {e}"))
+        for emit in emits {
+            // Writing into a `Vec` does not fail.
+            let _ = writeln!(self.out, "{}", emit.to_json());
+        }
+        if self.out.len() >= HELD {
+            self.flush();
+        }
+    }
+
+    /// Hand what is held to be printed, once what was handed before has been.
+    fn flush(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        self.settle();
+        let results = std::mem::take(&mut self.out);
+        // Nothing takes results that nobody reads.
+        if self.unread.is_none() {
+            self.printing = self.to_print.send(results).is_ok();
+        }
+    }
+
+    /// See whether what was handed to be printed has been.
+    fn look(&mut self) {
+        if !self.printing {
+            return;
+        }
+        if let Ok(done) = self.printed.try_recv() {
+            self.printing = false;
+            self.unread = done.err();
+        }
+    }
+
+    /// Wait until what was handed to be printed has been: a slow reader holds
+    /// the command, and no longer than [`LEAVE`] in all once somebody has
+    /// asked it to stop.
+    fn settle(&mut self) {
+        while self.printing && self.unread.is_none() {
+            // One deadline for the whole of the stop, however many results
+            // are still to be taken.
+            let by = self
+                .asked
+                .load(Ordering::Relaxed)
+                .then(|| *self.leave.get_or_insert_with(|| Instant::now() + LEAVE));
+            let wait = by.map_or(LOOK, |by| {
+                by.saturating_duration_since(Instant::now())
+                    .clamp(LAST, LOOK)
+            });
+            match self.printed.recv_timeout(wait) {
+                Ok(done) => {
+                    self.printing = false;
+                    self.unread = done.err();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if by.is_some_and(|by| Instant::now() >= by) {
+                        let why = "nobody read the last results";
+                        self.unread = Some(io::Error::new(ErrorKind::TimedOut, why));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.unread = Some(ErrorKind::BrokenPipe.into());
+                }
+            }
+        }
     }
 
     /// Write the program's state, if it has moved since it was last written.
+    /// What it has emitted is printed first: no state is written that has
+    /// forgotten a result still to be printed.
     fn keep(&mut self, kept: Option<&mut Kept>) -> Result<(), String> {
         let Some(kept) = kept else { return Ok(()) };
+        self.flush();
+        self.settle();
         if self.moved {
             kept.write(&self.program)?;
             self.moved = false;
@@ -357,20 +536,23 @@ impl<'a> Live<'a> {
     fn say_left_out(&self) {
         if self.left_out > 0 {
             let n = self.left_out;
-            eprintln!("lines_left_out: {n} (lines of the input that hold no event)");
+            say!("lines_left_out: {n} (lines of the input that hold no event)");
         }
     }
 
     fn say_the_end(&self) {
         super::say_losses(&self.program.losses());
         self.say_left_out();
-        eprintln!("{} events in, {} emitted", self.events, self.emitted);
+        say!("{} events in, {} emitted", self.events, self.emitted);
     }
 }
 
 /// The file that keeps a program's state from one run to the next.
 struct Kept {
+    /// The path as it was given, which the messages name.
     path: PathBuf,
+    /// The file it leads to, which is read and written.
+    file: PathBuf,
     every: Duration,
     /// When the state was last written, or tried.
     last: Instant,
@@ -384,11 +566,17 @@ impl Kept {
     /// be written, before an event is read.
     fn open(path: &Path, every: u64, program: &mut Program) -> Result<Self, String> {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        let lock = private(&beside(path, "lock")).map_err(|e| at(&e))?;
+        // A link stays one, and the lock is that of the file.
+        let file = match std::fs::canonicalize(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => path.to_path_buf(),
+            Err(e) => return Err(at(&e)),
+        };
+        let lock = private(&beside(&file, "lock")).map_err(|e| at(&e))?;
         if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
             return Err(at(&"another `varpulis run` keeps its state there"));
         }
-        match std::fs::read(path) {
+        match std::fs::read(&file) {
             Ok(state) => program.restore(&state).map_err(|e| {
                 at(&format!(
                     "{e}\nThe program does not go on from this state. Without the file it starts \
@@ -400,6 +588,7 @@ impl Kept {
         }
         let mut kept = Self {
             path: path.to_path_buf(),
+            file,
             every: Duration::from_secs(every),
             last: Instant::now(),
             _lock: lock,
@@ -417,12 +606,12 @@ impl Kept {
     fn write(&mut self, program: &Program) -> Result<(), String> {
         self.last = Instant::now();
         let state = program.snapshot().map_err(|e| e.to_string())?;
-        let new = beside(&self.path, "new");
+        let new = beside(&self.file, "new");
         let put = || {
             let mut file = private(&new)?;
             file.write_all(&state)?;
             file.sync_all()?;
-            std::fs::rename(&new, &self.path)
+            std::fs::rename(&new, &self.file)
         };
         put().map_err(|e: io::Error| format!("{}: {e}", self.path.display()))
     }
