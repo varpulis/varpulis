@@ -4351,8 +4351,8 @@ impl SaseEngine {
 
     /// Whether there is room for one more run, `what_comes`, in the partition `key` or in
     /// the pattern without one, where the cap was reached: runs past their
-    /// end make it, but for those that are awaited ([`Steps::awaited_from`]), and for a
-    /// copy those that are over alone ([`RoomFor`]).
+    /// end make it, but for those that are awaited ([`Steps::awaited_from`]); for a copy,
+    /// those that are over alone do, and no wait ends ([`RoomFor`]).
     /// Those are the kept ones, in a pattern whose cap they are under too; and
     /// in one that time completes, whose clock can be far behind the latest
     /// time read, those that wait for a step and that this time has passed,
@@ -4363,7 +4363,7 @@ impl SaseEngine {
     #[cold]
     fn make_room(
         &mut self,
-        what_comes: RoomFor,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
@@ -4382,7 +4382,7 @@ impl SaseEngine {
             if held + kept < self.max_runs {
                 return true;
             }
-            let made = self.end_late_waits(key, completed)
+            let made = self.end_late_waits(what_comes, key, completed)
                 || (kept > 0 && self.make_room_among_the_kept(what_comes, clocks))
                 || self.make_room_among_the_passed(what_comes, key, clocks)
                 || (self.latest && self.make_room_among_the_first(key));
@@ -4394,7 +4394,11 @@ impl SaseEngine {
 
     /// Make room for `what_comes` among the runs kept past their end
     /// ([`KeptRuns::make_room`]). Whether any left.
-    fn make_room_among_the_kept(&mut self, what_comes: RoomFor, clocks: &StepClocks<'_>) -> bool {
+    fn make_room_among_the_kept(
+        &mut self,
+        what_comes: RoomFor<'_>,
+        clocks: &StepClocks<'_>,
+    ) -> bool {
         let (Some(steps), Some(own)) = (&self.steps, self.read_past()) else {
             return false;
         };
@@ -4407,18 +4411,21 @@ impl SaseEngine {
         !left.is_empty()
     }
 
-    /// Make room among the runs of the partition `key` (among all runs without
-    /// one) that time completes, that are over later than their deadline says
+    /// Make room for `what_comes` among the runs of the partition `key` (among all runs
+    /// without one) that time completes, that are over later than their deadline says
     /// ([`Self::earliest_end`]), and whose deadline the pattern's clock has
     /// passed. At the cap they wait no longer than the others do: an eighth of
-    /// them ([`Room`]) leaves with the match its deadline gives. Whether any
-    /// left.
+    /// them ([`Room`]) leaves with the match its deadline gives. None does for a copy,
+    /// whose run goes on with the event: one read late can still forbid that match.
+    /// Whether any left.
     fn end_late_waits(
         &mut self,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         completed: &mut Vec<Completed>,
     ) -> bool {
-        let Some(watermark) = self.watermark.filter(|_| self.has_late_waits()) else {
+        let end = self.has_late_waits() && !matches!(what_comes, RoomFor::Copy);
+        let Some(watermark) = self.watermark.filter(|_| end) else {
             return false;
         };
         let ending = Ending {
@@ -4438,7 +4445,8 @@ impl SaseEngine {
         let waits = |run: &Run| steps.is_none_or(|of| !of.waits_for_a_step(run.current_state));
         let mut room = Room::default();
         for (at, run) in runs.iter().enumerate() {
-            if !run.late.is_zero() && run.is_timed_out_event_time(watermark) && waits(run) {
+            let ends = !run.late.is_zero() && run.is_timed_out_event_time(watermark);
+            if ends && waits(run) && !what_comes.spares(run.seq) {
                 room.offer(run, false, at);
             }
         }
@@ -4468,7 +4476,7 @@ impl SaseEngine {
     /// ([`Room`]). Whether any left.
     fn make_room_among_the_passed(
         &mut self,
-        what_comes: RoomFor,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
     ) -> bool {
@@ -4492,14 +4500,16 @@ impl SaseEngine {
         };
         let mut room = Room::new(what_comes);
         for (at, run) in runs.iter().enumerate() {
-            if run.is_timed_out_event_time(from[run.current_state]) {
+            let passed = run.is_timed_out_event_time(from[run.current_state]);
+            if passed && !what_comes.spares(run.seq) {
                 room.offer(run, steps.is_over(run, clocks), at);
             }
         }
         // Each waits for a step.
         let filed = index
             .iter()
-            .flat_map(|index| index.passed_by(|state| from[state]));
+            .flat_map(|index| index.passed_by(|state| from[state]))
+            .filter(|(_, run)| !what_comes.spares(run.seq));
         for (slot, run) in filed {
             room.offer(run, steps.is_over(run, clocks), runs.len() + slot as usize);
         }
@@ -5226,17 +5236,17 @@ impl SaseEngine {
     /// alternative, for the event that a step after `each` took, or to wait for the events
     /// of a closure that this one did not fit. In their order ([`in_parent_order`]), each
     /// takes a free place under the run cap, or that of a run that nothing can complete any
-    /// more ([`Self::has_place`]); under an evicting strategy, it evicts a run outside its
-    /// own family. Else it takes the place of the run it was made from, which leaves
-    /// ([`Self::take_the_places`]): with no room left the run itself takes the event, as it
-    /// does without the word, so a copy never costs a match that another run would give.
+    /// more ([`Self::has_place`]). Else it takes the place of the run it was made from, which
+    /// leaves ([`Self::take_the_places`]): with no room left the run itself takes the event,
+    /// as it does without the word, so a copy never costs a match that another run would
+    /// give. Once a copy has found no place, no later one does, and none looks again.
     ///
-    /// Once a copy has found no place, no later one does, and none looks again. Under
-    /// `.latest()`, where runs that others outdo make room, each looks for itself.
+    /// Where runs leave for others, under `.latest()` and the evicting strategies, each copy
+    /// looks for itself ([`RoomFor::Evicting`]), and an evicting strategy evicts a run
+    /// outside its own family before it takes the place of its run. The matches of the waits
+    /// that make room so go to `completed`, numbered after those that the event gives.
     ///
-    /// The matches of the waits that make room for a copy go to `completed`, numbered after
-    /// those that the event gives. `woken`: where the event found the runs that it visited
-    /// after the list.
+    /// `woken`: where the event found the runs that it visited after the list.
     fn admit_copies(
         &mut self,
         forks: Vec<Fork>,
@@ -5254,13 +5264,26 @@ impl SaseEngine {
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
         );
         let one_by_one = evicting || self.latest;
+        let mut taken = FxHashSet::default();
+        let held = self.runs_of(key).map_or(0, |(runs, index)| {
+            runs.len() + index.map_or(0, RunIndex::len) + self.kept.len()
+        });
+        if one_by_one && held + copies.len() > self.max_runs {
+            taken.extend(copies.iter().flat_map(|copy| [copy.of, copy.run.seq]));
+        }
+        let what_comes = if one_by_one {
+            RoomFor::Evicting(&taken)
+        } else {
+            RoomFor::Copy
+        };
         // By whether the copy is past its end, where these are counted apart.
         let mut full = [false; 2];
         let mut without = Vec::new();
         for copy in copies {
             let past = usize::from(key.is_some() && self.is_past_its_end(&copy.run));
             let given = completed.len();
-            let mut place = !full[past] && self.has_place(past == 1, key, clocks, completed);
+            let mut place =
+                !full[past] && self.has_place(what_comes, past == 1, key, clocks, completed);
             if completed.len() > given {
                 let after = if copy.waits {
                     Run::next_seq()
@@ -5295,11 +5318,12 @@ impl SaseEngine {
         clock.is_some_and(|(steps, own)| is_passed(run, steps, own))
     }
 
-    /// Whether there is a place for a copy under the run cap, free or made by the runs that
-    /// are over ([`Self::make_room`]). Under `partition by`, the runs `past` their end have
-    /// one cap over all the keys ([`Self::sweep`]), and room is made for one among those.
+    /// Whether there is a place for the copy `what_comes` under the run cap, free or made
+    /// ([`Self::make_room`]). Under `partition by`, the runs `past` their end have one cap
+    /// over all the keys ([`Self::sweep`]), and room is made for one among those.
     fn has_place(
         &mut self,
+        what_comes: RoomFor<'_>,
         past: bool,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
@@ -5315,7 +5339,7 @@ impl SaseEngine {
                 return true;
             }
             self.count_a_look_for_room();
-            return self.make_room(RoomFor::Copy, key, clocks, completed);
+            return self.make_room(what_comes, key, clocks, completed);
         };
         let places = self.max_runs.saturating_sub(self.kept.len());
         if places > 0 && !self.partition_deadlines.more_passed_than(places - 1, own) {
@@ -5326,7 +5350,7 @@ impl SaseEngine {
         self.keep_the_passed(None, Some(clocks), false);
         self.look_near_the_bound(self.kept.len());
         if self.kept.len() >= self.max_runs {
-            self.make_room_among_the_kept(RoomFor::Copy, clocks);
+            self.make_room_among_the_kept(what_comes, clocks);
         }
         self.kept.len() < self.max_runs
     }

@@ -342,17 +342,17 @@ impl Steps {
     }
 
     /// The end from which on the runs at `state` stay at the bound when `what_comes`
-    /// needs a place: for a start, they are awaited ([`Self::awaited_from`]); for a copy,
-    /// none is over.
+    /// needs a place: they are awaited ([`Self::awaited_from`]); for a copy that makes no
+    /// other leave, none is over.
     pub(crate) fn stay_from(
         &self,
-        what_comes: RoomFor,
+        what_comes: RoomFor<'_>,
         state: usize,
         own: DateTime<Utc>,
         clocks: &StepClocks<'_>,
     ) -> DateTime<Utc> {
         match what_comes {
-            RoomFor::Start => self.awaited_from(state, own, clocks),
+            RoomFor::Start | RoomFor::Evicting(_) => self.awaited_from(state, own, clocks),
             RoomFor::Copy => self.open_from(state, clocks),
         }
     }

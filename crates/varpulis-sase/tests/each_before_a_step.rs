@@ -576,7 +576,8 @@ fn at_the_bound_a_run_takes_the_event_itself() {
 }
 
 /// An engine that knows the clock of each type, the latest time read of it: a run past its
-/// end waits on for the types that it needs, where they lag.
+/// end waits on for the types that it needs, where they lag, and one that waits for time does
+/// so as much longer as its events came late.
 struct Lagging {
     engine: SaseEngine,
     clocks: HashMap<String, DateTime<Utc>>,
@@ -592,16 +593,26 @@ impl Lagging {
         }
     }
 
-    /// What the engine gives for `event`.
+    /// What the engine gives for `event`, after what the slowest clock of the types that
+    /// hold its waits completes.
     fn give(&mut self, event: Event) -> Vec<String> {
         let clock = self.clocks.entry(event.event_type.to_string());
         let clock = clock.or_insert(event.timestamp);
+        let late = (*clock - event.timestamp).to_std().unwrap_or_default();
         *clock = event.timestamp.max(*clock);
+        let mut given = Vec::new();
+        let holding = self.engine.holding_types();
+        let clocks = holding.iter().map(|ty| self.clocks.get(&**ty).copied());
+        if let Some(slowest) = clocks.min().flatten() {
+            self.engine.end_lateness(slowest);
+            given.extend(self.engine.complete_through(slowest).map(|m| shown(&m)));
+        }
         let steps = self.engine.asked_types().to_vec();
         let of = |step: usize| self.clocks.get(&*steps[step]).copied();
-        let clocks = StepClocks::new(&of);
+        let clocks = StepClocks::new(&of).late_by(late);
         let found = self.engine.process_shared_by(Arc::new(event), &clocks);
-        found.map(|found| shown(&found)).collect()
+        given.extend(found.map(|found| shown(&found)));
+        given
     }
 }
 
@@ -660,6 +671,29 @@ fn at_the_bound_a_copy_costs_no_other_key_its_match() {
     for late in [[bs, cs].concat(), user_by_user] {
         let text = format!("{} {far} {}", logons.join(" "), late.join(" "));
         none_is_missing_at_the_bound(&text, |engine| engine.with_partition_by("k".to_string()));
+    }
+}
+
+/// At the bound, no wait for time ends for a copy, whichever event opened it: one read late
+/// can still forbid its match.
+#[test]
+fn at_the_bound_a_copy_ends_no_wait() {
+    let steps = vec![on("A"), each(on("B")), P::not(on("C"))];
+    let pattern = P::within(P::seq(steps), Duration::from_secs(10));
+    // The source of the others is read ninety seconds behind that of the first three.
+    let copies = "C9@100 B9@100 A9@100 A1@1 A2@2 A3@3 B1@4 B2@5";
+    for max in 2..=12 {
+        for (which, engine) in engines(&pattern) {
+            let mut engine = Lagging::new(engine.with_max_runs(max));
+            for event in events(copies) {
+                let given = engine.give(event);
+                assert!(given.is_empty(), "{which}, {max} runs: {given:?}");
+            }
+            // By key, the late waits of all the keys are no more than one bound: before this
+            // event is read, those beyond it end.
+            let given = engine.give(events("C1@6").remove(0));
+            assert!(given.is_empty() || which.ends_with(r#"by Some("p")"#));
+        }
     }
 }
 

@@ -119,15 +119,27 @@ const fn end_of(turn: u128) -> u64 {
 }
 
 /// What needs a place at a bound.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum RoomFor {
-    /// A run that an event opens: those that are not awaited make room for it.
-    #[default]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RoomFor<'a> {
+    /// A run that an event opens: those that are not awaited make room for it, and those
+    /// that wait for time past their deadline.
     Start,
     /// A copy that a run makes of itself: those that nothing can complete any more do,
     /// and no other. With no room left the run itself takes the event, as it does
-    /// without the word, so a copy never costs a match that another run would give.
+    /// without the word, so a copy never costs a match that another run would give, nor
+    /// gives one that an event read late can still forbid.
     Copy,
+    /// A copy where runs leave for others, under `.latest()` and the evicting strategies:
+    /// room is made as for a start, but by none of these, the runs that the event at hand
+    /// was taken by and their copies.
+    Evicting(&'a FxHashSet<u64>),
+}
+
+impl RoomFor<'_> {
+    /// Whether the run numbered `seq` stays, awaited or not.
+    pub(crate) fn spares(self, seq: u64) -> bool {
+        matches!(self, Self::Evicting(taken) if taken.contains(&seq))
+    }
 }
 
 /// Of the runs past their end, those that make room at a bound. The awaited ones
@@ -138,7 +150,8 @@ pub(crate) enum RoomFor {
 /// room too, the first to have begun before the others ([`Room::began`]).
 #[derive(Default)]
 pub(crate) struct Room {
-    what_comes: RoomFor,
+    /// Whether those that are over make room alone.
+    over_alone: bool,
     /// Where those that are over are, as their holder numbers them.
     over: Vec<usize>,
     /// Where the others are, each after its [`turn`].
@@ -147,9 +160,9 @@ pub(crate) struct Room {
 
 impl Room {
     /// Room for `what_comes`.
-    pub(crate) fn new(what_comes: RoomFor) -> Self {
+    pub(crate) fn new(what_comes: RoomFor<'_>) -> Self {
         Self {
-            what_comes,
+            over_alone: matches!(what_comes, RoomFor::Copy),
             ..Self::default()
         }
     }
@@ -177,7 +190,7 @@ impl Room {
     fn count(&mut self, turn: u128, is_over: bool, at: usize) {
         if is_over {
             self.over.push(at);
-        } else if self.what_comes == RoomFor::Start {
+        } else if !self.over_alone {
             self.others.push((turn, at));
         }
     }
@@ -685,11 +698,11 @@ impl KeptRuns {
     }
 
     /// Make room for `what_comes` under a bound of `most` runs ([`Room`]). Those at a
-    /// state that end at the time that `stay_from` gives for it or later stay; of the
-    /// others, some are `over`. Returns the runs that left.
+    /// state that end at the time that `stay_from` gives for it or later stay, as those
+    /// that it spares do; of the others, some are `over`. Returns the runs that left.
     pub(crate) fn make_room(
         &mut self,
-        what_comes: RoomFor,
+        what_comes: RoomFor<'_>,
         stay_from: impl Fn(usize) -> DateTime<Utc>,
         over: impl Fn(&Run) -> bool,
         most: usize,
@@ -705,6 +718,9 @@ impl KeptRuns {
         for state in 0..states {
             let stay = (state, turn(instant(stay_from(state)), 0), 0);
             for &(_, turn, slot) in by_turn.range((state, 0, 0)..stay) {
+                if what_comes.spares(turn as u64) {
+                    continue;
+                }
                 room.count(turn, over(&self.kept(slot).run), slot as usize);
             }
         }
