@@ -38,7 +38,7 @@ use super::kinds::Kinds;
 use super::shapes::{Held, Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
 use super::values::{is_no_integer, is_past_the_integers, NO_VALUE, WRITE_AN_INTEGER};
-use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
+use super::{backslashes, given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::beside::Time;
 use crate::span::Span;
@@ -883,6 +883,7 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     if matches!(at.mode, Mode::Item(_) | Mode::AtLoad) {
         return;
     }
+    backslashes::check(v, e, span);
     let mut check = Check { v, at, span };
     match e {
         Expr::Call { func, args } => match func.as_ref() {

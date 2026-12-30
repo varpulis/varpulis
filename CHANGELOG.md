@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
+  a condition compares with it or looks for it (W064): a string has no escapes,
+  so it holds each backslash twice and no path does. The warning has the text to
+  write.
+
 ### Changed
 
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
