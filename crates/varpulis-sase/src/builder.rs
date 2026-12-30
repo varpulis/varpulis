@@ -58,6 +58,11 @@ impl PatternBuilder {
         SasePattern::Not(Box::new(inner))
     }
 
+    /// Each event that the step takes continues the match, by itself ([`SasePattern::Each`])
+    pub fn each(inner: SasePattern) -> SasePattern {
+        SasePattern::Each(Box::new(inner))
+    }
+
     /// Kleene plus (one or more)
     pub fn one_or_more(inner: SasePattern) -> SasePattern {
         SasePattern::KleenePlus(Box::new(inner))

@@ -561,7 +561,8 @@ impl Ahead {
     /// What a pattern of `nfa` is to hold, in the `room` it shares: for a sequence of
     /// steps that each take one event and of `and`s of such steps, and the absences
     /// that end it. The types whose clocks say how long go to `types`, where those of
-    /// its runs are. `None` when it holds nothing: for any other form, for an `and`
+    /// its runs are. `None` when it holds nothing: for any other form, for a step after
+    /// `each` (a run reads on to one event for a step), for an `and`
     /// whose operands take other events as the types come in another order
     /// ([`AndConfig::takes_alike_in_any_order`]), and for a type that opens runs taken
     /// at a later step, or by an `and` that opens the pattern, where an event that a
@@ -589,6 +590,9 @@ impl Ahead {
         let after = |&(_, at): &(usize, usize)| Some((past(at), step_or_and(nfa, past(at))?));
         let steps = std::iter::successors(Some((nfa.start_state, first)), after);
         let steps: Vec<(usize, usize)> = steps.collect();
+        if steps.iter().any(|&(_, at)| nfa.states[at].each) {
+            return None;
+        }
         let ands: Vec<&AndConfig> = steps.iter().filter_map(|&(_, at)| and_at(at)).collect();
         let mut end = past(steps[steps.len() - 1].1);
         let mut absences = Vec::new();

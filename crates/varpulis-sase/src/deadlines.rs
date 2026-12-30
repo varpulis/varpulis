@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rustc_hash::FxHashSet;
 use varpulis_core::{time_range, PartitionKey};
 
 use super::run::{Held, Run};
@@ -507,6 +508,14 @@ impl PartitionDeadlines {
         if Some(deadline) < self.passed.1 {
             self.passed.0 -= runs;
         }
+    }
+
+    /// The partitions with a run that holds a deadline before `at`, each once. A late
+    /// wait is not counted there.
+    pub(crate) fn passed_partitions(&self, at: DateTime<Utc>) -> Vec<PartitionKey> {
+        let passed = self.held.range(..first_pair(at)).map(|((_, key), _)| key);
+        let mut seen = FxHashSet::default();
+        passed.filter(|key| seen.insert(*key)).cloned().collect()
     }
 
     /// Whether more than `room` runs hold a deadline before `at`, a time that

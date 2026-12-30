@@ -375,6 +375,10 @@ const OPERATORS: &[(&str, Refused)] = &[
          .within(1m)",
         Each,
     ),
+    (
+        "A as a -> each B where nosuch0() as b\n    .within(1m)",
+        Each,
+    ),
     ("A as a -> B as b\n    .within(nosuch0())", ByItsOwn("E061")),
     (
         "A as a -> B as b\n    .not(C where nosuch0(a.x))\n    .within(1m)",
@@ -507,6 +511,10 @@ const STATEMENTS: &[(&str, Refused)] = &[
     ("var x = 1\nx := nosuch0()", Each),
     (
         "pattern P = A where nosuch0() as a -> all B where nosuch1() as b within 1m",
+        Each,
+    ),
+    (
+        "pattern P = A as a -> each B where nosuch0() as b within 1m",
         Each,
     ),
     (

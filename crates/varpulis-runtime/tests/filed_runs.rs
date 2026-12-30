@@ -185,6 +185,8 @@ impl Drawing<'_> {
                     closure = true;
                     SasePattern::KleenePlus(Box::new(self.step()))
                 }
+                // Every event that the step takes continues the match.
+                8 | 9 if part > 0 => SasePattern::Each(Box::new(self.step())),
                 _ => self.step(),
             });
         }

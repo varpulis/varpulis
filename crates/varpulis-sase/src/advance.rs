@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use varpulis_core::beside::Time;
@@ -541,6 +542,9 @@ pub(crate) enum RunAdvanceResult {
     Complete,
     /// For `Each` mode: emit a result but keep the run active for more matches
     CompleteAndContinue,
+    /// A copy of the run took the event, and goes on or gave its match; the run is as it
+    /// was, and waits for the next that the step takes ([`State::each`]).
+    Stays,
     /// Run finished without producing a final match. Used by `Each` mode when
     /// a terminator transitions the NFA to Accept after Kleene events were
     /// already emitted during accumulation — emitting again at the terminator
@@ -709,9 +713,11 @@ pub(crate) struct Fork {
     /// The `seq` of the run it was copied from.
     pub of: u64,
     /// It stands where the run stood before the event, for the events of the
-    /// closure that this one does not fit ([`super::each`]). Another copy went
-    /// into an alternative of an `or`.
+    /// closure that this one does not fit ([`super::each`]). Another copy took the
+    /// event: into an alternative of an `or`, or for a step after `each`.
     pub waits: bool,
+    /// It took the event for a step after `each` ([`State::each`]).
+    pub each: bool,
 }
 
 /// A member leaving its `or` family's `or`.
@@ -724,6 +730,56 @@ pub(crate) struct OrLeft {
     pub seq: u64,
     /// The member's [`OrFamily::rank`]: on a tie, the lowest wins.
     pub rank: usize,
+    /// The member's [`OrFamily::way`]: one of each wins.
+    pub way: u64,
+}
+
+impl OrLeft {
+    /// Its place in [`OrsLeft`].
+    const fn place(&self) -> (u64, usize, usize, u64) {
+        (self.family, self.group, self.rank, self.way)
+    }
+}
+
+/// What members left of their `or`s on one event, by family, then by `or`, by alternative
+/// and by way: what counts for a run is found without a look at the other families.
+#[derive(Debug, Default)]
+pub(crate) struct OrsLeft(Vec<OrLeft>);
+
+impl OrsLeft {
+    pub fn new(mut left: Vec<OrLeft>) -> Self {
+        left.sort_unstable_by_key(OrLeft::place);
+        Self(left)
+    }
+
+    /// The families, each once.
+    pub fn families(&self) -> impl Iterator<Item = u64> + '_ {
+        let by_family = self.0.chunk_by(|one, next| one.family == next.family);
+        by_family.map(|left| left[0].family)
+    }
+
+    /// What was left in `family`.
+    pub fn of(&self, family: u64) -> &[OrLeft] {
+        self.between(|l| l.family.cmp(&family))
+    }
+
+    /// What was left of the `or` numbered `group` in `family`.
+    pub fn of_the_or(&self, family: u64, group: usize) -> &[OrLeft] {
+        self.between(|l| (l.family, l.group).cmp(&(family, group)))
+    }
+
+    /// Whether `left` is among them.
+    pub fn holds(&self, left: &OrLeft) -> bool {
+        let at = self.0.binary_search_by_key(&left.place(), OrLeft::place);
+        at.is_ok_and(|at| self.0[at] == *left)
+    }
+
+    /// Those that `side` puts neither before nor after what is asked for.
+    fn between(&self, side: impl Fn(&OrLeft) -> Ordering) -> &[OrLeft] {
+        let from = self.0.partition_point(|l| side(l).is_lt());
+        let to = self.0.partition_point(|l| side(l).is_le());
+        &self.0[from..to]
+    }
 }
 
 impl Effects {
@@ -864,14 +920,19 @@ pub(crate) fn advance_run_shared(
         effects.completed.truncate(completed);
         return RunAdvanceResult::Invalidate;
     }
-    if run.current_state != before && !run.or_families.is_empty() {
-        // Past the `or` it was at, the run starts no more alternatives.
-        for m in &mut run.or_families {
-            m.forked.clear();
-        }
-        leave_or_families(nfa, run, &mut effects.left);
+    if run.current_state != before {
+        move_past_or(nfa, run, &mut effects.left);
     }
     result
+}
+
+/// `run` has moved. Past the `or` it was at, it starts no more alternatives; and it leaves
+/// those that it is out of ([`leave_or_families`]).
+fn move_past_or(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
+    for m in &mut run.or_families {
+        m.forked.clear();
+    }
+    leave_or_families(nfa, run, left);
 }
 
 /// Drop the run's memberships of the `or`s it has just left, recording
@@ -940,8 +1001,9 @@ fn advance_inner(
         }
     }
     let in_and = current_state.state_type == StateType::And;
+    let mut stays = false;
     if of_each && !in_and && !inside_gap {
-        if let Some(result) = forbid_each(&step(), run, effects) {
+        if let Some(result) = forbid_each(&step(), run, effects, &mut stays) {
             return result;
         }
     }
@@ -959,7 +1021,7 @@ fn advance_inner(
         }
         return match followed {
             Followed::Moved(result) => result,
-            Followed::Forked | Followed::Nothing => RunAdvanceResult::Invalidate,
+            Followed::Forked | Followed::Stays | Followed::Nothing => RunAdvanceResult::Invalidate,
         };
     }
 
@@ -1006,9 +1068,13 @@ fn advance_inner(
         if info.is_none_or(|info| info.ends_pattern) {
             return RunAdvanceResult::NoMatch;
         }
+        if stays {
+            return RunAdvanceResult::Continue;
+        }
         return match follow_past_negation(&step(), run, run.current_state, effects) {
             Followed::Moved(result) => result,
             Followed::Forked => forked_result(strategy, effects),
+            Followed::Stays => RunAdvanceResult::Stays,
             Followed::Nothing => match strategy {
                 SelectionStrategy::StrictContiguous => RunAdvanceResult::Invalidate,
                 _ => RunAdvanceResult::NoMatch,
@@ -1023,13 +1089,14 @@ fn advance_inner(
     }
 
     if current_state.state_type == StateType::Kleene && current_state.self_loop {
-        return advance_in_closure(&ctx, strategy, run, effects);
+        return advance_in_closure(&ctx, strategy, run, effects, stays);
     }
 
     // Check transitions
     match follow(&ctx, run, run.current_state, false, effects) {
         Followed::Moved(result) => return result,
         Followed::Forked => return forked_result(strategy, effects),
+        Followed::Stays => return RunAdvanceResult::Stays,
         Followed::Nothing => {}
     }
 
@@ -1044,6 +1111,7 @@ fn advance_inner(
         match follow(&ctx, run, eps_id, true, effects) {
             Followed::Moved(result) => return result,
             Followed::Forked => return forked_result(strategy, effects),
+            Followed::Stays => return RunAdvanceResult::Stays,
             Followed::Nothing => {}
         }
     }
@@ -1079,9 +1147,15 @@ fn forbidden_to(ctx: &Step<'_>, waited: &Waited, run: &mut Run) -> Vec<u32> {
 /// the step after the absence first, as when the absence is asked of the run;
 /// then the events that it is forbidden to, and that the step did not take it for,
 /// wait no more. What became of the run, or `None` when it goes on and the event
-/// with it: the closure may take the event yet.
+/// with it: the closure may take the event yet. `stays`: a copy of the run took the event
+/// for the step, which is after `each`, and it is not to be offered it again.
 #[cold]
-fn forbid_each(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> Option<RunAdvanceResult> {
+fn forbid_each(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    effects: &mut Effects,
+    stays: &mut bool,
+) -> Option<RunAdvanceResult> {
     let waited = ctx.nfa.waited_in(run)?;
     let forbidden = forbidden_to(ctx, waited, run);
     if forbidden.is_empty() {
@@ -1111,7 +1185,8 @@ fn forbid_each(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> Option<R
             })
         }
         Followed::Moved(result) => Some(result),
-        Followed::Forked | Followed::Nothing => {
+        Followed::Forked | Followed::Stays | Followed::Nothing => {
+            *stays = matches!(followed, Followed::Stays);
             waited.let_go(run, &forbidden);
             let over = waited.is_over(run, ctx.limits.max_events);
             over.then_some(RunAdvanceResult::Invalidate)
@@ -1139,6 +1214,7 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
             run: theirs,
             of: run.seq,
             waits: true,
+            each: false,
         });
     } else {
         *run = theirs;
@@ -1166,11 +1242,17 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
 ///   when it does not continue it: the trend gives its match. An event of
 ///   another group, or one without the value the trend compares, leaves the
 ///   trend as it is.
+///
+/// Where `each` stands before the step after the closure, a copy of the run takes the
+/// event for it, and the run stays in the closure, which reads the event as if the step
+/// had not taken it: a later event of the step comes after all that the closure took by
+/// then. `stays`: a copy has taken it already.
 fn advance_in_closure(
     ctx: &Step<'_>,
     strategy: SelectionStrategy,
     run: &mut Run,
     effects: &mut Effects,
+    mut stays: bool,
 ) -> RunAdvanceResult {
     let &Step { nfa, event, .. } = ctx;
     let closure = &nfa.states[run.current_state];
@@ -1179,12 +1261,13 @@ fn advance_in_closure(
     let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
     let mut forked = false;
-    if steps_first {
+    if steps_first && !stays {
         match leave_closure(ctx, run, closure, effects) {
             Followed::Moved(result) => return result,
             // Each alternative of an `or` reads the events as if it stood
             // alone: for those still open to the run, the closure goes on.
             Followed::Forked => forked = true,
+            Followed::Stays => stays = true,
             Followed::Nothing => {}
         }
     }
@@ -1228,15 +1311,19 @@ fn advance_in_closure(
         return RunAdvanceResult::Broken;
     }
 
-    if !steps_first {
+    if !steps_first && !stays {
         match leave_closure(ctx, run, closure, effects) {
             Followed::Moved(result) => return result,
             Followed::Forked => forked = true,
+            Followed::Stays => stays = true,
             Followed::Nothing => {}
         }
     }
     if forked {
         return forked_result(strategy, effects);
+    }
+    if stays {
+        return RunAdvanceResult::Stays;
     }
     if !strict {
         return RunAdvanceResult::NoMatch;
@@ -1343,6 +1430,9 @@ enum Followed {
     /// The event went into `or` alternatives on copies of the run, which
     /// stays where it was.
     Forked,
+    /// A step after `each` took the event on a copy of the run, which is as it was
+    /// ([`copy_enters`]).
+    Stays,
 }
 
 // Each run offered an event gives one of these back through several calls,
@@ -1356,7 +1446,7 @@ impl Followed {
         for way in ways {
             match way {
                 Self::Nothing => {}
-                Self::Forked => done = Self::Forked,
+                Self::Forked | Self::Stays => done = way,
                 moved => return moved,
             }
         }
@@ -1432,6 +1522,12 @@ fn follow(
             if other_type(&nfa.states[next_id], ctx.event) {
                 continue;
             }
+            if nfa.states[next_id].each {
+                if copy_enters(ctx, run, next_id, effects) {
+                    return Followed::Stays;
+                }
+                continue;
+            }
             if let Some(result) = enter(ctx, run, next_id, effects) {
                 return Followed::Moved(result);
             }
@@ -1449,10 +1545,17 @@ fn follow(
                     forked = true;
                     continue;
                 }
-                moved => return moved,
+                done => return done,
             }
         }
         if other_type(&nfa.states[next_id], ctx.event) {
+            continue;
+        }
+        // It starts no alternative of an `or`: nothing else is open to the run.
+        if nfa.states[next_id].each {
+            if copy_enters(ctx, run, next_id, effects) {
+                return Followed::Stays;
+            }
             continue;
         }
         match plan(nfa, run, split, next_id) {
@@ -1486,6 +1589,7 @@ fn follow(
                             family,
                             forked: vec![next_id],
                             rank: 0,
+                            way: 0,
                         });
                         family
                     }
@@ -1497,6 +1601,7 @@ fn follow(
                     run: copy,
                     of: run.seq,
                     waits: false,
+                    each: false,
                 });
                 forked = true;
             }
@@ -1982,6 +2087,7 @@ pub(crate) fn join_ors(nfa: &Nfa, run: &mut Run, family: u64, split: usize, next
             family,
             forked: Vec::new(),
             rank: entries.position(|&e| e == next).unwrap_or(usize::MAX),
+            way: 0,
         });
     }
 }
@@ -2123,6 +2229,77 @@ fn enter(
     }
 }
 
+/// [`enter`] the step `next_id`, which `each` stands before ([`State::each`]), on a copy of
+/// the run: the copy goes on with the event, and the run waits for the next. Whether the
+/// step took it.
+///
+/// A copy that the event completes gives its match under the number of the run, among
+/// those of the runs that the event completes too.
+#[inline(never)]
+fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effects) -> bool {
+    let Step { nfa, event, .. } = *ctx;
+    let next_state = &nfa.states[next_id];
+    let asks_nothing = next_state.asks == Asks::Nothing;
+    // The run is copied for an event that the step takes.
+    let takes = if asks_nothing {
+        step_takes(run, event, next_state, ctx.evaluator, ctx.parts, true)
+    } else {
+        may_take_for_one(ctx, run, next_state)
+    };
+    if !takes {
+        return false;
+    }
+    let forks = effects.forks.len();
+    let mut copy = run.clone();
+    let result = if asks_nothing {
+        take(ctx, &mut copy, next_id, effects)
+    } else {
+        let Some(result) = enter_for_each(ctx, &mut copy, next_id, effects) else {
+            return false;
+        };
+        // The events of the closure that the step does not fit wait in the run, with
+        // those that it does.
+        effects.forks.truncate(forks);
+        result
+    };
+    let goes_on = result == RunAdvanceResult::Continue;
+    if goes_on {
+        copy.seq = Run::next_seq();
+    }
+    if !copy.or_families.is_empty() {
+        let way = OrFamily::next_id();
+        copy.or_families.iter_mut().for_each(|m| m.way = way);
+    }
+    move_past_or(nfa, &mut copy, &mut effects.left);
+    if goes_on {
+        effects.forks.push(Fork {
+            run: copy,
+            of: run.seq,
+            waits: false,
+            each: true,
+        });
+    }
+    true
+}
+
+/// Whether the step takes the event for one of the events of the closure that wait. True
+/// where it asks them nothing one by one: [`enter_for_each`] says then what it takes.
+fn may_take_for_one(ctx: &Step<'_>, run: &mut Run, next_state: &State) -> bool {
+    let (event, evaluator) = (ctx.event, ctx.evaluator);
+    let Some(waited) = ctx.nfa.waited_in(run) else {
+        return true;
+    };
+    if next_state.asks == Asks::Any {
+        return true;
+    }
+    let left = left_to_ask(waited, next_state, run, event, evaluator, ctx.parts, true);
+    let Some(left) = left else { return false };
+    let answers = waited.ask(run, |_, captured| {
+        rest_holds(Some(left), event, captured, evaluator)
+    });
+    !answers.yes.is_empty()
+}
+
 /// [`enter`] where the step asks something of the events of the closure before it
 /// that wait ([`super::each`]). It takes the event for those that it fits, and a
 /// copy of the run waits on for the others: under strict contiguity there is none,
@@ -2171,6 +2348,7 @@ fn enter_for_each(
             run: waited.for_the_others(nfa, run, &answers.yes),
             of: run.seq,
             waits: true,
+            each: false,
         });
     }
     waited.keep(run, &answers.yes);

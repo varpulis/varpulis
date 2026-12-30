@@ -1133,6 +1133,7 @@ stream S = P
         (PATTERN, 4, "or_families/0/rank", json!(2)),
         (PATTERN, 4, "or_families/0/forked", json!([0])),
         (PATTERN, 4, "or_families/0/family", json!(u64::MAX)),
+        (PATTERN, 4, "or_families/0/way", json!(u64::MAX)),
     ] {
         let mut snapshot = taken(vpl, seconds);
         let runs = snapshot["sase_states"]["S"]["active_runs"].as_array_mut();

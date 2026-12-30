@@ -120,6 +120,9 @@ pub struct State {
     /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
     /// matches and reads one condition for each event it takes.
     pub(crate) excludes_next: bool,
+    /// `each` stands before this step ([`SasePattern::Each`]): a run that waits for it
+    /// stays there, and a copy of it takes each event.
+    pub(crate) each: bool,
     /// What it asks of the events of the last closure, each of which waits for
     /// its own ([`Nfa::let_each_wait`]).
     pub(crate) asks: Asks,
@@ -439,6 +442,7 @@ impl State {
             is_greedy: false,
             trend_group: None,
             excludes_next: false,
+            each: false,
             asks: Asks::Nothing,
             gives: None,
         }
@@ -1002,6 +1006,10 @@ impl NfaCompiler {
                 let mut ends = Vec::new();
                 for alternative in alternatives {
                     let frag = self.compile_pattern(alternative, prevs);
+                    // The first event of an alternative leaves no run before the `or`.
+                    for &entry in &frag.entries {
+                        self.nfa.states[entry].each = false;
+                    }
                     entries.extend(frag.entries);
                     ends.extend(frag.ends);
                 }
@@ -1092,6 +1100,14 @@ impl NfaCompiler {
                     entries: prevs.to_vec(),
                     ends: vec![continue_state],
                 }
+            }
+
+            SasePattern::Each(inner) => {
+                let frag = self.compile_pattern(inner, prevs);
+                if let (SasePattern::Event { .. }, [step]) = (&**inner, &frag.entries[..]) {
+                    self.nfa.states[*step].each = true;
+                }
+                frag
             }
 
             SasePattern::Within(inner, duration) => {
@@ -1279,6 +1295,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
             alias: _,
         } => (Some(event_type.clone()), predicate.clone()),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_event_info(&patterns[0]),
+        SasePattern::Each(inner) => extract_event_info(inner),
         _ => (None, None),
     }
 }
@@ -1415,6 +1432,7 @@ fn extract_alias(pattern: &SasePattern) -> Option<String> {
     match pattern {
         SasePattern::Event { alias, .. } => alias.clone(),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_alias(&patterns[0]),
+        SasePattern::Each(inner) => extract_alias(inner),
         _ => None,
     }
 }

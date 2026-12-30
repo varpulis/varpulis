@@ -428,6 +428,8 @@ pub(crate) fn compile_sequence(
         // Handle match_all (or monotonic which implies match_all)
         steps.push(if clause.match_all || clause.monotonic.is_some() {
             SasePattern::KleenePlus(Box::new(event))
+        } else if clause.each {
+            SasePattern::Each(Box::new(event))
         } else {
             event
         });
@@ -781,7 +783,7 @@ fn single_event(
 
     match part {
         SasePatternExpr::Seq(items) => match items.as_slice() {
-            [item] if item.kleene.is_none() && !item.event_type.starts_with('!') => {
+            [item] if item.kleene.is_none() && !item.each && !item.event_type.starts_with('!') => {
                 Some(compile_sase_pattern_item(item, names))
             }
             _ => None,
@@ -872,6 +874,7 @@ fn compile_sase_pattern_item(
             // Optional is equivalent to Or(base, empty match) — use KleeneStar for now
             SasePattern::KleeneStar(Box::new(base))
         }
+        None if item.each => SasePattern::Each(Box::new(base)),
         None => base,
     }
 }

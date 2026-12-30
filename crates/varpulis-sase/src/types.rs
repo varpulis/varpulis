@@ -58,6 +58,11 @@ pub enum SasePattern {
     KleenePlus(Box<SasePattern>),
     /// Kleene star: A* (zero or more occurrences)
     KleeneStar(Box<SasePattern>),
+    /// Each event that the step takes continues the match (`A -> each B`): a copy of the
+    /// run takes it, and the run waits for the next. It holds an [`Event`](Self::Event)
+    /// that follows another step; anywhere else, and under a strategy that gives an event
+    /// to one run or to the next step alone, it says nothing.
+    Each(Box<SasePattern>),
     /// Temporal constraint: pattern within duration
     Within(Box<SasePattern>, Duration),
 }
