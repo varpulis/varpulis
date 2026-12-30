@@ -105,6 +105,6 @@ emits as it comes, and keeps its state in a file when it is given one.
 
 It is no return of the platform. One input and one output, both of them pipes;
 no connection, no connector, no server, no cluster, no async runtime: one
-thread reads, one runs the engine. What a pipe cannot give stays with a host
-that owns a bus: an input that keeps its place, so that a crash loses nothing,
+thread reads, one runs the engine, one prints. What a pipe cannot give stays
+with a host that owns a bus: an input that keeps its place, so that a crash loses nothing,
 alerts that are acknowledged, several rules at once and their versions.
