@@ -60,7 +60,7 @@ regex = { workspace = true }
 insta = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-pprof = { version = "0.14", features = ["flamegraph"] }
+pprof = { version = "0.15", features = ["flamegraph"] }
 
 [[bench]]
 name = "pattern_benchmark"
