@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
   [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
+- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
+  a condition compares with it or looks for it (W064): a string has no escapes,
+  so it holds each backslash twice and no path does. The warning has the text to
+  write.
+
+### Changed
+
+- `varpulis simulate` reads its file as it goes. Whatever the size of the file,
+  a run holds in memory what the program keeps open and up to 16 MiB of results
+  (more wait in a temporary file); it takes less time too. It prints the results
+  at the end of the file and, as before, none of a file that has a line it
+  cannot read.
 
 ## [0.12.0] - 2026-12-27
 
