@@ -3614,7 +3614,11 @@ fn an_alternative_takes_a_place_at_the_cap() {
 stream Out = P
     .emit(k: a.k)
 ";
-    let others = |at: i64| ["B", "D", "E"].map(|ty| format!("@{at}s {ty} {{ k: 99 }}\n")).concat();
+    let others = |at: i64| {
+        ["B", "D", "E"]
+            .map(|ty| format!("@{at}s {ty} {{ k: 99 }}\n"))
+            .concat()
+    };
     // The other sources have been read past the end of the first four, or not.
     for (read, by_b, dropped) in [(100, true, 0), (54, false, 1)] {
         let mut lines = others(0);
@@ -3626,7 +3630,11 @@ stream Out = P
         lines += "@153s B { k: 100 }\n@154s E { k: 100 }\n";
         let (given, losses) = given_at_most(Some(4), vpl, &lines, "Out");
         let at = if by_b { 153 } else { 154 };
-        assert_eq!(given, [format!("{at}: Out k=100 @{at}")], "read to {read} s");
+        assert_eq!(
+            given,
+            [format!("{at}: Out k=100 @{at}")],
+            "read to {read} s"
+        );
         assert_eq!(losses.runs_dropped, dropped, "read to {read} s");
     }
 }
