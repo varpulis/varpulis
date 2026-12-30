@@ -621,7 +621,8 @@ sequence whose steps each take one event, or are an `and` of such steps, finds t
 steps that arrived before the run that needs them, and the events that an absence at
 its end forbids ([Timeout Handling](#timeout-handling)). Under
 [`.latest()`](#latest-one-match-per-event), one that has completed a match completes
-no other. In any other form, what arrives before that run is
+no other, but for one that the program has let go for want of room, which can
+complete a second (`late_runs_cut` counts the run that reads on past it). In any other form, what arrives before that run is
 opened is neither matched nor forbidden, and an absence the run has already passed
 is not cancelled by an event that arrives after. The
 results of a window, of an absence or of an outer join above the pattern take
@@ -1292,7 +1293,7 @@ it if its deadline has passed.
   run that waits there does: eighty rules whose first source is 2,000 events behind
   cost about 30 % more instructions an event than if nothing were held. A late
   event asks each event held where the condition has no equality: with 10,000
-  held, some 20 million instructions.
+  held, up to some 20 million instructions.
 - In one call, the event of a source that lagged can take as long as the kept
   events would have taken one by one.
 - Time order is what you get where the type of each step after the first comes
@@ -1309,15 +1310,18 @@ it if its deadline has passed.
   one that comes behind it. In an `and` that opens a pattern, a run whose first event
   has gone takes what comes from before that one, as the run of what comes no longer
   finds it.
-- The events of a pattern over one type alone, as `A -> A` or `A as p and A as q`,
-  are read as they come: a `.watermark()` does not put them in order.
+- Where one type stands at several places of a pattern, as in `A -> A`,
+  `A -> A -> B` or `A as p and A as q`, alone or before another step, its events
+  are read as they come: a `.watermark()` does not put them in order for the later
+  place.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
   type of the first or where an `and` starts the pattern, nor in a pattern with a
   `.not()`, an absence that a step follows, an `or` of steps or a closure. Nor where
   the type that comes first decides what an operand of an `and` takes: one that takes
   either of two types, `(B as b or C as c)`; two operands for one type, the first of
-  which reads a sibling that the second does not wait for, as in
-  `B as b and A where k == b.k as p and A as q`; or two such options of one operand.
+  which reads a sibling that the second does not wait for and does not wait for the
+  second, as in `B as b and A where k == b.k as p and A as q`; or two such options
+  of one operand.
   There only what is read after the event that opens a run counts for it. In
   `A -> NOT B -> C` where the As lag behind the Cs, the matches whose C is read first
   are missed. In `A -> all B -> NOT C` where the Bs lag behind the Cs, a C read before
