@@ -760,6 +760,13 @@ impl RunIndex {
         self.slab.iter().flatten().map(|parked| &parked.run)
     }
 
+    /// The parked runs, each after its slot.
+    pub(crate) fn runs_by_slot(&self) -> impl Iterator<Item = (Slot, &Run)> {
+        (0..)
+            .zip(&self.slab)
+            .filter_map(|(slot, parked)| Some((slot, &parked.as_ref()?.run)))
+    }
+
     /// The parked run with the least `key`, and the slot it is in.
     pub(crate) fn min_by_key<K: Ord>(&self, key: impl Fn(&Run) -> K) -> Option<(K, Slot)> {
         self.slab

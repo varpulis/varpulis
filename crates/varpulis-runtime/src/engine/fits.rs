@@ -758,7 +758,8 @@ fn pattern_fits(
 /// step, and a step holds no more of them than it has room for, in that order.
 /// Where the pattern `here` is built so and holds events for its later steps,
 /// each is of the type of its step. A pattern that holds none, or that is built
-/// another way and has no match begun, leaves them out.
+/// another way and has no match begun, leaves them out. Those that have completed a
+/// match are among them, each said once.
 fn ahead_fits(
     ahead: &ReadAheadCheckpoint,
     layout: Option<u64>,
@@ -768,6 +769,7 @@ fn ahead_fits(
     let ReadAheadCheckpoint {
         events: held,
         steps,
+        given,
     } = ahead;
     let event_at = |at: usize| Some(&events[held.get(at)?.place()]);
     let times = (0..held.len()).map(|at| event_at(at)?.time());
@@ -793,6 +795,8 @@ fn ahead_fits(
             .zip(types)
             .all(|(step, ty)| of_a_step(step, ty))
         && places.len() == held.len()
+        && given.is_sorted_by(|one, next| one < next)
+        && given.iter().all(|&at| at < held.len())
 }
 
 /// The events that `run` took, those of the snapshot's list being `events`, and

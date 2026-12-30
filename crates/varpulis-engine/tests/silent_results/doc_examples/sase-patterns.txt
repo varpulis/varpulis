@@ -514,6 +514,127 @@ events:
 => S { field: 25, last: 25, n: 20, listed: 20, past: 5, events: 27, rate: 5.4 }
 end
 
+example: stream RemoteExecution = Logon as logon
+says: `.latest()`: "Three logons on a host and a service give one alert, with
+  the user of the third; a logon more and another service give a second one."
+events:
+@0s Logon { host: 1, user: 11 }
+@60s Logon { host: 2, user: 20 }
+@120s Logon { host: 1, user: 12 }
+@180s Logon { host: 1, user: 13 }
+@240s ServiceInstall { host: 1, name: "svc" }
+=> RemoteExecution { host: 1, user: 13, service: "svc" }
+@300s Logon { host: 1, user: 14 }
+@360s ServiceInstall { host: 1, name: "other" }
+=> RemoteExecution { host: 1, user: 14, service: "other" }
+end
+
+example: stream RemoteExecution = Logon as logon
+says: `.latest()`: "Where the source of an earlier step lags, an event gives
+  its match with the first run that takes it, as soon as it can, and none to
+  those that come behind."
+events:
+@0s Logon { host: 1, user: 11 }
+@240s ServiceInstall { host: 1, name: "svc" }
+=> RemoteExecution { host: 1, user: 11, service: "svc" }
+@360s ServiceInstall { host: 1, name: "other" }
+@120s Logon { host: 1, user: 12 }
+@300s Logon { host: 1, user: 14 }
+=> RemoteExecution { host: 1, user: 14, service: "other" }
+end
+
+statement: RemoteExecution without .latest()
+program:
+stream RemoteExecution = Logon as logon
+    -> ServiceInstall where host == logon.host as service
+    .within(10m)
+    .partition_by(host)
+    .emit(host: logon.host, user: logon.user, service: service.name)
+says: `.latest()`: "Without `.latest()` the first service gives three alerts."
+events:
+@0s Logon { host: 1, user: 11 }
+@120s Logon { host: 1, user: 12 }
+@180s Logon { host: 1, user: 13 }
+@240s ServiceInstall { host: 1, name: "svc" }
+expect:
+RemoteExecution { host: 1, user: 11, service: "svc" }
+RemoteExecution { host: 1, user: 12, service: "svc" }
+RemoteExecution { host: 1, user: 13, service: "svc" }
+
+statement: .latest() under .each(), a closure between two steps
+program:
+stream S = A as a -> all B as b -> C
+    .within(1m)
+    .latest()
+    .emit(a: a.id, b: b.id)
+says: `.latest()`: "For `A -> all B as b -> C` with events A1, A2, B1, B2, C1,
+  the run that began last is that of A2, and `.each()` gives its two matches,
+  one per B."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 1 }
+@3s B { id: 2 }
+@4s C { id: 1 }
+expect:
+S { a: 2, b: 1 }
+S { a: 2, b: 2 }
+
+statement: .latest() where a step reads the event of the closure
+program:
+stream S = A as a -> all B as b -> C where j == b.j as c -> D
+    .within(1m)
+    .latest()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: `.latest()`: "A step that reads the event of the closure, as
+  `C where j == b.j` does, leaves the others to a run of their own: an event
+  that completes both runs gives the matches of the one that was opened last."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 1, j: 0 }
+@3s B { id: 2, j: 1 }
+@4s C { id: 1, j: 1 }
+@5s C { id: 2, j: 0 }
+@6s D { id: 1 }
+expect:
+S { a: 2, b: 1, c: 2 }
+
+statement: .latest() on an and whose first operand comes last
+program:
+pattern Both = A as a and B as b within 1m
+stream S = Both
+    .latest()
+    .emit(a: a.id, b: b.id)
+says: `.latest()`: "The event that completes a match is the latest of its
+  events, whichever was read last: an A that comes behind two Bs, in
+  `A and B`, gives a match for each."
+events:
+@2s B { id: 1 }
+@3s B { id: 2 }
+@1s A { id: 1 }
+expect:
+S { a: 1, b: 1 }
+S { a: 1, b: 2 }
+
+statement: .latest() on a pattern that ends with an and, a source behind
+program:
+pattern Both = A as a -> (B as b and C as c) within 1m
+stream S = Both
+    .latest()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: `.latest()`: "In a pattern that ends with an `and`, an event that has
+  given a match can give another with one that comes behind."
+events:
+@0s A { id: 1 }
+@3s A { id: 2 }
+@5s C { id: 1 }
+@2s B { id: 1 }
+=> S { a: 1, b: 1, c: 1 }
+@4s B { id: 2 }
+=> S { a: 2, b: 2, c: 1 }
+end
+
 example: stream X = Start -> all Reading as b -> End
 says: Kleene-bound Variables as Arrays: "`b.LEN` or `count(b)`: Number of
   captured Bs", "`b[i].field`: Field of the i-th captured B

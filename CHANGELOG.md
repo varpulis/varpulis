@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
+  that began last of those that it completes. Three logons on a host and a service
+  installed there give one alert, with the last logon. In a sequence whose steps each
+  take one event, the events that end a match are the same however late each source is.
+  It goes with every selection and emission mode, and is refused (E094) where it cannot
+  keep the match that is meant. A flood of logons past the 10,000 open runs of a key
+  leaves the last ones open.
+  [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
 - A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to

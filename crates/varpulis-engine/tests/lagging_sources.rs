@@ -13,6 +13,7 @@
 //! same. At its cap, a restarted one counts fewer runs: it does not know which
 //! have made room before.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1252,6 +1253,421 @@ fn an_absence_of_what_a_merge_gives_is_found_though_it_was_read_first() {
             ["200: Alerts host=\"h1\" seen=2 @70"],
             "{first} first"
         );
+    }
+}
+
+/// Under `.latest()` an event gives one match: that of the run that began last, of
+/// those that it completes as it comes, or the first that comes behind and goes on to
+/// it. Each row is what is read, in that order, and what gives a match.
+#[test]
+fn an_event_gives_one_match_whatever_comes_behind_it() {
+    let two = "stream Alerts = A as a\n    -> B where host == a.host as b\n    .within(60s)";
+    let three = "stream Alerts = A as a\n    -> B where host == a.host as b\n    \
+                 -> C where host == a.host as c\n    .within(60s)";
+    type Row<'a> = (&'a str, &'a [(&'a str, i64, &'a str)], &'a [&'a str]);
+    let rows: &[Row<'_>] = &[
+        // Read in step.
+        (
+            two,
+            &[("A", 1, "h"), ("A", 2, "h"), ("B", 3, "h"), ("B", 4, "h")],
+            &["3: a=2 b=3"],
+        ),
+        // The later start comes behind, then the earlier one, then both.
+        (
+            two,
+            &[("A", 1, "h"), ("B", 3, "h"), ("A", 2, "h")],
+            &["3: a=1 b=3"],
+        ),
+        (
+            two,
+            &[("A", 2, "h"), ("B", 3, "h"), ("A", 1, "h")],
+            &["3: a=2 b=3"],
+        ),
+        (
+            two,
+            &[("B", 3, "h"), ("A", 1, "h"), ("A", 2, "h")],
+            &["1: a=1 b=3"],
+        ),
+        // Each of two ends has a match of its own, and each host.
+        (
+            two,
+            &[
+                ("B", 3, "h"),
+                ("B", 5, "h"),
+                ("B", 6, "i"),
+                ("A", 1, "h"),
+                ("A", 4, "h"),
+                ("A", 2, "h"),
+                ("A", 0, "i"),
+            ],
+            &["1: a=1 b=3", "4: a=4 b=5", "0: a=0 b=6"],
+        ),
+        // One event moves both runs on, and both read on to the `C` read before it.
+        (
+            three,
+            &[
+                ("C", 6, "h"),
+                ("A", 1, "h"),
+                ("A", 2, "h"),
+                ("B", 4, "h"),
+                ("B", 5, "h"),
+                ("A", 3, "h"),
+            ],
+            &["4: a=2 b=4 c=6"],
+        ),
+        (
+            three,
+            &[
+                ("C", 6, "h"),
+                ("B", 4, "h"),
+                ("C", 9, "h"),
+                ("A", 1, "h"),
+                ("B", 8, "h"),
+                ("A", 7, "h"),
+                ("A", 2, "h"),
+            ],
+            &["1: a=1 b=4 c=6", "7: a=7 b=8 c=9"],
+        ),
+    ];
+    for (pattern, read, matches) in rows {
+        let last = if pattern.contains("-> C") {
+            ", c: c.n"
+        } else {
+            ""
+        };
+        let vpl = |mode: &str| format!("{pattern}{mode}\n    .emit(a: a.n, b: b.n{last})\n");
+        let found = |mode: &str| {
+            let found = given(&vpl(mode), &seen(read), "Alerts");
+            let without = |found: String| {
+                let (told, _) = found.rsplit_once(" @").unwrap();
+                told.replace("Alerts ", "")
+            };
+            found.into_iter().map(without).collect::<Vec<_>>()
+        };
+        for key in ["", "\n    .partition_by(host)"] {
+            assert_eq!(
+                found(&format!("{key}\n    .latest()")),
+                *matches,
+                "{read:?}"
+            );
+        }
+        // Without it, the match of each run is there too.
+        let all = found("");
+        assert!(all.len() > matches.len(), "{read:?}: {all:?}");
+        assert!(matches.iter().all(|one| all.contains(&one.to_string())));
+    }
+}
+
+/// So it does once the clock of the source before it has gone back: a stream that makes
+/// its events too, or the host's own clock, had moved it on.
+#[test]
+fn an_event_gives_one_match_once_a_clock_has_gone_back() {
+    let alerts = "stream Alerts = A as a\n    -> B as b\n    .within(200s)\n    .latest()\n    \
+                  .emit(a: a.n, b: b.n)\n";
+    let made = format!("stream A = X\n    .emit(n: n)\n\n{alerts}");
+    let read = [("B", 50), ("X", 100), ("A", 60), ("B", 70), ("A", 65)];
+    let lines = read.map(|(ty, at)| format!("@{at}s {ty} {{ n: {at} }}\n"));
+    assert_eq!(
+        given(&made, &lines.concat(), "Alerts"),
+        ["70: Alerts a=60 b=70 @70"]
+    );
+
+    // The clock that silence gives, whether or not the host still counts it.
+    for counted in [true, false] {
+        let mut program = compile(alerts);
+        program.set_idle_grace(Some(Duration::from_secs(10)));
+        let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+        let event = |ty: &str, n: i64| {
+            let mut event = Event::new(ty).with_field("n", n);
+            event.timestamp = at(n);
+            event
+        };
+        let mut given = shown(&program.feed_at(event("B", 50), at(50)).unwrap());
+        given.extend(shown(&program.tick_at(at(110)).unwrap()));
+        if !counted {
+            program.set_idle_grace(None);
+        }
+        for (ty, n, arrival) in [("A", 60, 111), ("B", 70, 112), ("A", 65, 113)] {
+            given.extend(shown(&program.feed_at(event(ty, n), at(arrival)).unwrap()));
+        }
+        assert_eq!(given, ["Alerts a=60 b=70 @70"], "counted: {counted}");
+    }
+}
+
+/// Under `.latest()`, a start with no usable time gives way to the others, and ends no
+/// match: the event that completes several gives one, whatever time stands on a start.
+#[test]
+fn a_start_with_no_usable_time_gives_way_to_the_others() {
+    let vpl = "stream Alerts = A as a\n    -> B as b\n    .within(60s)\n    .latest()\n    \
+               .emit(a: a.n, b: b.n)\n\nstream Other = C\n    .emit(n: n)\n";
+    type Row<'a> = (&'a [(&'a str, Option<i64>)], &'a str);
+    // The `n` of an event is its place in the row.
+    let rows: &[Row<'_>] = &[
+        (
+            &[("A", Some(1)), ("A", None), ("A", Some(2)), ("B", Some(6))],
+            "a=2 b=3",
+        ),
+        (
+            &[("A", Some(1)), ("A", Some(2)), ("A", None), ("B", Some(6))],
+            "a=1 b=3",
+        ),
+        // Alone, it gives the match, and what comes behind none.
+        (
+            &[("C", Some(9)), ("A", None), ("B", Some(6)), ("A", Some(3))],
+            "a=1 b=2",
+        ),
+        (&[("A", None), ("A", None), ("B", Some(6))], "a=1 b=2"),
+        // What completes a match ends it, whatever its time.
+        (&[("A", Some(1)), ("A", Some(2)), ("B", None)], "a=1 b=2"),
+    ];
+    for (read, found) in rows {
+        let mut program = compile(vpl);
+        let mut given = Vec::new();
+        for (n, (ty, at)) in read.iter().enumerate() {
+            let at = at.map_or("\"not a time\"".to_string(), |at| (at * 1000).to_string());
+            let payload = format!("{{\"timestamp\": {at}, \"n\": {n}}}");
+            given.extend(shown(&program.feed_json(ty, payload.as_bytes()).unwrap()));
+        }
+        given.retain(|one| one.starts_with("Alerts"));
+        assert_eq!(given.len(), 1, "{read:?}: {given:?}");
+        assert!(given[0].contains(&format!(" {found} @")), "{given:?}");
+    }
+}
+
+/// Of the events of one time, the one at hand ends the match, and not one that waited
+/// for it in an `and`: two that did give one match with it.
+#[test]
+fn the_event_at_hand_ends_the_matches_of_its_time() {
+    let vpl = "pattern Both = A where host == b.host as a and B as b within 60s\n\
+               stream Alerts = Both\n    .latest()\n    .emit(a: a.n, b: b.n)\n";
+    let read = "@5s A { host: 1, n: 1 }\n@5s A { host: 1, n: 2 }\n@5s B { host: 1, n: 3 }\n";
+    assert_eq!(given(vpl, read, "Alerts"), ["5: Alerts a=2 b=3 @5"]);
+}
+
+/// Whatever each log lags, the events that end a match under `.latest()` are those of
+/// time order, each once, and with a match that the rule gives without it.
+#[test]
+fn the_events_that_end_a_match_are_the_same_whatever_the_logs_lag() {
+    let by_key = "\n    .partition_by(k)";
+    for (steps, key, seed) in [
+        ("A as a\n    -> B where k == a.k as z", "", 1),
+        (
+            "A as a\n    -> B where n > a.n as b\n    -> C where ok as z",
+            by_key,
+            2,
+        ),
+        (
+            "A as a\n    -> B where n > a.n + 3 as b\n    -> A where k == b.k as z",
+            "",
+            3,
+        ),
+        (
+            "A as a\n    -> A where k == a.k as b\n    -> C where k == a.k as z",
+            by_key,
+            4,
+        ),
+    ] {
+        let vpl = |modes: &str| {
+            format!(
+                "{THREE_LOGS}\nstream Out = {steps}\n    .within(5m){key}{modes}\n    \
+                 .emit(from: a.n, to: z.n)\n"
+            )
+        };
+        let latest = vpl("\n    .latest()");
+        let ends = |found: &[String]| -> Vec<String> {
+            let end = |one: &String| one.split_once("to=").unwrap().1.to_string();
+            let mut ends: Vec<String> = found.iter().map(end).collect();
+            ends.sort();
+            ends
+        };
+        let input = three_logs(seed, 100);
+        let in_step = ends(&found(&latest, &input, "Out"));
+        assert!(in_step.len() > 5, "{steps}: {in_step:?}");
+        assert!(in_step.windows(2).all(|two| two[0] != two[1]), "{steps}");
+        for (a, b, c) in [(0, 60, 0), (40, 0, 0), (300, 7, 90), (900, 400, 5000)] {
+            let input = lagging(&input, &[("A", a), ("B", b), ("C", c)]);
+            let told = format!("{steps}: {a}, {b}, {c} s behind");
+            let given = found(&latest, &input, "Out");
+            assert_eq!(ends(&given), in_step, "{told}");
+            let mut each_run = compile(&vpl(""));
+            let all: BTreeSet<String> = input
+                .iter()
+                .flat_map(|event| shown(&each_run.feed(event.clone()).unwrap()))
+                .collect();
+            assert!(given.iter().all(|one| all.contains(one)), "{told}");
+            assert!(all.len() > given.len(), "{told}");
+        }
+    }
+}
+
+/// At the bound of open runs, those that `.latest()` lets go of are the first to have
+/// begun of those that have come as far: one that began last, or that is alone in how
+/// far it has come, is still there for the event that ends its match.
+#[test]
+fn at_the_bound_the_first_to_have_begun_make_room() {
+    let read = |events: &[(&str, i64)]| -> Vec<Event> {
+        let line = |(ty, at): &(&str, i64)| format!("@{at}s {ty} {{ k: 1, n: {at}, ok: true }}\n");
+        self::events(&events.iter().map(line).collect::<String>())
+    };
+    let burst: Vec<(&str, i64)> = (3..=10).map(|at| ("A", at)).collect();
+    let after = |first: &[(&'static str, i64)], end: i64| [first, &burst, &[("C", end)]].concat();
+    let late = [10, 3, 4, 5, 6, 7].map(|at| ("A", at));
+    // The steps, how many runs there is room for, the events, the match, how many runs
+    // make room, and how many are not opened.
+    for (steps, room, events, matches, lost) in [
+        (
+            "A as a -> C as z",
+            4,
+            after(&[], 11),
+            "from=10 to=11 @11",
+            (4, 0),
+        ),
+        // Over five minutes after all but the last two of the burst.
+        (
+            "A as a -> C as z",
+            4,
+            after(&[], 309),
+            "from=10 to=309 @309",
+            (4, 0),
+        ),
+        // The one that began last is not the last that was opened.
+        (
+            "A as a -> C as z",
+            4,
+            [&late[..], &[("C", 11)]].concat(),
+            "from=10 to=11 @11",
+            (2, 0),
+        ),
+        // One run waits for C, the others for B.
+        (
+            "A as a -> B as b -> C as z",
+            4,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=1 to=11 @11",
+            (5, 0),
+        ),
+        // Two do, and with room for two alone each is as far as no other.
+        (
+            "A as a -> B as b -> C as z",
+            2,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=1 to=11 @11",
+            (0, 7),
+        ),
+        // The run that B opens has the A after it, and waits for C alone.
+        (
+            "A as a and B as b and C as z",
+            4,
+            after(&[("A", 1), ("B", 2)], 11),
+            "from=3 to=11 @11",
+            (6, 0),
+        ),
+    ] {
+        for key in ["", " partition by k"] {
+            let vpl = format!(
+                "{THREE_LOGS}\npattern P = {steps} within 5m{key}\n\nstream Out = P\n    \
+                 .latest()\n    .watermark(out_of_order: 10s)\n    .emit(from: a.n, to: z.n)\n"
+            );
+            let (calls, losses) = calls_at_most(Some(room), &vpl, &read(&events));
+            assert_eq!(calls.concat(), [format!("Out {matches}")], "{vpl}");
+            assert_eq!((losses.runs_evicted, losses.runs_dropped), lost, "{vpl}");
+        }
+    }
+}
+
+/// Runs that an index finds by what their step compares are looked at as the others are:
+/// a flood of 400 `A`s in as many seconds with room for 200, and a `C` that the last
+/// fifty of them alone still wait for.
+#[test]
+fn at_the_bound_runs_that_an_index_holds_make_room() {
+    let flood = (1..=400).map(|at| format!("@{at}s A {{ k: 1, n: {at}, ok: true }}\n"));
+    let input = format!(
+        "{}@650s C {{ k: 1, n: 650, ok: true }}\n",
+        flood.collect::<String>()
+    );
+    for key in ["", "\n    .partition_by(k)"] {
+        let vpl = format!(
+            "{THREE_LOGS}\nstream Out = A as a -> C where k == a.k as z\n    .within(5m){key}\n    \
+             .latest()\n    .emit(from: a.n, to: z.n)\n"
+        );
+        let mut program = compile(&vpl);
+        program.set_max_runs(200);
+        let given = program.feed_batch(events(&input)).unwrap();
+        assert_eq!(shown(&given), ["Out from=400 to=650 @650"], "{vpl}");
+        let lost = program.losses();
+        // An eighth of them at a time.
+        assert_eq!((lost.runs_evicted, lost.runs_dropped), (200, 0), "{vpl}");
+    }
+}
+
+/// In time order, where a step asks no more of what its run has than its key, a rule
+/// gives under `.latest()` the same with room for eight runs as with room for all.
+#[test]
+fn eight_runs_give_under_latest_what_all_of_them_give() {
+    let one = "from: a.n, to: z.n";
+    for (steps, emit) in [
+        ("A as a -> C where RARE as z", one),
+        (
+            "A as a -> B as b -> C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
+        (
+            "A as a -> all B as b -> C where RARE as z",
+            "from: a.n, by: count(b), last: last(b).n, to: z.n",
+        ),
+        (
+            "A as a -> NOT B where n % 40 == 2 -> C where RARE as z",
+            one,
+        ),
+        (
+            "(A as a and B as b) -> C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
+        (
+            "A as a and B as b and C where RARE as z",
+            "from: a.n, by: b.n, to: z.n",
+        ),
+        (
+            "A as a -> (B where ok as b or C where ok as c) -> C where RARE as z",
+            one,
+        ),
+        (
+            "A as a -> all C where RARE as z",
+            "from: a.n, to: z.n, on: count(z)",
+        ),
+    ] {
+        for (key, seed) in [("", 5), (" partition by k", 6)] {
+            // One event in ninety ends a match.
+            let steps = steps.replace("RARE", "n % 30 == 1");
+            let vpl = format!(
+                "{THREE_LOGS}\npattern P = {steps} within 2h{key}\n\n\
+                 stream Out = P\n    .latest()\n    .emit({emit})\n"
+            );
+            // Restarted from its snapshot now and then.
+            let input = three_logs(seed, 900);
+            let give = |room: usize| {
+                let (mut given, mut lost, mut snapshot) = (Vec::new(), (0, 0), Vec::new());
+                for part in input.chunks(70) {
+                    let mut program = compile(&vpl);
+                    program.set_max_runs(room);
+                    if !snapshot.is_empty() {
+                        program.restore(&snapshot).unwrap();
+                    }
+                    for event in part {
+                        given.extend(shown(&program.feed(event.clone()).unwrap()));
+                    }
+                    let losses = program.losses();
+                    lost = (lost.0 + losses.runs_evicted, lost.1 + losses.runs_dropped);
+                    snapshot = program.snapshot().unwrap();
+                }
+                (given, lost)
+            };
+            let (all, free) = give(10_000);
+            let (at_the_bound, lost) = give(8);
+            assert_eq!(at_the_bound, all, "{vpl}");
+            assert!(all.len() > 4 && free == (0, 0), "{vpl}{all:?} {free:?}");
+            assert!(lost.0 > 0 && lost.1 == 0, "{vpl}{lost:?}");
+        }
     }
 }
 

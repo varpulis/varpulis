@@ -89,7 +89,7 @@ also tries a rule from a script, in any language.
   what it is. What can change between the two: a condition, a `.not()`, an
   `.emit()`, an aggregate, a constant, the selection mode of a pattern
   (`.strict()`, `.stnm()`, `.stam()`) or its emission mode (`.each()`,
-  `.longest()`, `.subsets()`), a `.within()`, the period of a timer, the
+  `.longest()`, `.subsets()`), `.latest()`, a `.within()`, the period of a timer, the
   `.watermark()` or the `.allowed_lateness()` of a pattern or of a window, a
   stream added, a rule that holds nothing, removed or changed; what has been let
   in, and what a stream has given, stays as it was. What was begun goes on,

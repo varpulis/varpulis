@@ -94,6 +94,9 @@ impl From<Vec<Completed>> for Matches {
 pub(crate) struct Completed {
     /// The run's [`Run::seq`].
     seq: u64,
+    /// The time of the earliest event of the run ([`Run::earliest_event_time`]). `None`
+    /// where the one that opened it has no usable time: the run stands before the others.
+    from: Option<DateTime<Utc>>,
     ready: MatchResult,
     /// How many matches it has left, the next one among them.
     left: usize,
@@ -171,8 +174,11 @@ impl Completed {
 
     /// The one match of `run`, whose events are `captured` and `stack`.
     fn of(run: &Run, captured: FxHashMap<String, SharedEvent>, stack: Vec<StackEntry>) -> Self {
+        let first = stack.first();
+        let untimed = first.is_some_and(|first| first.event.time_unreadable());
         Self {
             seq: run.seq,
+            from: run.earliest_event_time.filter(|_| !untimed),
             ready: MatchResult {
                 captured,
                 stack,
@@ -255,6 +261,23 @@ impl Completed {
     /// When the engine created the run, among the others.
     pub(crate) const fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// When the run began: by its earliest event, then as the engine created it.
+    pub(crate) const fn began(&self) -> (Option<DateTime<Utc>>, u64) {
+        (self.from, self.seq)
+    }
+
+    /// The latest of its events, which completes it in time order: `event`, the one at
+    /// hand, among those of its time. One with no usable time completes it only where it
+    /// is the one at hand. `None` for a match that time completes.
+    pub(crate) fn end(&self, event: &SharedEvent) -> Option<&SharedEvent> {
+        let taken = self.ready.stack.iter().map(|entry| &entry.event);
+        let latest = taken.max_by_key(|taken| {
+            let (timed, at_hand) = (!taken.time_unreadable(), Arc::ptr_eq(taken, event));
+            (at_hand && !timed, timed, taken.timestamp, at_hand)
+        });
+        latest.filter(|_| self.ready.completed_at.is_none())
     }
 
     /// Its matches come in the place of those of the run of this number.

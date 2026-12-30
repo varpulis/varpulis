@@ -294,6 +294,7 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
                     op_spans,
                     span,
                 );
+                super::at_load::check_latest(v, program, source, ops, op_spans, span);
                 super::names::check_stream(
                     v,
                     program,
@@ -1294,7 +1295,8 @@ fn check_stream_ops<'p>(
             // SASE+ mode operators are validated by the runtime compiler;
             // they don't need pre-validation here.
             | StreamOp::SelectionMode(_)
-            | StreamOp::EmissionMode(_) => {}
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Latest => {}
         }
     }
 }
