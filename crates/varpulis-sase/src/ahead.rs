@@ -1,19 +1,21 @@
 //! What a pattern has read ahead of a source that lags.
 //!
-//! Each source is read in its own order, and one can be read behind another:
-//! the event of a later step then comes before that of the earlier step it
-//! follows in time. So the pattern holds it, until the clock of every other
-//! type that a step before it takes has come to its time: no event of theirs can
-//! come before it any more. It holds the events that an absence at its end
+//! Each source is read in its own order, and one can be read behind another: the
+//! event of a later step then comes before that of the earlier step it follows in
+//! time. So the pattern holds it, until the clock of every other type that a step
+//! before it takes has come to its time: no event of theirs can come before it
+//! any more. For an operand of an `and`, which can follow any other, that is also
+//! each type that the others take. It holds the events that an absence at its end
 //! forbids in the same way, and waits for their own type too: the clock of one
 //! that comes behind its own events, as that of what a `merge()` gives, has not
 //! come to the time of an event as that is read.
 //!
-//! A run that such an earlier step opens or moves on, at an event stamped
-//! before some of those held, *reads on* ([`ReadingOn`]): it is offered those
-//! stamped after it, in time order, as if they came then. One that an absence
-//! forbids ends it there, before its deadline is looked at. So what a rule finds
-//! does not depend on how far behind one another its sources are read.
+//! A run that such an earlier step or operand opens, or moves on to the next
+//! step, at an event stamped before some of those held, *reads on*
+//! ([`ReadingOn`]): it is offered those stamped after it, in time order, as if
+//! they came then. One that an absence forbids ends it there, before its deadline
+//! is looked at. So what a rule finds does not depend on how far behind one
+//! another its sources are read.
 //!
 //! An event in time order finds nothing held after it, and no run reads on.
 //! An event is shared by all that hold it ([`SharedEvent`]). The patterns of an

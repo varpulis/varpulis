@@ -29,10 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read behind the others, as a sequence of steps does: alone, after a step, before one,
   or before an absence at the end. In `A and B`, an event read late finds the first
   partner after it, though that one was read before. A run takes nothing stamped before
-  the event that opened it: that event opens a run of its own. An `and` stays as it was
-  where which type comes first decides what an operand takes: one that takes either of
-  two types, or two operands for one type, the first of which reads a sibling that the
-  second does not.
+  the event that opened it: such an event opens a run of its own. An `and` keeps
+  nothing where the type that comes first decides what an operand takes: one that takes
+  either of two types, or two operands for one type, the first of which reads a sibling
+  that the second does not.
   [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results

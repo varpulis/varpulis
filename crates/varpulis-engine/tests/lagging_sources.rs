@@ -375,8 +375,8 @@ fn found_restarted(each: usize, vpl: &str, input: &[Event], of: &str) -> (Vec<St
 
 /// An `and` finds what it finds in time order whichever of its logs lag, and whatever
 /// they do behind one another: alone, after a step or before one, before an absence, with
-/// an operand that reads another, two of one type, or one that takes either of two
-/// events of a type.
+/// an operand that reads another, two of one type, the second of which can take what the
+/// first refuses, or one that takes either of two events of a type.
 #[test]
 fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
     let forms = [
@@ -408,6 +408,10 @@ fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
         (
             "((A where ok == b.ok as a or A where k == b.k as a) and B as b and C as c)",
             "a: a.n, b: b.n, c: c.n",
+        ),
+        (
+            "(A where n > 2 and ok == b.ok as p and A where n > 3 and ok != b.ok as q and B as b)",
+            "p: p.n, q: q.n, b: b.n",
         ),
     ];
     for (at, (steps, emit)) in (0..).zip(forms) {
@@ -453,7 +457,7 @@ fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
 fn a_run_of_an_and_takes_what_comes_after_its_first_event() {
     let both = |after: &str| pattern(&format!("{after} "), "a: a.n, b: b.n");
     let three = |steps: &str| pattern(steps, "a: a.n, b: b.n, c: c.n");
-    let same: [(String, Read, Found); 9] = [
+    let same: [(String, Read, Found); 10] = [
         (
             both("A as a and B where k == a.k as b"),
             &[("A", 10, 1), ("B", 6, 1), ("B", 12, 1)],
@@ -496,6 +500,22 @@ fn a_run_of_an_and_takes_what_comes_after_its_first_event() {
             ),
             &[("A", 10, 1), ("A", 15, 1), ("B", 12, 1), ("A", 20, 1)],
             &["Out b=12 p=10 q=15 r=20 @20"],
+        ),
+        // It holds it once, where the second waits for `b` and `c` comes behind it.
+        (
+            pattern(
+                "A where k == b.k as p and A where k == b.k as q \
+                 and A where k == b.k as r and B as b and C as c",
+                "p: p.n, q: q.n, r: r.n, b: b.n, c: c.n",
+            ),
+            &[
+                ("A", 10, 1),
+                ("A", 15, 1),
+                ("C", 12, 1),
+                ("B", 20, 1),
+                ("A", 25, 1),
+            ],
+            &["Out b=20 c=12 p=10 q=15 r=25 @25"],
         ),
         // The first to come after the `and`, once its last event has come.
         (

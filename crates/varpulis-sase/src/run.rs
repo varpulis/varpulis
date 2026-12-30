@@ -294,7 +294,8 @@ impl Run {
     /// is taken in the order it arrives.
     ///
     /// Inside an `and`, whose events come in any order, the bound is the
-    /// latest event the run took before the `and`.
+    /// latest event the run took before the `and`, or the event that opened
+    /// the run there (`AndState::after`).
     #[inline]
     pub fn hides(&self, event_ts: DateTime<Utc>) -> bool {
         let latest = match &self.and_state {
@@ -645,8 +646,9 @@ impl Run {
     }
 
     /// The earliest time an event can have and still be this run's: its start.
-    /// In an `and` that opens the pattern, whose events come in any order, its
-    /// `within` before that. The least time for a run without a start.
+    /// In an `and` that opens the pattern and that can take what is stamped before
+    /// the event that opened the run (no `AndState::after`), its `within` before
+    /// that. The least time for a run without a start.
     pub(crate) fn takes_from(&self) -> DateTime<Utc> {
         let Some(start) = self.event_time_started_at else {
             return DateTime::<Utc>::MIN_UTC;

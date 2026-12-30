@@ -2268,9 +2268,10 @@ pub(crate) enum AndOffer {
 /// a branch takes one ([`AndState::before_forbidden`]); under strict
 /// contiguity one that no branch takes at last ends the run.
 ///
-/// Under event time an AND accepts an event stamped before the run's start
-/// (any order is the point of an AND) as long as all its events fit in the
-/// WITHIN; the window then starts at that event.
+/// Under event time an AND takes its events in any order, after the one that
+/// [`AndState::after`] says. Where it says none, the AND opens the pattern and
+/// accepts an event stamped before the run's start as long as all its events fit
+/// in the WITHIN; the window then starts at that event.
 ///
 /// An option reads the parts of its `where` that read the event alone as
 /// the engine read them once for the event ([`EventParts::option`]), then

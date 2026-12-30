@@ -458,7 +458,7 @@ It goes with every selection and emission mode. It chooses among the runs that o
 
 The event that completes a match is the latest of its events, whichever was read last: in `A and B`, an A that comes behind a B gives the match that this B completes. A start whose time cannot be read gives way to the others.
 
-Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, or are an `and` of such steps, the events that end a match are the same however late each source is, each once; which A the match shows can differ.
+Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, or are an `and` of such steps, and that [keeps what it reads](#timeout-handling), the events that end a match are the same however late each source is, each once; which A the match shows can differ.
 
 A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags: the runs that wait for it past their end keep their place, and new ones are not opened (`runs_dropped`).
 
@@ -618,9 +618,8 @@ judges it, in the order it arrives.
 
 An input event is read as it comes. Where the source of an earlier step lags, a
 sequence whose steps each take one event, or are an `and` of such steps, finds the
-steps that arrived before the
-run that needs them, and the events that an absence at its end forbids ([Timeout
-Handling](#timeout-handling)). Under
+steps that arrived before the run that needs them, and the events that an absence at
+its end forbids ([Timeout Handling](#timeout-handling)). Under
 [`.latest()`](#latest-one-match-per-event), one that has completed a match completes
 no other. In any other form, what arrives before that run is
 opened is neither matched nor forbidden, and an absence the run has already passed
@@ -918,7 +917,7 @@ and a run fires once at most. When one of the events comes twice, for one user:
   Under event time an operand may arrive after a later-stamped sibling and
   still match, as long as all the events fit in the `within`. Where one log
   lags behind another, an event stamped before the one that opened a run opens a
-  run of its own, which finds what was read since
+  run of its own, which finds the events after it that were read before it
   ([Timeout Handling](#timeout-handling)).
 - **Each run completes once**, with the first partner read after it, and its
   match holds the event that opened it, as `A -> B` does: A1, A2, B gives two
@@ -1273,14 +1272,14 @@ gives no match for, and for no other. Where the As lag behind the Bs, an A that 
 follows is cancelled as it is read, and the alert of one that no B follows comes with
 it if its deadline has passed.
 
-- About 100,000 events are held for a program, and 10,000 for a step, an operand of
-  an `and` or an absence, over all the keys. The bound is counted as each step takes an event, so where the
-  types are read one after another a program can hold several times that: some three
-  times for 100 rules, five and a half for a thousand. Past the bound, the earliest
-  go. A run that comes from before one that has gone takes a later one, if any, or
-  gives the alert of its absence if none of the rest cancels it, and counts in
-  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under an
-  idle grace, what waits for a type that is silent for longer goes too. An absence
+- About 100,000 events are held for a program, and 10,000 for a step, an operand of an
+  `and` or an absence, over all the keys. The bound is counted as each step takes an
+  event, so where the types are read one after another a program can hold several
+  times that: some three times for 100 rules, five and a half for a thousand. Past the
+  bound, the earliest go. A run that comes from before one that has gone takes a later
+  one, if any, or gives the alert of its absence if none of the rest cancels it, and
+  counts in [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under
+  an idle grace, what waits for a type that is silent for longer goes too. An absence
   that forbids what a `merge()` gives keeps it until the slowest of its sources has
   passed it, so until the grace where one of them falls silent.
 - An event that several patterns keep counts for each of them, and is in memory
@@ -1306,18 +1305,18 @@ it if its deadline has passed.
   sequence or on the one that the step reads, keeps the right one for it. A run
   takes the first event after its last among those read, and does not go back for
   one that comes behind it.
-- Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
-  the type of the first or where an `and` starts the pattern, nor in a pattern with
-  a `.not()`, an absence that a step follows, an `or` of steps or a closure. Nor
-  where the type that comes first decides what an operand of an `and` takes: one
-  that takes either of two types, `(B as b or C as c)`; two operands for one type,
-  the first of which reads a sibling that the second does not wait for, as in
+- Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
+  type of the first or where an `and` starts the pattern, nor in a pattern with a
+  `.not()`, an absence that a step follows, an `or` of steps or a closure. Nor where
+  the type that comes first decides what an operand of an `and` takes: one that takes
+  either of two types, `(B as b or C as c)`; two operands for one type, the first of
+  which reads a sibling that the second does not wait for, as in
   `B as b and A where k == b.k as p and A as q`; or two such options of one operand.
-  There only what is read after the event
-  that opens a run counts for it. In `A -> NOT B -> C` where the As lag behind the
-  Cs, the matches whose C is read first are missed. In `A -> all B -> NOT C` where
-  the Bs lag behind the Cs, a C read before the first B cancels nothing. No counter
-  tells of either. Nothing stays under `VARPULIS_SASE_TIME=processing`.
+  There only what is read after the event that opens a run counts for it. In
+  `A -> NOT B -> C` where the As lag behind the Cs, the matches whose C is read first
+  are missed. In `A -> all B -> NOT C` where the Bs lag behind the Cs, a C read before
+  the first B cancels nothing. No counter tells of either. Nothing stays under
+  `VARPULIS_SASE_TIME=processing`.
 
 A program put back from a snapshot finds what the one that never stopped finds
 while the program holds fewer than 100,000 events, and each pattern fewer runs than
