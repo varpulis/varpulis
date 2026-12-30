@@ -1447,6 +1447,8 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
     let two = "stream Alerts = A as a\n    -> B where host == a.host as b\n    .within(60s)";
     let three = "stream Alerts = A as a\n    -> B where host == a.host as b\n    \
                  -> C where host == a.host as c\n    .within(60s)";
+    let both = "pattern P = (A as a and B where host == a.host as b and C where host == a.host \
+                as c)\n    within 60s KEY\n\nstream Alerts = P";
     type Row<'a> = (&'a str, &'a [(&'a str, i64, &'a str)], &'a [&'a str]);
     let rows: &[Row<'_>] = &[
         // Read in step.
@@ -1511,31 +1513,61 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
             ],
             &["1: a=1 b=4 c=6", "7: a=7 b=8 c=9"],
         ),
+        // The `C` that a run holds in its `and` ends the match of the `B` that comes
+        // behind it, then that of a later start, which gives none.
+        (
+            both,
+            &[
+                ("A", 0, "h"),
+                ("A", 3, "h"),
+                ("C", 5, "h"),
+                ("B", 2, "h"),
+                ("B", 4, "h"),
+            ],
+            &["2: a=3 b=2 c=5"],
+        ),
+        // Once each type has come to its time, no run comes behind it.
+        (
+            both,
+            &[
+                ("A", 0, "h"),
+                ("C", 5, "h"),
+                ("B", 2, "h"),
+                ("B", 6, "h"),
+                ("A", 7, "h"),
+                ("C", 8, "h"),
+            ],
+            &["2: a=0 b=2 c=5", "7: a=7 b=6 c=5", "8: a=7 b=6 c=8"],
+        ),
     ];
     for (pattern, read, matches) in rows {
-        let last = if pattern.contains("-> C") {
+        let last = if pattern.contains("C where") {
             ", c: c.n"
         } else {
             ""
         };
-        let vpl = |mode: &str| format!("{pattern}{mode}\n    .emit(a: a.n, b: b.n{last})\n");
-        let found = |mode: &str| {
-            let found = given(&vpl(mode), &seen(read), "Alerts");
+        let found = |by_key: bool, mode: &str| {
+            let (in_pattern, in_stream) = match by_key {
+                true if pattern.contains("KEY") => (" partition by host", ""),
+                true => ("", "\n    .partition_by(host)"),
+                false => ("", ""),
+            };
+            let pattern = pattern.replace(" KEY", in_pattern);
+            let emit = format!(".emit(a: a.n, b: b.n{last})");
+            let vpl = format!("{pattern}{in_stream}{mode}\n    {emit}\n");
+            let found = given(&vpl, &seen(read), "Alerts");
             let without = |found: String| {
                 let (told, _) = found.rsplit_once(" @").unwrap();
                 told.replace("Alerts ", "")
             };
             found.into_iter().map(without).collect::<Vec<_>>()
         };
-        for key in ["", "\n    .partition_by(host)"] {
-            assert_eq!(
-                found(&format!("{key}\n    .latest()")),
-                *matches,
-                "{read:?}"
-            );
+        for by_key in [false, true] {
+            let given = found(by_key, "\n    .latest()");
+            assert_eq!(given, *matches, "{pattern}\n{read:?}");
         }
         // Without it, the match of each run is there too.
-        let all = found("");
+        let all = found(false, "");
         assert!(all.len() > matches.len(), "{read:?}: {all:?}");
         assert!(matches.iter().all(|one| all.contains(&one.to_string())));
     }
@@ -1631,34 +1663,47 @@ fn the_event_at_hand_ends_the_matches_of_its_time() {
 /// time order, each once, and with a match that the rule gives without it.
 #[test]
 fn the_events_that_end_a_match_are_the_same_whatever_the_logs_lag() {
-    let by_key = "\n    .partition_by(k)";
+    let by_key = " partition by k";
     for (steps, key, seed) in [
-        ("A as a\n    -> B where k == a.k as z", "", 1),
+        ("A as a -> B where k == a.k as z", "", 1),
         (
-            "A as a\n    -> B where n > a.n as b\n    -> C where ok as z",
+            "A as a -> B where n > a.n as b -> C where ok as z",
             by_key,
             2,
         ),
         (
-            "A as a\n    -> B where n > a.n + 3 as b\n    -> A where k == b.k as z",
+            "A as a -> B where n > a.n + 3 as b -> A where k == b.k as z",
             "",
             3,
         ),
         (
-            "A as a\n    -> A where k == a.k as b\n    -> C where k == a.k as z",
+            "A as a -> A where k == a.k as b -> C where k == a.k as z",
             by_key,
             4,
+        ),
+        ("(A as a and B as b)", by_key, 90_200),
+        ("(A as a and B where k == a.k as b and C as c)", "", 90_201),
+        (
+            "(A as a and A where n > a.n + 2 as p and B where ok as b)",
+            "",
+            90_202,
+        ),
+        (
+            "C as a -> (A as b and B where n > a.n + 3 as c)",
+            "",
+            90_203,
         ),
     ] {
         let vpl = |modes: &str| {
             format!(
-                "{THREE_LOGS}\nstream Out = {steps}\n    .within(5m){key}{modes}\n    \
-                 .emit(from: a.n, to: z.n)\n"
+                "{THREE_LOGS}\npattern P = {steps} within 5m{key}\n\nstream Out = P{modes}\n    \
+                 .emit(from: a.n)\n"
             )
         };
         let latest = vpl("\n    .latest()");
+        // Each match is at the time of the event that ends it.
         let ends = |found: &[String]| -> Vec<String> {
-            let end = |one: &String| one.split_once("to=").unwrap().1.to_string();
+            let end = |one: &String| one.split_once('@').unwrap().1.to_string();
             let mut ends: Vec<String> = found.iter().map(end).collect();
             ends.sort();
             ends

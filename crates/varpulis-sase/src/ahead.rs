@@ -266,7 +266,7 @@ struct Awaited {
     /// nothing is held.
     filed: Option<Filed>,
     /// Those that have completed a match, asked or not, where each completes one at
-    /// most ([`Ahead::completes_first`]).
+    /// most ([`Ahead::completes_first`]). Of the last step alone.
     given: Given,
 }
 
@@ -748,16 +748,27 @@ impl Ahead {
 
     /// Under `.latest()`, whether `event`, which completes a match, has completed none
     /// before: the one at hand, or one that a run which comes behind went on to. It is
-    /// noted for as long as a run can come behind it.
+    /// noted for as long as a run can come behind it, wherever the last step of the
+    /// pattern can take it: at each operand of its type in an `and`, of which one can
+    /// let it go before another.
     pub(crate) fn completes_first(&mut self, event: &SharedEvent) -> bool {
-        let Some(last) = self.steps.last_mut() else {
-            return true;
-        };
-        if Some(event.timestamp) <= last.passed || event.time_unreadable() {
-            return true;
+        let mut is_first = true;
+        if !event.time_unreadable() {
+            for step in self.last_step() {
+                if step.waits_for(event, step.passed) {
+                    let noted = step.given.insert(given_as(event), Arc::clone(event));
+                    is_first &= noted.is_none();
+                }
+            }
         }
-        let noted = last.given.insert(given_as(event), Arc::clone(event));
-        noted.is_none()
+        is_first
+    }
+
+    /// What it holds for the last step of the pattern: for each option of an `and`.
+    fn last_step(&mut self) -> impl Iterator<Item = &mut Awaited> {
+        let last = self.steps.last().map(|step| step.place.state);
+        let steps = self.steps.iter_mut();
+        steps.filter(move |step| Some(step.place.state) == last)
     }
 
     /// Let go of what `clocks` have passed, and ask which steps take the others
@@ -923,9 +934,10 @@ impl Ahead {
             }
             step.part = (step.events.len() > FEW).then(|| self.share.room.part());
         }
-        if let Some(last) = self.steps.last_mut() {
+        for step in self.last_step() {
             let given = given.iter().map(|&at| &events[at]);
-            last.given = given.map(|e| (given_as(e), Arc::clone(e))).collect();
+            let given = given.filter(|event| event.event_type == step.ty);
+            step.given = given.map(|e| (given_as(e), Arc::clone(e))).collect();
         }
         self.latest = self.steps.iter().filter_map(Awaited::latest).max();
         self.share.has(self.len() + self.share.room.asks().0);
@@ -1310,6 +1322,33 @@ mod tests {
             step.hold((of_b.timestamp, place), of_b, 2, &room);
         }
         assert_eq!((step.events.len(), step.given.len()), (2, 2));
+    }
+
+    /// In an `and` that ends the pattern, each operand of the type of an event that has
+    /// completed a match has its mark: one that lets the event go for want of room leaves
+    /// the mark of the others. A step before the `and` has none.
+    #[test]
+    fn each_operand_of_a_last_and_has_the_mark_of_what_has_completed_a_match() {
+        let and = all_of(["A", "A", "B"].map(of_type).to_vec());
+        let nfa = sequence(vec![of_type("C"), of_type("A"), and]);
+        let mut ahead = ahead_of(&nfa);
+        let of_a = event("A", 0, 5);
+        read(&mut ahead, (&nfa, None), &of_a, [None; 2]);
+        assert!(ahead.completes_first(&of_a) && !ahead.completes_first(&of_a));
+        let marks = |ahead: &Ahead| ahead.steps.iter().map(|step| step.given.len()).collect();
+        let marked: Vec<usize> = marks(&ahead);
+        assert_eq!(marked, [0, 1, 1, 0]);
+
+        let (_, since) = snapshot(&ahead, 0).unwrap();
+        let mut back = ahead_of(&nfa);
+        back.hold_again(Some(since), |_, _| true);
+        assert_eq!(marks(&back), marked);
+        for (last, first) in [(1, false), (2, true)] {
+            for step in &mut back.steps[1..=last] {
+                step.given.clear();
+            }
+            assert_eq!(back.completes_first(&of_a), first);
+        }
     }
 
     /// The clocks are asked as the pattern reads, whether what it reads is for a
