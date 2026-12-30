@@ -44,6 +44,7 @@
   "import"
   "on"
   "all"
+  "each"
   "within"
   "sequence"
 ] @keyword

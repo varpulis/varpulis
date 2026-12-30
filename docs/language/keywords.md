@@ -67,6 +67,8 @@ refused when the program loads.
 | Keyword | Description |
 |---------|-------------|
 | `pattern` | Defines a detection pattern |
+| `all` | Before a step, [a closure](../guides/sase-patterns.md#kleene-plus-all): one event of it or more |
+| `each` | Before a step, [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself. An event type can have this name |
 
 ## Types and Values
 

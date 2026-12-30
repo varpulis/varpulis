@@ -514,6 +514,290 @@ events:
 => S { field: 25, last: 25, n: 20, listed: 20, past: 5, events: 27, rate: 5.4 }
 end
 
+example: stream Outgoing = Login as l
+says: Every Event That Follows: "A login and three such transfers of its user in the ten
+  minutes give three alerts, one as each transfer comes."
+events:
+@0s Login { user: "ann" }
+@60s Transfer { user: "ann", amount: 5000 }
+=> Outgoing { user: "ann", amount: 5000 }
+@120s Transfer { user: "bob", amount: 6000 }
+@180s Transfer { user: "ann", amount: 500 }
+@240s Transfer { user: "ann", amount: 7000 }
+=> Outgoing { user: "ann", amount: 7000 }
+@600s Transfer { user: "ann", amount: 8000 }
+=> Outgoing { user: "ann", amount: 8000 }
+@601s Transfer { user: "ann", amount: 9000 }
+end
+
+statement: Outgoing without each
+program:
+stream Outgoing = Login as l
+    -> Transfer where user == l.user and amount > 1000 as t
+    .within(10m)
+    .emit(user: l.user, amount: t.amount)
+says: Every Event That Follows: "Without the word they give one, with the first transfer."
+events:
+@0s Login { user: "ann" }
+@60s Transfer { user: "ann", amount: 5000 }
+@240s Transfer { user: "ann", amount: 7000 }
+@600s Transfer { user: "ann", amount: 8000 }
+expect:
+Outgoing { user: "ann", amount: 5000 }
+
+example: pattern SentOut =
+says: Every Event That Follows: "Here a login and two downloads give one alert, for the file
+  that is sent out, whichever of the two it is".
+events:
+@0s Login { user: "ann" }
+@60s Download { user: "ann", file: "a.zip" }
+@120s Download { user: "ann", file: "b.zip" }
+@180s Upload { file: "b.zip", site: "x.test" }
+=> Exfiltration { user: "ann", file: "b.zip", site: "x.test" }
+@4000s Login { user: "bob" }
+@4060s Download { user: "bob", file: "c.zip" }
+@4120s Download { user: "bob", file: "d.zip" }
+@4180s Upload { file: "c.zip", site: "y.test" }
+=> Exfiltration { user: "bob", file: "c.zip", site: "y.test" }
+end
+
+statement: A -> B -> C, the first B
+program:
+pattern P = A as a -> B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "`A -> B -> C` | (A1, B1, C1): the first B that follows".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+@3s C { id: 4 }
+=> S { a: 1, b: 2, c: 4 }
+end
+
+statement: A -> each B -> C, every B
+program:
+pattern P = A as a -> each B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "(A1, B1, C1) and (A1, B2, C1): every B that
+  follows".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+@3s C { id: 4 }
+=> S { a: 1, b: 2, c: 4 }
+=> S { a: 1, b: 3, c: 4 }
+end
+
+statement: A -> all B -> C, beside it
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id, n: count(b))
+says: Every Event That Follows: "one match for each B, which holds the closure up to
+  it, or under `.longest()` one with the two Bs".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+@3s C { id: 4 }
+=> S { a: 1, b: 2, c: 4, n: 1 }
+=> S { a: 1, b: 3, c: 4, n: 2 }
+end
+
+statement: A -> all B -> C under .longest(), beside it
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(a: a.id, b: b.id, c: c.id, n: count(b))
+says: Every Event That Follows: "one match for each B, which holds the closure up to
+  it, or under `.longest()` one with the two Bs".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+@3s C { id: 4 }
+=> S { a: 1, b: 3, c: 4, n: 2 }
+end
+
+statement: A -> B -> C under .strict(), beside it
+program:
+pattern P = A as a -> B as b -> C as c
+    within 1m
+
+stream S = P
+    .strict()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "nothing: B2 comes between B1 and C1".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+@3s C { id: 4 }
+expect: nothing
+
+statement: A -> NOT X -> each B -> C
+program:
+pattern P = A as a -> NOT X -> each B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "an X ends that run, and not the copies that went on".
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s X { id: 3 }
+@3s B { id: 4 }
+@4s C { id: 5 }
+=> S { a: 1, b: 2, c: 5 }
+end
+
+statement: A -> NOT B -> each B
+program:
+pattern P = A as a -> NOT B -> each B as b
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: Every Event That Follows: "`A -> NOT B -> each B` takes the first B alone."
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+=> S { a: 1, b: 2 }
+@2s B { id: 3 }
+end
+
+statement: A -> all B -> each C
+program:
+pattern P = A as a -> all B as b -> each C as c
+    within 1m
+
+stream S = P
+    .emit(b: b.id, c: c.id)
+says: Every Event That Follows: "the closure goes on past each C, and each C gives its
+  matches with the Bs read before it."
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s C { id: 3 }
+=> S { b: 2, c: 3 }
+@3s B { id: 4 }
+@4s C { id: 5 }
+=> S { b: 2, c: 5 }
+=> S { b: 4, c: 5 }
+end
+
+statement: A -> all B -> each B
+program:
+pattern P = A as a -> all B as b -> each B as c
+    within 1m
+
+stream S = P
+    .emit(b: b.id, c: c.id)
+says: Every Event That Follows: "In the run that stays, an event that the step takes is
+  still the closure's when its condition fits it."
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s B { id: 3 }
+=> S { b: 2, c: 3 }
+@3s B { id: 4 }
+=> S { b: 2, c: 4 }
+=> S { b: 3, c: 4 }
+end
+
+statement: A -> ((B -> each C) or D) -> E
+program:
+pattern P = A as a -> ((B as b -> each C as c) or D as d) -> E as e
+    within 1m
+
+stream S = P
+    .emit(c: c.id, e: e.id)
+says: Every Event That Follows: "with A1, B1, C1, C2, D1, E1, one match for C1 and one
+  for C2."
+events:
+@0s A { id: 1 }
+@1s B { id: 2 }
+@2s C { id: 3 }
+@3s C { id: 4 }
+@4s D { id: 5 }
+@5s E { id: 6 }
+=> S { c: 3, e: 6 }
+=> S { c: 4, e: 6 }
+end
+
+statement: the order of the copies
+program:
+pattern P = A as a -> each B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "With `A -> each B -> C` and A1, A2, B1, B2, C1, they are
+  those of (A1, B1), (A2, B1), (A1, B2) and (A2, B2)."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 3 }
+@3s B { id: 4 }
+@4s C { id: 5 }
+=> S { a: 1, b: 3, c: 5 }
+=> S { a: 2, b: 3, c: 5 }
+=> S { a: 1, b: 4, c: 5 }
+=> S { a: 2, b: 4, c: 5 }
+end
+
+statement: the copies under .latest()
+program:
+pattern P = A as a -> each B as b -> C as c
+    within 1m
+
+stream S = P
+    .latest()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "Under `.latest()`, C1 gives the last alone."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 3 }
+@3s B { id: 4 }
+@4s C { id: 5 }
+=> S { a: 2, b: 4, c: 5 }
+end
+
+statement: each, where a log lags
+program:
+pattern P = A as a -> each B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "A B read before its A, by a source ahead of the other,
+  is not found, and a B read after the C that follows it finds no C but a later
+  one."
+events:
+@10s B { id: 1 }
+@5s A { id: 2 }
+@11s B { id: 3 }
+@20s C { id: 4 }
+=> S { a: 2, b: 3, c: 4 }
+@15s B { id: 5 }
+@30s C { id: 6 }
+=> S { a: 2, b: 5, c: 6 }
+end
+
 example: stream RemoteExecution = Logon as logon
 says: `.latest()`: "Three logons on a host and a service give one alert, with
   the user of the third; a logon more and another service give a second one."

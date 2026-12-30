@@ -122,7 +122,7 @@ pattern_or      ::= pattern_and ('or' pattern_and)*        (* either *)
 pattern_and     ::= pattern_atom ('and' pattern_atom)*     (* both, any order: tightest *)
 pattern_atom    ::= '(' pattern_expr ')' | pattern_item
 
-pattern_item    ::= 'all'? 'NOT'? IDENTIFIER monotonic_op?
+pattern_item    ::= ('each' | 'all')? 'NOT'? IDENTIFIER monotonic_op?
                     ('where' expr)? ('as' IDENTIFIER)?
 monotonic_op    ::= '.' ('increasing' | 'decreasing') '(' IDENTIFIER ')'
 ```
@@ -133,6 +133,8 @@ after `where` is a whole expression, `and` and `or` included, so
 or end the step with its alias (`A where x > 1 as a and B`). The operands of
 an `and` are single events; `NOT` and `all` are steps of their own, outside
 `and` and `or` (see [SASE+ patterns](../guides/sase-patterns.md#both-in-any-order-and)).
+`each` stands before a step that follows another, and before no other (E095): `A -> each B`
+goes on with [every B that follows](../guides/sase-patterns.md#every-event-that-follows-each).
 
 ### Types
 
@@ -182,7 +184,7 @@ join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
 
 sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' expr)?
 
-stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
+stream_op       ::= '->' ('each' | 'all')? IDENTIFIER monotonic_op?
                     ('where' step_expr)? ('as' IDENTIFIER)?
                   | '.where' '(' expr ')'
                   | '.select' '(' select_list ')'

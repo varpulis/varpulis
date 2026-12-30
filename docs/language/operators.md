@@ -337,6 +337,14 @@ takes the next event that fits it (skip-till-next-match).
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
 | `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
+### Every event of a step
+
+| Word | Description | Example |
+|------|-------------|---------|
+| `each` | Before a step: [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself, where `A -> B` goes on with the first | `stream X = A -> each B .within(5m).emit(...)` |
+
+This is not `.each()`, which says what the events of a closure give.
+
 ### One match per event
 
 | Operator | Description | Example |
@@ -680,7 +688,9 @@ pattern Paid =
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows
   all of them at once: the first to complete ends the others, the leftmost
-  when several complete on one event. Only the one
+  when several complete on one event. Past the first step of an alternative,
+  [`each`](../guides/sase-patterns.md#every-event-that-follows-each) goes on with every
+  event of its step. Only the one
   that matched binds its aliases; a shared alias (`p`) names whichever came.
 - A step's `where` takes `and`/`or` into its filter: join a filtered step after
   its alias (`A where x > 1 as a and B`) or in parentheses.
