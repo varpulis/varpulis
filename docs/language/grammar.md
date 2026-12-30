@@ -133,8 +133,9 @@ after `where` is a whole expression, `and` and `or` included, so
 or end the step with its alias (`A where x > 1 as a and B`). The operands of
 an `and` are single events; `NOT` and `all` are steps of their own, outside
 `and` and `or` (see [SASE+ patterns](../guides/sase-patterns.md#both-in-any-order-and)).
-`each` stands before a step that follows another, and before no other (E095): `A -> each B`
-goes on with [every B that follows](../guides/sase-patterns.md#every-event-that-follows-each).
+`each` stands before the event of a step that follows another: `A -> each B` goes on with
+[every B that follows](../guides/sase-patterns.md#every-event-that-follows-each). It is refused
+before another step (E095), and before a group in parentheses.
 
 ### Types
 

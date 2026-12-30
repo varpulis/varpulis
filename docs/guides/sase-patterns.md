@@ -454,7 +454,7 @@ stream RemoteExecution = Logon as logon
 
 Three logons on a host and a service give one alert, with the user of the third; a logon more and another service give a second one. Without `.latest()` the first service gives three alerts.
 
-It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B. A step that reads the event of the closure, as `C where j == b.j` does, leaves the others to a run of their own: an event that completes both runs gives the matches of the one that was opened last.
+It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B. A step that reads the event of the closure, as `C where j == b.j` does, leaves the others to a run of their own: an event that completes both runs gives the matches of the one that was opened last. Of the copies that [`each`](#every-event-that-follows-each) makes of one run, the last one made gives.
 
 The event that completes a match is the latest of its events, whichever was read last: in `A and B`, an A that comes behind a B gives the match that this B completes. A start whose time cannot be read gives way to the others.
 
@@ -711,8 +711,14 @@ stream Exfiltration = SentOut
 | `A -> B -> C` under `.strict()` | nothing: B2 comes between B1 and C1 |
 
 - **A copy goes on, the run stays.** An event that the step takes is taken by a copy of the
-  run, and the run stays where it was and waits for the next one. The `within` is counted
-  from the start, for the run and for its copies.
+  run. The copy holds that event with those that the run had taken, and waits for the step
+  that follows; the run stays where it was and waits for the next event. A copy ends as a run
+  does: with its match, at an event that an absence forbids, or once the `within` has passed.
+  The `within` is counted from the start, for the run and for its copies.
+- **One match for each event that the step takes.** At the end of the pattern, the match comes
+  with the event. Before other steps, each copy gives its own once they are complete: with
+  `A -> each B -> C` and A1, B1, B2, C1, B3, C2, the two of B1 and B2 come at C1, and that of
+  B3 at C2.
 - **An absence before the step** is watched by the run that stays: in
   `A -> NOT X -> each B -> C`, an X ends that run, and not the copies that went on. So
   `A -> NOT B -> each B` takes the first B alone. An absence after the step, or at the end of
@@ -723,15 +729,19 @@ stream Exfiltration = SentOut
 - **In an alternative of an `or`**, the word goes past the first step:
   `A -> ((B -> each C) or D) -> E`. The first alternative to be complete ends the others, and
   every way through it goes on: with A1, B1, C1, C2, D1, E1, one match for C1 and one for C2.
-- **Order.** A copy counts as a run that began when it was made: the matches of one event come
-  in the order of the copies. With `A -> each B -> C` and A1, A2, B1, B2, C1, they are those of
-  (A1, B1), (A2, B1), (A1, B2) and (A2, B2). Under
-  [`.latest()`](#latest-one-match-per-event), C1 gives the last alone.
+- **Order.** The matches of one event come in the order the copies were made. With
+  `A -> each B -> C` and A1, A2, B1, B2, C1, they are those of (A1, B1), (A2, B1), (A1, B2) and
+  (A2, B2). Under [`.latest()`](#latest-one-match-per-event) a copy began when its run did: C1
+  gives the match of the run that began last and, of its copies, the last one made, here
+  (A2, B2).
+- **Write a `within`.** But for an absence or a `.not()`, only the `within` ends the run that
+  stays: `A -> each B` without one keeps every run open, and `varpulis check` says so (W045).
 - **Each copy is an open run**, and counts among the
   [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open for a
-  key. When there is no place for a copy, the run goes on with the event itself, as without
-  the word, and `runs_dropped` counts it. Nothing but the `within` ends the run that stays: a
-  pattern without one is flagged (W045).
+  key. It takes a free place, or that of a run that nothing can complete any more, and ends no
+  other's wait. Where there is none, the run itself takes the event and goes on, as without
+  the word: that start finds no later event of the step, and `runs_dropped` counts it. Under
+  `.latest()` the runs that began first make room for a copy, as they do for a start.
 - **Where a log lags**, a run takes what is read after the event that opened it. A B read
   before its A, by a source ahead of the other, is not found, and a B read after the C that
   follows it finds no C but a later one. No counter tells of it. Without the word, a sequence
@@ -740,7 +750,9 @@ stream Exfiltration = SentOut
 The word stands before a step that takes an event after another. It is refused (E095) on the
 first event of a pattern, on the first step of an alternative, on an operand of an `and`, on
 an absence, a closure or a trend, in `.not()`, and under `.strict()` and `.stnm()`, where a
-step takes one event. An event type called `each` is still one.
+step takes one event. It stands before one event, and once: `A -> each (B -> C)` is written
+`A -> each B -> C`, and `A -> each (B or C)` is two patterns, `A -> each B` and `A -> each C`.
+An event type called `each` is still one.
 
 ### Kleene Plus (`all`)
 
@@ -1503,6 +1515,8 @@ A trend lasts to its own first fall, however many points it has. Past the twenty
 7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run counts as if the group had no run, and may open the next one; so does an event so stamped that completes the anchor step for a run of the group. A trend that ends the pattern gives its match at such an event of the trend's type, dated at the end of the `within`, or once the clock of that type has passed it. An event of another type does not end it: a login, say, can be read before the readings that precede it, and a reading that comes late, but inside the `within`, goes on with the trend. A match that an event completes comes at once, and a forbidden event read after it cancels nothing; one that time completes waits for the clock of each type that can still cancel it or cut the trend short (that of a `.not()`, or under `.strict()` any the pattern reads). A trend that an absence follows waits for time, and for the clock of the type that the absence forbids. A run waiting for its trend, or a trend followed by a step, is over for that event in the same way, but stays open for the events it still needs, while they can come ([Timeout Handling](#timeout-handling)). Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
 
 A step before the anchor step follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection: each such run is a group of its own, and moves its anchor in place until its trend's first point.
+
+With [`each`](#every-event-that-follows-each) before the step that begins a trend, each event that the step takes begins one: in `Start -> each TempReading as first -> all TempReading.increasing(temperature) as rising`, every reading is the base of a trend of its own. After a `Start`, readings 10, 9, 12, then 11 give two matches at the 11, the rises from 10 and from 9 to 12.
 
 Past the pattern's first step, an anchor step that is an `and`, or that holds a sequence, keeps the event that completed it first as the base: an event that completes it again moves nothing. In `A as a -> (B as p or (C as q -> D as r)) -> all T.increasing(v) as t`, over an A, a B whose `v` is 10, a C, a D whose `v` is 5, then T readings 7 and 0, the B completes the anchor step first and stays the base: the 7 is not above its 10, and there is no match, though the D completes the step after it. In `A as a -> (B as p and C as s) -> all T.increasing(v) as t`, over an A, a B at 10, a C at 1, a B at 4, a C at 5, then T readings 6 and 0, the first B and C complete the `and`, and the C at 1 stays the base: the match holds the first B as `p`, the first C as `s`, and the 6 as `t`.
 
