@@ -1755,6 +1755,7 @@ pub(crate) fn passes_over(
     run: &Run,
     event: &SharedEvent,
 ) -> bool {
+    // The type that a pending absence forbids is none that the state of the run takes.
     if strategy == SelectionStrategy::StrictContiguous || !run.pending_negations.is_empty() {
         return false;
     }
