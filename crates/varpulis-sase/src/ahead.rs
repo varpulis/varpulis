@@ -527,6 +527,7 @@ impl Ahead {
     /// of the first one's type where an event that a run takes opens none
     /// (`takes_starts`, `.stnm()`). What such an event does depends on the runs
     /// that it finds. One that an absence forbids opens its run whatever it ends.
+    /// `None` too for a step after `each`: a run reads on to one event for a step.
     ///
     /// Where no step before an absence takes another type than the one that it
     /// forbids, as in `A -> NOT A`, it holds only if that type can come behind
@@ -544,6 +545,9 @@ impl Ahead {
         };
         let steps = std::iter::successors(Some(first), |&step| plain_step(nfa, step));
         let steps: Vec<usize> = steps.collect();
+        if steps.iter().any(|&step| nfa.states[step].each) {
+            return None;
+        }
         let mut end = steps[steps.len() - 1];
         let mut absences = Vec::new();
         for (state, info) in nfa.last_absences(end) {

@@ -8,7 +8,180 @@ mod common;
 
 use common::{check_refused, results, warnings};
 use serde_json::json;
-use varpulis_engine::Program;
+use varpulis_engine::{Emit, LossCounters, Program};
+use varpulis_runtime::StreamingEventReader;
+
+const TYPES: &str = "event A:\n    x: int\n    k: str\n\nevent B:\n    x: int\n    k: str\n\n\
+                     event C:\n    x: int\n    k: str\n\nevent D:\n    x: int\n    k: str\n\n";
+
+/// The events that `text` names, a second apart from 1 s on, as the lines of an event file:
+/// `B2` is of type `B` and has 2 in `x`, and `B2v` has `v` in `k` (`u` where none is
+/// written).
+fn lines(text: &str) -> String {
+    let line = |(at, word): (usize, &str)| {
+        let digits = word[1..].trim_end_matches(|c: char| c.is_ascii_lowercase());
+        let (ty, k) = (&word[..1], &word[1 + digits.len()..]);
+        let k = if k.is_empty() { "u" } else { k };
+        format!("@{}s {ty} {{ x: {digits}, k: \"{k}\" }}\n", at + 1)
+    };
+    text.split_whitespace().enumerate().map(line).collect()
+}
+
+/// Each result as the values of its fields, by the fields' names, and its second.
+fn shown(emits: &[Emit]) -> Vec<String> {
+    let line = |emit: &Emit| {
+        let json = emit.to_json();
+        let fields = json.as_object().unwrap().iter();
+        let fields = fields.filter(|(name, value)| {
+            !matches!(name.as_str(), "event_type" | "timestamp") && !value.is_null()
+        });
+        let fields: Vec<String> = fields.map(|(name, v)| format!("{name}{v} ")).collect();
+        format!("{}@{}", fields.concat(), emit.event.timestamp.timestamp())
+    };
+    emits.iter().map(line).collect()
+}
+
+/// What `stream`, after the types, gives for the events of `text`, then at the end of the
+/// input: one event at a time, restarted from its snapshot after each, and in batches. It
+/// loses nothing.
+fn given(stream: &str, text: &str) -> Vec<String> {
+    let vpl = format!("{TYPES}{stream}");
+    let compile = || Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let input: Vec<_> = StreamingEventReader::new(lines(text).as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let (mut program, mut restarted) = (compile(), compile());
+    let mut given = Vec::new();
+    for event in &input {
+        let results = shown(&program.feed(event.clone()).unwrap());
+        let snapshot = restarted.snapshot().unwrap();
+        restarted = compile();
+        restarted.restore(&snapshot).unwrap();
+        let after_a_restore = shown(&restarted.feed(event.clone()).unwrap());
+        assert_eq!(after_a_restore, results, "restarted, at {event:?}\n{vpl}");
+        given.extend(results);
+    }
+    let last = shown(&program.end_of_input().unwrap());
+    let after_a_restore = shown(&restarted.end_of_input().unwrap());
+    assert_eq!(after_a_restore, last, "restarted, at the end\n{vpl}");
+    given.extend(last);
+    for size in [2, 3, input.len()] {
+        let mut batches = compile();
+        let mut out = Vec::new();
+        for batch in input.chunks(size) {
+            out.extend(shown(&batches.feed_batch(batch.to_vec()).unwrap()));
+        }
+        out.extend(shown(&batches.end_of_input().unwrap()));
+        assert_eq!(out, given, "{size} events at a time\n{vpl}");
+        assert_eq!(batches.losses(), LossCounters::default(), "{vpl}");
+    }
+    assert_eq!(program.losses(), LossCounters::default(), "{vpl}");
+    given
+}
+
+/// In a stream and in a named pattern, one event at a time, restarted after each and in
+/// batches: a match for each B, by itself, where the step without the word gives the first.
+#[test]
+fn every_event_that_follows_continues_the_match() {
+    let stream = |steps: &str, ops: &str, emit: &str| {
+        format!("stream S = {steps}\n    .within(1m)\n{ops}    .emit({emit})\n")
+    };
+    let named = |pattern: &str, emit: &str| {
+        format!("pattern P = {pattern}\n\nstream S = P\n    .emit({emit})\n")
+    };
+    let two = "a: a.x, b: b.x";
+    let three = "a: a.x, b: b.x, c: c.x";
+    let on_the_last = ["a1 b1 @2", "a1 b2 @3", "a1 b3 @5"];
+    let pairs = ["a1 b1 c1 @3", "a1 b1 c2 @5", "a1 b2 c2 @5"];
+    for (program, text, expected) in [
+        (
+            stream("A as a -> B as b", "", two),
+            "A1 B1 B2 C1 B3",
+            &on_the_last[..1],
+        ),
+        (
+            stream("A as a -> each B as b", "", two),
+            "A1 B1 B2 C1 B3",
+            &on_the_last,
+        ),
+        (
+            named("A as a -> each B as b within 1m", two),
+            "A1 B1 B2 C1 B3",
+            &on_the_last,
+        ),
+        (
+            stream("A as a -> each B as b -> each C as c", "", three),
+            "A1 B1 C1 B2 C2",
+            &pairs,
+        ),
+        // Those of its key, by a condition or by the partition.
+        (
+            stream("A as a -> each B where k == a.k as b", "", two),
+            "A1 B1 A2v B2v B3",
+            &["a1 b1 @2", "a2 b2 @4", "a1 b3 @5"],
+        ),
+        (
+            stream("A as a -> each B as b", "    .partition_by(k)\n", two),
+            "A1 B1 A2v B2v B3",
+            &["a1 b1 @2", "a2 b2 @4", "a1 b3 @5"],
+        ),
+        (
+            named(
+                "A as a -> each B as b -> C as c within 1m partition by k",
+                three,
+            ),
+            "A1 A2v B1 B2v B3 C1 C2v",
+            &["a1 b1 c1 @6", "a1 b3 c1 @6", "a2 b2 c2 @7"],
+        ),
+        // The absence: before the step, and to the end of the match.
+        (
+            named("A as a -> NOT D -> each B as b -> C as c within 1m", three),
+            "A1 B1 B2 D1 B3 C1",
+            &["a1 b1 c1 @6", "a1 b2 c1 @6"],
+        ),
+        (
+            stream("A as a -> each B as b -> C as c", "    .not(D)\n", three),
+            "A1 B1 C1 B2 D1 C2 A2 B3 C3",
+            &["a1 b1 c1 @3", "a2 b3 c3 @9"],
+        ),
+        // Past the first step of an alternative.
+        (
+            named(
+                "A as a -> ((B as b -> each C as c) or D as d) within 1m",
+                "c: c.x ?? 0, d: d.x ?? 0",
+            ),
+            "A1 B1 C1 D1 C2",
+            &["c1 d0 @3", "c2 d0 @5"],
+        ),
+        // Before a closure, and after one.
+        (
+            stream(
+                "A as a -> each B as b -> all C as c",
+                "",
+                "b: b.x, n: count(c)",
+            ),
+            "A1 B1 C1 B2 C2",
+            &["b1 n1 @3", "b1 n2 @5", "b2 n1 @5"],
+        ),
+        (
+            stream(
+                "A as a -> all B as b -> each C as c",
+                "    .longest()\n",
+                "c: c.x, n: count(b)",
+            ),
+            "A1 B1 C1 B2 C2",
+            &["c1 n1 @3", "c2 n2 @5"],
+        ),
+        // An event gives one match at most: that of the last A, then of the last B.
+        (
+            stream("A as a -> each B as b -> C as c", "    .latest()\n", three),
+            "A1 B1 A2 B2 B3 C1 B4 C2",
+            &["a2 b3 c1 @6", "a2 b4 c2 @8"],
+        ),
+    ] {
+        assert_eq!(given(&program, text), expected, "{program}{text}");
+    }
+}
 
 /// The word is refused where it says nothing, or where another word says otherwise (E095),
 /// and what the hint says to write loads.
@@ -205,6 +378,11 @@ fn a_type_called_each_matches() {
         (
             "pattern P = each as e -> NOT each -> B within 1m\n\nstream S = P\n    .emit(x: e.x)\n",
             vec![json!({"x": 1})],
+        ),
+        // And with the word before it, each that follows.
+        (
+            "stream S = B as b -> each each as e\n    .within(5m)\n    .emit(x: e.x)\n",
+            vec![json!({"x": 3}), json!({"x": 4})],
         ),
     ] {
         let program = format!("{event}{program}");

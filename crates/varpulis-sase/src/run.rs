@@ -136,7 +136,8 @@ pub(crate) struct Held {
 ///
 /// The family is the run before the `or` and the copies it forked into
 /// alternatives (see [`crate::nfa::OrGroup`]). The first of them to leave
-/// the `or` ends the others. A copy in an alternative that starts with an
+/// the `or` ends the others, but those that go another way through the same
+/// alternative ([`Self::way`]). A copy in an alternative that starts with an
 /// `or` of its own has a place in each of the two, under one number: the
 /// run before them has one in the outer `or` alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,16 +156,21 @@ pub struct OrFamily {
     /// the `or` on the same event, the lowest wins: the leftmost
     /// alternative. Meaningless for the run before the `or`.
     pub rank: usize,
+    /// Which way through its alternative this run goes: a number of its own for a copy
+    /// that a step after `each` made there, 0 for the run that started it. The runs that a
+    /// closure leaves to wait go the way of the run that they were cut from: of one way,
+    /// the first to leave the `or` ends the others.
+    pub way: u64,
 }
 
 /// Source of [`Run::seq`].
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Source of [`OrFamily::family`].
-static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(0);
+/// Source of [`OrFamily::family`] and of [`OrFamily::way`]. No way is 0.
+static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 impl OrFamily {
-    /// A family id no family has had yet.
+    /// A number that no family has had yet, nor a way.
     pub fn next_id() -> u64 {
         NEXT_OR_FAMILY.fetch_add(1, Ordering::Relaxed)
     }
@@ -182,12 +188,17 @@ impl OrFamily {
             group: self.group,
             seq,
             rank: self.rank,
+            way: self.way,
         }
     }
 
-    /// Whether a member has left this `or`, by `left`.
+    /// Whether this `or` is over for the member, by those that have `left` it: all but
+    /// one that went another way through the alternative that the member follows. The run
+    /// before the `or`, which has forked into some, follows none.
     pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
-        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group))
+        let beside =
+            |l: &OrLeft| self.forked.is_empty() && l.rank == self.rank && l.way != self.way;
+        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group) && !beside(l))
     }
 }
 
@@ -749,6 +760,7 @@ mod tests {
                 family: 10,
                 forked: vec![11],
                 rank: 12,
+                way: 0,
             }],
             latest_event_time: Some(at(13)),
             earliest_event_time: Some(at(14)),

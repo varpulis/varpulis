@@ -852,6 +852,7 @@ mod tests {
             family,
             forked: Vec::new(),
             rank: 0,
+            way: 0,
         });
         run
     }
@@ -970,14 +971,19 @@ mod tests {
         for (family, end) in [(3, 30), (4, 40), (4, 41), (5, 50)] {
             kept.insert(member(&nfa, family, end), None);
         }
+        // Another way through the alternative that the one that leaves went through.
+        let mut beside = member(&nfa, 4, 42);
+        beside.or_families[0].way = 1;
+        kept.insert(beside, None);
         let left = [4, 9].map(|family| OrLeft {
             family,
             group: 0,
             seq: 0,
             rank: 0,
+            way: 0,
         });
         kept.end_families(&nfa, &left);
-        assert_eq!(ends(&kept), [30, 50]);
+        assert_eq!(ends(&kept), [30, 42, 50]);
     }
 
     /// The count to the next walk starts from the runs left, whichever way

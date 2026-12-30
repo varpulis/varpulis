@@ -261,6 +261,32 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
             .to_string(),
         ),
         (
+            "each event of a step, then each of the next",
+            false,
+            pattern(
+                "A as a -> each B where k == a.k as b -> each C where k == a.k as c",
+                "a: a.n, b: b.n, c: c.n",
+            ),
+        ),
+        (
+            "each event of a step by key",
+            false,
+            "stream Out = A as a -> each B as b -> C as c
+    .within(5m)
+    .partition_by(k)
+    .emit(a: a.n, b: b.n, c: c.n)
+"
+            .to_string(),
+        ),
+        (
+            "each event of a step, then an absence",
+            false,
+            pattern(
+                "A as a -> each B where k == a.k as b -> NOT C where k == a.k and ok == true",
+                "a: a.n, b: b.n",
+            ),
+        ),
+        (
             "both, in either order",
             false,
             pattern(
@@ -378,8 +404,8 @@ fn give(rows: impl IntoIterator<Item = (String, Read, Found, Found)>) {
 
 /// A sequence of steps that each take one event, with absences at its end or none,
 /// finds what it finds in time order when the log of its first step is read behind
-/// the others. Every other form takes what is read after the event that opens its
-/// run, and no more.
+/// the others. Every other form, one with `each` among them, takes what is read after the
+/// event that opens its run, and no more.
 #[test]
 fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
     let of_two = |after: &str| {
@@ -387,7 +413,7 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
     };
     let then = |steps: &str| pattern(&format!("A as a -> {steps}"), "a: a.n");
     let of_two_found: Found = &["Out a=10 b=20 @20"];
-    let rows: [(String, Read, Found, Found); 14] = [
+    let rows: [(String, Read, Found, Found); 16] = [
         (
             of_two(""),
             &[("B", 20, 1), ("A", 10, 1)],
@@ -468,6 +494,25 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
             &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
             &[],
             &["Out a=10 @25"],
+        ),
+        (
+            pattern("A as a -> each B as b", "a: a.n, b: b.n"),
+            &[("B", 20, 1), ("A", 10, 1), ("B", 30, 1)],
+            &["Out a=10 b=30 @30"],
+            &["Out a=10 b=20 @20", "Out a=10 b=30 @30"],
+        ),
+        // The late `B` opens no way to the `C` read before it.
+        (
+            pattern("A as a -> each B as b -> C as c", "b: b.n, c: c.n"),
+            &[
+                ("A", 10, 1),
+                ("B", 15, 1),
+                ("C", 25, 1),
+                ("B", 20, 1),
+                ("C", 30, 1),
+            ],
+            &["Out b=15 c=25 @25", "Out b=20 c=30 @30"],
+            &["Out b=15 c=25 @25", "Out b=20 c=25 @25"],
         ),
         (
             pattern("all A as a -> B as b", "a: count(a)"),

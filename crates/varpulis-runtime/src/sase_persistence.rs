@@ -163,6 +163,7 @@ impl RunCheckpointExt for Run {
                     family: m.family,
                     forked: m.forked.clone(),
                     rank: m.rank,
+                    way: (m.way != 0).then_some(m.way),
                 })
                 .collect(),
             // Held to what nanoseconds in an `i64` hold, so that none is
@@ -289,14 +290,16 @@ impl RunCheckpointExt for Run {
                 .or_families
                 .iter()
                 .map(|m| {
-                    // Families formed after the restore must not take an id
-                    // a restored run carries.
-                    OrFamily::reserve_past(m.family);
+                    // Families and ways made after the restore must not take a
+                    // number a restored run carries.
+                    let way = m.way.unwrap_or(0);
+                    OrFamily::reserve_past(m.family.max(way));
                     OrFamily {
                         group: m.group,
                         family: m.family,
                         forked: m.forked.clone(),
                         rank: m.rank,
+                        way,
                     }
                 })
                 .collect(),

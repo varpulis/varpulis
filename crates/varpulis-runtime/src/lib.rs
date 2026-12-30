@@ -96,3 +96,24 @@ pub use window::{
     PartitionedSlidingWindow, PartitionedTumblingWindow, PreviousValueTracker, SessionWindow,
     SlidingCountWindow, SlidingWindow, TumblingWindow,
 };
+
+#[cfg(test)]
+mod semver {
+    /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
+    /// allows `constructible_struct_adds_field`, for the `way` of
+    /// `OrFamilyCheckpoint`. The exception covers every *other* public struct here
+    /// too, though the base that CI compares with holds the field once it is
+    /// merged. This test is the last reminder to remove it: it fails on the
+    /// release commit that bumps the version.
+    #[test]
+    fn semver_exceptions_expire_with_their_baseline() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(
+            version.starts_with("0.12."),
+            "varpulis-runtime is now {version}, past the 0.12.0 baseline the \
+             cargo-semver-checks lint exception was taken against. Delete the \
+             [package.metadata.cargo-semver-checks.lints] block in \
+             crates/varpulis-runtime/Cargo.toml and this test with it."
+        );
+    }
+}
