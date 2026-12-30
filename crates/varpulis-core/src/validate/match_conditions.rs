@@ -1320,19 +1320,22 @@ fn check_latest(
     if !ops.contains(&StreamOp::Latest) {
         return;
     }
-    for condition in pattern.conditions(ops) {
-        if condition.placed().iter().any(|(at, _)| at.is_none()) {
-            v.emit_with_hint(
-                Severity::Error,
-                op_spans.get(condition.op).copied().unwrap_or(span),
-                super::at_load::NOT_THE_LATEST,
-                "this `.where()` filters the match, and under `.latest()` it would judge the one \
-                 that began last alone: that of a run that began before could have passed"
-                    .to_string(),
-                "to filter what `.latest()` keeps, write it in a stream that reads this one"
-                    .to_string(),
-            );
-        }
+    let conditions = pattern.conditions(ops).into_iter();
+    let whole = conditions.filter(|one| one.placed().iter().any(|(at, _)| at.is_none()));
+    for op in whole
+        .map(|one| one.op)
+        .chain(wheres_of_what_is_selected(ops))
+    {
+        v.emit_with_hint(
+            Severity::Error,
+            op_spans.get(op).copied().unwrap_or(span),
+            super::at_load::NOT_THE_LATEST,
+            "this `.where()` filters the match, and under `.latest()` it would judge the one \
+             that began last alone: that of a run that began before could have passed"
+                .to_string(),
+            "to filter what `.latest()` keeps, write it in a stream that reads this one"
+                .to_string(),
+        );
     }
 }
 
@@ -1438,6 +1441,21 @@ fn wheres(ops: &[StreamOp]) -> Vec<(usize, &Expr, Option<&'static str>)> {
         follows = follows.or(Some(acts));
     }
     wheres
+}
+
+/// The places in `ops` of the `.where()`s that read what a `.select()` after a pattern
+/// makes of each match.
+fn wheres_of_what_is_selected(ops: &[StreamOp]) -> impl Iterator<Item = usize> + '_ {
+    let is_a_step = |op: &StreamOp| matches!(op, StreamOp::FollowedBy(_));
+    let from = ops.iter().rposition(is_a_step).map_or(0, |at| at + 1);
+    let of_one_match = |op: &StreamOp| {
+        let of_many = matches!(op, StreamOp::Window(_) | StreamOp::Aggregate(_));
+        !of_many && !matches!(op, StreamOp::Emit { .. })
+    };
+    let after = ops.iter().enumerate().skip(from);
+    let after = after.take_while(move |(_, op)| of_one_match(op));
+    let after = after.skip_while(|(_, op)| !matches!(op, StreamOp::Select(_)));
+    after.filter_map(|(at, op)| matches!(op, StreamOp::Where(_)).then_some(at))
 }
 
 /// Whether `op`, after a pattern, says how the pattern matches.

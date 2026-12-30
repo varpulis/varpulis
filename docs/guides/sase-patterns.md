@@ -454,17 +454,19 @@ stream RemoteExecution = Logon as logon
 
 Three logons on a host and a service give one alert, with the user of the third; a logon more and another service give a second one. Without `.latest()` the first service gives three alerts.
 
-It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B.
+It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B. A step that reads the event of the closure, as `C where j == b.j` does, leaves the others to a run of their own: an event that completes both runs gives the matches of the one that was opened last.
 
-Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, the events that end a match are the same however late each source is, each once; which A the match shows can differ.
+The event that completes a match is the latest of its events, whichever was read last: an A that comes behind two Bs, in `A and B`, gives a match for each. A start whose time cannot be read gives way to the others.
 
-A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags.
+Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, the events that end a match are the same however late each source is, each once; which A the match shows can differ. In a pattern that ends with an `and`, an event that has given a match can give another with one that comes behind.
+
+A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags: the runs that wait for it past their end keep their place, and new ones are not opened (`runs_dropped`).
 
 It is refused (E094) where it cannot keep the match that is meant:
 
 - on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: no event completes the matches, and each has a deadline of its own;
-- on a pattern that starts with a closure (`all A as a -> B`): each A begins a match, with those that follow it, and the last to begin has the last A alone. `.stnm()` keeps one run for them all;
-- beside a `.where()` that filters the match, as `count(b) > 3` does: it would judge the match that began last alone. Write it in a stream that reads this one.
+- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, which keeps one run for them all: each A begins a match, with those that follow it, and the last to begin has the last A alone;
+- beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`: it would judge the match that began last alone. Write it in a stream that reads this one.
 
 ### Combining Modes
 

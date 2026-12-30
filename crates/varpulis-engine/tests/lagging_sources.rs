@@ -1358,6 +1358,83 @@ fn an_event_gives_one_match_whatever_comes_behind_it() {
     }
 }
 
+/// So it does once the clock of the source before it has gone back: a stream that makes
+/// its events too, or the host's own clock, had moved it on.
+#[test]
+fn an_event_gives_one_match_once_a_clock_has_gone_back() {
+    let alerts = "stream Alerts = A as a\n    -> B as b\n    .within(200s)\n    .latest()\n    \
+                  .emit(a: a.n, b: b.n)\n";
+    let made = format!("stream A = X\n    .emit(n: n)\n\n{alerts}");
+    let read = [("B", 50), ("X", 100), ("A", 60), ("B", 70), ("A", 65)];
+    let lines = read.map(|(ty, at)| format!("@{at}s {ty} {{ n: {at} }}\n"));
+    assert_eq!(
+        given(&made, &lines.concat(), "Alerts"),
+        ["70: Alerts a=60 b=70 @70"]
+    );
+
+    let mut program = compile(alerts);
+    program.set_idle_grace(Some(Duration::from_secs(10)));
+    let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+    let mut given = Vec::new();
+    for (ty, n, arrival) in [
+        ("B", 50, 50),
+        ("", 0, 110),
+        ("A", 60, 111),
+        ("B", 70, 112),
+        ("A", 65, 113),
+    ] {
+        let emits = if ty.is_empty() {
+            program.tick_at(at(arrival)).unwrap()
+        } else {
+            let mut event = Event::new(ty).with_field("n", n);
+            event.timestamp = at(n);
+            program.feed_at(event, at(arrival)).unwrap()
+        };
+        given.extend(shown(&emits));
+    }
+    assert_eq!(given, ["Alerts a=60 b=70 @70"]);
+}
+
+/// Under `.latest()`, a start with no usable time gives way to the others, and ends no
+/// match: the event that completes several gives one, whatever time stands on a start.
+#[test]
+fn a_start_with_no_usable_time_gives_way_to_the_others() {
+    let vpl = "stream Alerts = A as a\n    -> B as b\n    .within(60s)\n    .latest()\n    \
+               .emit(a: a.n, b: b.n)\n\nstream Other = C\n    .emit(n: n)\n";
+    type Row<'a> = (&'a [(&'a str, Option<i64>)], &'a str);
+    // The `n` of an event is its place in the row.
+    let rows: &[Row<'_>] = &[
+        (
+            &[("A", Some(1)), ("A", None), ("A", Some(2)), ("B", Some(6))],
+            "a=2 b=3",
+        ),
+        (
+            &[("A", Some(1)), ("A", Some(2)), ("A", None), ("B", Some(6))],
+            "a=1 b=3",
+        ),
+        // Alone, it gives the match, and what comes behind none.
+        (
+            &[("C", Some(9)), ("A", None), ("B", Some(6)), ("A", Some(3))],
+            "a=1 b=2",
+        ),
+        (&[("A", None), ("A", None), ("B", Some(6))], "a=1 b=2"),
+        // What completes a match ends it, whatever its time.
+        (&[("A", Some(1)), ("A", Some(2)), ("B", None)], "a=1 b=2"),
+    ];
+    for (read, found) in rows {
+        let mut program = compile(vpl);
+        let mut given = Vec::new();
+        for (n, (ty, at)) in read.iter().enumerate() {
+            let at = at.map_or("\"not a time\"".to_string(), |at| (at * 1000).to_string());
+            let payload = format!("{{\"timestamp\": {at}, \"n\": {n}}}");
+            given.extend(shown(&program.feed_json(ty, payload.as_bytes()).unwrap()));
+        }
+        given.retain(|one| one.starts_with("Alerts"));
+        assert_eq!(given.len(), 1, "{read:?}: {given:?}");
+        assert!(given[0].contains(&format!(" {found} @")), "{given:?}");
+    }
+}
+
 /// Of the events of one time, the one at hand ends the match, and not one that waited
 /// for it in an `and`: two that did give one match with it.
 #[test]

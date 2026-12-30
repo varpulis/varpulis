@@ -1997,7 +1997,7 @@ impl SaseEngine {
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks), false);
         if let Some(ahead) = &mut self.ahead {
-            ahead.follow(clocks);
+            ahead.before_a_clock_goes_back(clocks);
         }
         self.sort_out_the_kept(clocks);
     }

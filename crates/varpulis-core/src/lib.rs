@@ -93,13 +93,12 @@ pub use value::Value;
 #[cfg(test)]
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows `enum_variant_added`, for the `Latest` variant of `StreamOp`,
-    /// taken against the 0.12.0 baseline.
+    /// allows `enum_variant_added`, for the `Latest` variant of `StreamOp`.
     ///
     /// The exception is crate-wide: while it stands it also covers every
-    /// *other* public enum here. This test is the reminder to remove it. It
-    /// fails on the release commit that bumps the version, which is when the
-    /// baseline already holds the variant and the block must go.
+    /// *other* public enum here, though the base that CI compares with holds
+    /// the variant once it is merged. This test is the last reminder to remove
+    /// it: it fails on the release commit that bumps the version.
     #[test]
     fn semver_exceptions_expire_with_their_baseline() {
         let version = env!("CARGO_PKG_VERSION");

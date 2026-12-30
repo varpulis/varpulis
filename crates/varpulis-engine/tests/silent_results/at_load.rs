@@ -1822,6 +1822,31 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
         let refused = Program::check(&vpl).unwrap_err().to_string();
         assert!(refused.contains(&message), "{vpl}\n{refused}");
     }
+    // A condition on what a `.select()` makes of the match filters it as well.
+    let select = "    .select(x: a.x, more: b.x - a.x)";
+    for (ops, at) in [
+        (format!("{select}\n    .where(more > 0)\n    .latest()"), 5),
+        (format!("    .latest()\n{select}\n    .where(more > 0)"), 6),
+        (
+            format!("    .latest()\n{select}\n    .print()\n    .where(more > 0)"),
+            7,
+        ),
+    ] {
+        for pattern in [
+            "stream S = A as a\n    -> B as b\n    .within(5s)\n",
+            "pattern P = A as a -> B as b within 5s\n\nstream S = P\n",
+        ] {
+            let vpl = format!("{pattern}{ops}\n    .emit(x: x)\n");
+            let refused = Program::check(&vpl).unwrap_err().to_string();
+            let message = format!("{at}:5: error[E094] this `.where()` filters the match");
+            assert!(refused.contains(&message), "{vpl}\n{refused}");
+        }
+        let without = ops.replace("\n    .where(more > 0)", "");
+        let vpl = format!(
+            "stream S = A as a\n    -> B as b\n    .within(5s)\n{without}\n    .emit(x: x)\n"
+        );
+        Program::check(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    }
     // Where an event completes them, it is not.
     for stream in [
         named("A as a -> B as b"),
@@ -1835,10 +1860,15 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
         "stream S = A as a\n    -> B as b\n    .not(C)\n    .within(5s)\n    .stnm()\n    \
          .latest()"
             .to_string(),
+        named("all A where x <= a.x as a -> B as b") + "\n    .stnm()",
     ] {
         let vpl = format!("{stream}\n    .emit(x: a.x)\n");
         Program::check(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
     }
+    // Nor beside a condition on what several matches make.
+    let of_many = "stream S = A as a\n    -> B as b\n    .within(5s)\n    .latest()\n    \
+                   .select(x: a.x)\n    .window(3)\n    .aggregate(n: count())\n    .where(n > 1)\n    .emit(n: n)\n";
+    Program::check(of_many).unwrap_or_else(|e| panic!("{of_many}\n{e}"));
 }
 
 /// L6: `Program` loads only what `check` accepts, with its message (#326).

@@ -743,8 +743,18 @@ impl Ahead {
         self.share.has(self.len() + self.share.room.asks().0);
     }
 
+    /// Let go of what `clocks` have passed, before one of them goes back. How far they
+    /// have come is not known then until it is asked again.
+    pub(crate) fn before_a_clock_goes_back(&mut self, clocks: &StepClocks<'_>) {
+        self.follow(clocks);
+        for step in &mut self.steps {
+            step.passed = None;
+        }
+    }
+
     /// Let go of the events that every clock of the steps before theirs has
-    /// passed, and of those that are for no step. To do before a clock goes back.
+    /// passed, and of those that are for no step. To do before a clock goes back
+    /// ([`Self::before_a_clock_goes_back`]).
     fn let_go(&mut self, clocks: &StepClocks<'_>) {
         if self.len() == 0 {
             self.latest = None;

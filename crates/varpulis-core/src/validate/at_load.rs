@@ -573,7 +573,10 @@ pub(super) fn check_latest(
                 )
             }),
     };
-    let (message, hint) = match (by_time, pattern.starts_on_closure()) {
+    // Under `.stnm()` the events that a run takes begin none.
+    let one_role = ops.contains(&StreamOp::SelectionMode(SelectionMode::Stnm));
+    let closure = pattern.starts_on_closure().filter(|_| !one_role);
+    let (message, hint) = match (by_time, closure) {
         (Some((ends, hint)), _) => (
             format!(
                 "`.latest()` keeps one match for each event that completes some, and no event \
