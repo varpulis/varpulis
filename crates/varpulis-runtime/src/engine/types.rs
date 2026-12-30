@@ -370,8 +370,10 @@ pub struct LossCounters {
     /// taken them in a step: a `B` stamped before its run's `A` does not
     /// follow it. Such an event can still start a run, and be taken by a
     /// run whose latest event is not later than it, so a count here is a
-    /// match the sequence may have missed because its events came out of
-    /// order.
+    /// sign that events came out of order. Where the pattern holds what it
+    /// has read, the run that begins with such an event, or one that comes
+    /// behind it, finds what it is to follow; in the other forms a match may
+    /// be missing.
     ///
     /// Counted once per event at each pattern that hid it, however many of
     /// its runs did. An event that a run hid only as an absence it is

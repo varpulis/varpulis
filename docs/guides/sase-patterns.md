@@ -631,7 +631,8 @@ before it, and what waits is read in time order, whatever order it came in
 first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in
-`sequence_steps_out_of_order` loss counter; one hidden only from an
+`sequence_steps_out_of_order`, a sign that events came out of order: a match may be
+missing where the pattern does not hold what it reads. One hidden only from an
 absence is no step, and is not counted.
 
 ```vpl
@@ -1308,6 +1309,8 @@ it if its deadline has passed.
   one that comes behind it. In an `and` that opens a pattern, a run whose first event
   has gone takes what comes from before that one, as the run of what comes no longer
   finds it.
+- The events of a pattern over one type alone, as `A -> A` or `A as p and A as q`,
+  are read as they come: a `.watermark()` does not put them in order.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
   type of the first or where an `and` starts the pattern, nor in a pattern with a
   `.not()`, an absence that a step follows, an `or` of steps or a closure. Nor where

@@ -410,7 +410,7 @@ fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
             "a: a.n, b: b.n, c: c.n",
         ),
         (
-            "(A where n > 2 and ok == b.ok as p and A where n > 3 and ok != b.ok as q and B as b)",
+            "(A where n > 2 and n > b.n + 4 as p and A where n > 3 and n <= b.n + 4 as q and B as b)",
             "p: p.n, q: q.n, b: b.n",
         ),
     ];
