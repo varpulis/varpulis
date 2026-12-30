@@ -242,6 +242,9 @@ pub struct SaseEngine {
     /// How many times a copy that found no free place had the open runs looked over.
     #[cfg(test)]
     looks_for_room: u64,
+    /// How many partitions were looked over for runs past their end.
+    #[cfg(test)]
+    partitions_looked_over: u64,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -1486,6 +1489,8 @@ impl SaseEngine {
             bases_moved: 0,
             #[cfg(test)]
             looks_for_room: 0,
+            #[cfg(test)]
+            partitions_looked_over: 0,
         };
         engine.let_each_wait();
         engine
@@ -2665,7 +2670,20 @@ impl SaseEngine {
             return;
         }
         let deadlines = &mut self.partition_deadlines;
-        let mut visit = |key: &PartitionKey, partition: &mut Partition| {
+        // Among all of them, those that hold a deadline that the clock has passed: no
+        // run of another leaves, however many keys are open.
+        let passed = match key {
+            Some(_) => Vec::new(),
+            None => deadlines.passed_partitions(own),
+        };
+        for key in key.into_iter().chain(&passed) {
+            let Some(partition) = self.partitioned_runs.get_mut(key) else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.partitions_looked_over += 1;
+            }
             let mut leave = |run: Run| {
                 deadlines.release(&run, key);
                 keep(run, Some(key));
@@ -2676,18 +2694,9 @@ impl SaseEngine {
             if let Some(index) = partition.index.as_mut() {
                 index.expire_event_time(to, leave);
             }
-            !partition.is_empty()
-        };
-        match key {
-            Some(key) => {
-                let partition = self.partitioned_runs.get_mut(key);
-                if partition.is_some_and(|partition| !visit(key, partition)) {
-                    self.partitioned_runs.remove(key);
-                }
+            if partition.is_empty() {
+                self.partitioned_runs.remove(key);
             }
-            None => self
-                .partitioned_runs
-                .retain(|key, partition| visit(key, partition)),
         }
     }
 
@@ -6864,6 +6873,52 @@ mod tests {
             let stats = engine.extended_stats();
             assert_eq!((stats.active_runs, stats.total_runs_dropped), (8, 8));
             assert_eq!(engine.process(&ev("C", 3)).len(), 8);
+        }
+    }
+
+    /// Where the runs past their end are at their bound, a copy that is past its own has the
+    /// partitions looked over that hold one, and none of the others.
+    #[test]
+    fn a_copy_past_its_end_looks_over_no_partition_in_time() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A"),
+                SasePattern::Each(Box::new(step("B"))),
+                step("C"),
+            ])),
+            Duration::from_secs(10),
+        );
+        let at = |secs: i64| keyed("A", "k", secs).timestamp;
+        for index in [false, true] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let engine = engine.with_partition_by("k".to_string());
+            let mut engine = engine.with_predicate_index(index).with_max_runs(8);
+            engine.follow_step_clocks(&HeldAhead::default());
+            // The source of the Bs and the Cs is read a hundred seconds behind.
+            let mut give = |ty: &str, key: &str, secs: i64| {
+                let clock = |_| Some(at(secs.min(100)));
+                let clocks = StepClocks::new(&clock);
+                let event = Arc::new(keyed(ty, key, secs));
+                engine.process_shared_by(event, &clocks).count()
+            };
+            for n in 0..8 {
+                give("A", &format!("old {n}"), 100);
+            }
+            for n in 0..50 {
+                give("A", &format!("in time {n}"), 200);
+            }
+            assert_eq!(give("B", "old 0", 101), 0);
+            assert_eq!(give("B", "old 1", 102), 0);
+            // Neither copy finds a place: each takes that of its run, in the partition, where
+            // the second finds the first.
+            let looks = (engine.looks_for_room, engine.partitions_looked_over);
+            assert_eq!(looks, (2, 1), "index {index}");
+            assert_eq!(engine.extended_stats().total_runs_dropped, 2);
         }
     }
 
