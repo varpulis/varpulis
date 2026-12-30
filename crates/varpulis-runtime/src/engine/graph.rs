@@ -409,9 +409,10 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
             )
         }
         StreamOp::FollowedBy(clause) => {
+            let word = if clause.each { "each " } else { "" };
             let label = match &clause.alias {
-                Some(a) => format!("-> {} as {a}", clause.event_type),
-                None => format!("-> {}", clause.event_type),
+                Some(a) => format!("-> {word}{} as {a}", clause.event_type),
+                None => format!("-> {word}{}", clause.event_type),
             };
             (
                 label,
@@ -421,6 +422,7 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
                     "alias": clause.alias,
                     "has_filter": clause.filter.is_some(),
                     "match_all": clause.match_all,
+                    "each": clause.each,
                 }),
             )
         }
@@ -918,6 +920,21 @@ mod tests {
         // Check that we have a sequence_step node
         let has_seq_step = graph.nodes.iter().any(|n| n.node_type == "sequence_step");
         assert!(has_seq_step, "Should have a sequence_step node");
+    }
+
+    /// A step says whether every event that it takes continues the match.
+    #[test]
+    fn a_step_after_each_is_drawn_with_the_word() {
+        let program =
+            parse_vpl("stream S = Login as l -> each Download as d -> Upload\n    .within(5m)\n");
+        let graph = program_to_graph(&program);
+        let steps = graph
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == "sequence_step");
+        let drawn: Vec<_> = steps.map(|n| (&*n.label, &n.config["each"])).collect();
+        let (yes, no) = (serde_json::json!(true), serde_json::json!(false));
+        assert_eq!(drawn, [("-> each Download as d", &yes), ("-> Upload", &no)]);
     }
 
     #[test]

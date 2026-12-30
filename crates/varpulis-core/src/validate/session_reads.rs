@@ -561,6 +561,20 @@ impl<'a> Compiled<'a> {
         }
     }
 
+    /// The type of the first step that `each` stands before, if any.
+    pub(super) fn step_of_each(&self) -> Option<&'a str> {
+        match self {
+            Self::Written { clauses, .. } => {
+                let step = clauses.iter().find(|clause| clause.each);
+                step.map(|clause| clause.event_type.as_str())
+            }
+            Self::Named { expr, .. } => {
+                let step = expr.items().into_iter().find(|item| item.each);
+                step.map(|item| item.event_type.trim_start_matches('!'))
+            }
+        }
+    }
+
     /// Whether the engine emits a match when its closure ends, as under
     /// `.longest()` or `.subsets()` (`resolved_emission_mode`): the mode
     /// written, or with none, `.longest()` when one of its closures is a

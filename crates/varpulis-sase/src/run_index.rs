@@ -775,19 +775,26 @@ impl RunIndex {
             .filter_map(|(slot, parked)| Some((slot, &parked.as_ref()?.run)))
     }
 
-    /// The parked run with the least `key`, and the slot it is in.
-    pub(crate) fn min_by_key<K: Ord>(&self, key: impl Fn(&Run) -> K) -> Option<(K, Slot)> {
-        self.slab
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, parked)| {
-                let parked = parked.as_ref()?;
-                Some((key(&parked.run), Slot::try_from(slot).ok()?))
-            })
+    /// Whether the run numbered `seq` is at `slot`.
+    pub(crate) fn is_at(&self, slot: Slot, seq: u64) -> bool {
+        let parked = self.slab.get(slot as usize).and_then(Option::as_ref);
+        parked.is_some_and(|parked| parked.run.seq == seq)
+    }
+
+    /// The parked run with the least `key` among those that are not `spared`, and the slot
+    /// it is in.
+    pub(crate) fn min_by_key_except<K: Ord>(
+        &self,
+        key: impl Fn(&Run) -> K,
+        spared: impl Fn(&Run) -> bool,
+    ) -> Option<(K, Slot)> {
+        self.runs_by_slot()
+            .filter(|(_, run)| !spared(run))
+            .map(|(slot, run)| (key(run), slot))
             .min_by(|a, b| a.0.cmp(&b.0))
     }
 
-    /// Take out the run at `slot`, as returned by [`RunIndex::min_by_key`]
+    /// Take out the run at `slot`, as returned by [`RunIndex::min_by_key_except`]
     /// or [`RunIndex::candidates`].
     pub(crate) fn remove(&mut self, slot: Slot) -> Run {
         self.take(slot)

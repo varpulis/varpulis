@@ -22,12 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
   that began last of those that it completes. Three logons on a host and a service
   installed there give one alert, with the last logon. In a sequence whose steps each
-  take one event, or are an `and` of such steps, the events that end a match are the
-  same however late each source is.
+  take one event, without `each`, or are an `and` of such steps, the events that end a
+  match are the same however late each source is.
   It goes with every selection and emission mode, and is refused (E094) where it cannot
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
   [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
+- `each` before a step of a pattern, `A -> each B`: every B that follows continues the
+  match, by itself, where `A -> B` goes on with the first. A login and three transfers of
+  its user give three alerts, and `Login as l -> each Download as d -> Upload where file ==
+  d.file` finds the upload of each download. It stands before one event, after a step, an
+  absence or a closure, and past the first step of an alternative of an `or`. Elsewhere it is
+  refused, and before a group in parentheses, with what to write. An event type called `each`
+  is still one.
+  [Every Event That Follows](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#every-event-that-follows-each).
 - A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to

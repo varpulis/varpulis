@@ -295,6 +295,7 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
                     span,
                 );
                 super::at_load::check_latest(v, program, source, ops, op_spans, span);
+                super::each::check_stream(v, program, source, ops, op_spans, span);
                 super::names::check_stream(
                     v,
                     program,
@@ -2318,6 +2319,7 @@ fn check_aggregate_items(
 
 fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
     check_pattern_combinators(v, expr, span, false);
+    super::each::check_pattern(v, expr, span);
     check_negated_steps(v, expr, span);
     check_where_joins_event(v, expr, span);
     for item in expr.items() {

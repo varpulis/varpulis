@@ -264,7 +264,8 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
-`try`/`catch`. A sequence is `A -> B`. An absence is `A -> NOT B`, with
+`try`/`catch`. A sequence is `A -> B`, which goes on with the first B, and
+`A -> each B` goes on with every B. An absence is `A -> NOT B`, with
 `within 5s` on the line below, in a `pattern` declaration, where `A and B`
 (both, in either order) and `A or B` (either) combine steps too.
 

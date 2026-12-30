@@ -936,8 +936,12 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             family,
             forked,
             rank,
+            way,
         } = membership;
-        i64::try_from(*family).is_ok() && paths.has_alternatives(*group, forked, *rank)
+        let numbered = |number: u64| i64::try_from(number).is_ok();
+        numbered(*family)
+            && way.is_none_or(numbered)
+            && paths.has_alternatives(*group, forked, *rank)
     });
     captured_fits && closures_fit && waiting_fits && families_fit
 }

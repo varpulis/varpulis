@@ -654,6 +654,10 @@ fn no_bound(
     let last_arrow = ops
         .iter()
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let kept = match pattern.step_of_each() {
+        Some(step) => format!("a start waits for each `{step}` that comes, and is kept"),
+        None => "a start that no later step completes is kept".to_string(),
+    };
     v.emit_with_hint(
         Severity::Warning,
         last_arrow
@@ -662,8 +666,7 @@ fn no_bound(
             .unwrap_or(span),
         NO_BOUND,
         format!(
-            "{none}: a start that no later step completes is kept, and once the engine holds as \
-             many as it may, it drops each new start"
+            "{none}: {kept}, and once the engine holds as many as it may, it drops each new start"
         ),
         format!("{add}, the longest time from the first step to the last"),
     );

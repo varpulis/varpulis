@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
-use super::advance::OrLeft;
+use super::advance::{OrLeft, OrsLeft};
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
@@ -148,7 +148,8 @@ pub(crate) struct Held {
 ///
 /// The family is the run before the `or` and the copies it forked into
 /// alternatives (see [`crate::nfa::OrGroup`]). The first of them to leave
-/// the `or` ends the others. A copy in an alternative that starts with an
+/// the `or` ends the others, but those that go another way through the same
+/// alternative ([`Self::way`]). A copy in an alternative that starts with an
 /// `or` of its own has a place in each of the two, under one number: the
 /// run before them has one in the outer `or` alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,16 +168,21 @@ pub struct OrFamily {
     /// the `or` on the same event, the lowest wins: the leftmost
     /// alternative. Meaningless for the run before the `or`.
     pub rank: usize,
+    /// Which way through its alternative this run goes: a number of its own for a copy
+    /// that a step after `each` made there, 0 for the run that started it. The runs that a
+    /// closure leaves to wait go the way of the run that they were cut from: of one way,
+    /// the first to leave the `or` ends the others.
+    pub way: u64,
 }
 
 /// Source of [`Run::seq`].
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Source of [`OrFamily::family`].
-static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(0);
+/// Source of [`OrFamily::family`] and of [`OrFamily::way`]. No way is 0.
+static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 impl OrFamily {
-    /// A family id no family has had yet.
+    /// A number that no family has had yet, nor a way.
     pub fn next_id() -> u64 {
         NEXT_OR_FAMILY.fetch_add(1, Ordering::Relaxed)
     }
@@ -194,12 +200,22 @@ impl OrFamily {
             group: self.group,
             seq,
             rank: self.rank,
+            way: self.way,
         }
     }
 
-    /// Whether a member has left this `or`, by `left`.
-    pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
-        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group))
+    /// Whether this `or` is over for the member, by those that have `left` it: all but
+    /// one that went another way through the alternative that the member follows. The run
+    /// before the `or`, which has forked into some, follows none.
+    pub(crate) fn is_left(&self, left: &OrsLeft) -> bool {
+        let left = left.of_the_or(self.family, self.group);
+        let (Some(first), Some(last)) = (left.first(), left.last()) else {
+            return false;
+        };
+        // In the order of the alternatives, so between these two all are of one.
+        let of_its_own = [first, last].iter().all(|l| l.rank == self.rank);
+        let beside = self.forked.is_empty() && of_its_own;
+        !beside || left.binary_search_by_key(&self.way, |l| l.way).is_ok()
     }
 }
 
@@ -208,13 +224,13 @@ impl Run {
     /// ends if it is in one of them. Before an `or` whose alternative starts
     /// with one, it starts no more alternatives of that one, and ends once
     /// none is open to it.
-    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &OrsLeft) {
         if self.or_families.iter().any(|m| m.is_left(left)) {
             self.invalidated = true;
             return;
         }
         for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
-            for inner in left.iter().filter(|l| l.family == m.family) {
+            for inner in left.of(m.family) {
                 let closed = &nfa.or_groups[inner.group].entries;
                 m.forked.retain(|e| !closed.contains(e));
                 m.forked.extend(closed);
@@ -799,6 +815,7 @@ mod tests {
                 family: 10,
                 forked: vec![11],
                 rank: 12,
+                way: 0,
             }],
             latest_event_time: Some(at(13)),
             earliest_event_time: Some(at(14)),

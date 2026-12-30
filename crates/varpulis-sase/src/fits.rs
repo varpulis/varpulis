@@ -450,6 +450,9 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             is_greedy,
             trend_group: _,
             excludes_next: _,
+            // Which events the step takes, as its condition says: a run waits for it at
+            // the same state.
+            each: _,
             // A condition, and what the conditions make of it.
             asks: _,
             gives: _,

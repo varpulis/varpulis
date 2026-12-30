@@ -100,13 +100,8 @@ impl Partition {
             .filter(|(_, r)| !spared(r))
             .map(|(i, r)| (key(r), i))
             .min_by(|a, b| a.0.cmp(&b.0));
-        // A parked run is never a member of an `or` family, which is all
-        // `spared` protects; it is checked anyway.
-        let parked = self.index.as_ref().and_then(|ix| {
-            ix.min_by_key(|r| (spared(r), key(r)))
-                .filter(|((spared, _), _)| !spared)
-                .map(|((_, k), slot)| (k, slot))
-        });
+        let parked = self.index.as_ref();
+        let parked = parked.and_then(|ix| ix.min_by_key_except(&key, &spared));
         match (listed, parked) {
             (Some((lk, _)), Some((pk, slot))) if pk < lk => Some(self.index.as_mut()?.remove(slot)),
             (Some((_, i)), _) => Some(self.runs.remove(i)),
