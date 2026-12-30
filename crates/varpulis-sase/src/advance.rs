@@ -2155,7 +2155,7 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
     if !takes {
         return false;
     }
-    let (completed, forks) = (effects.completed.len(), effects.forks.len());
+    let forks = effects.forks.len();
     let mut copy = run.clone();
     let result = if asks_nothing {
         take(ctx, &mut copy, next_id, effects)
@@ -2168,12 +2168,6 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
         effects.forks.truncate(forks);
         result
     };
-    // It took an event stamped at or before one that a `.not()` let pass, as
-    // `advance_run_shared` says of a run.
-    if copy.invalidated {
-        effects.completed.truncate(completed);
-        return true;
-    }
     let goes_on = result == RunAdvanceResult::Continue;
     if goes_on {
         copy.seq = Run::next_seq();

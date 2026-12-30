@@ -9,7 +9,8 @@ mod common;
 use common::{check_refused, results, warnings};
 use serde_json::json;
 use varpulis_engine::{Emit, LossCounters, Program};
-use varpulis_runtime::StreamingEventReader;
+use varpulis_runtime::persistence::EngineCheckpoint;
+use varpulis_runtime::{codec, StreamingEventReader};
 
 const TYPES: &str = "event A:\n    x: int\n    k: str\n\nevent B:\n    x: int\n    k: str\n\n\
                      event C:\n    x: int\n    k: str\n\nevent D:\n    x: int\n    k: str\n\n";
@@ -153,6 +154,15 @@ fn every_event_that_follows_continues_the_match() {
             "A1 B1 C1 D1 C2",
             &["c1 d0 @3", "c2 d0 @5"],
         ),
+        // In the middle of one: each copy completes it by its own way, at one event.
+        (
+            named(
+                "A as a -> ((B as b -> each C as c -> B as last) or D as d) within 1m",
+                "c: c.x ?? 0, d: d.x ?? 0, last: last.x ?? 0",
+            ),
+            "A1 B1 C1 C2 B2 D1 C3 B3",
+            &["c1 d0 last2 @5", "c2 d0 last2 @5", "c3 d0 last3 @8"],
+        ),
         // Before a closure, and after one.
         (
             stream(
@@ -181,6 +191,47 @@ fn every_event_that_follows_continues_the_match() {
     ] {
         assert_eq!(given(&program, text), expected, "{program}{text}");
     }
+}
+
+/// The copies that a program makes after a restore go through an `or` on ways of their own,
+/// apart from those of the runs that the snapshot holds, whatever numbers these have.
+#[test]
+fn a_copy_made_after_a_restore_goes_its_own_way() {
+    let vpl = format!(
+        "{TYPES}pattern P = A as a -> ((B as b -> each C as c -> B as last) or D as d) within 1h\n\n\
+         stream S = P\n    .emit(c: c.x ?? 0, d: d.x ?? 0)\n"
+    );
+    let compile = || Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    // The number of the `C`s, one of them read before the restore.
+    let copies = 300;
+    let text: Vec<_> = (0..copies).map(|n| format!("C{n}")).collect();
+    let text = format!("A1 B1 {} B2", text.join(" "));
+    let input: Vec<_> = StreamingEventReader::new(lines(&text).as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut program = compile();
+    for event in &input[..3] {
+        assert!(program.feed(event.clone()).unwrap().is_empty());
+    }
+    let snapshot: EngineCheckpoint = codec::deserialize(&program.snapshot().unwrap()).unwrap();
+    let mut snapshot = serde_json::to_string(&snapshot).unwrap();
+    let (before, after) = snapshot.split_once("\"way\":").expect("a copy went on");
+    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let way: u64 = after[..digits].parse().unwrap();
+    // As if another process had numbered it: one of the numbers that come next here.
+    let ahead = way + copies / 2;
+    snapshot = format!("{before}\"way\":{ahead}{}", &after[digits..]);
+    let snapshot: EngineCheckpoint = serde_json::from_str(&snapshot).unwrap();
+    let format = codec::CheckpointFormat::active();
+    let mut program = compile();
+    program
+        .restore(&codec::serialize(&snapshot, format).unwrap())
+        .unwrap();
+    let mut given = Vec::new();
+    for event in &input[3..] {
+        given.extend(shown(&program.feed(event.clone()).unwrap()));
+    }
+    assert_eq!(given.len() as u64, copies, "a match for each `C`");
 }
 
 /// The word is refused where it says nothing, or where another word says otherwise (E095),

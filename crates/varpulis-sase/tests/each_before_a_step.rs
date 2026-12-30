@@ -422,6 +422,29 @@ fn a_closure_goes_on_past_each_event_of_the_step() {
         "A1 B1:1 B2:2 C1:1 C2:2 C3:3",
         &["c1: a1b1c1 a1b2c1", "c2: a1b2c2"],
     );
+    // One event is forbidden to the first and taken by the step for both: once.
+    let own = |ty: &str| each(P::event_as(ty, "own"));
+    gives(
+        vec![
+            on("A"),
+            P::one_or_more(on("B")),
+            P::not(of("B", "b")),
+            own("B"),
+        ],
+        "A1 B1:1 B2:2 B3:1 B4:3",
+        &["b2: a1b1b2", "b3: a1b1b3 a1b2b3", "b4: a1b2b4 a1b3b4"],
+    );
+    gives(
+        vec![
+            on("A"),
+            P::one_or_more(on("B")),
+            on("C"),
+            P::not(of("D", "b")),
+            own("D"),
+        ],
+        "A1 B1:1 B2:2 C1 D1:1 D2:3",
+        &["d1: a1b1c1d1 a1b2c1d1", "d2: a1b2c1d2"],
+    );
     // A trend.
     gives(
         vec![
@@ -431,6 +454,16 @@ fn a_closure_goes_on_past_each_event_of_the_step() {
         ],
         "A1:0 B1:1 B2:2 C1 B3:3 C2",
         &["c1: a1b2c1", "c2: a1b3c2"],
+    );
+    // A trend that starts the pattern lasts past an event that the step takes, and that
+    // event starts no other.
+    gives(
+        vec![
+            P::one_or_more(compared("A", "a", CompareOp::Gt, "a")),
+            own("A"),
+        ],
+        "A1:5 A2:6 A3:2 A4:7 A5:1",
+        &["a3: a2a3", "a5: a4a5"],
     );
 }
 
