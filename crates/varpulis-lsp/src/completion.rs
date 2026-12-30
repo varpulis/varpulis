@@ -609,6 +609,13 @@ fn get_pattern_completions() -> Vec<CompletionItem> {
             Some("-> each EventType"),
         ),
         completion_item(
+            "strict",
+            CompletionItemKind::KEYWORD,
+            "The event right after, or the match is over",
+            "strict ${1:EventType}",
+            Some("-> strict EventType"),
+        ),
+        completion_item(
             "NOT",
             CompletionItemKind::KEYWORD,
             "Event must not occur",
@@ -1280,6 +1287,7 @@ mod tests {
         assert!(labels.contains(&"->"));
         assert!(labels.contains(&"all"));
         assert!(labels.contains(&"each"));
+        assert!(labels.contains(&"strict"));
         assert!(labels.contains(&"NOT"));
     }
 

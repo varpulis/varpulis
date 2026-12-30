@@ -93,7 +93,7 @@ pub use value::Value;
 #[cfg(test)]
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows `constructible_struct_adds_field`, for the `each` of `FollowedByClause`
+    /// allows `constructible_struct_adds_field`, for the `strict` of `FollowedByClause`
     /// and of `SasePatternItem`.
     ///
     /// The exception is crate-wide: while it stands it also covers every

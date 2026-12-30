@@ -132,6 +132,8 @@ struct Step<'p> {
     beside: Beside,
     /// Whether its event may come after the one that starts the run.
     waited_for: bool,
+    /// Whether `strict` stands before it.
+    strict: bool,
 }
 
 impl<'s> From<&'s Step<'_>> for Written<'s> {
@@ -360,6 +362,7 @@ impl<'p> Pattern<'p> {
                         rank: steps.len(),
                         beside: Rc::from([]),
                         waited_for: true,
+                        strict: clause.strict,
                     });
                 }
             }
@@ -648,11 +651,11 @@ impl<'p> Pattern<'p> {
             Read::Field(..) => self.next(at).is_some() || !step.ends_at_its_best(part.condition),
             _ => !closure,
         };
-        // Under `.strict()` a run takes the next event or ends, but where a
-        // closure takes what the step refuses.
+        // Under `.strict()`, and at a step after `strict`, a run takes the next
+        // event or ends, but where a closure takes what the step refuses.
         let mut before = self.steps[..at].iter();
-        let passes_over = self.selection != Some(SelectionMode::Strict)
-            || before.any(|step| step.takes.is_a_closure());
+        let strict = step.strict || self.selection == Some(SelectionMode::Strict);
+        let passes_over = !strict || before.any(|step| step.takes.is_a_closure());
         let has_a_choice = match step.takes {
             Takes::Nothing => false,
             // Several streams of one pattern may sort its matches by its last `or`.
@@ -1229,6 +1232,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
                 rank: at,
                 beside: Rc::from([]),
                 waited_for: at > 0,
+                strict: false,
             }));
             return;
         }
@@ -1256,6 +1260,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
         rank: 0,
         beside: Rc::from([]),
         waited_for: false,
+        strict: false,
     });
 }
 
@@ -1286,6 +1291,7 @@ fn of_a_pattern<'p>(
                     rank: group.map_or(steps.len(), |(_, rank)| rank),
                     beside: Rc::from([]),
                     waited_for: after || at > 0,
+                    strict: item.strict,
                 });
             }
             return;

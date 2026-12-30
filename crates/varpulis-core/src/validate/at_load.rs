@@ -15,6 +15,7 @@ use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::filters::Filters;
 use super::session_reads::{Closure, Compiled};
 use super::shapes::Shapes;
+use super::step_words::Word;
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
@@ -346,7 +347,8 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// `within` has passed with no `B`: with none, the stream never emits (E045),
 /// which is said once, at the pattern.
 /// Any other sequence that nothing bounds is warned about (W045), but for one
-/// under `.strict()`, whose runs end at the first event that does not follow.
+/// under `.strict()`, or with `strict` before each step, whose runs end at the
+/// first event that does not follow.
 pub(super) fn check_closure_end<'p>(
     v: &mut Validator,
     program: &'p crate::ast::Program,
@@ -648,13 +650,13 @@ fn no_bound(
             format!("add `within 5m` to `pattern {name} = ...`"),
         ),
     };
-    if !several || pattern.has_a_trend() {
+    if !several || pattern.has_a_trend() || pattern.is_strict_at_each_step() {
         return;
     }
     let last_arrow = ops
         .iter()
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
-    let kept = match pattern.step_of_each() {
+    let kept = match pattern.step_after(Word::Each) {
         Some(step) => format!("a start waits for each `{step}` that comes, and is kept"),
         None => "a start that no later step completes is kept".to_string(),
     };

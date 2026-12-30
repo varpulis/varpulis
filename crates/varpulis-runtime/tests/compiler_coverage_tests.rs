@@ -482,6 +482,7 @@ fn pattern_expr_single_event_via_seq() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -508,6 +509,7 @@ fn pattern_expr_seq_single_item() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -533,6 +535,7 @@ fn pattern_expr_seq_multiple_items() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -541,6 +544,7 @@ fn pattern_expr_seq_multiple_items() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "C".to_string(),
@@ -549,6 +553,7 @@ fn pattern_expr_seq_multiple_items() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -579,6 +584,7 @@ fn pattern_expr_with_within_duration() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let duration = Duration::from_secs(30);
@@ -604,6 +610,7 @@ fn pattern_expr_kleene_plus() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -626,6 +633,7 @@ fn pattern_expr_kleene_star() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -647,6 +655,7 @@ fn pattern_expr_kleene_optional() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -670,6 +679,7 @@ fn pattern_expr_seq_with_filter() {
         filter: Some(filter),
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -704,6 +714,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "Middle".to_string(),
@@ -712,6 +723,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "End".to_string(),
@@ -720,6 +732,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -756,6 +769,7 @@ fn extract_types_from_seq() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -764,6 +778,7 @@ fn extract_types_from_seq() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "C".to_string(),
@@ -772,6 +787,7 @@ fn extract_types_from_seq() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -789,6 +805,7 @@ fn extract_types_from_seq_deduplicates() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "A".to_string(),
@@ -797,6 +814,7 @@ fn extract_types_from_seq_deduplicates() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -805,6 +823,7 @@ fn extract_types_from_seq_deduplicates() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -821,6 +840,7 @@ fn extract_types_from_single_item_seq() {
         filter: None,
         monotonic: None,
         each: false,
+        strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let types = extract_event_types_from_pattern_expr(&expr);
@@ -837,6 +857,7 @@ fn extract_types_dedup() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "X".to_string(),
@@ -845,6 +866,7 @@ fn extract_types_dedup() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -864,6 +886,7 @@ fn extract_types_strips_negation_prefix() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
         SasePatternItem {
             event_type: "!Logout".to_string(),
@@ -872,6 +895,7 @@ fn extract_types_strips_negation_prefix() {
             filter: None,
             monotonic: None,
             each: false,
+            strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -1002,6 +1026,7 @@ fn resolver_with_followed_by_clauses() {
             alias: Some("p".to_string()),
             match_all: false,
             each: false,
+            strict: false,
             monotonic: None,
         },
         FollowedByClause {
@@ -1010,6 +1035,7 @@ fn resolver_with_followed_by_clauses() {
             alias: Some("s".to_string()),
             match_all: false,
             each: false,
+            strict: false,
             monotonic: None,
         },
     ];
@@ -1086,6 +1112,7 @@ fn resolver_followed_by_match_all_creates_kleene_plus() {
         alias: Some("ticks".to_string()),
         match_all: true,
         each: false,
+        strict: false,
         monotonic: None,
     }];
     let pattern =
@@ -1237,6 +1264,7 @@ fn resolver_followed_by_with_derived_stream_combines_predicates() {
         alias: Some("hp".to_string()),
         match_all: false,
         each: false,
+        strict: false,
         monotonic: None,
     }];
 

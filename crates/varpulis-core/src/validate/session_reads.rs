@@ -39,6 +39,7 @@
 
 use std::collections::BTreeMap;
 
+use super::step_words::Word;
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, JoinType, Program, SasePatternExpr,
@@ -561,18 +562,36 @@ impl<'a> Compiled<'a> {
         }
     }
 
-    /// The type of the first step that `each` stands before, if any.
-    pub(super) fn step_of_each(&self) -> Option<&'a str> {
+    /// The type of the first step that `word` stands before, if any.
+    pub(super) fn step_after(&self, word: Word) -> Option<&'a str> {
+        let is_there = |each, strict| match word {
+            Word::Each => each,
+            Word::Strict => strict,
+        };
         match self {
             Self::Written { clauses, .. } => {
-                let step = clauses.iter().find(|clause| clause.each);
+                let step = clauses.iter().find(|step| is_there(step.each, step.strict));
                 step.map(|clause| clause.event_type.as_str())
             }
             Self::Named { expr, .. } => {
-                let step = expr.items().into_iter().find(|item| item.each);
+                let items = expr.items().into_iter();
+                let step = items.clone().find(|step| is_there(step.each, step.strict));
                 step.map(|item| item.event_type.trim_start_matches('!'))
             }
         }
+    }
+
+    /// Whether `strict` stands before each step that a match waits for: at the next event
+    /// that the pattern reads, it goes on or it is over.
+    pub(super) fn is_strict_at_each_step(&self) -> bool {
+        let steps = match self {
+            Self::Written { source, clauses } => {
+                let one = !matches!(source, StreamSource::Sequence(decl) if decl.steps.len() > 1);
+                one && clauses.iter().all(|clause| clause.strict)
+            }
+            Self::Named { expr, .. } => is_strict_at_each_step(expr, false),
+        };
+        steps && self.starts_on_closure().is_none()
     }
 
     /// Whether the engine emits a match when its closure ends, as under
@@ -698,6 +717,27 @@ fn starts_on_closure(expr: &SasePatternExpr) -> Option<&str> {
         SasePatternExpr::FollowedBy(parts) => starts_on_closure(parts.first()?),
         SasePatternExpr::Or(alternatives) => alternatives.iter().find_map(starts_on_closure),
         SasePatternExpr::And(_) => None,
+    }
+}
+
+/// Whether `strict` stands before each step of `expr` that comes after another, which its first
+/// one does if `after`. An absence is no step, and an `and` waits for the event of an operand
+/// whatever comes before it.
+fn is_strict_at_each_step(expr: &SasePatternExpr, after: bool) -> bool {
+    match expr {
+        SasePatternExpr::Seq(items) => items.iter().enumerate().all(|(at, item)| {
+            let follows = after || at > 0;
+            !follows || item.strict || item.event_type.starts_with('!')
+        }),
+        SasePatternExpr::FollowedBy(parts) => {
+            let mut parts = parts.iter().enumerate();
+            parts.all(|(at, part)| is_strict_at_each_step(part, after || at > 0))
+        }
+        SasePatternExpr::Or(alternatives) => {
+            let mut alternatives = alternatives.iter();
+            alternatives.all(|alternative| is_strict_at_each_step(alternative, after))
+        }
+        SasePatternExpr::And(_) => false,
     }
 }
 

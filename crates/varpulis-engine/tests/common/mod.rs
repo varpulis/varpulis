@@ -2,6 +2,8 @@
 //! check of a program: refused, with its message, or the value it gives.
 #![allow(dead_code)]
 
+pub mod steps;
+
 use serde_json::Value;
 use varpulis_engine::{Emit, LossCounters, Program};
 
