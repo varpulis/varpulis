@@ -1,6 +1,6 @@
 # ADR-008: Varpulis Is Its Engine — the Platform Is Retired in Favour of Vejas
 
-**Status:** Accepted; the runtime's async paths were removed in #375 (2026-12-22)
+**Status:** Accepted; the runtime's async paths were removed in #375 (2026-12-22); amended 2026-12-27 (`varpulis run`)
 **Date:** 2026-09-22
 **Authors:** Varpulis Team
 
@@ -95,3 +95,16 @@ Connectors are Vejas's. The security demo runs on Vejas.
 
 **Costs.** The platform's history is in git, not in the tree. ADR-003 and
 ADR-007 are superseded by this one.
+
+## Amendment, 2026-12-27: `varpulis run`
+
+Whoever tries a rule had a file to replay it on, and then a bus and a host to
+install before the rule could watch anything. `varpulis run` closes that gap: it
+runs a program over the events that come on its standard input, prints what it
+emits as it comes, and keeps its state in a file when it is given one.
+
+It is no return of the platform. One input and one output, both of them pipes;
+no connection, no connector, no server, no cluster, no async runtime: one
+thread reads, one runs the engine, one prints. What a pipe cannot give stays
+with a host that owns a bus: an input that keeps its place, so that a crash loses nothing,
+alerts that are acknowledged, several rules at once and their versions.

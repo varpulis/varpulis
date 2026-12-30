@@ -32,7 +32,7 @@ MSRV toolchain to ensure tests (not just compilation) pass.
 | `varpulis-zdd` | Zero-suppressed decision diagrams |
 | `varpulis-hamlet` | Trend aggregation |
 | `varpulis-simd` | SIMD kernels |
-| `varpulis-cli` | The `varpulis` command: `check`, `parse`, `simulate` |
+| `varpulis-cli` | The `varpulis` command: `check`, `parse`, `simulate`, `run` |
 | `varpulis-lsp` | Language Server Protocol |
 | `varpulis-wasm` | The parser for WebAssembly, and the WASM functions a program imports |
 | `varpulis-engine-wasm` | The engine for WebAssembly |
