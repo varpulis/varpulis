@@ -2705,7 +2705,12 @@ impl SaseEngine {
             self.let_go.sort_out(over);
             let waits = |state| steps.waits_for(state, &event.event_type);
             let timed = !event.time_unreadable();
-            self.total_runs_dropped += self.let_go.lost(event.timestamp, timed, waits);
+            let no_more = self
+                .ahead
+                .as_ref()
+                .and_then(|ahead| ahead.let_go_to(clocks));
+            let lost = self.let_go.lost(event.timestamp, timed, no_more, waits);
+            self.total_runs_dropped += lost;
         }
     }
 
@@ -3139,15 +3144,8 @@ impl SaseEngine {
     /// that do not refuse it on what their `where` says of the event alone,
     /// read now, and counted nowhere. One that none takes leaves at the next
     /// operand to match; a run that it opened takes nothing more.
-    ///
-    /// A run that an `and` opened is to take nothing before its first event
-    /// ([`Self::start_in_and`]), which a snapshot may not say. Such a run may have
-    /// taken some from before the event that opened it: it is then the run of the
-    /// earliest.
     fn restore_what_waits(&mut self) {
         let evaluator = self.evaluator.as_deref();
-        let opens = &self.nfa.states[self.nfa.start_state].transitions;
-        let from_its_first = self.ahead.is_some();
         for run in self.runs.iter_mut().chain(
             self.partitioned_runs
                 .values_mut()
@@ -3156,13 +3154,6 @@ impl SaseEngine {
             let Some(and) = &mut run.and_state else {
                 continue;
             };
-            if from_its_first && and.after.is_none() && opens.contains(&run.current_state) {
-                let start = run.event_time_started_at;
-                let taken = run.stack.iter().map(|taken| &taken.event);
-                let mut its = taken.chain(&and.anchor);
-                let is_first = |e: &SharedEvent| Some(e.timestamp) == start && !e.time_unreadable();
-                and.after = start.filter(|_| its.any(is_first));
-            }
             let state = self.nfa.states.get(run.current_state);
             let config = state.and_then(|state| state.and_config.as_ref());
             // None in a run of another program, at a state that is no `and`.
@@ -5029,7 +5020,8 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered && run.hides(event.timestamp) {
+                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                {
                     if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
@@ -5453,7 +5445,7 @@ impl SaseEngine {
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere.
-            if event_time && run.hides(event.timestamp) {
+            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 if run.absence_ends_with(
                     &self.nfa,
                     &event,
@@ -6794,51 +6786,25 @@ mod tests {
         assert_eq!(engine.runs[0].stack.len(), 2);
     }
 
-    /// A snapshot that does not say from when a run takes the events of the `and` that
-    /// opened it: from the earliest that it has. A run that came to an `and`, or that an
-    /// event with no usable time opened, takes what comes.
+    /// A run comes back to its `and` with what its snapshot says: from when it takes the
+    /// events, or that it takes what comes, as the engine that wrote it did.
     #[test]
-    fn a_restored_run_of_an_and_takes_nothing_from_before_its_earliest_event() {
-        let restored = |mut engine: SaseEngine| {
-            for run in &mut engine.runs {
-                run.and_state.as_mut().unwrap().after = None;
+    fn a_restored_run_of_an_and_takes_what_it_took() {
+        for after in [Some(50), None] {
+            let mut engine = an_and(false);
+            engine.process(&keyed("A", "x", 50));
+            assert_eq!(takes_after(&engine), [Some(50)]);
+            if after.is_none() {
+                engine.runs[0].and_state.as_mut().unwrap().after = None;
+                engine.restore_read_ahead(None);
             }
             engine.resume_after_restore();
-            takes_after(&engine)
-        };
-        let mut one_that_waits = an_and(false);
-        one_that_waits.process(&keyed("B", "x", 50));
-        assert_eq!(one_that_waits.runs[0].stack.len(), 0);
-        assert_eq!(restored(one_that_waits), [Some(50)]);
-
-        // As it was taken before the pattern held what it reads.
-        let mut one_from_before = an_and(false);
-        one_from_before.process(&keyed("A", "x", 50));
-        let run = &mut one_from_before.runs[0];
-        run.and_state.as_mut().unwrap().after = None;
-        run.start_no_later_than(keyed("C", "x", 45).timestamp);
-        run.push(Arc::new(keyed("C", "x", 45)), Some("c".into()));
-        assert_eq!(restored(one_from_before), [Some(45)]);
-
-        let mut in_the_middle = an_and(true);
-        in_the_middle.process(&keyed("X", "x", 30));
-        in_the_middle.process(&keyed("A", "x", 50));
-        assert_eq!(takes_after(&in_the_middle), [Some(30)]);
-        assert_eq!(restored(in_the_middle), [None]);
-
-        let mut with_no_time = an_and(false);
-        let mut unreadable = keyed("A", "x", 50);
-        let mark = varpulis_core::event_time::TIME_UNREADABLE_FIELD;
-        let marked = varpulis_core::Value::Bool(true);
-        unreadable.data.insert(Arc::from(mark), marked);
-        with_no_time.process(&unreadable);
-        assert_eq!(restored(with_no_time), [None]);
-
-        // Its host says nothing of the clocks: the pattern holds nothing.
-        let mut without_clocks = an_and(false);
-        without_clocks.ahead = None;
-        without_clocks.process(&keyed("A", "x", 50));
-        assert_eq!(restored(without_clocks), [None]);
+            assert_eq!(takes_after(&engine), [after]);
+            engine.process(&keyed("B", "x", 40));
+            let taken = engine.runs.iter().map(|run| run.stack.len());
+            let expected = if after.is_some() { [1, 2] } else { [2, 0] };
+            assert_eq!(taken.collect::<Vec<_>>(), expected);
+        }
     }
 
     fn keyed(event_type: &str, key: &str, secs: i64) -> varpulis_core::Event {

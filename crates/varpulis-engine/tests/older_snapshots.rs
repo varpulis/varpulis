@@ -352,6 +352,10 @@ fn events_over_a_filter() -> Vec<(&'static str, String)> {
 /// step reads it through. It is the event of that stream's source, as one that
 /// the step takes here, wherever the run holds it: one that waits in an `and`
 /// is taken when its sibling comes, and each says the type of the source.
+///
+/// The engine that wrote these held nothing for the operands of an `and`. The run that
+/// it opened with a `B` takes the `A` that comes behind it, as there; the run of that
+/// `A` finds no `B` held, and goes on to the next.
 #[test]
 fn an_event_held_by_the_name_of_its_filter_is_one_of_the_source() {
     let events = events_over_a_filter();
@@ -360,7 +364,16 @@ fn an_event_held_by_the_name_of_its_filter_is_one_of_the_source() {
         assert!(snapshot.contains(r#""event_type":"F""#), "{name} {cut}");
         let mut restored = compile(&over_a_filter(name), false);
         restored.restore(snapshot.as_bytes()).unwrap();
-        let resumed = run(&mut restored, &events[cut..]);
+        let mut resumed = run(&mut restored, &events[cut..]);
+        if name.starts_with("and.") {
+            let of_the_next = |(_, _, event): &mut (_, _, serde_json::Value)| event["b"] == 4;
+            let more = resumed
+                .iter_mut()
+                .flat_map(|of| of.extract_if(.., of_the_next));
+            let more: Vec<_> = more.map(|(of, ..)| of).collect();
+            // The `B` that it goes on to is the fourth event.
+            assert_eq!(more, if cut < 4 { &["W", "T"][..] } else { &["T"] });
+        }
         assert_eq!(resumed, whole, "{name} after {cut} events");
         given.extend(resumed.into_iter().flatten());
     }

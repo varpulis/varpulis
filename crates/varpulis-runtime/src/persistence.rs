@@ -2084,9 +2084,11 @@ pub struct RunCheckpoint {
     #[serde(default)]
     pub latest_event_ns: Option<i64>,
     /// For a run inside an `and`: the time of the latest event it took
-    /// before the `and`, to the nanosecond, which the `and`'s events must
-    /// not be stamped before. Absent from older checkpoints, whose `and`
-    /// takes its events whatever their time.
+    /// before the `and`, or of the one that opened it there, to the
+    /// nanosecond, which the `and`'s events must not be stamped before.
+    /// Absent from older checkpoints, and where the pattern holds the one
+    /// that opened the run no more: the `and` takes its events whatever
+    /// their time.
     #[serde(default)]
     pub and_after_ns: Option<i64>,
     /// The time of the earliest event the run took whose time was read, to

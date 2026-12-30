@@ -645,24 +645,21 @@ impl Run {
         self.event_time_deadline.is_some_and(|d| event_ts > d)
     }
 
-    /// The earliest time an event can have and still be this run's: its start.
-    /// In an `and` that opens the pattern and that can take what is stamped before
-    /// the event that opened the run (no `AndState::after`), its `within` before
-    /// that. The least time for a run without a start.
-    pub(crate) fn takes_from(&self) -> DateTime<Utc> {
+    /// The earliest time an event can have and still be this run's: its start, or its
+    /// `within` before that in an `and` that opens the pattern and that can take what is
+    /// stamped before the event that opened the run (no `AndState::after`). Then what
+    /// that time is in an `and` once it can. The least time for a run without a start.
+    pub(crate) fn takes_from(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+        let least = DateTime::<Utc>::MIN_UTC;
         let Some(start) = self.event_time_started_at else {
-            return DateTime::<Utc>::MIN_UTC;
+            return (least, least);
         };
-        if self
-            .and_state
-            .as_ref()
-            .is_none_or(|and| and.after.is_some())
-        {
-            return start;
-        }
+        let Some(and) = &self.and_state else {
+            return (start, start);
+        };
         let before = self.event_time_span().unwrap_or(TimeDelta::MAX);
-        let from = start.checked_sub_signed(before);
-        from.unwrap_or(DateTime::<Utc>::MIN_UTC)
+        let from = start.checked_sub_signed(before).unwrap_or(least);
+        (and.after.map_or(from, |_| start), from)
     }
 
     /// Check if run has timed out based on event-time watermark

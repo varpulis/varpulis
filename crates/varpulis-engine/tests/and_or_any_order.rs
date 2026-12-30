@@ -790,22 +790,22 @@ Of two events that wait for one operand, the first is taken.
 The window counts the event that waits: the C at 5 is too long before it.
     A as a and C as c and B where k == c.k as b within 10s
     B@20 A@12 C@5 C@13
-    a2 b1 c4
+    a2 b1 c4, sequence_steps_out_of_order=3
 
 An event that waited is too long before the A.
     A as a and B where k == a.k as b and C where k == a.k as c within 10s
     C@10 B@5 A@16 B@17
-    a3 b4 c1
+    a3 b4 c1, sequence_steps_out_of_order=1
 
 Events that do not fit in the window take no place.
     A as a and B where k == a.k as b and C where k == a.k as c within 10s
     B@20 C@15 20*C@5 A@21
-    a23 b1 c2
+    a23 b1 c2, sequence_steps_out_of_order=21
 
 An event that the window has passed leaves without being counted.
     D as d and A as a and B where k == a.k as b and C where k == a.k as c within 10s
     B@20 19*C@15 D@28 C@22 C@22
-    nothing
+    sequence_steps_out_of_order=21
 
 The C at 5, too long before the B that waits, is hidden: it does not end the run.
     A as a and C as c and B where k == c.k as b within 10s

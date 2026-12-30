@@ -630,7 +630,7 @@ before it, and what waits is read in time order, whatever order it came in
 ([What a stream reads
 first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
-and could have taken in a step, counts once in the
+and could have taken in a step, counts once in
 `sequence_steps_out_of_order` loss counter; one hidden only from an
 absence is no step, and is not counted.
 
@@ -1246,7 +1246,8 @@ A sequence whose steps each take one event, or are an
 [`and`](#both-in-any-order-and) of such steps, gives the matches of time order
 whichever source lags, where each source comes in its own order. What it reads
 for a step stays until the clocks of the steps before have passed it, and for an
-operand of an `and`, those of the other operands too. In `A -> B` where the As lag
+operand of an `and`, those of the other operands too, with that of its own type where
+the `and` opens the pattern. In `A -> B` where the As lag
 behind the Bs, an A takes the first B after it by their times, already read or
 still to come. Where the logins of the rule above are read fifteen minutes behind
 the uploads, each alert comes with its login. In `A and B` each A takes the first B
@@ -1304,7 +1305,9 @@ it if its deadline has passed.
   `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
   sequence or on the one that the step reads, keeps the right one for it. A run
   takes the first event after its last among those read, and does not go back for
-  one that comes behind it.
+  one that comes behind it. In an `and` that opens a pattern, a run whose first event
+  has gone takes what comes from before that one, as the run of what comes no longer
+  finds it.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
   type of the first or where an `and` starts the pattern, nor in a pattern with a
   `.not()`, an absence that a step follows, an `or` of steps or a closure. Nor where

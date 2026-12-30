@@ -3405,7 +3405,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
         |ats: &[i64]| -> String { ats.iter().zip(0..).map(|(&at, id)| a(at, id)).collect() };
     let by_id = "B where id == a.id as b";
     let first_eight = [1, 2, 3, 4, 5, 6, 7, 8];
-    let cases: [Case<'_>; 7] = [
+    let cases: [Case<'_>; 8] = [
         // A step can still come to the first two: the third start has no room.
         (
             "its .watermark()",
@@ -3448,7 +3448,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
         // comes, the next finds that what comes as far behind is awaited there.
         (
             "an event behind",
-            "(A as a and B as b) -> C as c within 5s|".to_string(),
+            "((A as a or D as a) and B as b) -> C as c within 5s|".to_string(),
             2,
             starts(&[17, 18]) + &b(12, 9) + &a(18, 2),
             &[],
@@ -3456,9 +3456,19 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
         ),
         (
             "three events behind",
-            "(A as a and B as b) -> C as c within 5s|".to_string(),
+            "((A as a or D as a) and B as b) -> C as c within 5s|".to_string(),
             2,
             starts(&[17, 18]) + &b(12, 9) + &b(13, 9) + &b(14, 9),
+            &[],
+            2,
+        ),
+        // An `and` that holds the first two: the run of the late `B` takes the first and
+        // waits for a `C` beside their own. It has no room, nor has the next `A`.
+        (
+            "an event behind what is held",
+            "(A as a and B as b) -> C as c within 5s|".to_string(),
+            2,
+            starts(&[17, 18]) + &b(12, 9) + &a(18, 2),
             &[],
             2,
         ),

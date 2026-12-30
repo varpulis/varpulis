@@ -5,7 +5,9 @@
 //! time. So the pattern holds it, until the clock of every other type that a step
 //! before it takes has come to its time: no event of theirs can come before it
 //! any more. For an operand of an `and`, which can follow any other, that is also
-//! each type that the others take. It holds the events that an absence at its end
+//! each type that the others take, and its own in one that opens the pattern: what
+//! comes behind an event there opens a run that is to find it. It holds the events
+//! that an absence at its end
 //! forbids in the same way, and waits for their own type too: the clock of one
 //! that comes behind its own events, as that of what a `merge()` gives, has not
 //! come to the time of an event as that is read.
@@ -233,6 +235,11 @@ pub(crate) struct Ahead {
     /// Whether some of it is after the event at hand: a run that takes that one
     /// reads on.
     reads_on: bool,
+    /// Whether all of it that is after the event at hand is in the lists of its steps:
+    /// a run that this one opens finds there what there is.
+    sorted: bool,
+    /// The `and` that opens the pattern, by its state.
+    opens: Option<usize>,
     /// How many times a run has read on that may miss an event
     /// ([`Awaited::cut`]), and whether the log says so.
     runs_cut: AtomicU64,
@@ -251,9 +258,10 @@ struct Awaited {
     /// The types that the steps before it take, and the other operands of its `and`,
     /// by position in those that the pattern asks the clock of ([`Ahead::new`]). Its
     /// own is not among them for a step, which takes the earliest event that it can as
-    /// that comes. An absence waits for its own type too where a step takes it: what
-    /// it forbids counts wherever it was read, and the clock of its type can stand
-    /// behind its events.
+    /// that comes. An operand of an `and` that opens the pattern waits for its own too:
+    /// what comes behind an event that it takes opens a run, which goes on to that one.
+    /// So does an absence where a step takes its type: what it forbids counts wherever
+    /// it was read, and the clock of its type can stand behind its events.
     before: Box<[usize]>,
     /// How far the slowest clock of these had come when it was last asked.
     passed: Option<DateTime<Utc>>,
@@ -264,6 +272,9 @@ struct Awaited {
     /// The latest time of an event that it let go for want of room, until these
     /// clocks have come to it: a run that reads on from before it may miss one.
     cut: Option<DateTime<Utc>>,
+    /// How far these clocks had come at the most, whether one has gone back since or
+    /// not: what is after it has left for want of room alone.
+    gone: Option<DateTime<Utc>>,
     /// How a run finds its next one. `None` until one reads on, and again once
     /// nothing is held.
     filed: Option<Filed>,
@@ -346,6 +357,7 @@ impl Awaited {
             events: VecDeque::new(),
             part: None,
             cut: None,
+            gone: None,
             filed: None,
             given: BTreeMap::new(),
         }
@@ -419,6 +431,7 @@ impl Awaited {
             return false;
         }
         self.passed = passed;
+        self.gone = self.gone.max(passed);
         while let Some((when, _)) = self.events.front() {
             if Some(when.0) > self.passed {
                 break;
@@ -506,6 +519,18 @@ impl Awaited {
         self.events
             .binary_search_by_key(when, |(at, _)| *at)
             .is_ok()
+    }
+
+    /// Whether `event`, wherever it was read, is one of those that it holds.
+    fn has_event(&self, event: &SharedEvent) -> bool {
+        let at = event.timestamp;
+        let first = self.events.partition_point(|(when, _)| when.0 < at);
+        let mut of_its_time = self.events.range(first..);
+        *self.ty == *event.event_type
+            && of_its_time
+                .by_ref()
+                .take_while(|(when, _)| when.0 == at)
+                .any(|(_, held)| Arc::ptr_eq(held, event))
     }
 
     /// The next event that `run`, of the partition `key`, reads after `after`.
@@ -623,7 +648,11 @@ impl Ahead {
             let mut before: Vec<_> = others.map(|(other, _)| position(types, other)).collect();
             // Only an absence comes after all the steps.
             let is_taken = n >= steps_taken && takes.iter().any(|(taken, _)| *taken == ty);
-            if is_taken && (!before.is_empty() || lags(&ty)) {
+            let waits_for_its_own = match before[..] {
+                [] => is_taken && lags(&ty),
+                _ => is_taken || place.state == first,
+            };
+            if waits_for_its_own {
                 before.push(position(types, &ty));
             }
             before.sort_unstable();
@@ -650,6 +679,8 @@ impl Ahead {
             asks_at: 0,
             latest: None,
             reads_on: false,
+            sorted: true,
+            opens: and_at(first).map(|_| first),
             runs_cut: AtomicU64::new(0),
             told: Once::new(),
         })
@@ -665,6 +696,7 @@ impl Ahead {
         self.read += 1;
         let is_time = self.read > self.asks_at;
         let at = Some(event.timestamp);
+        self.sorted = self.latest <= at;
         if self.latest > at {
             // A run reads on from an event that it takes for a step, the last one
             // where absences follow it.
@@ -691,6 +723,7 @@ impl Ahead {
             self.sort_out(clocks, &may_take);
             self.latest = self.latest.max(at);
         }
+        self.sorted = self.latest <= at;
         if self.latest > at {
             self.meet(event, clocks, nfa, field, evaluator, &may_take);
         }
@@ -719,6 +752,7 @@ impl Ahead {
         // It is not held yet, and can be after all that is.
         self.latest = self.latest.max(at);
         self.sort(at, may_take);
+        self.sorted = true;
         for step in &mut self.steps {
             if step.latest() > at {
                 self.reads_on = true;
@@ -949,6 +983,39 @@ impl Ahead {
     #[inline]
     pub(crate) fn after_the_event(ahead: &Option<Self>) -> Option<&Self> {
         ahead.as_ref().filter(|ahead| ahead.reads_on)
+    }
+
+    /// Whether `run`, which hides the event at hand ([`Run::hides`]), is to take it after
+    /// all: in the `and` that opens the pattern, it does once an event that it has taken
+    /// there is held no more, and hides nothing from then on. The run that the event at
+    /// hand opens does not find that one: the clocks have passed it, as where a source
+    /// is out of its own order, or it has left for want of room. As long as they are all
+    /// held, that run finds them, and gives what this one would.
+    pub(crate) fn hides_no_more(ahead: &Option<Self>, run: &mut Run) -> bool {
+        let opened_there = |ahead: &&Self| ahead.opens == Some(run.current_state);
+        let Some(ahead) = ahead.as_ref().filter(opened_there) else {
+            return false;
+        };
+        let Some(and) = run.and_state.as_mut().filter(|_| ahead.sorted) else {
+            return false;
+        };
+        let taken = run.stack.iter().map(|taken| &taken.event);
+        let is_held = |event| ahead.steps.iter().any(|step| step.has_event(event));
+        if taken.chain(&and.anchor).all(is_held) {
+            return false;
+        }
+        and.after = None;
+        true
+    }
+
+    /// Up to when an event that has opened a run in an `and` may be held no more, by
+    /// `clocks` ([`Self::hides_no_more`]), and the state of that `and`. `None` for a
+    /// pattern that no `and` opens.
+    pub(crate) fn let_go_to(&self, clocks: &StepClocks<'_>) -> Option<(usize, DateTime<Utc>)> {
+        let opens = self.opens?;
+        let there = self.steps.iter().filter(|step| step.place.state == opens);
+        let gone = there.map(|step| step.gone.max(step.cut).max(step.passed_by(clocks)));
+        Some((opens, gone.max().flatten()?))
     }
 
     /// How many times a run has read on from before what had gone for want of
@@ -1516,7 +1583,8 @@ mod tests {
     }
 
     /// An operand of an `and` holds what it takes as long as an event of a step before
-    /// or of another operand has not come, and a step after the `and`, or an absence, as
+    /// or of another operand has not come, or one of its own type where the `and` opens
+    /// the pattern, and a step after the `and`, or an absence, as
     /// long as one of its operands has not. A run reads on from each event but that of
     /// the last step: from those of an `and` that ends the pattern where it opens it too.
     /// Where a run takes what would open another, an `and` that opens the pattern holds
@@ -1529,14 +1597,14 @@ mod tests {
         let rows: [Row<'_>; 9] = [
             (
                 vec![and(&["A", "B"])],
-                &["A after B", "B after A"],
+                &["A after A B", "B after A B"],
                 &["A", "B"],
                 false,
             ),
             (vec![and(&["A", "A"])], &[], &[], false),
             (
                 vec![and(&["A", "A", "B"])],
-                &["A after B", "A after B", "B after A"],
+                &["A after A B", "A after A B", "B after A B"],
                 &["A", "A", "B"],
                 false,
             ),
@@ -1554,7 +1622,7 @@ mod tests {
             ),
             (
                 vec![and(&["A", "B"]), of("C")],
-                &["A after B", "B after A", "C after A B"],
+                &["A after A B", "B after A B", "C after A B"],
                 &["A", "B"],
                 false,
             ),
@@ -1566,13 +1634,13 @@ mod tests {
             ),
             (
                 vec![and(&["A", "B"]), of("!C"), of("!A")],
-                &["A after B", "B after A", "C after A B", "A after A B"],
+                &["A after A B", "B after A B", "C after A B", "A after A B"],
                 &["A", "B"],
                 false,
             ),
             (
                 vec![and(&["A", "B"]), and(&["C", "A"])],
-                &["A after B", "B after A", "C after A B", "A after B C"],
+                &["A after A B", "B after A B", "C after A B", "A after B C"],
                 &["A", "B"],
                 false,
             ),
