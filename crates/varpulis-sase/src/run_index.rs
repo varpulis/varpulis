@@ -53,7 +53,9 @@
 //! A step that compares nothing with an earlier event has its runs filed by its
 //! type alone. A run in an `and` is filed by the operands that it has, and again
 //! as it takes one: an event of a type wakes the runs that lack an operand that
-//! takes it.
+//! takes it. These runs are filed once many are listed only
+//! ([`crate::INDEX_BY_TYPE_ON_RUNS`]): an event of another type passes one over at
+//! its type.
 //!
 //! Every other run stays in the engine's list and is visited as before. The
 //! engine also keeps the index off when the shape of the whole pattern rules
@@ -470,6 +472,22 @@ struct StatePlan {
     others: Vec<OtherTerm>,
 }
 
+impl StatePlan {
+    /// Whether an event finds the runs filed here by a value, not by its type alone.
+    fn by_value(&self) -> bool {
+        !self.eq.is_empty() || self.range.is_some()
+    }
+}
+
+/// Which runs an index files, of those that it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Files {
+    /// Those that an event finds by a value.
+    ByValue,
+    /// Those as well that it finds by its type alone.
+    All,
+}
+
 /// An `f64` that is never NaN and never `-0.0`, so `total_cmp` agrees with
 /// the order of the predicates.
 #[derive(Debug, Clone, Copy)]
@@ -696,6 +714,8 @@ pub(crate) struct RunIndex {
     /// How each state's runs are filed, shared by every index of one engine
     /// (one per partition under `partition by`).
     plan: Arc<IndexPlan>,
+    /// Which runs it files from now on: one that is filed stays until it moves.
+    files: Files,
     /// Per NFA state: equality key -> bucket.
     buckets: Vec<FxHashMap<u64, Bucket>>,
     /// Per NFA state: the runs filed there, the kinds of their bounds, and
@@ -720,6 +740,10 @@ pub(crate) struct IndexPlan {
     /// that take it of the `and` that the runs there are in, a bit each: none
     /// where they are in no `and`.
     by_type: FxHashMap<String, Vec<(usize, u64)>>,
+    /// The states whose runs an event finds by its type alone.
+    by_type_alone: Vec<usize>,
+    /// Whether an event finds the runs of some state by a value.
+    pub(crate) by_value: bool,
 }
 
 impl IndexPlan {
@@ -751,7 +775,15 @@ impl IndexPlan {
         if by_type.is_empty() {
             return None;
         }
-        Some(Arc::new(Self { plans, by_type }))
+        let by_type_alone = |&state: &usize| plans[state].as_ref().is_some_and(|p| !p.by_value());
+        let by_type_alone = (0..plans.len()).filter(by_type_alone).collect();
+        let by_value = plans.iter().flatten().any(StatePlan::by_value);
+        Some(Arc::new(Self {
+            plans,
+            by_type,
+            by_type_alone,
+            by_value,
+        }))
     }
 }
 
@@ -780,6 +812,7 @@ impl RunIndex {
                 })
                 .collect(),
             plan,
+            files: Files::All,
             slab: Vec::new(),
             free: Vec::new(),
             len: 0,
@@ -791,6 +824,22 @@ impl RunIndex {
     /// Number of parked runs.
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Which runs it files.
+    pub(crate) const fn files(&self) -> Files {
+        self.files
+    }
+
+    /// File these from now on.
+    pub(crate) const fn file(&mut self, files: Files) {
+        self.files = files;
+    }
+
+    /// Number of parked runs that an event finds by its type alone.
+    pub(crate) fn by_type_alone(&self) -> usize {
+        let states = self.plan.by_type_alone.iter();
+        states.map(|&state| self.filed[state].runs).sum()
     }
 
     /// The parked runs, in no particular order.
@@ -833,6 +882,9 @@ impl RunIndex {
     /// filed again under its new end.
     pub(crate) fn key_for(&self, run: &Run) -> Option<ParkKey> {
         let plan = self.plan.plans.get(run.current_state)?.as_ref()?;
+        if self.files == Files::ByValue && !plan.by_value() {
+            return None;
+        }
         let mut hasher = FxHasher::default();
         if !waits_for_its_step_alone(run) || !hash_captured(&plan.eq, run, &mut hasher) {
             return None;

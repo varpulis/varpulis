@@ -1759,19 +1759,28 @@ pub(crate) fn passes_over(
         return false;
     }
     let state = &nfa.states[run.current_state];
-    if state.state_type == StateType::And {
-        let mut waits = false;
-        options_waiting(state, matched_in(run), &event.event_type, &mut |_| {
-            waits = true;
-        });
-        return !waits;
+    match state.state_type {
+        StateType::Normal => {
+            state.epsilon_transitions.is_empty()
+                && state
+                    .transitions
+                    .iter()
+                    .all(|&t| other_type(&nfa.states[t], event))
+        }
+        StateType::And => !lacks_an_operand_for(state, run, event),
+        _ => false,
     }
-    state.state_type == StateType::Normal
-        && state.epsilon_transitions.is_empty()
-        && state
-            .transitions
-            .iter()
-            .all(|&t| other_type(&nfa.states[t], event))
+}
+
+/// Whether an operand that `run` lacks, of its `and` at `state`, takes the type of
+/// `event`. Not in the way of the runs that are in no `and`.
+#[inline(never)]
+fn lacks_an_operand_for(state: &State, run: &Run, event: &SharedEvent) -> bool {
+    let mut lacks = false;
+    options_waiting(state, matched_in(run), &event.event_type, &mut |_| {
+        lacks = true;
+    });
+    lacks
 }
 
 /// Whether `run` could have taken `event` in a step, had the run not hidden

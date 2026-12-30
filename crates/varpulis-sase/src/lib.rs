@@ -64,7 +64,9 @@ pub use backpressure::{
 pub use builder::PatternBuilder;
 pub use clock::Timestamp;
 pub use completed::Matches;
-pub use engine::{SaseEngine, INDEX_OFF_RUNS, INDEX_ON_RUNS};
+pub use engine::{
+    SaseEngine, INDEX_BY_TYPE_OFF_RUNS, INDEX_BY_TYPE_ON_RUNS, INDEX_OFF_RUNS, INDEX_ON_RUNS,
+};
 pub use event_index::EventTypeIndex;
 pub use event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 pub use fingerprint::Fingerprint;
