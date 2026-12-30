@@ -12,6 +12,7 @@ use super::predicate::{are_equal, note_without_value};
 use super::run_index::{compared_with, CapturedRef, Earlier};
 use super::types::{CompareOp, Predicate, SharedEvent};
 use super::ExprEvaluator;
+use crate::ahead::When;
 
 thread_local! {
     /// Set when a run lets go, at the cap, of an event that an operand of its
@@ -368,6 +369,15 @@ pub struct WaitingEvent {
     /// judged on the rest of its `where`. Empty in a run from a snapshot that
     /// does not hold them, until the engine resumes.
     pub options: Vec<(usize, usize)>,
+    /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
+    pub place: u64,
+}
+
+impl WaitingEvent {
+    /// When it was read.
+    pub(crate) fn when(&self) -> When {
+        (self.event.timestamp, self.place)
+    }
 }
 
 /// Runtime state tracking for AND pattern completion
@@ -375,8 +385,9 @@ pub struct WaitingEvent {
 pub struct AndState {
     /// Which branches have been completed (indexed by branch position)
     pub completed: Vec<bool>,
-    /// Captured events for completed branches
-    pub branch_events: Vec<Option<SharedEvent>>,
+    /// When each event that a branch has taken was read, in the order that the run took
+    /// them. Not in a snapshot, whose events say it ([`super::ReadAhead`]).
+    pub(crate) taken: Vec<When>,
     /// Events of a branch's type that arrived before the siblings its
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
@@ -407,7 +418,7 @@ impl AndState {
     pub fn new() -> Self {
         Self {
             completed: Vec::new(),
-            branch_events: Vec::new(),
+            taken: Vec::new(),
             waiting: Vec::new(),
             anchor: None,
             before_forbidden: None,
@@ -473,23 +484,21 @@ impl AndState {
         event
     }
 
-    /// Mark branch `idx` as completed with the given event.
-    pub fn complete_branch(&mut self, idx: usize, event: SharedEvent) {
+    /// Mark branch `idx` as completed with the event read at `when`.
+    pub(crate) fn complete_branch(&mut self, idx: usize, when: When) {
         while self.completed.len() <= idx {
             self.completed.push(false);
-            self.branch_events.push(None);
         }
         self.completed[idx] = true;
-        self.branch_events[idx] = Some(event);
+        self.taken.push(when);
     }
 
     /// Restore the completed branches of a checkpointed run. The events
     /// themselves are in the run's captures and stack.
     pub fn from_completed(completed: Vec<bool>) -> Self {
-        let branch_events = vec![None; completed.len()];
         Self {
             completed,
-            branch_events,
+            taken: Vec::new(),
             waiting: Vec::new(),
             anchor: None,
             before_forbidden: None,

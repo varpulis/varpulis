@@ -1207,11 +1207,7 @@ fn advance_in_closure(
         if !take_in_closure(ctx, run, closure) {
             // The event is the closure's last, and past the ones it lists:
             // under `.each()` too it gives no match of its own.
-            run.take_past_the_list(
-                Arc::clone(event),
-                closure.alias.as_deref(),
-                ctx.arrival.late,
-            );
+            run.take_past_the_list(Arc::clone(event), closure.alias.as_deref(), ctx.arrival);
             return RunAdvanceResult::Continue;
         }
         // PERF(Opt4): Use push_at_kleene to avoid re-allocating captured key
@@ -2351,7 +2347,7 @@ pub(crate) fn offer_to_and(
             && !closure
                 .is_some_and(|c| step_matches(event, c, &run.captured, evaluator, parts, true));
         let offer = if holds {
-            operands.hold(run, &mut and_state, event, waits, limits)
+            operands.hold(run, &mut and_state, event, waits, limits, arrival.place)
         } else {
             AndOffer::NotTaken
         };
@@ -2465,6 +2461,7 @@ impl Operands<'_> {
         let Some(WaitingEvent {
             event: anchor,
             options,
+            place: _,
         }) = and_state.waiting_anchor()
         else {
             return true;
@@ -2493,6 +2490,7 @@ impl Operands<'_> {
         event: &SharedEvent,
         options: Vec<(usize, usize)>,
         limits: KleeneLimits,
+        place: u64,
     ) -> AndOffer {
         // Under strict contiguity each event that waits needs an operand.
         if self.strict && and_state.waiting.len() >= self.config.branches.len() {
@@ -2518,6 +2516,7 @@ impl Operands<'_> {
         and_state.waiting.push(WaitingEvent {
             event: Arc::clone(event),
             options,
+            place,
         });
         AndOffer::Held
     }
@@ -2580,8 +2579,10 @@ impl Operands<'_> {
                         && self.leaves_room(run, and_state, (idx, at), &waiting.event)
                         && admit_event_time(run, and_state.anchor.as_ref(), &waiting.event)
                     {
+                        let place = waiting.place;
                         let event = and_state.leaves(i, true);
-                        complete_and_branch(run, and_state, idx, option, &event, arrival);
+                        let its_own = Arrival { place, ..*arrival };
+                        complete_and_branch(run, and_state, idx, option, &event, &its_own);
                         // New captures: every waiting event is judged again.
                         continue 'again;
                     }
@@ -2611,7 +2612,7 @@ fn complete_and_branch(
     event: &SharedEvent,
     arrival: &Arrival,
 ) {
-    and_state.complete_branch(idx, Arc::clone(event));
+    and_state.complete_branch(idx, (event.timestamp, arrival.place));
     run.push_at(Arc::clone(event), option.alias.clone(), *arrival);
 }
 

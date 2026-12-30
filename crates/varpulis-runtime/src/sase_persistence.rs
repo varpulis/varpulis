@@ -108,7 +108,14 @@ pub(crate) fn as_the_runs_read<'a, 's>(
 
 impl RunCheckpointExt for Run {
     fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::RunCheckpoint {
-        let mut held = |event: &'a SharedEvent| HeldEvent::At(list.place(event));
+        let in_an_and = self.and_state.is_some();
+        let mut held = |event: &'a SharedEvent| {
+            HeldEvent::At(if in_an_and {
+                list.place_named_twice(event)
+            } else {
+                list.place(event)
+            })
+        };
         let stack = self.stack.iter();
         let stack = stack.map(|se| persistence::StackEntryCheckpoint {
             event: held(&se.event),
@@ -301,6 +308,8 @@ impl RunCheckpointExt for Run {
                 })
                 .collect(),
             latest_event_time,
+            // `SaseEngine::restore_read_ahead` says it, as it does for those that wait.
+            latest_event_place: 0,
             earliest_event_time,
             forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
             absences_from,
@@ -327,6 +336,8 @@ fn restore_and_state(
         .map(|(at, held)| WaitingEvent {
             event: held.of(events),
             options: waits_for(at),
+            // `SaseEngine::restore_read_ahead` says it, once every run is back.
+            place: 0,
         })
         .collect();
     if rc.and_anchored {
@@ -421,7 +432,9 @@ impl SaseCheckpointExt for SaseEngine {
                     cut_ns: cut.map(time_range::nanos),
                 });
                 persistence::ReadAheadCheckpoint {
-                    events: events.map(|e| HeldEvent::At(list.place(e))).collect(),
+                    events: events
+                        .map(|e| HeldEvent::At(list.place_named_twice(e)))
+                        .collect(),
                     steps: steps.collect(),
                     given: ahead.given,
                 }

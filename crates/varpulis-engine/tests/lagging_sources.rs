@@ -413,6 +413,14 @@ fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
             "(A where n > 2 and n > b.n + 4 as p and A where n > 3 and n <= b.n + 4 as q and B as b)",
             "p: p.n, q: q.n, b: b.n",
         ),
+        (
+            "C as c -> (A as a and B as b) -> C as d",
+            "a: a.n, b: b.n, c: c.n, d: d.n",
+        ),
+        (
+            "C as c -> (A where ok as a and B as b) -> NOT C where ok",
+            "a: a.n, b: b.n, c: c.n",
+        ),
     ];
     for (at, (steps, emit)) in (0..).zip(forms) {
         for key in ["", " partition by k"] {
@@ -445,8 +453,156 @@ fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
                     (of_long.clone(), 0),
                     "{told}"
                 );
+                // Several at one time: they follow each other as they are read.
+                let late = lagging(&every(45, &long), &lags);
+                let mut in_order = late.clone();
+                in_order.sort_by_key(|event| event.timestamp);
+                assert_eq!(
+                    found_restarted(37, &vpl, &late, "Out"),
+                    found_restarted(240, &vpl, &in_order, "Out"),
+                    "at one time, {told}"
+                );
             }
         }
+    }
+}
+
+/// The events of `input`, each at the last multiple of so many `seconds` before its time.
+fn every(seconds: i64, input: &[Event]) -> Vec<Event> {
+    let mut input = input.to_vec();
+    for event in &mut input {
+        let past = event.timestamp.timestamp() % seconds;
+        event.timestamp -= TimeDelta::seconds(past);
+    }
+    input
+}
+
+/// A run that a late event moves on from an `and` goes on after the last event that it
+/// has taken there: of those of that time, the ones that were read after it. It does so
+/// wherever the program is restarted.
+#[test]
+fn a_run_goes_on_from_an_and_after_the_last_event_that_it_took() {
+    let to_c = |and: &str| {
+        let steps = format!("C as c -> ({and}) -> C as d");
+        pattern(&steps, "a: a.n, b: b.n, c: c.n, d: d.n")
+    };
+    let to_none = pattern(
+        "C as c -> (A as a and B as b) -> NOT C",
+        "a: a.n, b: b.n, c: c.n",
+    );
+    let the_next: Found = &["Out a=5 b=6 c=1 d=6 @6"];
+    let rows: [(String, Read, Found); 8] = [
+        (
+            to_c("A as a and B as b"),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("A", 5, 1),
+                ("C", 8, 1),
+            ],
+            the_next,
+        ),
+        // What was read before the `B` comes before it.
+        (
+            to_c("A as a and B as b"),
+            &[
+                ("C", 1, 1),
+                ("C", 6, 1),
+                ("B", 6, 1),
+                ("A", 5, 1),
+                ("C", 8, 1),
+            ],
+            &["Out a=5 b=6 c=1 d=8 @8"],
+        ),
+        // The `B` has waited for `a` since it was read.
+        (
+            to_c("A as a and B where k == a.k as b"),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("A", 5, 1),
+                ("C", 8, 1),
+            ],
+            the_next,
+        ),
+        // One that waited and that the `and` did not take changes nothing.
+        (
+            to_c("A as a and B where k == a.k as b"),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("B", 7, 2),
+                ("A", 5, 1),
+                ("C", 8, 1),
+            ],
+            the_next,
+        ),
+        // The last is the one at hand, at the time of the `B`.
+        (
+            to_c("A as a and B as b"),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("C", 8, 1),
+                ("A", 6, 1),
+            ],
+            &["Out a=6 b=6 c=1 d=8 @8"],
+        ),
+        // The last of an `and` that the run went through as it read on.
+        (
+            pattern(
+                "C as c -> A as a -> (A as e and B as b) -> C as d",
+                "a: a.n, b: b.n, c: c.n, d: d.n, e: e.n",
+            ),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("C", 9, 1),
+                ("A", 4, 1),
+                ("A", 5, 1),
+            ],
+            &["Out a=4 b=6 c=1 d=6 e=5 @6"],
+        ),
+        (
+            to_none.clone(),
+            &[
+                ("C", 1, 1),
+                ("B", 6, 1),
+                ("C", 6, 1),
+                ("A", 5, 1),
+                ("C", 90, 1),
+            ],
+            &[],
+        ),
+        (
+            to_none,
+            &[
+                ("C", 1, 1),
+                ("C", 6, 1),
+                ("B", 6, 1),
+                ("A", 5, 1),
+                ("C", 90, 1),
+            ],
+            &["Out a=5 b=6 c=1 @61"],
+        ),
+    ];
+    for (program, read, in_time_order) in rows {
+        let vpl = format!("{THREE_LOGS}\n{program}");
+        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
+        let lines: Vec<String> = read.iter().map(line).collect();
+        let mut input = events(&lines.concat());
+        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "as read\n{vpl}");
+        for each in 1..read.len() {
+            let (restarted, _) = found_restarted(each, &vpl, &input, "Out");
+            assert_eq!(restarted, in_time_order, "restarted after {each}\n{vpl}");
+        }
+        input.sort_by_key(|event| event.timestamp);
+        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
     }
 }
 

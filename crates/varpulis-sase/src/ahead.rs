@@ -43,7 +43,7 @@ use rustc_hash::FxHasher;
 use varpulis_core::PartitionKey;
 
 use super::advance::{advance_run_shared, Effects, RunAdvanceResult};
-use super::and_op::AndConfig;
+use super::and_op::{AndConfig, WaitingEvent};
 use super::event_parts::EventParts;
 use super::kleene::KleeneLimits;
 use super::nfa::{aliases_before, Nfa, Place};
@@ -87,7 +87,9 @@ const UNASKED: usize = 320;
 /// What a pattern holds for the steps after its first, as a snapshot has it.
 #[derive(Clone, Debug)]
 pub struct ReadAhead<E> {
-    /// Each event once, in the order that a run reads them.
+    /// Each event once, in the order that a run reads them. Those that a run has in its
+    /// `and` are among them, whether a step holds them or not, where it holds one of
+    /// their time.
     pub events: Vec<E>,
     /// For each step that can hold some, then for each absence that ends the
     /// pattern, those that it does, by their places in `events`, and the latest time
@@ -203,7 +205,7 @@ impl Drop for Part {
 
 /// The time of an event, then its place among those the pattern has read: the
 /// order in which a run reads on.
-type When = (DateTime<Utc>, u64);
+pub(crate) type When = (DateTime<Utc>, u64);
 
 /// What the pattern holds for the steps after its first, the absences that end
 /// it among them.
@@ -519,18 +521,6 @@ impl Awaited {
         self.events
             .binary_search_by_key(when, |(at, _)| *at)
             .is_ok()
-    }
-
-    /// Whether `event`, wherever it was read, is one of those that it holds.
-    fn has_event(&self, event: &SharedEvent) -> bool {
-        let at = event.timestamp;
-        let first = self.events.partition_point(|(when, _)| when.0 < at);
-        let mut of_its_time = self.events.range(first..);
-        *self.ty == *event.event_type
-            && of_its_time
-                .by_ref()
-                .take_while(|(when, _)| when.0 == at)
-                .any(|(_, held)| Arc::ptr_eq(held, event))
     }
 
     /// The next event that `run`, of the partition `key`, reads after `after`.
@@ -908,12 +898,13 @@ impl Ahead {
 
     /// What it holds, but for what `clocks` have passed and what a step refuses
     /// (`may_take`), whether it had asked them or not. `None` when that is
-    /// nothing.
-    pub(crate) fn held(
-        &self,
+    /// nothing. `of_ands` are the events that the runs have in their `and`.
+    pub(crate) fn held<'a>(
+        &'a self,
         clocks: &StepClocks<'_>,
+        of_ands: impl Iterator<Item = (When, &'a SharedEvent)>,
         may_take: impl Fn(Place, &SharedEvent) -> bool,
-    ) -> Option<ReadAhead<&SharedEvent>> {
+    ) -> Option<ReadAhead<&'a SharedEvent>> {
         let steps = self.steps.iter();
         let steps: Vec<_> = steps
             .map(|step| step.held(&self.recent, clocks, &may_take))
@@ -925,6 +916,17 @@ impl Ahead {
         if events.is_empty() {
             return None;
         }
+        // Whether a run that goes on from its `and` reads one of these depends on which
+        // of its own of that time were read before.
+        let one_is_at = |at| {
+            let first = events.partition_point(|(when, _)| when.0 < at);
+            events.get(first).is_some_and(|(when, _)| when.0 == at)
+        };
+        let of_ands = of_ands.filter(|(_, event)| !event.time_unreadable());
+        let beside: Vec<_> = of_ands.filter(|(when, _)| one_is_at(when.0)).collect();
+        events.extend(beside);
+        events.sort_by_key(|(when, _)| *when);
+        events.dedup_by_key(|(when, _)| *when);
         let place = |held: &(When, _)| events.partition_point(|(when, _)| *when < held.0);
         let steps = steps.iter();
         let steps = steps.map(|(held, cut)| (held.iter().map(place).collect(), *cut));
@@ -979,6 +981,20 @@ impl Ahead {
         self.share.has(self.len() + self.share.room.asks().0);
     }
 
+    /// After a restore: as many events have been read as the `places` that they have
+    /// been given.
+    pub(crate) fn goes_on_from(&mut self, places: u64) {
+        self.read = places;
+        self.asks_at = places;
+    }
+
+    /// The place of the event at hand among those that the pattern has read
+    /// ([`Arrival::place`]). 0 for a pattern that holds none.
+    #[inline]
+    pub(crate) fn place_at_hand(ahead: &Option<Self>) -> u64 {
+        ahead.as_ref().map_or(0, |ahead| ahead.read)
+    }
+
     /// What the runs that take the event at hand read on.
     #[inline]
     pub(crate) fn after_the_event(ahead: &Option<Self>) -> Option<&Self> {
@@ -999,9 +1015,9 @@ impl Ahead {
         let Some(and) = run.and_state.as_mut().filter(|_| ahead.sorted) else {
             return false;
         };
-        let taken = run.stack.iter().map(|taken| &taken.event);
-        let is_held = |event| ahead.steps.iter().any(|step| step.has_event(event));
-        if taken.chain(&and.anchor).all(is_held) {
+        let anchor = and.waiting_anchor().map(WaitingEvent::when);
+        let is_held = |when| ahead.steps.iter().any(|step| step.has(when));
+        if and.taken.iter().chain(&anchor).all(is_held) {
             return false;
         }
         and.after = None;
@@ -1116,8 +1132,9 @@ pub(crate) struct ReadingOn<'a> {
 }
 
 impl ReadingOn<'_> {
-    /// Offer `run` these events, in time order, until it has ended or there is no
-    /// more. The event that it has just taken pays for none of them ([`apart`]).
+    /// Offer `run` these events, in time order, those after the last that it has taken,
+    /// until it has ended or there is no more. The event that it has just taken pays for
+    /// none of them ([`apart`]).
     pub(crate) fn read_on(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
         let mut advanced = RunAdvanceResult::Continue;
         apart(self.evaluator, &mut || {
@@ -1128,12 +1145,11 @@ impl ReadingOn<'_> {
 
     fn read_each(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
         // The event that opened it waits in its `and`, where it has taken none.
-        let opened = |run: &Run| run.and_state.as_ref()?.after;
-        let Some(at) = run.latest_event_time.or_else(|| opened(run)) else {
+        let opened = |run: &Run| Some((run.and_state.as_ref()?.after?, u64::MAX));
+        let latest = run.latest_event_time.map(|at| (at, run.latest_event_place));
+        let Some(mut after) = latest.or_else(|| opened(run)) else {
             return RunAdvanceResult::Continue;
         };
-        // One read before it at the same time is before it.
-        let mut after = (at, u64::MAX);
         let mut parts = self.parts.for_held();
         let mut cut = false;
         while let Some((from, (when, event))) = self.next(run, after, &mut cut) {
@@ -1147,13 +1163,17 @@ impl ReadingOn<'_> {
             };
             let steps = self.ahead.steps.iter().enumerate();
             parts.hold(steps.filter(holds).map(|(_, step)| step.place));
+            let arrival = Arrival {
+                place: when.1,
+                ..self.arrival
+            };
             match advance_run_shared(
                 self.nfa,
                 self.strategy,
                 run,
                 Arc::clone(event),
                 self.limits,
-                &self.arrival,
+                &arrival,
                 self.evaluator,
                 &parts,
                 self.mode,
@@ -1481,7 +1501,9 @@ mod tests {
         };
         let let_through = vec![(1, 0), (3, 2), (3, 4), (8, 6)];
         let shown = |ahead: &Ahead| {
-            let of = ahead.held(&StepClocks::new(&|_| None), may_take).unwrap();
+            let of = ahead
+                .held(&StepClocks::new(&|_| None), std::iter::empty(), may_take)
+                .unwrap();
             let at = |event: &&SharedEvent| (event.timestamp.timestamp(), key(event));
             assert_eq!(of.steps, [((0..of.events.len()).collect(), None)]);
             of.events.iter().map(at).collect::<Vec<_>>()
@@ -1885,7 +1907,7 @@ mod tests {
     /// clock of the first step's type being at `clock`.
     fn snapshot(ahead: &Ahead, clock: i64) -> Option<(Vec<i64>, ReadAhead<SharedEvent>)> {
         let clock = |_| DateTime::from_timestamp(clock, 0);
-        let held = ahead.held(&StepClocks::new(&clock), |_, _| true)?;
+        let held = ahead.held(&StepClocks::new(&clock), std::iter::empty(), |_, _| true)?;
         let keys = held.events.iter().map(|event| key(event)).collect();
         let held = ReadAhead {
             events: held.events.into_iter().cloned().collect(),

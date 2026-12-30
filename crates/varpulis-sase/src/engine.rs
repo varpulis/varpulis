@@ -1206,6 +1206,7 @@ impl Offered {
                 let arrival = Arrival {
                     now,
                     late: self.late,
+                    place: 0,
                 };
                 run.anchor_again(Arc::clone(event), step.alias.as_deref(), arrival);
                 if moves {
@@ -1928,7 +1929,12 @@ impl SaseEngine {
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
         let evaluator = self.evaluator.as_deref();
-        self.ahead.as_ref()?.held(clocks, |place, event| {
+        let runs = self.runs.iter().chain(self.parked_runs());
+        let partitions = self.partitioned_runs.values();
+        let runs = runs.chain(partitions.flat_map(|partition| partition.all_runs()));
+        let runs = runs.chain(self.kept_runs().map(|(_, run)| run));
+        let of_ands = runs.flat_map(Run::of_its_and);
+        self.ahead.as_ref()?.held(clocks, of_ands, |place, event| {
             self.parts.may_take(place, event, evaluator)
         })
     }
@@ -1942,14 +1948,30 @@ impl SaseEngine {
 
     /// Hold what a snapshot has ([`Self::read_ahead`]) in place of what the
     /// pattern holds, but for the events that a condition of the program refuses
-    /// now. A pattern that holds none takes none.
+    /// now. A pattern that holds none takes none. The runs are back already: each
+    /// event of an `and` has its place among these, or was read after them.
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
-        if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, |place, event| {
-                self.parts.may_take(place, event, evaluator)
-            });
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        let mut places = FxHashMap::default();
+        let mut place_of = |event: &SharedEvent| {
+            let next = places.len() as u64;
+            *places.entry(Arc::as_ptr(event) as usize).or_insert(next)
+        };
+        for event in held.iter().flat_map(|held| &held.events) {
+            place_of(event);
         }
+        ahead.hold_again(held, |place, event| {
+            self.parts.may_take(place, event, evaluator)
+        });
+        let partitions = self.partitioned_runs.values_mut();
+        let of_keys = partitions.flat_map(|partition| &mut partition.runs);
+        for run in self.runs.iter_mut().chain(of_keys) {
+            run.read_again(&mut place_of);
+        }
+        ahead.goes_on_from(places.len() as u64);
     }
 
     /// How many times a run that takes a late event has gone on without all that
@@ -4825,6 +4847,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         let processing_time = self.time_semantics == TimeSemantics::ProcessingTime;
@@ -5303,6 +5326,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         // H45: whether some run hid the event, one that could have taken
@@ -5772,7 +5796,10 @@ impl SaseEngine {
             nfa: &self.nfa,
             event,
             limits: self.kleene_limits(),
-            arrival: &Arrival::in_time(),
+            arrival: &Arrival {
+                place: Ahead::place_at_hand(&self.ahead),
+                ..Arrival::in_time()
+            },
             evaluator: self.evaluator.as_deref(),
             parts: &self.parts,
             mode: self.resolved_emission_mode(),
