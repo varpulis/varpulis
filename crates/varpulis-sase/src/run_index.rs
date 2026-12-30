@@ -2098,6 +2098,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::and_op::{AndState, WaitingEvent};
     use crate::nfa::NfaCompiler;
     use crate::types::SasePattern;
 
@@ -3034,5 +3035,175 @@ mod tests {
         ));
         assert!(by_the_type_alone(&nfa, false));
         assert!(!by_the_type_alone(&nfa, true));
+    }
+
+    fn on(ty: &str) -> SasePattern {
+        SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        }
+    }
+
+    fn both(one: SasePattern, other: SasePattern) -> SasePattern {
+        SasePattern::And(Box::new(one), Box::new(other))
+    }
+
+    fn state_of_the_and(nfa: &Nfa) -> usize {
+        let and = |state: &usize| nfa.states[*state].and_config.is_some();
+        (0..nfa.states.len()).find(and).expect("an `and`")
+    }
+
+    /// A run in the `and` at `state` that has taken the operands of `has`, a bit each.
+    fn run_that_has(state: usize, has: u64) -> Run {
+        let mut run = Run::new(state);
+        let mut and = AndState::new();
+        and.completed = (0..4).map(|at| has & (1 << at) != 0).collect();
+        run.and_state = Some(Box::new(and));
+        run
+    }
+
+    /// The sets of operands of the runs that `event` wakes, which stay filed.
+    fn woken_sets(index: &mut RunIndex, event: &Event) -> Vec<u64> {
+        let mut woken = Vec::new();
+        index.candidates(event, |_| false, None, &mut woken);
+        let mut sets: Vec<u64> = woken
+            .into_iter()
+            .map(|(_, at)| match at {
+                Woken::Filed(slot) | Woken::Kept(slot) => {
+                    index.run(slot).and_state.as_ref().unwrap().matched()
+                }
+            })
+            .collect();
+        sets.sort_unstable();
+        sets
+    }
+
+    /// A run in an `and` is woken by the types of the operands that it lacks, whichever
+    /// it has taken: of three and four operands, where one takes two types and where
+    /// two take one.
+    #[test]
+    fn a_run_in_an_and_is_woken_by_the_operands_that_it_lacks() {
+        let either = SasePattern::Or(Box::new(on("A")), Box::new(on("D")));
+        let again = SasePattern::Event {
+            event_type: "A".into(),
+            predicate: None,
+            alias: Some("again".into()),
+        };
+        // The operands, and those of them that take `A`, `B`, `C` and `D`.
+        let rows = [
+            (vec![on("A"), on("B")], [1, 2, 0, 0]),
+            (vec![on("A"), on("B"), on("C")], [1, 2, 4, 0]),
+            (vec![either, on("B"), on("C")], [1, 2, 4, 1]),
+            (vec![on("A"), again, on("B"), on("C")], [3, 4, 8, 0]),
+            (vec![on("A"), on("B"), on("C"), on("D")], [1, 2, 4, 8]),
+        ];
+        for (operands, takes) in rows {
+            let full = (1u64 << operands.len()) - 1;
+            let pattern = operands.into_iter().reduce(both).unwrap();
+            let nfa = NfaCompiler::new().compile(&pattern);
+            let state = state_of_the_and(&nfa);
+            let mut index = RunIndex::new(&nfa, true).expect("an `and`");
+            for has in 0..full {
+                park(&mut index, run_that_has(state, has));
+            }
+            for (ty, taking) in ["A", "B", "C", "D", "X"]
+                .into_iter()
+                .zip(takes.into_iter().chain([0]))
+            {
+                let event = ev(ty, &[]);
+                let which = format!("{pattern:?}: {ty}");
+                let lack: Vec<u64> = (0..full).filter(|has| taking & !has != 0).collect();
+                assert_eq!(woken_sets(&mut index, &event), lack, "{which}");
+                let filed: Vec<_> = index.filed_states(&event, None).collect();
+                let expected: Vec<_> = (taking != 0)
+                    .then_some((state, taking))
+                    .into_iter()
+                    .collect();
+                assert_eq!(filed, expected, "{which}");
+            }
+        }
+    }
+
+    /// The operands that a filed `and` is said to wait for are those that a run lacks
+    /// which the event is not too late for.
+    #[test]
+    fn an_and_waits_for_no_operand_of_a_run_that_has_ended() {
+        let nfa = NfaCompiler::new().compile(&both(on("A"), both(on("B"), on("C"))));
+        let state = state_of_the_and(&nfa);
+        let mut index = RunIndex::new(&nfa, true).expect("an `and`");
+        let mut at = ev("B", &[]);
+        at.timestamp = chrono::DateTime::from_timestamp(100, 0).unwrap();
+        // One has `A` and has ended, one has `B` and has not.
+        for (has, end) in [(1, 99), (2, 100)] {
+            let mut run = run_that_has(state, has);
+            run.event_time_deadline = chrono::DateTime::from_timestamp(end, 0);
+            park(&mut index, run);
+        }
+        assert_eq!(index.filed_states(&at, None).count(), 0);
+        at.event_type = "A".into();
+        assert_eq!(
+            index.filed_states(&at, None).collect::<Vec<_>>(),
+            [(state, 1)]
+        );
+    }
+
+    /// A run that holds an event of its `and` for a sibling stays in the list.
+    #[test]
+    fn a_run_with_an_event_that_waits_is_not_filed() {
+        let nfa = NfaCompiler::new().compile(&both(on("A"), on("B")));
+        let index = RunIndex::new(&nfa, true).expect("an `and`");
+        let mut run = run_that_has(state_of_the_and(&nfa), 1);
+        assert!(index.key_for(&run).is_some());
+        run.and_state.as_mut().unwrap().waiting.push(WaitingEvent {
+            event: Arc::new(ev("B", &[])),
+            options: vec![(1, 0)],
+            place: 1,
+        });
+        assert!(index.key_for(&run).is_none());
+    }
+
+    /// An `and` that takes an event stamped before its run's first moves the run's end
+    /// while the run is judged in its slot: it leaves under the end it was filed under.
+    #[test]
+    fn a_run_whose_end_moved_leaves_under_the_one_it_was_filed_under() {
+        let nfa = NfaCompiler::new().compile(&both(on("A"), on("B")));
+        let state = state_of_the_and(&nfa);
+        let mut index = RunIndex::new(&nfa, true).expect("an `and`");
+        let mut run = run_that_has(state, 1);
+        run.event_time_deadline = chrono::DateTime::from_timestamp(100, 0);
+        park(&mut index, run);
+        let mut woken = Vec::new();
+        index.candidates(&ev("B", &[]), |_| false, None, &mut woken);
+        let (Woken::Filed(slot) | Woken::Kept(slot)) = woken[0].1;
+        index.run_mut(slot).event_time_deadline = chrono::DateTime::from_timestamp(50, 0);
+        let run = index.remove(slot);
+        assert_eq!(index.filed[state].ends.len(), 0);
+        park(&mut index, run);
+        assert_eq!(
+            index.first_deadline(),
+            chrono::DateTime::from_timestamp(50, 0)
+        );
+    }
+
+    /// A run that waits before an `and` is woken by the types of its operands.
+    #[test]
+    fn a_step_before_an_and_wakes_its_runs_by_the_types_of_the_operands() {
+        let nfa =
+            NfaCompiler::new().compile(&SasePattern::Seq(vec![on("X"), both(on("A"), on("B"))]));
+        let state = nfa.states[nfa.start_state].transitions[0];
+        for (ty, waits) in [("A", true), ("B", true), ("C", false), ("X", false)] {
+            let mut index = RunIndex::new(&nfa, true).expect("a step before an `and`");
+            park(&mut index, run_after(&nfa, ev("X", &[])));
+            let event = ev(ty, &[]);
+            let filed: Vec<_> = index.filed_states(&event, None).collect();
+            let expected: Vec<_> = waits.then_some((state, 0)).into_iter().collect();
+            assert_eq!(filed, expected, "{ty}");
+            assert_eq!(
+                candidates(&mut index, &event).len(),
+                usize::from(waits),
+                "{ty}"
+            );
+        }
     }
 }
