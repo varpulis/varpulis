@@ -1833,7 +1833,7 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
 fn waits_for_its_step_alone(run: &Run) -> bool {
     !run.invalidated
         && run.pending_negations.is_empty()
-        && !(run.and_state.as_ref()).is_some_and(|and| !and.waiting.is_empty())
+        && (run.and_state.as_ref()).is_none_or(|and| and.waiting.is_empty())
         && run.kleene_capture.is_none()
         && run.or_families.is_empty()
 }
