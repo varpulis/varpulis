@@ -1232,22 +1232,29 @@ fn a_run_of_an_and_takes_what_is_before_an_event_that_is_held_no_more() {
 fn a_run_of_an_and_that_made_room_is_lost_once_its_event_is_held_no_more() {
     for (passed, by_time) in [(false, false), (true, false), (true, true)] {
         let two = engine(vec![and(step("A"), keyed("B", "b", "a"))], WITHIN);
-        let mut host = Host::new(two.with_max_runs(2), true);
+        let two = two.with_partition_by("k".into()).with_max_runs(2);
+        let mut host = Host::new(two, true);
         host.feed(&ev("A", 1, 0, secs(20)));
-        host.feed(&ev("A", 2, 2, secs(21)));
+        host.feed(&ev("A", 2, 0, secs(21)));
         if by_time {
             host.clocks.insert("B".into(), at(secs(22)));
             host.keep();
             host.clocks.remove("B");
+            // The clock of `B` is asked again where it has gone back to.
+            host.feed(&ev("A", 3, 1, secs(23)));
+            host.feed(&ev("B", 4, 1, secs(16)));
         } else if passed {
-            host.feed(&ev("B", 3, 3, secs(22)));
+            host.feed(&ev("B", 4, 1, secs(22)));
         }
-        host.feed(&ev("A", 4, 4, secs(40)));
+        host.feed(&ev("A", 5, 0, secs(40)));
         let before = lost(&host.engine);
-        let given = host.feed(&ev("B", 5, 0, secs(15))).len();
+        let given = host.feed(&ev("B", 6, 0, secs(15)));
         let counted = lost(&host.engine) - before;
-        let expected = if passed { (0, 1) } else { (1, 0) };
-        assert_eq!((given, counted), expected, "{passed}, {by_time}");
+        // The first run has left, and the second is there.
+        let (a, runs) = if passed { (2, 1) } else { (1, 0) };
+        let given: Vec<String> = given.iter().map(by_alias).collect();
+        let expected = [format!("[(\"a\", {a}), (\"b\", 6)] None")];
+        assert_eq!((&given[..], counted), (&expected[..], runs));
     }
 }
 
