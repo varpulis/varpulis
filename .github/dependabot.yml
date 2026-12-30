@@ -8,11 +8,11 @@ updates:
       prefix: "chore(deps):"
     groups:
       rust-patch:
-        update-types: ["version-update:semver-patch"]
+        update-types: ["patch"]
       rust-minor:
-        update-types: ["version-update:semver-minor"]
+        update-types: ["minor"]
       rust-major:
-        update-types: ["version-update:semver-major"]
+        update-types: ["major"]
     ignore:
       # 48 is a long-term release of wasmtime: one version in twelve gets fixes
       # for two years, the others for two months. The next one is 60.
