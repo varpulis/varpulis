@@ -123,13 +123,15 @@ pub struct Arrival {
 }
 
 impl Arrival {
-    /// That of an event that comes behind no other, at this moment: after all that was
-    /// read at its time.
+    /// The place of an event that comes after all that was read at its time.
+    const LAST: u64 = u64::MAX;
+
+    /// That of an event that comes behind no other, at this moment.
     pub fn in_time() -> Self {
         Self {
             now: Timestamp::now(),
             late: Duration::ZERO,
-            place: u64::MAX,
+            place: Self::LAST,
         }
     }
 }
@@ -574,7 +576,7 @@ impl Run {
         };
         run.starts(semantics, event.timestamp, within);
         let now = run.started_at;
-        let place = 0;
+        let place = Arrival::LAST;
         run.anchor_again(event, alias, Arrival { now, late, place });
         *self = run;
     }
