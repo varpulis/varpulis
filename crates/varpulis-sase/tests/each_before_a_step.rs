@@ -697,6 +697,46 @@ fn at_the_bound_a_copy_ends_no_wait() {
     }
 }
 
+/// Under `.latest()` at the bound, the run that the event was taken by makes no room for its
+/// own copy, though its end has passed: the copy takes its place, and the later events of
+/// the step are counted as lost.
+#[test]
+fn at_the_bound_under_latest_the_run_is_spared_for_its_copy() {
+    let steps = vec![on("A"), each(on("B")), P::not(on("C"))];
+    let pattern = P::within(P::seq(steps), Duration::from_secs(20));
+    for (which, engine) in engines(&pattern) {
+        let mut engine = Lagging::new(engine.with_max_runs(1).with_latest());
+        for event in events("E1@101 A1@78 B1@90") {
+            let given = engine.give(event);
+            assert!(given.is_empty(), "{which}: {given:?}");
+        }
+        let stats = engine.engine.extended_stats();
+        let counted = (stats.total_runs_created, stats.total_runs_dropped);
+        assert_eq!(counted, (1, 1), "{which}");
+    }
+}
+
+/// At the bound, an alternative of an `or` finds its place as a start does, not as the copy
+/// of a step after `each`: a run past its end that nothing awaits makes room, and nothing is
+/// counted as lost.
+#[test]
+fn at_the_bound_an_alternative_finds_its_place_as_a_start_does() {
+    let first = P::seq(vec![on("B"), on("C")]);
+    let other = P::seq(vec![on("D"), on("E")]);
+    let steps = vec![on("A"), P::or(first, other), on("F")];
+    let pattern = P::within(P::seq(steps), Duration::from_secs(20));
+    for (which, engine) in engines(&pattern) {
+        let mut engine = Lagging::new(engine.with_max_runs(1));
+        for event in events("A1@72 C1@100 D1@76") {
+            let given = engine.give(event);
+            assert!(given.is_empty(), "{which}: {given:?}");
+        }
+        let stats = engine.engine.extended_stats();
+        let counted = (stats.total_runs_created, stats.total_runs_dropped);
+        assert_eq!(counted, (2, 0), "{which}");
+    }
+}
+
 /// Under `.latest()`, of the matches that one event completes, that of the run that began
 /// last, and of its copies the one made last.
 #[test]
