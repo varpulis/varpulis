@@ -79,8 +79,8 @@ journalctl -f -o json | varpulis run -p ssh.vpl --event-type Journal
 ```
 
 A line is one event, a JSON object ([JSON lines](#json-lines)). One that holds
-no event is left out, the next one is read, and stderr has its number and the
-reason.
+no event, or one of more than 8 MiB, is left out, the next one is read, and
+stderr has its number and the reason.
 
 | Option | What it does | Without it |
 |--------|--------------|------------|
@@ -100,9 +100,18 @@ many seconds, or an event of the slower one can come after what waited for it
 has closed.
 
 Stderr has what `simulate` says there, and each minute the loss counters that
-have moved. The command ends well when its input ends, and on Ctrl-C or a
-SIGTERM. It fails when the program does not load, when its state is refused,
-and when nobody reads what it prints any more.
+have moved; a stderr that nobody reads stops nothing. The command ends well
+when its input ends, and on Ctrl-C or a SIGTERM.
+
+A slow reader of the results holds the command, which reads on once they are
+taken. At a stop, the events already read from the input are taken first, and
+the reader has five seconds for what is left. What is still in the pipe that
+feeds the command is gone with it: to lose nothing, stop the source first, and
+the command ends by itself.
+
+It fails when the program does not load, when its state is refused, and when
+nobody reads what it prints any more; its state is written then too, and the
+results nobody took are lost.
 
 ### The state of a run
 
@@ -115,9 +124,9 @@ tail -n 0 -F /var/log/app.jsonl | varpulis run -p lateral.vpl --state lateral.st
 
 The state is written when the command stops, and every five seconds while
 events come. A command that is killed goes on from the last one written. What
-it read after that is not in it, and an input that is a pipe is not read
-again: where no event may be missed, the program runs in a host whose input
-keeps its place, as Vejas does.
+it read since is not in it, and a result given since can come again. An input
+that is a pipe is not read again: where no event may be missed, the program
+runs in a host whose input keeps its place, as Vejas does.
 
 Without `--state`, the end of the input is the end of the program: windows
 close with what they hold, as at the end of a file.
@@ -125,8 +134,12 @@ close with what they hold, as at the end of a file.
 The file goes with the program. A condition, an `.emit()` or another stream can
 change between two runs. A state that has no place in the changed program is
 refused, the command does not start, and the file stays as it is. It holds
-events: its owner alone can read it. Two commands do not share one, and a file
-of the same name ending with `.lock` says that one is at work.
+events: its owner alone can read it.
+
+Two files of the command's own stand beside it: `<file>.new`, where the state
+is written before it takes the place of the file, and `<file>.lock`, which says
+that a command is at work. Two commands do not share a state. Where `<file>` is
+a link, the link stays, and these two files are beside the file it leads to.
 
 ## Event files
 
