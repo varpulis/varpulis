@@ -398,33 +398,316 @@ fn an_input_that_ends_gives_what_a_file_gives() {
     assert!(said.contains("200 events in"), "{said}");
 }
 
-/// Whoever reads the alerts is gone: the command says so and stops, and its
-/// state is that of before the alert that nobody read.
+/// The command with `args`, its three streams in the hands of the test, and
+/// killed at the end of it.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Running {
+    fn start(dir: &Dir, args: &[&str], input: Stdio) -> Self {
+        let child = dir
+            .command(&["run", "-p", "p.vpl"])
+            .args(args)
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+
+    /// Wait for the command to end, for no longer than `limit`.
+    fn ends_within(&mut self, limit: Duration) -> std::process::ExitStatus {
+        let began = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(began.elapsed() < limit, "it goes on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn said(&mut self) -> String {
+        let mut said = String::new();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        said
+    }
+}
+
+/// The alerts that come from the run that goes on from the state `s`, for
+/// these lines.
+fn next_run(dir: &Dir, lines: &[&str]) -> Vec<Value> {
+    let mut live = dir.run(&["--state", "s"]);
+    for line in lines {
+        live.send(line);
+    }
+    live.end().0.iter().map(emitted).collect()
+}
+
+/// A `ServiceStart` on `host`, and an `SmbConnect` from `from` to `target`.
+fn start_on(host: &str) -> String {
+    format!(r#"{{"event_type": "ServiceStart", "host": "{host}"}}"#)
+}
+
+fn connect(from: &str, target: &str) -> String {
+    format!(r#"{{"event_type": "SmbConnect", "host": "{from}", "target": "{target}"}}"#)
+}
+
+/// Whoever reads the alerts is gone: the command says so and stops. Its state
+/// is written: what was open goes on.
 #[test]
-fn a_command_that_nobody_reads_stops() {
+fn a_command_whose_reader_leaves_keeps_what_is_open() {
     let dir = Dir::new("gone", LATERAL);
-    let mut first = dir.run(&["--state", "s"]);
-    first.send(CONNECT);
-    first.end();
-    let mut child = dir
-        .command(&["run", "-p", "p.vpl", "--state", "s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    let mut input = child.stdin.take().unwrap();
-    writeln!(input, "{START}").unwrap();
-    let output = child.wait_with_output().unwrap();
-    drop(input);
-    let said = String::from_utf8(output.stderr).unwrap();
+    let mut command = Running::start(
+        &dir,
+        &["--state", "s", "--save-every", "100000"],
+        Stdio::piped(),
+    );
+    let mut input = command.0.stdin.take().unwrap();
+    writeln!(input, "{CONNECT}").unwrap();
+    writeln!(input, "{}", connect("ws-2", "srv-1")).unwrap();
+    writeln!(input, "{}", start_on("srv-1")).unwrap();
+    let mut out = BufReader::new(command.0.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert!(first.contains("ws-2"), "{first}");
+    drop(out);
+    writeln!(input, "{}", connect("ws-3", "srv-2")).unwrap();
+    writeln!(input, "{}", start_on("srv-2")).unwrap();
+    let status = command.ends_within(SOON);
+    let said = command.said();
     assert!(
-        !output.status.success() && said.contains("standard output"),
+        !status.success() && said.contains("standard output"),
         "{said}"
     );
-    let mut again = dir.run(&["--state", "s"]);
-    again.send(START);
-    assert_eq!(again.alert()["from"], "ws-1", "it is given to who reads");
-    again.end();
+    assert_eq!(
+        next_run(&dir, &[START]),
+        [json!({"host": "srv-9", "from": "ws-1"})]
+    );
+}
+
+/// A reader that takes nothing does not hold a stop: the command ends, says
+/// that the last results were not read, and writes its state.
+#[cfg(unix)]
+#[test]
+fn a_reader_that_takes_nothing_does_not_hold_a_stop() {
+    let dir = Dir::new(
+        "full",
+        &format!("{LATERAL}\nstream Echo = Noise\n    .emit(text: text)\n"),
+    );
+    let mut command = Running::start(
+        &dir,
+        &["--state", "s", "--save-every", "100000"],
+        Stdio::piped(),
+    );
+    let mut input = command.0.stdin.take().unwrap();
+    // More results than a pipe holds.
+    let writer = std::thread::spawn(move || {
+        writeln!(input, "{CONNECT}").unwrap();
+        let text = "x".repeat(1000);
+        for _ in 0..200 {
+            writeln!(input, r#"{{"event_type": "Noise", "text": "{text}"}}"#).unwrap();
+        }
+        input
+    });
+    until(|| dir.0.join("s").exists());
+    std::thread::sleep(Duration::from_secs(1));
+    let sent = Command::new("kill")
+        .args(["-TERM", &command.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = command.ends_within(Duration::from_secs(8));
+    let said = command.said();
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("standard output: nobody read the last results"),
+        "{said}"
+    );
+    drop(writer.join().unwrap());
+    assert_eq!(
+        next_run(&dir, &[START]),
+        [json!({"host": "srv-9", "from": "ws-1"})]
+    );
+}
+
+/// A stop takes what was read of the input: the events said to be in are the
+/// lines before the place the command read to.
+#[cfg(unix)]
+#[test]
+fn a_stop_takes_what_was_read() {
+    use std::fmt::Write as _;
+    use std::io::Seek as _;
+
+    let dir = Dir::new("taken", "stream Seen = Tick\n    .emit(n: n)\n");
+    let mut events = String::new();
+    for n in 0.. {
+        let pad = "x".repeat(60);
+        writeln!(
+            events,
+            r#"{{"event_type": "Tick", "n": {n}, "pad": "{pad}"}}"#
+        )
+        .unwrap();
+        if events.len() > 5 << 20 {
+            break;
+        }
+    }
+    dir.write("e.jsonl", &events);
+    let mut file = std::fs::File::open(dir.0.join("e.jsonl")).unwrap();
+    // The command and the test have one place in the file.
+    let mut command = Running::start(&dir, &[], Stdio::from(file.try_clone().unwrap()));
+    // Nobody reads its results yet: it reads ahead of the program, then waits.
+    let began = Instant::now();
+    let (mut at, mut still) = (0, 0);
+    while still < 25 {
+        assert!(began.elapsed() < SOON, "it does not wait");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = file.stream_position().unwrap();
+        still = if now == at && now > 0 { still + 1 } else { 0 };
+        at = now;
+    }
+    let sent = Command::new("kill")
+        .args(["-TERM", &command.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let mut out = command.0.stdout.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        out.read_to_string(&mut text).unwrap();
+        text
+    });
+    let said = command.said();
+    assert!(command.ends_within(SOON).success(), "{said}");
+    let at = usize::try_from(file.stream_position().unwrap()).unwrap();
+    assert!(at < events.len(), "it stops midway: {at}");
+    let whole = events.as_bytes()[..at]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count();
+    assert!(
+        said.contains(&format!("{whole} events in")),
+        "{whole}: {said}"
+    );
+    assert_eq!(out.join().unwrap().lines().count(), whole);
+}
+
+/// Lines that hold no event, however often they come, tell no time: an absence
+/// is raised while they do.
+#[test]
+fn lines_that_hold_no_event_do_not_hold_the_time() {
+    let dir = Dir::new(
+        "blank",
+        "pattern Unpaid = Order as o -> NOT Payment where order == o.id within 1s\n\
+         stream Late = Unpaid\n    .emit(id: o.id)\n",
+    );
+    let mut live = dir.run(&["--idle", "1"]);
+    let began = Instant::now();
+    live.send(r#"{"event_type": "Order", "id": 7}"#);
+    let alert = loop {
+        live.send("");
+        live.send("not an event");
+        if let Ok(alert) = live.alerts.recv_timeout(Duration::from_millis(50)) {
+            break alert;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(15),
+            "it does not come"
+        );
+    };
+    assert_eq!(emitted(&alert), json!({"id": 7}));
+    live.end();
+}
+
+/// Stderr that nobody reads stops nothing: the command reads on and writes its
+/// state.
+#[test]
+fn a_stderr_that_nobody_reads_stops_nothing() {
+    let dir = Dir::new(
+        "stderr",
+        &format!(
+            "{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host)\n    .log(\"seen\")\n"
+        ),
+    );
+    let mut command = Running::start(&dir, &["--state", "s"], Stdio::piped());
+    drop(command.0.stderr.take());
+    let mut input = command.0.stdin.take().unwrap();
+    writeln!(input, "not an event").unwrap();
+    writeln!(input, "{CONNECT}").unwrap();
+    drop(input);
+    assert!(command.ends_within(SOON).success());
+    assert_eq!(
+        next_run(&dir, &[START]),
+        [json!({"host": "srv-9", "from": "ws-1"})]
+    );
+}
+
+/// A state named through a link is that of the file: the link stays one, and a
+/// second command through the file is refused.
+#[cfg(unix)]
+#[test]
+fn a_state_named_through_a_link_is_that_of_the_file() {
+    let dir = Dir::new("link", LATERAL);
+    std::fs::create_dir(dir.0.join("kept")).unwrap();
+    let mut live = dir.run(&["--state", "kept/s"]);
+    live.send(CONNECT);
+    live.end();
+    std::os::unix::fs::symlink("kept/s", dir.0.join("s")).unwrap();
+
+    let mut first = dir.run(&["--state", "s"]);
+    first.send(&connect("ws-2", "srv-1"));
+    first.send(&start_on("srv-1"));
+    first.alert();
+    let mut second = dir.run(&["--state", "kept/s"]);
+    drop(second.input.take());
+    let (ok, _, said) = second.outcome();
+    assert!(!ok && said.contains("another `varpulis run`"), "{said}");
+    first.end();
+    let link = std::fs::symlink_metadata(dir.0.join("s")).unwrap();
+    assert!(link.file_type().is_symlink());
+    let mut live = dir.run(&["--state", "kept/s"]);
+    live.send(START);
+    assert_eq!(live.alert()["from"], "ws-1");
+    live.end();
+}
+
+/// A line of 8 MiB is read; one of a byte more is left out.
+#[test]
+fn a_line_of_more_than_8_mib_is_left_out() {
+    let dir = Dir::new("long", LATERAL);
+    let line = |target: &str, length: usize| {
+        let head = format!(
+            r#"{{"event_type": "SmbConnect", "host": "ws-{target}", "target": "{target}", "pad": ""#
+        );
+        let pad = "x".repeat(length - head.len() - 2);
+        format!("{head}{pad}\"}}")
+    };
+    let mut live = dir.run(&[]);
+    for (target, length) in [("a", 8 << 20), ("b", (8 << 20) + 1)] {
+        let line = line(target, length);
+        assert_eq!(line.len(), length);
+        live.send(&line);
+    }
+    live.send(&start_on("b"));
+    live.send(&start_on("a"));
+    assert_eq!(live.alert()["from"], "ws-a");
+    let (rest, said) = live.end();
+    assert_eq!(rest, [Value::Null; 0]);
+    assert!(
+        said.contains("line 2 is left out: it is longer than 8 MiB"),
+        "{said}"
+    );
+    assert!(said.contains("lines_left_out: 1 ("), "{said}");
 }
