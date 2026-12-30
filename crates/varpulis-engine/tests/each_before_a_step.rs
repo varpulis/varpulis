@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{check_refused, results, warnings};
+use common::{check_refused, refused, results, warnings};
 use serde_json::json;
 use varpulis_engine::{Emit, LossCounters, Program};
 use varpulis_runtime::persistence::EngineCheckpoint;
@@ -336,8 +336,47 @@ fn each_is_refused_where_a_step_takes_no_event_after_another() {
                 "remove one of the two",
             ],
         ),
+        (
+            written("-> each B -> each all C"),
+            "2:15",
+            ["`each` and `all` on `C`", "keep one: with `each C`"],
+        ),
     ] {
         check_refused(&program, place, "E095", &says);
+    }
+    // What the parser refuses: a group, a second word, an absence among a stream's steps.
+    let group = [
+        "`each` stands before one event, not before a group",
+        "write it before an event: `A -> each B -> C` for a sequence, and one pattern for each \
+         event of an `or`, `A -> each B` and `A -> each C`",
+    ];
+    let twice = [
+        "`each` is written once before a step",
+        "remove one: in `A -> each B`, every B that follows continues the match",
+    ];
+    for (program, line, column, [message, hint]) in [
+        (named("A as a -> each (B or C)"), 1, 23, group),
+        (named("A as a -> each (B -> C)"), 1, 23, group),
+        (named("A as a -> each each B"), 1, 28, twice),
+        (written("-> each (B or C)"), 2, 8, group),
+        (written("-> each (B -> C)"), 2, 8, group),
+        (written("-> each each B"), 2, 13, twice),
+        (
+            written("-> each NOT B -> C"),
+            2,
+            8,
+            [
+                "`each` on `NOT B`",
+                "an absence takes no event, and a stream writes it `.not(B)` after its steps: \
+                 write `each` before a step that takes an event (`A -> each C`)",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            refused(&program),
+            format!("VPL does not parse: Line {line}, column {column}: {message}\n  hint: {hint}"),
+            "{program}"
+        );
     }
     for program in [
         named("A as a -> each B"),
@@ -349,6 +388,8 @@ fn each_is_refused_where_a_step_takes_no_event_after_another() {
         written("-> each B -> all C as c -> each D"),
         written("-> each B\n    .stam()\n    .longest()"),
         written("-> each B\n    .latest()\n    .not(C)"),
+        written("-> each C\n    .not(B)"),
+        written("-> each B -> C"),
     ] {
         Program::check(&program).unwrap_or_else(|e| panic!("{program}\n{e}"));
     }

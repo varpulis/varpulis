@@ -10,6 +10,7 @@ use pest_derive::Parser;
 use varpulis_core::ast::{EmissionMode as AstEmissionMode, *};
 use varpulis_core::span::{Span, Spanned};
 use varpulis_core::types::Type;
+use varpulis_core::validate::each;
 
 use crate::error::{ParseError, ParseResult};
 use crate::expand::{expand, first_line_across_a_loop};
@@ -1063,6 +1064,9 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
         pest::error::InputLocation::Pos(p) => p,
         pest::error::InputLocation::Span((s, _)) => s,
     };
+    if let Some(error) = each_before_no_event(text, position) {
+        return error;
+    }
 
     // Extract line/column from pest error
     let (line, column) = match e.line_col {
@@ -1133,6 +1137,57 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
         message,
         hint,
     }
+}
+
+/// The refusal of the word `each` where the grammar stops on `text`, at `position`, for
+/// what the word stands before: a group, `A -> each (B or C)`, or an absence among the
+/// steps of a stream, which have no `NOT`.
+fn each_before_no_event(text: &str, position: usize) -> Option<ParseError> {
+    let code = code_only(text);
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let last_word = |text: &str| text.trim_end_matches(is_name).len();
+    // The words of the step, back from there to the first.
+    let mut first = position;
+    let before = loop {
+        let before = code[..first].trim_end();
+        let word = last_word(before);
+        if !matches!(&before[word..], "each" | "all" | "NOT") {
+            break before;
+        }
+        first = word;
+    };
+    // Then all of them, and what they stand before.
+    let (mut each, mut absent) = (None, false);
+    let mut rest = code[first..].trim_start();
+    let name = loop {
+        let next = rest.trim_start_matches(is_name);
+        match &rest[..rest.len() - next.len()] {
+            "each" => each = each.or(Some(code.len() - rest.len())),
+            "NOT" => absent = true,
+            "all" => {}
+            name => break name,
+        }
+        rest = next.trim_start();
+    };
+    let at = each?;
+    // What a step follows, behind the parentheses of its group or of a `.not()`.
+    let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    let after =
+        before.ends_with("->") || matches!(&before[last_word(before)..], "or" | "and" | "not");
+    if rest.starts_with('(') {
+        let (why, write) = if after {
+            (each::BEFORE_A_GROUP, each::BEFORE_AN_EVENT)
+        } else if before.ends_with('=') {
+            (each::BEFORE_THE_FIRST, each::AFTER_A_STEP)
+        } else {
+            return None;
+        };
+        return Some(each_refused(at, why, write));
+    }
+    (after && absent && !name.is_empty()).then(|| {
+        let (why, write) = each::before_an_absence_in_a_stream(name);
+        each_refused(at, &why, &write)
+    })
 }
 
 /// The word that the last line of code in `text` opens a block with.
@@ -1823,7 +1878,7 @@ fn followed_by(steps: Vec<SasePatternExpr>) -> SasePatternExpr {
 }
 
 /// One arrow item: `[all | each | NOT] EventType[.increasing(f)] [where filter] [as alias]`.
-/// The checker says which of the words can stand together.
+/// The checker says which of the words can stand together, and `each` stands once.
 fn parse_pattern_arrow_item(
     item_pair: pest::iterators::Pair<Rule>,
 ) -> ParseResult<SasePatternItem> {
@@ -1839,7 +1894,7 @@ fn parse_pattern_arrow_item(
     for p in item_inner.by_ref() {
         match p.as_rule() {
             Rule::match_all_keyword => match_all = true,
-            Rule::each_keyword => each = true,
+            Rule::each_keyword => read_each(&mut each, &p)?,
             Rule::sase_not_keyword => negated = true,
             Rule::identifier if event_type.is_empty() => {
                 event_type = p.as_str().to_string();
@@ -1987,12 +2042,32 @@ fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamS
 /// `each` before the first event of a stream, at `source`. The checker refuses it so
 /// before the first step of a named pattern (E095).
 fn each_before_the_first(source: &pest::iterators::Pair<Rule>) -> ParseError {
+    let at = source_span(source).start;
+    each_refused(at, each::BEFORE_THE_FIRST, each::AFTER_A_STEP)
+}
+
+/// Reads one word `each` before a step, whose tree says whether it has it: a second one
+/// says nothing.
+fn read_each(has_it: &mut bool, word: &pest::iterators::Pair<Rule>) -> ParseResult<()> {
+    if std::mem::replace(has_it, true) {
+        return Err(each_refused(
+            source_span(word).start,
+            each::TWICE,
+            each::ONCE,
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal of the word `each` at `position`. The line and the column are for whoever
+/// has the source.
+fn each_refused(position: usize, why: &str, write: &str) -> ParseError {
     ParseError::Located {
         line: 0,
         column: 0,
-        position: source_span(source).start,
-        message: varpulis_core::validate::each::BEFORE_THE_FIRST.to_string(),
-        hint: Some(varpulis_core::validate::each::AFTER_A_STEP.to_string()),
+        position,
+        message: why.to_string(),
+        hint: Some(write.to_string()),
     }
 }
 
@@ -2341,9 +2416,10 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
         }
         Rule::not_op => {
             let mut inner = pair.into_inner().peekable();
-            let each = inner
-                .next_if(|p| p.as_rule() == Rule::each_keyword)
-                .is_some();
+            let mut each = false;
+            while let Some(word) = inner.next_if(|p| p.as_rule() == Rule::each_keyword) {
+                read_each(&mut each, &word)?;
+            }
             let event_type = inner.expect_next("event type")?.as_str().to_string();
             let filter = inner.next().map(parse_expr).transpose()?;
             Ok(StreamOp::Not(FollowedByClause {
@@ -2628,7 +2704,7 @@ fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stream
         inner.next_if(|p| matches!(p.as_rule(), Rule::match_all_keyword | Rule::each_keyword))
     {
         match word.as_rule() {
-            Rule::each_keyword => each = true,
+            Rule::each_keyword => read_each(&mut each, &word)?,
             _ => match_all = true,
         }
     }

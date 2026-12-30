@@ -129,9 +129,9 @@ full_join_source = { "full_join" ~ "(" ~ join_clause_list ~ ")" }
 sequence_source = { "sequence" ~ "(" ~ sequence_decl ~ ")" }
 timer_source = { "timer" ~ "(" ~ timer_args ~ ")" }
 timer_args = { expr ~ ("," ~ named_arg)? }
-all_source = { &kw_all ~ "all" ~ each_keyword? ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
+all_source = { &kw_all ~ "all" ~ each_keyword* ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
 // Read to be refused: the first event of a stream follows none.
-each_source = { each_keyword ~ (all_source | filtered_source | aliased_source | identifier) }
+each_source = { each_keyword+ ~ (all_source | filtered_source | aliased_source | identifier) }
 filtered_source = { identifier ~ &kw_where ~ "where" ~ filter_expr ~ (&kw_as ~ "as" ~ identifier)? }
 aliased_source = { identifier ~ &kw_as ~ "as" ~ identifier }
 
@@ -193,11 +193,12 @@ latest_op = { "latest" ~ "(" ~ ")" }
 
 // followed_by: use filter_expr for filter (stops before stream ops), 'as identifier' handled at end
 match_all_keyword = { &kw_all ~ "all" }
-followed_by_op = { "->" ~ each_keyword? ~ match_all_keyword? ~ each_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
+followed_by_op = { "->" ~ each_keyword* ~ match_all_keyword? ~ each_keyword* ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
 
 // `each` before a step: every event that the step takes continues the match, where a
 // step takes the first alone. The checker says where the word can stand, so it is read
-// beside `all` and `NOT` too.
+// beside `all` and `NOT` too. Written more than once before a step, it is read to be
+// refused.
 //
 // An event type may have that name. It is the type where what comes next is what can
 // follow one: its condition, its alias, the end of the pattern, another statement.
@@ -324,7 +325,7 @@ on_error_op = { "on_error" ~ "(" ~ expr ~ ")" }
 collect_op = { "collect" ~ "(" ~ ")" }
 on_op = { "on" ~ "(" ~ expr ~ ")" }
 within_op = { "within" ~ "(" ~ expr ~ ")" }
-not_op = { "not" ~ "(" ~ each_keyword? ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
+not_op = { "not" ~ "(" ~ each_keyword* ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
 fork_op = { "fork" ~ "(" ~ fork_path_list ~ ")" }
 any_op = { "any" ~ "(" ~ integer? ~ ")" }
 all_op = { "all" ~ "(" ~ ")" }
@@ -423,8 +424,8 @@ pattern_atom = { "(" ~ pattern_arrow_expr ~ ")" | pattern_arrow_item }
 pattern_and_keyword = @{ "and" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_or_keyword = @{ "or" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_arrow_item = {
-    each_keyword? ~ match_all_keyword? ~ each_keyword? ~
-    sase_not_keyword? ~ each_keyword? ~ identifier ~
+    each_keyword* ~ match_all_keyword? ~ each_keyword* ~
+    sase_not_keyword? ~ each_keyword* ~ identifier ~
     monotonic_op? ~ sase_where_clause? ~ sase_alias_clause?
 }
 

@@ -16,6 +16,34 @@ pub const BEFORE_THE_FIRST: &str =
 pub const AFTER_A_STEP: &str =
     "remove it, or write it before a step that follows another: in `A -> each B`, every B \
      that follows continues the match";
+/// `each` before a group of steps, `A -> each (B or C)`: the parser says that too, and
+/// what follows.
+pub const BEFORE_A_GROUP: &str = "`each` stands before one event, not before a group";
+/// What to write.
+pub const BEFORE_AN_EVENT: &str =
+    "write it before an event: `A -> each B -> C` for a sequence, and one pattern for each \
+     event of an `or`, `A -> each B` and `A -> each C`";
+/// `each each`, before a type of another name.
+pub const TWICE: &str = "`each` is written once before a step";
+/// What to write.
+pub const ONCE: &str = "remove one: in `A -> each B`, every B that follows continues the match";
+
+/// `each` before the absence of `name` among the steps of a stream, which has none there:
+/// why it is refused and what to write. The parser says that.
+pub fn before_an_absence_in_a_stream(name: &str) -> (String, String) {
+    (
+        on_an_absence(name),
+        format!(
+            "an absence takes no event, and a stream writes it `.not({name})` after its steps: \
+             write `each` before a step that takes an event (`A -> each C`)"
+        ),
+    )
+}
+
+/// `each` on `NOT name`.
+fn on_an_absence(name: &str) -> String {
+    format!("`each` on `NOT {name}`")
+}
 
 /// Where an item of a named pattern stands, for the word `each` before it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,7 +122,7 @@ fn check_items(v: &mut Validator, expr: &SasePatternExpr, span: Span, place: Pla
 fn beside(name: &str, absent: bool, closure: Option<bool>) -> Option<(String, String)> {
     if absent {
         return Some((
-            format!("`each` on `NOT {name}`"),
+            on_an_absence(name),
             format!(
                 "an absence takes no event: remove `each`, or write it before the step after \
                  the absence (`A -> NOT {name} -> each C`)"

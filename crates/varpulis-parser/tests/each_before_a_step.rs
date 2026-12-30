@@ -367,6 +367,132 @@ fn the_word_is_refused_before_the_first_event() {
     );
 }
 
+/// The word goes before one event, once: the parser refuses it before a group, before an
+/// absence among the steps of a stream, and a second time. It says so where the word
+/// stands, and what to write.
+#[test]
+fn the_word_is_refused_before_what_is_not_one_event() {
+    let group = (
+        "`each` stands before one event, not before a group",
+        "write it before an event: `A -> each B -> C` for a sequence, and one pattern for each \
+         event of an `or`, `A -> each B` and `A -> each C`",
+    );
+    let twice = (
+        "`each` is written once before a step",
+        "remove one: in `A -> each B`, every B that follows continues the match",
+    );
+    let first = (
+        "`each` before the first event: every one starts a match already",
+        "remove it, or write it before a step that follows another: in `A -> each B`, every B \
+         that follows continues the match",
+    );
+    let absence = (
+        "`each` on `NOT B`",
+        "an absence takes no event, and a stream writes it `.not(B)` after its steps: write \
+         `each` before a step that takes an event (`A -> each C`)",
+    );
+    // `^` marks the place, and goes.
+    let (stream, pattern) = ("stream S = A as a -> ", "pattern P = A -> ");
+    let both = [
+        ("^each (B or C)", group),
+        ("^each (B -> C)", group),
+        ("^each (B -> C) -> D", group),
+        ("^each (B and C)", group),
+        ("^each(B)", group),
+        ("^each # every one\n    (B or C)", group),
+        ("^each /* ( */ (B or C)", group),
+        ("^each each (B or C)", group),
+        ("^each all (B or C)", group),
+        ("all ^each (B or C)", group),
+        ("D -> all E as e -> ^each (B or C)", group),
+        ("D where x > 1 as d -> ^each (B or C)", group),
+        ("each ^each B", twice),
+        ("each ^each B as b -> C", twice),
+        ("each ^each each B", twice),
+        ("each ^each each each each B", twice),
+        ("each all ^each B", twice),
+        ("all each ^each B", twice),
+        ("each\n    ^each B", twice),
+        ("each ^each each", twice),
+        ("each B -> each ^each C", twice),
+    ];
+    let both = both.iter().flat_map(|&(steps, says)| {
+        [stream, pattern].map(|start| (format!("{start}{steps}"), says))
+    });
+    let one = [
+        (stream, "^each NOT B -> C", absence),
+        (stream, "NOT ^each B -> C", absence),
+        (stream, "C -> ^each all NOT B", absence),
+        (stream, "C\n    .not(^each (B or C))", group),
+        (stream, "C\n    .not(each ^each B)", twice),
+        (pattern, "each NOT ^each B -> C", twice),
+        (pattern, "NOT ^each (B or C) -> D", group),
+        (pattern, "(^each (B or C)) -> D", group),
+        (pattern, "(D -> ^each (B or C)) or E", group),
+        (pattern, "D or ^each (B or C)", group),
+        (pattern, "D and ^each (B or C)", group),
+        (pattern, "(D or each ^each B)", twice),
+        ("stream S = ", "^each (A or B)", first),
+        ("stream S = ", "^each each A as a -> B", first),
+        ("stream S = ", "all ^each (A or B) as a -> B", first),
+        ("pattern P = ", "^each (A or B) -> C", first),
+        ("pattern P = ", "(^each (A or B)) -> C", first),
+        ("pattern P = ", "each ^each A -> B", twice),
+    ];
+    let one = one.map(|(start, steps, says)| (format!("{start}{steps}"), says));
+    for (marked, (message, hint)) in both.chain(one) {
+        let at = marked.find('^').expect("a place");
+        let vpl = format!("event A:\n    x: int\n\n{}\n", marked.replace('^', ""));
+        let Err(ParseError::Located {
+            line,
+            column,
+            message: said,
+            hint: write,
+            ..
+        }) = parse(&vpl)
+        else {
+            panic!("{vpl}");
+        };
+        let (above, start) = marked[..at]
+            .rsplit_once('\n')
+            .unwrap_or(("", &marked[..at]));
+        let lines = above.matches('\n').count() + usize::from(at > start.len());
+        assert_eq!((line, column), (4 + lines, start.len() + 1), "{vpl}{said}");
+        assert_eq!(
+            (said.as_str(), write.as_deref()),
+            (message, Some(hint)),
+            "{vpl}"
+        );
+    }
+}
+
+/// Where the grammar stops for something else than the word, or for a type that has its
+/// name, it says what it expected.
+#[test]
+fn another_mistake_is_not_the_word_s() {
+    for vpl in [
+        "stream S = A as a -> (B or C)\n",
+        "stream S = A as a -> NOT B -> C\n",
+        "stream S = A as a -> all (B or C)\n",
+        "stream S = A as a -> each B (C)\n",
+        "stream S = A as a -> each B -> (C or D)\n",
+        "stream S = A as a -> each B -> NOT C -> D\n",
+        "pattern P = A -> each B -> all (C or D)\n",
+        "pattern P = A -> each B)\n",
+        "event each (x: int)\n",
+        "stream S = each )\n",
+        "stream S = A as a -> each )\n",
+        "stream S = A as a -> NOT each )\n",
+        "pattern P = A -> (B or each -> )\n",
+        "stream S = merge(A, B) each (C)\n",
+    ] {
+        let Err(ParseError::Located { message, .. }) = parse(vpl) else {
+            panic!("{vpl}");
+        };
+        assert!(!message.contains("`each`"), "{vpl}{message}");
+    }
+}
+
 /// A program is printed, and read back, with the word where it stands, and without a
 /// mention of it where it does not.
 #[test]
