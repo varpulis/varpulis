@@ -28,7 +28,7 @@ use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::fingerprint::Fingerprints;
 use super::fits::{Held, Paths, Stands};
 use super::interval_tree::Slot;
-use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, PART};
+use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, RoomFor, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
@@ -131,10 +131,6 @@ pub struct SaseEngine {
     /// time the clock ends runs. No deadline before it was passed then;
     /// `None` when none was.
     behind_from: Option<DateTime<Utc>>,
-    /// While copies look for a place at the run cap ([`Self::admit_copies`]), the numbers
-    /// of the runs that they were made from, and theirs: the event at hand shows that what
-    /// these wait for comes, however late, and none of them makes room. Empty else.
-    taken: FxHashSet<u64>,
     /// Maximum out-of-orderness tolerance for watermark generation
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
@@ -242,6 +238,9 @@ pub struct SaseEngine {
     /// How many times a base moved without opening a run.
     #[cfg(test)]
     pub(crate) bases_moved: u64,
+    /// How many times a copy that found no free place had the open runs looked over.
+    #[cfg(test)]
+    looks_for_room: u64,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -1436,7 +1435,6 @@ impl SaseEngine {
             clock: Clock::Own,
             watermark: None,
             behind_from: None,
-            taken: FxHashSet::default(),
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
             held_at_restore: None,
@@ -1473,6 +1471,8 @@ impl SaseEngine {
             fingerprints,
             #[cfg(test)]
             bases_moved: 0,
+            #[cfg(test)]
+            looks_for_room: 0,
         };
         engine.let_each_wait();
         engine
@@ -2673,7 +2673,7 @@ impl SaseEngine {
         }
         self.look_near_the_bound(self.kept.len());
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
-            self.make_room_among_the_kept(clocks);
+            self.make_room_among_the_kept(RoomFor::Start, clocks);
             if self.kept.len() > self.max_runs {
                 let cut = self.kept.cut(self.max_runs);
                 self.total_runs_dropped += cut.len() as u64;
@@ -4337,9 +4337,10 @@ impl SaseEngine {
         }
     }
 
-    /// Whether there is room for one more run, in the partition `key` or in
+    /// Whether there is room for one more run, `what_comes`, in the partition `key` or in
     /// the pattern without one, where the cap was reached: runs past their
-    /// end make it, but for those that are awaited ([`Steps::awaited_from`]).
+    /// end make it, but for those that are awaited ([`Steps::awaited_from`]), and for a
+    /// copy those that are over alone ([`RoomFor`]).
     /// Those are the kept ones, in a pattern whose cap they are under too; and
     /// in one that time completes, whose clock can be far behind the latest
     /// time read, those that wait for a step and that this time has passed,
@@ -4350,6 +4351,7 @@ impl SaseEngine {
     #[cold]
     fn make_room(
         &mut self,
+        what_comes: RoomFor,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
@@ -4369,8 +4371,8 @@ impl SaseEngine {
                 return true;
             }
             let made = self.end_late_waits(key, completed)
-                || (kept > 0 && self.make_room_among_the_kept(clocks))
-                || self.make_room_among_the_passed(key, clocks)
+                || (kept > 0 && self.make_room_among_the_kept(what_comes, clocks))
+                || self.make_room_among_the_passed(what_comes, key, clocks)
                 || (self.latest && self.make_room_among_the_first(key));
             if !made {
                 return false;
@@ -4378,18 +4380,17 @@ impl SaseEngine {
         }
     }
 
-    /// Make room among the runs kept past their end ([`KeptRuns::make_room`]).
-    /// Whether any left.
-    fn make_room_among_the_kept(&mut self, clocks: &StepClocks<'_>) -> bool {
+    /// Make room for `what_comes` among the runs kept past their end
+    /// ([`KeptRuns::make_room`]). Whether any left.
+    fn make_room_among_the_kept(&mut self, what_comes: RoomFor, clocks: &StepClocks<'_>) -> bool {
         let (Some(steps), Some(own)) = (&self.steps, self.read_past()) else {
             return false;
         };
-        let awaited_from = |state| steps.awaited_from(state, own, clocks);
+        let stay_from = |state| steps.stay_from(what_comes, state, own, clocks);
         let over = |run: &Run| steps.is_over(run, clocks);
-        let stays = |seq: u64| self.taken.contains(&seq);
         let left = self
             .kept
-            .make_room(awaited_from, over, stays, self.max_runs);
+            .make_room(what_comes, stay_from, over, self.max_runs);
         self.count_what_left(&left, clocks);
         !left.is_empty()
     }
@@ -4425,8 +4426,7 @@ impl SaseEngine {
         let waits = |run: &Run| steps.is_none_or(|of| !of.waits_for_a_step(run.current_state));
         let mut room = Room::default();
         for (at, run) in runs.iter().enumerate() {
-            let ends = !run.late.is_zero() && run.is_timed_out_event_time(watermark);
-            if ends && waits(run) && !self.taken.contains(&run.seq) {
+            if !run.late.is_zero() && run.is_timed_out_event_time(watermark) && waits(run) {
                 room.offer(run, false, at);
             }
         }
@@ -4450,12 +4450,13 @@ impl SaseEngine {
         !leave.is_empty()
     }
 
-    /// Make room among the runs of the partition `key` (among all runs without
-    /// one) that wait for a step, in a pattern that time completes, and that
+    /// Make room for `what_comes` among the runs of the partition `key` (among all runs
+    /// without one) that wait for a step, in a pattern that time completes, and that
     /// the pattern has read past ([`Self::read_past`]): as among the kept runs
     /// ([`Room`]). Whether any left.
     fn make_room_among_the_passed(
         &mut self,
+        what_comes: RoomFor,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
     ) -> bool {
@@ -4463,12 +4464,12 @@ impl SaseEngine {
         else {
             return false;
         };
-        // From which end on a run is awaited, worked out once for each state: at
+        // From which end on a run stays, worked out once for each state: at
         // no time for one that waits for no step, so no run there has passed it.
         let from: Vec<DateTime<Utc>> = (0..self.nfa.states.len())
             .map(|state| {
                 if steps.waits_for_a_step(state) {
-                    steps.awaited_from(state, own, clocks).min(own)
+                    steps.stay_from(what_comes, state, own, clocks).min(own)
                 } else {
                     DateTime::<Utc>::MIN_UTC
                 }
@@ -4477,18 +4478,16 @@ impl SaseEngine {
         let Some((runs, index)) = self.runs_of(key) else {
             return false;
         };
-        let mut room = Room::default();
+        let mut room = Room::new(what_comes);
         for (at, run) in runs.iter().enumerate() {
-            let passed = run.is_timed_out_event_time(from[run.current_state]);
-            if passed && !self.taken.contains(&run.seq) {
+            if run.is_timed_out_event_time(from[run.current_state]) {
                 room.offer(run, steps.is_over(run, clocks), at);
             }
         }
         // Each waits for a step.
         let filed = index
             .iter()
-            .flat_map(|index| index.passed_by(|state| from[state]))
-            .filter(|(_, run)| !self.taken.contains(&run.seq));
+            .flat_map(|index| index.passed_by(|state| from[state]));
         for (slot, run) in filed {
             room.offer(run, steps.is_over(run, clocks), runs.len() + slot as usize);
         }
@@ -4591,7 +4590,7 @@ impl SaseEngine {
     ) -> (bool, Option<ProcessWarning>) {
         let held = self.runs.len() + self.listed_parked_count() + self.kept.len();
         self.look_near_the_bound(held);
-        if held < self.max_runs || self.make_room(None, clocks, completed) {
+        if held < self.max_runs || self.make_room(RoomFor::Start, None, clocks, completed) {
             // IDX-02: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
             self.file_run(run);
@@ -4734,7 +4733,8 @@ impl SaseEngine {
         let held = self.partitioned_runs.get(partition_key);
         let held = held.map_or(0, Partition::len);
         self.look_near_the_bound(held);
-        if held < self.max_runs || self.make_room(Some(partition_key), clocks, completed) {
+        let key = Some(partition_key);
+        if held < self.max_runs || self.make_room(RoomFor::Start, key, clocks, completed) {
             // IDX-03: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
             let partitions = &mut self.partitioned_runs;
@@ -4849,6 +4849,7 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> (Vec<Completed>, Offered) {
+        let mut woken = Vec::new();
         let late = if self.kept.is_empty() {
             Vec::new()
         } else {
@@ -4949,7 +4950,6 @@ impl SaseEngine {
             // The parked runs this event may advance, and those past their
             // end, judged where they are after the listed runs.
             let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
-            let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
                 index.candidates(&event, refuses, before.as_ref(), &mut woken);
             }
@@ -5193,7 +5193,7 @@ impl SaseEngine {
         self.parts.end_pass();
         if !pass.forks.is_empty() {
             let (copies, given) = (std::mem::take(&mut pass.forks), &mut effects.completed);
-            self.admit_copies(copies, Some(partition_key), clocks, given);
+            self.admit_copies(copies, Some(partition_key), &woken, clocks, given);
             if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
                 back_in_creation_order(&mut partition.runs);
             }
@@ -5213,20 +5213,23 @@ impl SaseEngine {
     /// File the copies that runs made of themselves for the event at hand: into an `or`
     /// alternative, for the event that a step after `each` took, or to wait for the events
     /// of a closure that this one did not fit. In their order ([`in_parent_order`]), each
-    /// finds a place under the run cap ([`Self::has_place`]), or, under an evicting
-    /// strategy, evicts a run outside its own family. One that has none takes that of the
-    /// run it was made from ([`Self::take_the_places`]).
+    /// takes a free place under the run cap, or that of a run that nothing can complete any
+    /// more ([`Self::has_place`]); under an evicting strategy, it evicts a run outside its
+    /// own family. Else it takes the place of the run it was made from, which leaves
+    /// ([`Self::take_the_places`]): with no room left the run itself takes the event, as it
+    /// does without the word, so a copy never costs a match that another run would give.
     ///
-    /// No run that the event was taken by makes room for a copy, nor does a copy: once one
-    /// has found no place, no later one does, and none looks again. Under `.latest()`,
-    /// where runs that others outdo make room, and copies do too, each looks for itself.
+    /// Once a copy has found no place, no later one does, and none looks again. Under
+    /// `.latest()`, where runs that others outdo make room, each looks for itself.
     ///
     /// The matches of the waits that make room for a copy go to `completed`, numbered after
-    /// those that the event gives.
+    /// those that the event gives. `woken`: where the event found the runs that it visited
+    /// after the list.
     fn admit_copies(
         &mut self,
         forks: Vec<Fork>,
         key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
     ) {
@@ -5234,13 +5237,6 @@ impl SaseEngine {
         let mut copies = in_parent_order(forks, numbers);
         // Cancelled as it was copied (`Run::let_pass`).
         copies.retain(|copy| !copy.run.invalidated);
-        let held = self.runs_of(key).map_or(0, |(runs, index)| {
-            runs.len() + index.map_or(0, RunIndex::len) + self.kept.len()
-        });
-        if held + copies.len() > self.max_runs {
-            let taken = copies.iter().flat_map(|copy| [copy.of, copy.run.seq]);
-            self.taken.extend(taken);
-        }
         let evicting = matches!(
             self.backpressure,
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
@@ -5273,13 +5269,12 @@ impl SaseEngine {
             }
             without.push(copy);
             if one_by_one {
-                self.take_the_places(std::mem::take(&mut without), key);
+                self.take_the_places(std::mem::take(&mut without), key, woken);
             } else {
                 full[past] = true;
             }
         }
-        self.take_the_places(without, key);
-        self.taken.clear();
+        self.take_the_places(without, key, woken);
     }
 
     /// Whether the clock of the pattern has passed the end of `run`, which waits for a step.
@@ -5288,9 +5283,9 @@ impl SaseEngine {
         clock.is_some_and(|(steps, own)| is_passed(run, steps, own))
     }
 
-    /// Whether there is a place for a copy under the run cap, made where there is none
-    /// ([`Self::make_room`]). Under `partition by`, the runs `past` their end have one cap
-    /// over all the keys ([`Self::sweep`]), and room is made for one among those.
+    /// Whether there is a place for a copy under the run cap, free or made by the runs that
+    /// are over ([`Self::make_room`]). Under `partition by`, the runs `past` their end have
+    /// one cap over all the keys ([`Self::sweep`]), and room is made for one among those.
     fn has_place(
         &mut self,
         past: bool,
@@ -5304,18 +5299,32 @@ impl SaseEngine {
                 None => self.runs.len() + self.listed_parked_count() + self.kept.len(),
             };
             self.look_near_the_bound(held);
-            return held < self.max_runs || self.make_room(key, clocks, completed);
-        };
-        loop {
-            let places = self.max_runs.saturating_sub(self.kept.len());
-            if places > 0 && !self.partition_deadlines.more_passed_than(places - 1, own) {
+            if held < self.max_runs {
                 return true;
             }
-            self.keep_the_passed(None, Some(clocks), false);
-            self.look_near_the_bound(self.kept.len());
-            if !self.make_room_among_the_kept(clocks) {
-                return false;
-            }
+            self.count_a_look_for_room();
+            return self.make_room(RoomFor::Copy, key, clocks, completed);
+        };
+        let places = self.max_runs.saturating_sub(self.kept.len());
+        if places > 0 && !self.partition_deadlines.more_passed_than(places - 1, own) {
+            return true;
+        }
+        self.count_a_look_for_room();
+        // Those of all the keys are kept then, but for those that are over.
+        self.keep_the_passed(None, Some(clocks), false);
+        self.look_near_the_bound(self.kept.len());
+        if self.kept.len() >= self.max_runs {
+            self.make_room_among_the_kept(RoomFor::Copy, clocks);
+        }
+        self.kept.len() < self.max_runs
+    }
+
+    /// For the tests: the open runs are looked over, for a copy that finds no free place.
+    #[inline]
+    fn count_a_look_for_room(&mut self) {
+        #[cfg(test)]
+        {
+            self.looks_for_room += 1;
         }
     }
 
@@ -5354,34 +5363,65 @@ impl SaseEngine {
     /// itself. The alternatives that it still held open, or the later events of the step,
     /// are lost, counted as a dropped run. So is each other copy, and one that waits: the
     /// run has taken the event.
-    fn take_the_places(&mut self, mut copies: Vec<Fork>, key: Option<&PartitionKey>) {
+    fn take_the_places(
+        &mut self,
+        mut copies: Vec<Fork>,
+        key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
+    ) {
         if copies.is_empty() {
             return;
         }
         self.total_runs_dropped += copies.len() as u64;
         copies.retain(|copy| !copy.waits);
         let of: FxHashSet<u64> = copies.iter().map(|copy| copy.of).collect();
-        let mut places = Vec::new();
-        if let Some((runs, index)) = self.runs_of(key) {
-            let filed = index.iter().flat_map(|index| index.runs_by_slot());
-            let filed = filed.map(|(slot, run)| (runs.len() + slot as usize, run));
-            let all = runs.iter().enumerate().chain(filed);
-            places.extend(
-                all.filter(|(_, run)| of.contains(&run.seq))
-                    .map(|(at, _)| at),
-            );
-        }
-        let mut gone = self.take_out(key, places);
-        if gone.len() < of.len() {
-            gone.extend(self.kept.take_numbered(&of));
-        }
-        gone.retain(|run| !run.invalidated);
-        let mut free: FxHashSet<u64> = gone.iter().map(|run| run.seq).collect();
+        let gone = self.take_numbered(&of, key, woken);
+        let gone = gone.iter().filter(|run| !run.invalidated);
+        let mut free: FxHashSet<u64> = gone.map(|run| run.seq).collect();
         for copy in copies {
             if free.remove(&copy.of) {
                 self.file_copy(copy.run, key);
             }
         }
+    }
+
+    /// Take the runs numbered `seqs`, which the event visited, out of where they wait: in the
+    /// list, or where it found them after the list (`woken`). One that has moved since, to
+    /// make room or as it left an `or`, is looked for among all.
+    fn take_numbered(
+        &mut self,
+        seqs: &FxHashSet<u64>,
+        key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
+    ) -> Vec<Run> {
+        let mut places = Vec::new();
+        let mut kept = Vec::new();
+        if let Some((runs, index)) = self.runs_of(key) {
+            let listed = runs.iter().enumerate();
+            let listed = listed.filter(|(_, run)| seqs.contains(&run.seq));
+            places.extend(listed.map(|(at, _)| at));
+            for &(seq, at) in woken.iter().filter(|(seq, _)| seqs.contains(seq)) {
+                match at {
+                    Woken::Filed(slot) if index.is_some_and(|index| index.is_at(slot, seq)) => {
+                        places.push(runs.len() + slot as usize);
+                    }
+                    Woken::Kept(slot) if self.kept.is_at(slot, seq) => kept.push(slot),
+                    _ => {}
+                }
+            }
+        }
+        let mut gone = self.take_out(key, places);
+        gone.extend(kept.into_iter().map(|slot| self.kept.remove(slot)));
+        if gone.len() < seqs.len() {
+            let filed = self.runs_of(key).and_then(|(runs, index)| {
+                let filed = index?.runs_by_slot();
+                let filed = filed.filter(|(_, run)| seqs.contains(&run.seq));
+                Some(filed.map(|(slot, _)| runs.len() + slot as usize).collect())
+            });
+            gone.extend(self.take_out(key, filed.unwrap_or_default()));
+            gone.extend(self.kept.take_numbered(seqs));
+        }
+        gone
     }
 
     /// File `copy`, as the end of a pass files a run that moved: in the index when it waits
@@ -5779,7 +5819,7 @@ impl SaseEngine {
         }
         if !pass.forks.is_empty() {
             let (copies, given) = (std::mem::take(&mut pass.forks), &mut effects.completed);
-            self.admit_copies(copies, None, clocks, given);
+            self.admit_copies(copies, None, &woken, clocks, given);
             back_in_creation_order(&mut self.runs);
         }
         self.parts.end_pass();
@@ -6641,6 +6681,41 @@ mod tests {
         assert!(engine.process(&ev("B")).is_empty());
         assert_eq!(engine.runs.len(), 2, "the run forked into B again");
         assert_eq!(engine.process(&ev("C")).len(), 1);
+    }
+
+    /// At the bound, the copies of one event have the open runs looked over once for them all:
+    /// where they wait in time, and past their end, with a key a run or without.
+    #[test]
+    fn the_copies_of_an_event_look_for_room_once() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A"),
+                SasePattern::Each(Box::new(step("B"))),
+                step("C"),
+            ])),
+            Duration::from_secs(10),
+        );
+        for index in [false, true] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let mut engine = engine.with_predicate_index(index).with_max_runs(8);
+            let ev = |ty: &str, at| {
+                let at = DateTime::from_timestamp(at, 0).unwrap();
+                varpulis_core::Event::new(ty).with_timestamp(at)
+            };
+            for _ in 0..8 {
+                assert!(engine.process(&ev("A", 1)).is_empty());
+            }
+            assert!(engine.process(&ev("B", 2)).is_empty());
+            assert_eq!(engine.looks_for_room, 1, "index {index}");
+            let stats = engine.extended_stats();
+            assert_eq!((stats.active_runs, stats.total_runs_dropped), (8, 8));
+            assert_eq!(engine.process(&ev("C", 3)).len(), 8);
+        }
     }
 
     /// A base moves in place where the pattern starts with single steps

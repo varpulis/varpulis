@@ -47,6 +47,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use super::advance::absence_follows_closure;
+use super::kept::RoomFor;
 use super::nfa::{Nfa, State, StateType};
 use super::run::Run;
 
@@ -324,15 +325,36 @@ impl Steps {
         own: DateTime<Utc>,
         clocks: &StepClocks<'_>,
     ) -> DateTime<Utc> {
-        let Some(passed) = self.passed_by(clocks) else {
-            return DateTime::<Utc>::MAX_UTC;
-        };
         let behind = self
             .next_types(state)
             .map(|ty| self.paces[ty][0].min(self.paces[ty][1]));
         let past = (behind.max().unwrap_or_default()).saturating_sub(self.within / 2);
         let from = varpulis_core::time_range::sub_std(own, past);
-        passed[state].map_or(from, |passed| passed.max(from))
+        self.open_from(state, clocks).max(from)
+    }
+
+    /// No run at `state` that ends at this time or later is over by `clocks`.
+    fn open_from(&self, state: usize, clocks: &StepClocks<'_>) -> DateTime<Utc> {
+        match self.passed_by(clocks) {
+            Some(passed) => passed[state].unwrap_or(DateTime::<Utc>::MIN_UTC),
+            None => DateTime::<Utc>::MAX_UTC,
+        }
+    }
+
+    /// The end from which on the runs at `state` stay at the bound when `what_comes`
+    /// needs a place: for a start, they are awaited ([`Self::awaited_from`]); for a copy,
+    /// none is over.
+    pub(crate) fn stay_from(
+        &self,
+        what_comes: RoomFor,
+        state: usize,
+        own: DateTime<Utc>,
+        clocks: &StepClocks<'_>,
+    ) -> DateTime<Utc> {
+        match what_comes {
+            RoomFor::Start => self.awaited_from(state, own, clocks),
+            RoomFor::Copy => self.open_from(state, clocks),
+        }
     }
 
     /// The types a run at `state` can take next, by position in [`Self::types`].

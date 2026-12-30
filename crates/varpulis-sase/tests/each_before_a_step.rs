@@ -580,14 +580,9 @@ impl Lagging {
     }
 }
 
-/// At the bound, a run that waits past its end for a type that lags goes on with the event
-/// itself too: each match that the sequence gives without the word is there.
-#[test]
-fn at_the_bound_a_run_past_its_end_takes_the_event_itself() {
-    let logons = "A1@10 A2@11 A3@12 A4@13 A5@14 A6@15 A7@16 A8@100 A9@101";
-    // The sources of B and C are read ninety seconds behind that of A.
-    let behind = "B1@7 C1@7 B2@8 C2@8 B3@17 C3@18 B4@19 C4@20";
-    let text = format!("{logons} {behind}");
+/// At each bound of 2 to 40 runs, `A -> each B -> C` within ten seconds gives for `text` each
+/// match that it gives without the word, on the engines that `set` makes of [`engines`].
+fn none_is_missing_at_the_bound(text: &str, set: impl Fn(SaseEngine) -> SaseEngine) {
     let pattern = |step| {
         P::within(
             P::seq(vec![on("A"), step, on("C")]),
@@ -598,8 +593,8 @@ fn at_the_bound_a_run_past_its_end_takes_the_event_itself() {
         let all = |step: SasePattern| -> Vec<(String, Vec<String>)> {
             let engines = engines(&pattern(step)).into_iter();
             let play = |(which, engine): (String, SaseEngine)| {
-                let mut engine = Lagging::new(engine.with_max_runs(max));
-                let found = events(&text)
+                let mut engine = Lagging::new(set(engine.with_max_runs(max)));
+                let found = events(text)
                     .into_iter()
                     .flat_map(|event| engine.give(event));
                 (which, found.collect())
@@ -613,6 +608,33 @@ fn at_the_bound_a_run_past_its_end_takes_the_event_itself() {
                 "{which}, {max} runs: {missing:?} missing of {without:?} in {with:?}"
             );
         }
+    }
+}
+
+/// At the bound, a run that waits past its end for a type that lags goes on with the event
+/// itself too.
+#[test]
+fn at_the_bound_a_run_past_its_end_takes_the_event_itself() {
+    let logons = "A1@10 A2@11 A3@12 A4@13 A5@14 A6@15 A7@16 A8@100 A9@101";
+    // The sources of B and C are read ninety seconds behind that of A.
+    let behind = "B1@7 C1@7 B2@8 C2@8 B3@17 C3@18 B4@19 C4@20";
+    none_is_missing_at_the_bound(&format!("{logons} {behind}"), |engine| engine);
+}
+
+/// So does one that is alone under its key: the bound counts the runs past their end of all
+/// the keys, and the copy of one user's run costs no other its match.
+#[test]
+fn at_the_bound_a_copy_costs_no_other_key_its_match() {
+    let one = |ty: &str, user: i64, after: i64| format!("{ty}{user}:{user}@{}", 9 + user + after);
+    let all = |ty: &str, after: i64| (1..=12).map(|user| one(ty, user, after)).collect();
+    let (logons, bs, cs): (Vec<_>, Vec<_>, Vec<_>) = (all("A", 0), all("B", 1), all("C", 2));
+    let user_by_user = bs.iter().zip(&cs).flat_map(|(b, c)| [b.clone(), c.clone()]);
+    let user_by_user: Vec<String> = user_by_user.collect();
+    // The sources of B and C are read ninety seconds behind that of A.
+    let far = "A13:13@100 A14:14@101 B90:90@7 C90:90@7 B91:91@8 C91:91@8";
+    for late in [[bs, cs].concat(), user_by_user] {
+        let text = format!("{} {far} {}", logons.join(" "), late.join(" "));
+        none_is_missing_at_the_bound(&text, |engine| engine.with_partition_by("k".to_string()));
     }
 }
 

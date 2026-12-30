@@ -767,6 +767,12 @@ impl RunIndex {
             .filter_map(|(slot, parked)| Some((slot, &parked.as_ref()?.run)))
     }
 
+    /// Whether the run numbered `seq` is at `slot`.
+    pub(crate) fn is_at(&self, slot: Slot, seq: u64) -> bool {
+        let parked = self.slab.get(slot as usize).and_then(Option::as_ref);
+        parked.is_some_and(|parked| parked.run.seq == seq)
+    }
+
     /// The parked run with the least `key` among those that are not `spared`, and the slot
     /// it is in.
     pub(crate) fn min_by_key_except<K: Ord>(
