@@ -1049,6 +1049,8 @@ fn a_path_is_not_written_as_json_has_it() {
         "not path.ends_with('@') and v < 1",
         "path == PATH",
         "path in PATHS",
+        "contains(PATHS, path)",
+        "['x', '@'].contains(path)",
     ] {
         let program = |path: &str| {
             let constants = format!("const PATH = '{path}'\nconst PATHS = ['{path}']\n");
@@ -1072,12 +1074,20 @@ fn a_path_is_not_written_as_json_has_it() {
     // The end of a path that names its program alone.
     let end = WHERE.replace('@', r"ends_with(path, '\\a.exe')");
     check_warned(&end, "2:5", "W064", &[r#"hold it twice: "\a.exe""#]);
+    // A share as JSON has it, and the condition of a step.
+    let share = WHERE.replace('@', r"path == '\\\\srv-9\\c$'");
+    check_warned(&share, "2:5", "W064", &[r#"hold it twice: "\\srv-9\c$""#]);
+    let step =
+        "stream S = A as a\n    -> A where path == '@' as b\n    .within(1m)\n    .emit(x: b.v)\n";
+    check_warned(&step.replace('@', path), "2:5", "W064", &[]);
     // A share begins with two, a pattern writes each twice, and a function of the
     // program has its own arguments.
     for fair in [
         r"path == '\\srv-9\c$\a.exe'",
         r"starts_with(path, '\\srv-9')",
         r"contains(path, ' \\srv-9\c$')",
+        r"ends_with(path, 'net view \\dc01')",
+        r"path == '/node:\\srv-9'",
         r"regex_match(path, '(?i)^C:\\Windows\\')",
     ] {
         let program = WHERE.replace('@', fair);
