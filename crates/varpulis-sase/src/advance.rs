@@ -2147,7 +2147,12 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
     let next_state = &nfa.states[next_id];
     let asks_nothing = next_state.asks == Asks::Nothing;
     // The run is copied for an event that the step takes.
-    if asks_nothing && !step_takes(run, event, next_state, ctx.evaluator, ctx.parts, true) {
+    let takes = if asks_nothing {
+        step_takes(run, event, next_state, ctx.evaluator, ctx.parts, true)
+    } else {
+        may_take_for_one(ctx, run, next_state)
+    };
+    if !takes {
         return false;
     }
     let (completed, forks) = (effects.completed.len(), effects.forks.len());
@@ -2186,6 +2191,24 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
         });
     }
     true
+}
+
+/// Whether the step takes the event for one of the events of the closure that wait. True
+/// where it asks them nothing one by one: [`enter_for_each`] says then what it takes.
+fn may_take_for_one(ctx: &Step<'_>, run: &mut Run, next_state: &State) -> bool {
+    let (event, evaluator) = (ctx.event, ctx.evaluator);
+    let Some(waited) = ctx.nfa.waited_in(run) else {
+        return true;
+    };
+    if next_state.asks == Asks::Any {
+        return true;
+    }
+    let left = left_to_ask(waited, next_state, run, event, evaluator, ctx.parts, true);
+    let Some(left) = left else { return false };
+    let answers = waited.ask(run, |_, captured| {
+        rest_holds(Some(left), event, captured, evaluator)
+    });
+    !answers.yes.is_empty()
 }
 
 /// [`enter`] where the step asks something of the events of the closure before it
