@@ -1769,9 +1769,16 @@ fn waits_for_its_step_alone(run: &Run) -> bool {
         && run.or_families.is_empty()
 }
 
-/// The one step the runs waiting in `state_id` can take next, when an event's
-/// type and that step's condition decide alone whether the event moves them.
-pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
+/// The state of the step, or of the `and`, that alone follows a step of one event
+/// or the `and` that joins at `state_id`.
+pub(crate) fn step_or_and(nfa: &Nfa, state_id: usize) -> Option<usize> {
+    let and = |next: &usize| nfa.states[*next].and_config.is_some();
+    plain_step(nfa, state_id).or_else(|| only_next(nfa, state_id).filter(and))
+}
+
+/// The one state that follows a step of one event, or the join of an `and`, at
+/// `state_id`.
+fn only_next(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
         || state.self_loop
@@ -1784,6 +1791,13 @@ pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let [next_id] = state.transitions[..] else {
         return None;
     };
+    Some(next_id)
+}
+
+/// The one step the runs waiting in `state_id` can take next, when an event's
+/// type and that step's condition decide alone whether the event moves them.
+pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
+    let next_id = only_next(nfa, state_id)?;
     let next = &nfa.states[next_id];
     if !matches!(next.state_type, StateType::Normal | StateType::Accept)
         || next.self_loop

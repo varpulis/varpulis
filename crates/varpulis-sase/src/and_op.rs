@@ -68,6 +68,65 @@ pub struct AndConfig {
     pub cap_told: Arc<Once>,
 }
 
+impl AndConfig {
+    /// Its options, in the order written, each with its operand and its place there.
+    pub(crate) fn options(&self) -> impl Iterator<Item = ((usize, usize), &AndOption)> {
+        self.branches.iter().enumerate().flat_map(|(idx, branch)| {
+            let options = branch.options.iter().enumerate();
+            options.map(move |(at, option)| ((idx, at), option))
+        })
+    }
+
+    /// Whether a run gives the same events to the same operands in whichever order it
+    /// reads the types, the events of each in their own.
+    ///
+    /// Not where an operand takes events of two types: it takes the first to come. An
+    /// option is judged once the operands that it reads have matched, so nor does it
+    /// where of two options for one type
+    /// - of one operand, either is judged before the other: the operand can take an
+    ///   event by the one while an earlier event waits for the other;
+    /// - of two operands, the second in the order written is judged before the first: it
+    ///   can take an event that is the first's.
+    pub(crate) fn takes_alike_in_any_order(&self) -> bool {
+        let options: Vec<_> = self.options().collect();
+        let mut pairs = options.iter().enumerate().flat_map(|(at, one)| {
+            let later = options[at + 1..].iter();
+            later.map(move |other| (one, other))
+        });
+        pairs.all(|(&((idx, _), one), &((other_idx, _), other))| {
+            let is_no_later = |one: &AndOption, other: &AndOption| {
+                let before = self.matched_before(other);
+                one.sibling_refs.iter().all(|read| before.contains(read))
+            };
+            let is_one_type = one.event_type == other.event_type;
+            if idx == other_idx {
+                return is_one_type && is_no_later(one, other) && is_no_later(other, one);
+            }
+            // The first may wait for the operand of the second: both are never judged
+            // for one event.
+            !is_one_type || is_no_later(one, other) || self.matched_before(one).contains(&other_idx)
+        })
+    }
+
+    /// The operands that have matched, in every run, once `option` is judged: those it
+    /// reads, and those that one of them waits for whichever option it takes.
+    fn matched_before(&self, option: &AndOption) -> Vec<usize> {
+        let mut matched = option.sibling_refs.clone();
+        let mut at = 0;
+        while let Some(&operand) = matched.get(at) {
+            let options = &self.branches[operand].options;
+            for read in options.iter().flat_map(|option| &option.sibling_refs) {
+                let is_always = options.iter().all(|o| o.sibling_refs.contains(read));
+                if is_always && !matched.contains(read) {
+                    matched.push(*read);
+                }
+            }
+            at += 1;
+        }
+        matched
+    }
+}
+
 /// A field that an `==` of an `and` compares: of the event that the operand
 /// here takes, or, under its alias, of an earlier step's.
 type Compared = (Option<usize>, CapturedRef);

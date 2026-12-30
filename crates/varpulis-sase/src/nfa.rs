@@ -72,6 +72,11 @@ impl Place {
         let option = Some(option);
         Self { state, option }
     }
+
+    /// The operand that it is an option of, in an `and`.
+    pub(crate) fn operand(self) -> Option<usize> {
+        self.option.map(|(operand, _)| operand)
+    }
 }
 
 /// A single state in the SASE+ NFA.

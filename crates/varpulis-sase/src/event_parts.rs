@@ -280,12 +280,14 @@ impl EventParts {
         }
     }
 
-    /// The next event is held for `place`: what the condition there reads of the
-    /// event alone lets it pass ([`SiteMap::may_take`]).
-    pub(crate) fn hold(&mut self, place: Place) {
+    /// The next event is held for each of `places`: what the condition there reads
+    /// of the event alone lets it pass ([`SiteMap::may_take`]).
+    pub(crate) fn hold(&mut self, places: impl Iterator<Item = Place>) {
         self.generation += 1;
-        if let Some(site) = self.site_at(place) {
-            self.verdicts[site] = self.generation << 1 | 1;
+        for place in places {
+            if let Some(site) = self.site_at(place) {
+                self.verdicts[site] = self.generation << 1 | 1;
+            }
         }
     }
 

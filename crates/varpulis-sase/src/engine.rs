@@ -6757,12 +6757,6 @@ mod tests {
         );
         let mut engine = SaseEngine::new(pattern);
         engine.follow_step_clocks(&HeldAhead::default());
-        engine.ahead = {
-            let steps = vec![of("P", None), of("Q", None)];
-            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
-            let room = HeldAhead::default();
-            Ahead::new(&nfa, false, &mut Vec::new(), &room, &|_| false)
-        };
         engine
     }
 
@@ -6783,8 +6777,8 @@ mod tests {
         assert!(engine.process(&keyed("B", "x", 40)).is_empty());
         assert_eq!(takes_after(&engine), [Some(50), Some(40)]);
         let taken = engine.runs.iter().map(|run| run.stack.len());
-        assert_eq!(taken.collect::<Vec<_>>(), [1, 0]);
-        assert!(engine.process(&keyed("C", "x", 60)).is_empty());
+        assert_eq!(taken.collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(engine.process(&keyed("C", "x", 60)).len(), 1);
         let given = engine.process(&keyed("B", "x", 70));
         let of_a = given.iter().map(|one| one.captured["a"].timestamp);
         assert_eq!(of_a.collect::<Vec<_>>(), [keyed("A", "x", 50).timestamp]);

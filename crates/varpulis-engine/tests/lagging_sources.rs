@@ -353,6 +353,189 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
     }
 }
 
+/// What `input` gives of the stream `of`, in no particular order, by a program that is
+/// restarted from its snapshot after every `each` events, and what it lost.
+fn found_restarted(each: usize, vpl: &str, input: &[Event], of: &str) -> (Vec<String>, u64) {
+    let mut program = compile(vpl);
+    let (mut found, mut cut) = (Vec::new(), 0);
+    for events in input.chunks(each) {
+        let snapshot = program.snapshot().unwrap();
+        program = compile(vpl);
+        program.restore(&snapshot).unwrap();
+        for event in events {
+            found.extend(shown(&program.feed(event.clone()).unwrap()));
+        }
+        cut += program.losses().late_runs_cut;
+    }
+    found.extend(shown(&program.end_of_input().unwrap()));
+    found.retain(|result| result.split(' ').next() == Some(of));
+    found.sort();
+    (found, cut)
+}
+
+/// An `and` finds what it finds in time order whichever of its logs lag, and whatever
+/// they do behind one another: alone, after a step or before one, before an absence, with
+/// an operand that reads another, two of one type, or one that takes either of two
+/// events of a type.
+#[test]
+fn an_and_gives_the_matches_of_time_order_whatever_its_logs_lag() {
+    let forms = [
+        ("(A as a and B as b)", "a: a.n, b: b.n"),
+        (
+            "(A as a and B where ok == a.ok as b and C where ok == b.ok as c)",
+            "a: a.n, b: b.n, c: c.n, ms: match_duration_ms",
+        ),
+        (
+            "(A as p and A where n > p.n + 4 as q and B where ok as b)",
+            "p: p.n, q: q.n, b: b.n",
+        ),
+        (
+            "C as c -> (A where n > c.n + 2 as a and B where ok == a.ok as b)",
+            "a: a.n, b: b.n, c: c.n",
+        ),
+        (
+            "(A as a and B where ok != a.ok as b) -> C where n > b.n + 3 as c",
+            "a: a.n, b: b.n, c: c.n",
+        ),
+        (
+            "(A as a and B where ok as b) -> NOT C where ok == a.ok",
+            "a: a.n, b: b.n",
+        ),
+        (
+            "(A as a and C as c) -> (A where ok as z and B where n > a.n as b)",
+            "a: a.n, c: c.n, z: z.n, b: b.n",
+        ),
+        (
+            "((A where ok == b.ok as a or A where k == b.k as a) and B as b and C as c)",
+            "a: a.n, b: b.n, c: c.n",
+        ),
+    ];
+    for (at, (steps, emit)) in (0..).zip(forms) {
+        for key in ["", " partition by k"] {
+            let vpl = format!(
+                "{THREE_LOGS}\npattern P = {steps} within 4m{key}\n\nstream Out = P\n    \
+                 .emit({emit})\n"
+            );
+            let short = three_logs(90_000 + at, 24);
+            let long = three_logs(90_100 + at, 240);
+            let of_short = found(&vpl, &short, "Out");
+            let (of_long, _) = found_restarted(240, &vpl, &long, "Out");
+            assert!(of_long.len() > 10, "{vpl}\n{of_long:?}");
+            for (a, b, c) in [
+                (0, 70, 0),
+                (90, 0, 0),
+                (200, 9, 110),
+                (0, 30, 700),
+                (900, 4000, 0),
+            ] {
+                let lags = [("A", a), ("B", b), ("C", c)];
+                let told = format!("{lags:?} s behind\n{vpl}");
+                assert_eq!(
+                    found(&vpl, &lagging(&short, &lags), "Out"),
+                    of_short,
+                    "{told}"
+                );
+                let late = lagging(&long, &lags);
+                assert_eq!(
+                    found_restarted(37, &vpl, &late, "Out"),
+                    (of_long.clone(), 0),
+                    "{told}"
+                );
+            }
+        }
+    }
+}
+
+/// An event that comes behind the first of a run is not that run's: it opens one of its
+/// own, which goes on to what was read before it. A run that was there takes it once,
+/// and what it has been offered already is not offered to it again.
+#[test]
+fn a_run_of_an_and_takes_what_comes_after_its_first_event() {
+    let both = |after: &str| pattern(&format!("{after} "), "a: a.n, b: b.n");
+    let three = |steps: &str| pattern(steps, "a: a.n, b: b.n, c: c.n");
+    let same: [(String, Read, Found); 9] = [
+        (
+            both("A as a and B where k == a.k as b"),
+            &[("A", 10, 1), ("B", 6, 1), ("B", 12, 1)],
+            &["Out a=10 b=12 @12", "Out a=10 b=6 @10"],
+        ),
+        // The run of the `B` finds the first `A` of its key, among those read.
+        (
+            both("A as a and B where k == a.k as b"),
+            &[("A", 10, 2), ("A", 11, 1), ("A", 12, 1), ("B", 6, 1)],
+            &["Out a=11 b=6 @11"],
+        ),
+        // What waits for `a` is judged with it, whichever of the two is read first.
+        (
+            three("A as a and B where k == a.k as b and C where n > b.n as c"),
+            &[
+                ("B", 8, 2),
+                ("B", 14, 1),
+                ("C", 12, 1),
+                ("C", 16, 1),
+                ("A", 6, 1),
+            ],
+            &["Out a=6 b=14 c=16 @16"],
+        ),
+        (
+            three("A as a and B where k == a.k as b and C where n > b.n as c"),
+            &[
+                ("A", 6, 1),
+                ("A", 9, 2),
+                ("C", 12, 1),
+                ("C", 16, 1),
+                ("B", 14, 1),
+            ],
+            &["Out a=6 b=14 c=16 @16"],
+        ),
+        // The run of the first `A` has had the second as it came.
+        (
+            pattern(
+                "A as p and A as q and A as r and B as b",
+                "p: p.n, q: q.n, r: r.n, b: b.n",
+            ),
+            &[("A", 10, 1), ("A", 15, 1), ("B", 12, 1), ("A", 20, 1)],
+            &["Out b=12 p=10 q=15 r=20 @20"],
+        ),
+        // The first to come after the `and`, once its last event has come.
+        (
+            three("(A as a and B as b) -> C as c"),
+            &[("A", 10, 1), ("C", 11, 1), ("C", 14, 1), ("B", 12, 1)],
+            &["Out a=10 b=12 c=14 @14"],
+        ),
+        (
+            three("C as c -> (A as a and B as b)"),
+            &[
+                ("A", 10, 1),
+                ("B", 12, 1),
+                ("B", 20, 1),
+                ("C", 11, 1),
+                ("A", 25, 1),
+            ],
+            &["Out a=25 b=12 c=11 @25"],
+        ),
+        // What an absence after the `and` forbids ends the run, though it was read first.
+        (
+            pattern("(A as a and B as b) -> NOT C", "a: a.n, b: b.n"),
+            &[
+                ("A", 10, 1),
+                ("C", 15, 1),
+                ("B", 12, 1),
+                ("A", 90, 1),
+                ("B", 91, 1),
+                ("C", 200, 1),
+            ],
+            &["Out a=90 b=91 @150"],
+        ),
+        (
+            pattern("(A as a and B as b) -> NOT C", "a: a.n, b: b.n"),
+            &[("A", 10, 1), ("C", 11, 1), ("B", 12, 1), ("C", 80, 1)],
+            &["Out a=10 b=12 @70"],
+        ),
+    ];
+    give(same.map(|(program, read, found)| (program, read, found, found)));
+}
+
 /// The type, the second and the key of each event, as they are read.
 type Read = &'static [(&'static str, i64, i64)];
 type Found = &'static [&'static str];
@@ -376,12 +559,12 @@ fn give(rows: impl IntoIterator<Item = (String, Read, Found, Found)>) {
     }
 }
 
-/// A sequence of steps that each take one event, with absences at its end or none,
-/// finds what it finds in time order when the log of its first step is read behind
-/// the others. Every other form takes what is read after the event that opens its
-/// run, and no more.
+/// A sequence of steps that each take one event, or that are an `and` of such steps,
+/// with absences at its end or none, finds what it finds in time order when the log of
+/// its first step is read behind the others. Every other form takes what is read after
+/// the event that opens its run, and no more.
 #[test]
-fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
+fn what_is_read_before_the_first_event_is_for_steps_of_one_event() {
     let of_two = |after: &str| {
         pattern("A as a -> B as b", "a: a.n, b: b.n").replace(" P\n", &format!(" P\n{after}"))
     };
@@ -454,7 +637,7 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
         (
             then("(B as b and C as c)"),
             &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
-            &[],
+            &["Out a=10 @25"],
             &["Out a=10 @25"],
         ),
         (
@@ -1706,7 +1889,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    let rows: [(String, Read, Found, Found); 6] = [
+    let rows: [(String, Read, Found, Found); 9] = [
         (
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",
@@ -1744,8 +1927,41 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &["Out a=30 b=1 c=50 @50"],
             &["Out a=10 b=3 c=50 @50"],
         ),
+        // The first to come of the two types that an operand takes is not the first in time.
         (
-            pattern("A as a and B where k == a.k as b", "a: a.n, b: b.n"),
+            pattern(
+                "A as a and (B where k == a.k as z or C where k == a.k as z)",
+                "a: a.n, z: z.n",
+            ),
+            &[("A", 10, 1), ("C", 20, 1), ("B", 15, 1)],
+            &["Out a=10 z=20 @20"],
+            &["Out a=10 z=15 @15"],
+        ),
+        // `q` takes the `A` of 20 before `p` is judged, which waits for `b`.
+        (
+            pattern(
+                "C as c and B as b and A where k == b.k as p and A as q",
+                "b: b.n, p: p.n, q: q.n",
+            ),
+            &[
+                ("C", 10, 1),
+                ("A", 20, 1),
+                ("A", 30, 1),
+                ("B", 15, 1),
+                ("A", 40, 1),
+            ],
+            &["Out b=15 p=30 q=20 @30"],
+            &["Out b=15 p=20 q=30 @30"],
+        ),
+        // Whether an event opens a run is what was read before it.
+        (
+            pattern("A as a and B as b", "a: a.n, b: b.n").replace(" P\n", " P\n    .stnm()\n"),
+            &[("A", 10, 1), ("B", 6, 1), ("B", 12, 1)],
+            &["Out a=10 b=6 @10"],
+            &["Out a=10 b=6 @10"],
+        ),
+        (
+            pattern("A as a and B as b", "a: a.n, b: b.n").replace(" P\n", " P\n    .not(C)\n"),
             &[("A", 10, 1), ("B", 6, 1), ("B", 12, 1)],
             &["Out a=10 b=6 @10"],
             &["Out a=10 b=12 @12", "Out a=10 b=6 @10"],
@@ -2764,22 +2980,33 @@ fn a_run_that_made_room_counts_once_its_event_comes() {
     }
 }
 
-/// An `and` that opens a pattern takes its events in any order: a run that made
-/// room counts for one stamped before its start, inside its `within`.
+/// An `and` that opens a pattern takes its events in any order. What is stamped before
+/// the start of a run opens one of its own, which finds what was read since: that the
+/// first made room costs nothing. Where the `and` holds nothing, that event is for the
+/// first run, inside its `within`, and counts where it has made room.
 #[test]
 fn an_and_that_opens_a_pattern_counts_what_comes_before_its_start() {
-    let vpl = "pattern P = (A as a and B where k == a.k as b) within 10s
+    let vpl = |b: &str| {
+        format!(
+            "pattern P = (A as a and {b}) within 10s
 
 stream Out = P
     .emit(k: a.k)
-";
+"
+        )
+    };
+    let of_b = "B where k == a.k as b";
+    let of_two = format!("({of_b} or C where k == a.k as b)");
     let starts = "@100s A { k: 1 }\n@101s A { k: 2 }\n@102s A { k: 3 }\n@111s A { k: 4 }\n";
     let lines = format!("{starts}@95s B {{ k: 1 }}\n");
-    let (given, losses) = given_at_most(Some(100), vpl, &lines, "Out");
-    assert_eq!((given.len(), losses.runs_dropped), (1, 0));
-    // The run that gave its place, and the start that the `B` itself opens.
-    let (given, losses) = given_at_most(Some(3), vpl, &lines, "Out");
-    assert_eq!((given.len(), losses.runs_dropped), (0, 2));
+    // Past the cap, the run that gave its place, and the start that the `B` itself opens.
+    for (b, at_the_cap) in [(of_b, (1, 0)), (&of_two, (0, 2))] {
+        let given = |max| {
+            let (given, losses) = given_at_most(Some(max), &vpl(b), &lines, "Out");
+            (given.len(), losses.runs_dropped)
+        };
+        assert_eq!((given(100), given(3)), ((1, 0), at_the_cap), "{b}");
+    }
 }
 
 /// `A -> B` on the key, within `within` seconds.
