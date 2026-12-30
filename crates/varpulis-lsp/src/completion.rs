@@ -602,6 +602,13 @@ fn get_pattern_completions() -> Vec<CompletionItem> {
             Some("-> all EventType"),
         ),
         completion_item(
+            "each",
+            CompletionItemKind::KEYWORD,
+            "Every event that follows continues the match",
+            "each ${1:EventType}",
+            Some("-> each EventType"),
+        ),
+        completion_item(
             "NOT",
             CompletionItemKind::KEYWORD,
             "Event must not occur",
@@ -1272,6 +1279,7 @@ mod tests {
         let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
         assert!(labels.contains(&"->"));
         assert!(labels.contains(&"all"));
+        assert!(labels.contains(&"each"));
         assert!(labels.contains(&"NOT"));
     }
 

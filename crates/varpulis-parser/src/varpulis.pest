@@ -111,6 +111,7 @@ stream_source = {
     | join_source
     | sequence_source
     | timer_source
+    | each_source
     | all_source
     | filtered_source
     | aliased_source
@@ -128,7 +129,9 @@ full_join_source = { "full_join" ~ "(" ~ join_clause_list ~ ")" }
 sequence_source = { "sequence" ~ "(" ~ sequence_decl ~ ")" }
 timer_source = { "timer" ~ "(" ~ timer_args ~ ")" }
 timer_args = { expr ~ ("," ~ named_arg)? }
-all_source = { &kw_all ~ "all" ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
+all_source = { &kw_all ~ "all" ~ each_keyword? ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
+// Read to be refused: the first event of a stream follows none.
+each_source = { each_keyword ~ (all_source | filtered_source | aliased_source | identifier) }
 filtered_source = { identifier ~ &kw_where ~ "where" ~ filter_expr ~ (&kw_as ~ "as" ~ identifier)? }
 aliased_source = { identifier ~ &kw_as ~ "as" ~ identifier }
 
@@ -190,7 +193,29 @@ latest_op = { "latest" ~ "(" ~ ")" }
 
 // followed_by: use filter_expr for filter (stops before stream ops), 'as identifier' handled at end
 match_all_keyword = { &kw_all ~ "all" }
-followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
+followed_by_op = { "->" ~ each_keyword? ~ match_all_keyword? ~ each_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
+
+// `each` before a step: every event that the step takes continues the match, where a
+// step takes the first alone. The checker says where the word can stand, so it is read
+// beside `all` and `NOT` too.
+//
+// An event type may have that name. It is the type where what comes next is what can
+// follow one: its condition, its alias, the end of the pattern, another statement.
+each_keyword = { &kw_each ~ "each" ~ !after_a_step ~ &identifier }
+after_a_step = _{
+    kw_where | kw_as | kw_and | kw_or | kw_within | (kw_partition ~ kw_by) | statement_head
+}
+// The start of a statement, as far as it takes to tell it from a type and what
+// follows this one: `event as e` is a type and its alias.
+statement_head = _{
+    (kw_stream | kw_pattern | kw_connector | kw_type | kw_let | kw_var | kw_const) ~ identifier ~ (":" | "=")
+    | kw_event ~ identifier ~ (":" | kw_extends)
+    | kw_fn ~ identifier ~ "("
+    | kw_context ~ !(kw_where | kw_as | kw_and | kw_or | kw_within) ~ identifier
+    | kw_config ~ (":" | identifier ~ "{")
+    | kw_import ~ (string | kw_fn)
+    | identifier ~ ":="
+}
 
 // The condition of a source or of a step: an expression that stops where an
 // operator of the stream starts, `.emit(` or `.where(`, on its line or on the
@@ -299,7 +324,7 @@ on_error_op = { "on_error" ~ "(" ~ expr ~ ")" }
 collect_op = { "collect" ~ "(" ~ ")" }
 on_op = { "on" ~ "(" ~ expr ~ ")" }
 within_op = { "within" ~ "(" ~ expr ~ ")" }
-not_op = { "not" ~ "(" ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
+not_op = { "not" ~ "(" ~ each_keyword? ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
 fork_op = { "fork" ~ "(" ~ fork_path_list ~ ")" }
 any_op = { "any" ~ "(" ~ integer? ~ ")" }
 all_op = { "all" ~ "(" ~ ")" }
@@ -398,7 +423,8 @@ pattern_atom = { "(" ~ pattern_arrow_expr ~ ")" | pattern_arrow_item }
 pattern_and_keyword = @{ "and" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_or_keyword = @{ "or" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_arrow_item = {
-    match_all_keyword? ~ sase_not_keyword? ~ identifier ~
+    each_keyword? ~ match_all_keyword? ~ each_keyword? ~
+    sase_not_keyword? ~ each_keyword? ~ identifier ~
     monotonic_op? ~ sase_where_clause? ~ sase_alias_clause?
 }
 
@@ -707,6 +733,7 @@ kw_continue = @{ "continue" ~ !IDENT_CHAR }
 kw_decreasing = @{ "decreasing" ~ !IDENT_CHAR }
 kw_desc = @{ "desc" ~ !IDENT_CHAR }
 kw_duration = @{ "duration" ~ !IDENT_CHAR }
+kw_each = @{ "each" ~ !IDENT_CHAR }
 kw_elif = @{ "elif" ~ !IDENT_CHAR }
 kw_else = @{ "else" ~ !IDENT_CHAR }
 kw_emit = @{ "emit" ~ !IDENT_CHAR }

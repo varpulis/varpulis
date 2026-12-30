@@ -701,6 +701,10 @@ pub struct SasePatternItem {
     pub filter: Option<Expr>,
     /// Monotonic operator: .increasing(field) / .decreasing(field)
     pub monotonic: Option<MonotonicOp>,
+    /// `each` before the step: every event that it takes continues the match, where
+    /// a step takes the first alone
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each: bool,
 }
 
 /// Kleene operators for SASE+ patterns
@@ -1081,6 +1085,10 @@ pub struct FollowedByClause {
     pub match_all: bool,
     /// Monotonic operator: .increasing(field) / .decreasing(field)
     pub monotonic: Option<MonotonicOp>,
+    /// `each` before the step (`A -> each B`): every event that it takes continues
+    /// the match, where a step takes the first alone
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each: bool,
 }
 
 /// Select item in projection

@@ -61,7 +61,7 @@ trait IteratorExt<'a> {
     fn expect_next(&mut self, expected: &str) -> ParseResult<pest::iterators::Pair<'a, Rule>>;
 }
 
-impl<'a> IteratorExt<'a> for pest::iterators::Pairs<'a, Rule> {
+impl<'a, I: Iterator<Item = pest::iterators::Pair<'a, Rule>>> IteratorExt<'a> for I {
     fn expect_next(&mut self, expected: &str) -> ParseResult<pest::iterators::Pair<'a, Rule>> {
         self.next().ok_or_else(|| ParseError::Located {
             line: 0,
@@ -1822,12 +1822,14 @@ fn followed_by(steps: Vec<SasePatternExpr>) -> SasePatternExpr {
     }
 }
 
-/// One arrow item: `[all] [NOT] EventType[.increasing(f)] [where filter] [as alias]`.
+/// One arrow item: `[all | each | NOT] EventType[.increasing(f)] [where filter] [as alias]`.
+/// The checker says which of the words can stand together.
 fn parse_pattern_arrow_item(
     item_pair: pest::iterators::Pair<Rule>,
 ) -> ParseResult<SasePatternItem> {
     let mut item_inner = item_pair.into_inner();
     let mut match_all = false;
+    let mut each = false;
     let mut negated = false;
     let mut event_type = String::new();
     let mut monotonic = None;
@@ -1837,6 +1839,7 @@ fn parse_pattern_arrow_item(
     for p in item_inner.by_ref() {
         match p.as_rule() {
             Rule::match_all_keyword => match_all = true,
+            Rule::each_keyword => each = true,
             Rule::sase_not_keyword => negated = true,
             Rule::identifier if event_type.is_empty() => {
                 event_type = p.as_str().to_string();
@@ -1868,6 +1871,7 @@ fn parse_pattern_arrow_item(
         kleene,
         filter,
         monotonic,
+        each,
     })
 }
 
@@ -1940,8 +1944,15 @@ fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamS
             let decl = parse_timer_decl(timer_args)?;
             Ok(StreamSource::Timer(decl))
         }
+        Rule::each_source => Err(each_before_the_first(&inner)),
         Rule::all_source => {
-            let mut inner_iter = inner.into_inner();
+            let mut inner_iter = inner.clone().into_inner().peekable();
+            if inner_iter
+                .peek()
+                .is_some_and(|p| p.as_rule() == Rule::each_keyword)
+            {
+                return Err(each_before_the_first(&inner));
+            }
             let name = inner_iter.expect_next("event name")?.as_str().to_string();
             let alias = inner_iter.next().map(|p| p.as_str().to_string());
             Ok(StreamSource::AllWithAlias { name, alias })
@@ -1970,6 +1981,18 @@ fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamS
             expected: "stream source".to_string(),
             found: format!("{:?}", inner.as_rule()),
         }),
+    }
+}
+
+/// `each` before the first event of a stream, at `source`. The checker refuses it so
+/// before the first step of a named pattern (E095).
+fn each_before_the_first(source: &pest::iterators::Pair<Rule>) -> ParseError {
+    ParseError::Located {
+        line: 0,
+        column: 0,
+        position: source_span(source).start,
+        message: varpulis_core::validate::each::BEFORE_THE_FIRST.to_string(),
+        hint: Some(varpulis_core::validate::each::AFTER_A_STEP.to_string()),
     }
 }
 
@@ -2317,7 +2340,10 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
             Ok(StreamOp::On(expr))
         }
         Rule::not_op => {
-            let mut inner = pair.into_inner();
+            let mut inner = pair.into_inner().peekable();
+            let each = inner
+                .next_if(|p| p.as_rule() == Rule::each_keyword)
+                .is_some();
             let event_type = inner.expect_next("event type")?.as_str().to_string();
             let filter = inner.next().map(parse_expr).transpose()?;
             Ok(StreamOp::Not(FollowedByClause {
@@ -2326,6 +2352,7 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                 alias: None,
                 match_all: false,
                 monotonic: None,
+                each,
             }))
         }
         Rule::fork_op => {
@@ -2595,16 +2622,17 @@ fn parse_fork_path(pair: pest::iterators::Pair<Rule>) -> ParseResult<ForkPath> {
 }
 
 fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
-    let mut inner = pair.into_inner();
-    let mut match_all = false;
-
-    let first = inner.expect_next("event type or match_all")?;
-    let event_type = if first.as_rule() == Rule::match_all_keyword {
-        match_all = true;
-        inner.expect_next("event type")?.as_str().to_string()
-    } else {
-        first.as_str().to_string()
-    };
+    let mut inner = pair.into_inner().peekable();
+    let (mut match_all, mut each) = (false, false);
+    while let Some(word) =
+        inner.next_if(|p| matches!(p.as_rule(), Rule::match_all_keyword | Rule::each_keyword))
+    {
+        match word.as_rule() {
+            Rule::each_keyword => each = true,
+            _ => match_all = true,
+        }
+    }
+    let event_type = inner.expect_next("event type")?.as_str().to_string();
 
     let mut filter = None;
     let mut alias = None;
@@ -2630,6 +2658,7 @@ fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stream
         alias,
         match_all,
         monotonic,
+        each,
     }))
 }
 

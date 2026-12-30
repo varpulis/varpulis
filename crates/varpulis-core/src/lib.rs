@@ -93,11 +93,12 @@ pub use value::Value;
 #[cfg(test)]
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows `enum_variant_added`, for the `Latest` variant of `StreamOp`.
+    /// allows `constructible_struct_adds_field`, for the `each` of `FollowedByClause`
+    /// and of `SasePatternItem`.
     ///
     /// The exception is crate-wide: while it stands it also covers every
-    /// *other* public enum here, though the base that CI compares with holds
-    /// the variant once it is merged. This test is the last reminder to remove
+    /// *other* public struct here, though the base that CI compares with holds
+    /// the field once it is merged. This test is the last reminder to remove
     /// it: it fails on the release commit that bumps the version.
     #[test]
     fn semver_exceptions_expire_with_their_baseline() {

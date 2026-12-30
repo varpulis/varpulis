@@ -41,6 +41,7 @@ fn shape(p: &SasePattern) -> String {
         SasePattern::Not(inner) => format!("not({})", shape(inner)),
         SasePattern::KleenePlus(inner) => format!("all({})", shape(inner)),
         SasePattern::KleeneStar(inner) => format!("star({})", shape(inner)),
+        SasePattern::Each(inner) => format!("each({})", shape(inner)),
         SasePattern::Within(inner, d) => format!("within({}, {}s)", shape(inner), d.as_secs()),
     }
 }
@@ -49,6 +50,15 @@ fn shape(p: &SasePattern) -> String {
 fn compiles_and_or_and_followed_by() {
     let p = compiled("pattern P = X -> (A and B and C) -> D or E").expect("compiles");
     assert_eq!(shape(&p), "seq(X, and(A, and(B, C)), or(D, E))");
+}
+
+#[test]
+fn each_compiles_beside_the_step_it_stands_before() {
+    let p = compiled("pattern P = X -> each A -> (B -> each C) or D -> each E").expect("compiles");
+    assert_eq!(
+        shape(&p),
+        "seq(seq(X, each(A)), or(seq(B, each(C)), D), each(E))"
+    );
 }
 
 #[test]
@@ -67,6 +77,7 @@ fn what_the_engine_does_not_run_does_not_compile() {
     assert!(compiled("pattern P = (A -> B) and C").is_none());
     assert!(compiled("pattern P = all A as xs and B").is_none());
     assert!(compiled("pattern P = A and NOT B").is_none());
+    assert!(compiled("pattern P = A and each B").is_none());
     assert!(compiled("pattern P = ((A as a -> B as b) or C as c) and D as d").is_none());
     assert!(compiled("pattern P = ((A and B) or C) and D").is_none());
 }

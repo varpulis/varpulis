@@ -33,7 +33,7 @@ fn condition(source: &str) -> Expr {
 }
 
 /// The forms a source and a step have a condition in, `~` standing for it.
-const FORMS: [&str; 10] = [
+const FORMS: [&str; 11] = [
     "stream S = A where ~ as a\n    .emit(x: 1)\n",
     "stream S = A where ~\n    .emit(x: 1)\n",
     "stream S = A where ~ .emit(x: 1)\n",
@@ -43,6 +43,7 @@ const FORMS: [&str; 10] = [
     "stream S = A as a\n    -> B where ~\n    .within(5m)\n",
     "stream S = A as a -> B where ~ -> C as c\n    .within(5m)\n",
     "stream S = A as a -> all B where ~ as b .within(5m)\n",
+    "stream S = A as a -> each B where ~ as b .within(5m)\n",
     "stream S = A as a -> B.increasing(x) where ~ as b\n    .emit as T (x: 1)\n",
 ];
 
