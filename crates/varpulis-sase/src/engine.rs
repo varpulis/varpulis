@@ -32,7 +32,7 @@ use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
-use super::nfa::{Nfa, NfaCompiler, State, StateType};
+use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
@@ -1928,8 +1928,8 @@ impl SaseEngine {
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
         let evaluator = self.evaluator.as_deref();
-        self.ahead.as_ref()?.held(clocks, |step, event| {
-            self.parts.may_take(step, event, evaluator)
+        self.ahead.as_ref()?.held(clocks, |place, event| {
+            self.parts.may_take(place, event, evaluator)
         })
     }
 
@@ -1946,8 +1946,8 @@ impl SaseEngine {
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
         if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, |step, event| {
-                self.parts.may_take(step, event, evaluator)
+            ahead.hold_again(held, |place, event| {
+                self.parts.may_take(place, event, evaluator)
             });
         }
     }
@@ -3165,10 +3165,9 @@ impl SaseEngine {
                     let options = branches.iter().enumerate().flat_map(|(i, branch)| {
                         (0..branch.options.len()).map(move |option| (i, option))
                     });
-                    let may_take = |&(branch, option): &(usize, usize)| {
-                        let id = run.current_state;
-                        self.parts
-                            .option_may_take(id, branch, option, event, evaluator)
+                    let may_take = |&option: &(usize, usize)| {
+                        let place = Place::option(run.current_state, option);
+                        self.parts.may_take(place, event, evaluator)
                     };
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
@@ -3804,7 +3803,7 @@ impl SaseEngine {
 
         if let Some(ahead) = &mut self.ahead {
             let refused = self.parts.has_read_some()
-                && ahead.is_refused(&event, |step| self.parts.has_refused(step));
+                && ahead.is_refused(&event, |place| self.parts.has_refused(place));
             if !refused {
                 ahead.note(&event);
             }
@@ -3822,9 +3821,14 @@ impl SaseEngine {
         let field = self.partition_by.as_deref();
         let evaluator = self.evaluator.as_deref();
         apart(evaluator, &mut || {
-            ahead.ask(event, clocks, &self.nfa, field, evaluator, |step, event| {
-                self.parts.may_take(step, event, evaluator)
-            });
+            ahead.ask(
+                event,
+                clocks,
+                &self.nfa,
+                field,
+                evaluator,
+                |place, event| self.parts.may_take(place, event, evaluator),
+            );
         });
     }
 

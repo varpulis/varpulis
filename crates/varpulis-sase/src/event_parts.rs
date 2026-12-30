@@ -36,7 +36,8 @@ use crate::and_op::{AndBranch, AndOption, EqualFields};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
 use crate::nfa::{
-    aliases_before, all_aliases, operand_aliases, operand_names, sibling_refs, Nfa, StateType,
+    aliases_before, all_aliases, operand_aliases, operand_names, sibling_refs, Nfa, Place,
+    StateType,
 };
 use crate::predicate::{quietly, takes};
 use crate::run::Run;
@@ -279,11 +280,11 @@ impl EventParts {
         }
     }
 
-    /// The next event is held for the step at `state`: what its condition reads
-    /// of the event alone lets it pass ([`SiteMap::may_take`]).
-    pub(crate) fn hold(&mut self, state: usize) {
+    /// The next event is held for `place`: what the condition there reads of the
+    /// event alone lets it pass ([`SiteMap::may_take`]).
+    pub(crate) fn hold(&mut self, place: Place) {
         self.generation += 1;
-        if let Some(site) = self.step[state] {
+        if let Some(site) = self.site_at(place) {
             self.verdicts[site] = self.generation << 1 | 1;
         }
     }
@@ -295,12 +296,12 @@ impl EventParts {
         !self.marked.is_empty()
     }
 
-    /// Whether the step at `state` has refused the event being processed, on the
-    /// parts of its condition that read the event alone. One that no run waited
-    /// at has refused none.
+    /// Whether the condition at `place` has refused the event being processed, on
+    /// its parts that read the event alone. One that no run waited at has refused
+    /// none.
     #[inline]
-    pub(crate) fn has_refused(&self, state: usize) -> bool {
-        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
+    pub(crate) fn has_refused(&self, place: Place) -> bool {
+        self.site_at(place).and_then(|site| self.verdict(site)) == Some(false)
     }
 }
 
@@ -649,6 +650,14 @@ impl EventParts {
 }
 
 impl SiteMap {
+    #[inline]
+    fn site_at(&self, place: Place) -> Option<usize> {
+        match place.option {
+            None => self.step[place.state],
+            Some((branch, option)) => self.site_of_option(place.state, branch, option),
+        }
+    }
+
     fn site_of_option(&self, state: usize, branch: usize, option: usize) -> Option<usize> {
         let options = self.options.get(state)?.get(branch)?;
         options.get(option).copied().flatten()
@@ -682,30 +691,17 @@ fn lets(parts: Option<&Predicate>, event: &Event, evaluator: Option<&dyn ExprEva
 }
 
 impl SiteMap {
-    /// Whether the step at `state` does not refuse `event`, on the parts of its
-    /// condition that read the event alone. They are read now, and count nothing.
+    /// Whether the condition at `place` does not refuse `event`, on its parts that
+    /// read the event alone. They are read now, and count nothing.
     pub(crate) fn may_take(
         &self,
-        state: usize,
+        place: Place,
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        let parts = self.step[state].map(|site| &self.sites[site].event);
-        lets(parts.or(self.of_a_start[state].as_ref()), event, evaluator)
-    }
-
-    /// Whether an option does not refuse `event`, which a snapshot holds
-    /// waiting, on the parts of its `where` that read the event alone.
-    pub(crate) fn option_may_take(
-        &self,
-        state: usize,
-        branch: usize,
-        option: usize,
-        event: &Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        let site = self.site_of_option(state, branch, option);
-        lets(site.map(|site| &self.sites[site].event), event, evaluator)
+        let parts = self.site_at(place).map(|site| &self.sites[site].event);
+        let of_a_start = self.of_a_start[place.state].as_ref();
+        lets(parts.or(of_a_start), event, evaluator)
     }
 
     /// What is left to read of the `where` of `option`, the one at `(state,

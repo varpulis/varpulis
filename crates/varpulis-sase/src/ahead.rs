@@ -41,7 +41,7 @@ use varpulis_core::PartitionKey;
 use super::advance::{advance_run_shared, Effects, RunAdvanceResult};
 use super::event_parts::EventParts;
 use super::kleene::KleeneLimits;
-use super::nfa::{aliases_before, Nfa};
+use super::nfa::{aliases_before, Nfa, Place};
 use super::run::{Arrival, Run};
 use super::run_index::{plain_step, Equal, Lookup};
 use super::steps::{position, StepClocks};
@@ -204,9 +204,9 @@ type When = (DateTime<Utc>, u64);
 /// it among them.
 #[derive(Debug)]
 pub(crate) struct Ahead {
-    /// The type that each step takes, and its state, in their order, but for a
-    /// step that ends the pattern.
-    takes: Box<[(Arc<str>, usize)]>,
+    /// The type that each step takes, and where, in their order, but for a step
+    /// that ends the pattern.
+    takes: Box<[(Arc<str>, Place)]>,
     /// In the order of the steps.
     steps: Box<[Awaited]>,
     /// What it takes of the room that it shares with the other patterns.
@@ -240,8 +240,8 @@ struct Awaited {
     /// The state whose runs wait for the step, or for their deadline while they
     /// watch the absence.
     from: usize,
-    /// The state of the step, and the type that it takes, or that it forbids.
-    step: usize,
+    /// Where it is, and the type that it takes, or that it forbids.
+    place: Place,
     ty: Arc<str>,
     /// The types that the steps before it take, by position in those that the
     /// pattern asks the clock of ([`Ahead::new`]). Its own is not among them for
@@ -329,12 +329,12 @@ impl Filed {
 }
 
 impl Awaited {
-    /// What the step at `step`, which takes events of type `ty`, holds at first:
+    /// What the step at `place`, which takes events of type `ty`, holds at first:
     /// nothing.
-    fn new((from, step): (usize, usize), ty: Arc<str>, before: Box<[usize]>) -> Self {
+    fn new((from, place): (usize, Place), ty: Arc<str>, before: Box<[usize]>) -> Self {
         Self {
             from,
-            step,
+            place,
             ty,
             before,
             passed: None,
@@ -358,15 +358,15 @@ impl Awaited {
     }
 
     /// Whether it holds `event`, then: its condition does not refuse it
-    /// (`may_take`, by state). It holds none placed at a guessed time, as what
+    /// (`may_take`, by place). It holds none placed at a guessed time, as what
     /// comes before that one is not known.
     fn holds(
         &self,
         event: &SharedEvent,
         passed: Option<DateTime<Utc>>,
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) -> bool {
-        self.waits_for(event, passed) && may_take(self.step, event) && !event.time_unreadable()
+        self.waits_for(event, passed) && may_take(self.place, event) && !event.time_unreadable()
     }
 
     /// What it would hold, and its [`cut`](Self::cut), were the clocks asked and
@@ -376,7 +376,7 @@ impl Awaited {
         &'a self,
         recent: &'a [(u64, SharedEvent)],
         clocks: &StepClocks<'_>,
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) -> (Vec<(When, &'a SharedEvent)>, Option<DateTime<Utc>>) {
         let passed = self.passed_by(clocks);
         let first = self
@@ -470,7 +470,7 @@ impl Awaited {
 
     /// File what is held, for runs to find their next event.
     fn file(&mut self, nfa: &Nfa, field: Option<&str>, expressions: bool) {
-        let by = Lookup::at(nfa, self.step, expressions, &aliases_before(nfa));
+        let by = Lookup::at(nfa, self.place, expressions, &aliases_before(nfa));
         let Some(by) = by.filter(|by| field.is_some() || !by.is_empty()) else {
             return;
         };
@@ -556,7 +556,9 @@ impl Ahead {
             return None;
         }
         let type_of = |state: usize| Some(Arc::<str>::from(nfa.states[state].reads()?.0));
-        let takes = steps.iter().map(|&step| Some((type_of(step)?, step)));
+        let takes = steps
+            .iter()
+            .map(|&step| Some((type_of(step)?, Place::step(step))));
         let mut takes: Vec<_> = takes.collect::<Option<_>>()?;
         if takes_starts && takes[1..].iter().any(|(ty, _)| nfa.opens_on(ty)) {
             return None;
@@ -579,7 +581,8 @@ impl Ahead {
             before.sort_unstable();
             before.dedup();
             if !before.is_empty() {
-                held.push(Awaited::new((from, step), ty, before.into_boxed_slice()));
+                let place = Place::step(step);
+                held.push(Awaited::new((from, place), ty, before.into_boxed_slice()));
             }
         }
         if held.is_empty() {
@@ -623,7 +626,7 @@ impl Ahead {
     }
 
     /// The pattern is to read `event`. Let go of what `clocks` have passed, and ask
-    /// which steps take the others (`may_take`, by state), where it is time to
+    /// which steps take the others (`may_take`, by place), where it is time to
     /// ([`UNASKED`]), and those that a run which takes `event` reads on.
     pub(crate) fn ask(
         &mut self,
@@ -632,7 +635,7 @@ impl Ahead {
         nfa: &Nfa,
         field: Option<&str>,
         evaluator: Option<&dyn ExprEvaluator>,
-        may_take: impl Fn(usize, &SharedEvent) -> bool,
+        may_take: impl Fn(Place, &SharedEvent) -> bool,
     ) {
         let at = Some(event.timestamp);
         if self.read > self.asks_at {
@@ -645,7 +648,7 @@ impl Ahead {
     }
 
     /// The pattern is to read `event`, which comes behind some that it holds. A run
-    /// that takes it for a step (`may_take`, by state), the last one where absences
+    /// that takes it for a step (`may_take`, by place), the last one where absences
     /// follow it, reads on: what the clocks have passed goes, and what is after the
     /// event is sorted by step, then by absence, and filed.
     fn meet(
@@ -655,9 +658,9 @@ impl Ahead {
         nfa: &Nfa,
         field: Option<&str>,
         evaluator: Option<&dyn ExprEvaluator>,
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) {
-        let taken = |(ty, step): &(_, usize)| *ty == event.event_type && may_take(*step, event);
+        let taken = |(ty, place): &(_, Place)| *ty == event.event_type && may_take(*place, event);
         if !self.takes.iter().any(taken) || event.time_unreadable() {
             return;
         }
@@ -678,14 +681,14 @@ impl Ahead {
     }
 
     /// Whether each step that `event` could be for has refused it already
-    /// (`has_refused`, by state), as runs waited there.
+    /// (`has_refused`, by place), as runs waited there.
     pub(crate) fn is_refused(
         &self,
         event: &SharedEvent,
-        has_refused: impl Fn(usize) -> bool,
+        has_refused: impl Fn(Place) -> bool,
     ) -> bool {
         let mut steps = self.steps.iter();
-        steps.all(|step| has_refused(step.step) || step.ty != event.event_type)
+        steps.all(|step| has_refused(step.place) || step.ty != event.event_type)
     }
 
     /// The pattern has read `event`: keep it while one of an earlier step can come
@@ -711,12 +714,12 @@ impl Ahead {
     }
 
     /// Let go of what `clocks` have passed, and ask which steps take the others
-    /// (`may_take`, by state) where they would be too many before it asks again, or
+    /// (`may_take`, by place) where they would be too many before it asks again, or
     /// have no room as they are.
     fn sort_out(
         &mut self,
         clocks: &StepClocks<'_>,
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) {
         let (often, unasked) = self.share.room.asks();
         // Those before the one at hand.
@@ -785,7 +788,7 @@ impl Ahead {
     fn sort(
         &mut self,
         after: Option<DateTime<Utc>>,
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) {
         let room = &self.share.room;
         let most = room.of_a_step();
@@ -815,7 +818,7 @@ impl Ahead {
     pub(crate) fn held(
         &self,
         clocks: &StepClocks<'_>,
-        may_take: impl Fn(usize, &SharedEvent) -> bool,
+        may_take: impl Fn(Place, &SharedEvent) -> bool,
     ) -> Option<ReadAhead<&SharedEvent>> {
         let steps = self.steps.iter();
         let steps: Vec<_> = steps
@@ -850,7 +853,7 @@ impl Ahead {
     pub(crate) fn hold_again(
         &mut self,
         held: Option<ReadAhead<SharedEvent>>,
-        may_take: impl Fn(usize, &SharedEvent) -> bool,
+        may_take: impl Fn(Place, &SharedEvent) -> bool,
     ) {
         let held = held.map(|held| (held.events, held.steps, held.given));
         let (events, steps, given) = held.unwrap_or_default();
@@ -861,12 +864,12 @@ impl Ahead {
         let mut steps = steps.into_iter();
         for step in &mut self.steps {
             let (before, ty) = (std::mem::take(&mut step.before), Arc::clone(&step.ty));
-            *step = Awaited::new((step.from, step.step), ty, before);
+            *step = Awaited::new((step.from, step.place), ty, before);
             let (places, cut) = steps.next().unwrap_or_default();
             step.cut = cut;
             for place in places {
                 let event = &events[place];
-                if *event.event_type == *step.ty && may_take(step.step, event) {
+                if *event.event_type == *step.ty && may_take(step.place, event) {
                     let when = (event.timestamp, place as u64);
                     step.events.push_back((when, Arc::clone(event)));
                 }
@@ -1012,7 +1015,7 @@ impl ReadingOn<'_> {
                     break;
                 }
                 after = *when;
-                parts.hold(step.step);
+                parts.hold(step.place);
                 match advance_run_shared(
                     self.nfa,
                     self.strategy,
@@ -1125,7 +1128,7 @@ mod tests {
         (nfa, field): (&Nfa, Option<&str>),
         event: &SharedEvent,
         clocks: [Option<i64>; 2],
-        may_take: &impl Fn(usize, &SharedEvent) -> bool,
+        may_take: &impl Fn(Place, &SharedEvent) -> bool,
     ) {
         let of = |ty: usize| DateTime::from_timestamp((*clocks.get(ty)?)?, 0);
         if ahead.has_to_ask(event) {
@@ -1228,7 +1231,7 @@ mod tests {
         assert_eq!([marks(0), marks(12), marks(30)], [30, 18, 0]);
 
         let room = HeldAhead::default();
-        let mut step = Awaited::new((1, 2), "B".into(), Box::new([0]));
+        let mut step = Awaited::new((1, Place::step(2)), "B".into(), Box::new([0]));
         for place in 1..=3 {
             let of_b = event("B", 0, 5);
             step.given.insert(given_as(&of_b), Arc::clone(&of_b));
@@ -1337,9 +1340,9 @@ mod tests {
     fn an_event_is_kept_unless_each_of_its_steps_has_refused_it() {
         let types = ["A", "B", "C", "B"];
         let ahead = ahead_of(&sequence(types.map(|ty| step(ty, None)).to_vec()));
-        let [b, c, last] = [0, 1, 2].map(|at| ahead.steps[at].step);
+        let [b, c, last] = [0, 1, 2].map(|at| ahead.steps[at].place);
         let is_refused =
-            |ty, by: &[usize]| ahead.is_refused(&event(ty, 0, 1), |step| by.contains(&step));
+            |ty, by: &[Place]| ahead.is_refused(&event(ty, 0, 1), |place| by.contains(&place));
         assert!(!is_refused("B", &[]) && !is_refused("B", &[b, c]) && is_refused("B", &[b, last]));
         assert!(!is_refused("C", &[b, last]) && is_refused("C", &[c]));
         assert!(is_refused("A", &[]));
@@ -1582,9 +1585,9 @@ mod tests {
         // The second step refuses one of them now.
         let mut back = ahead_of(&nfa);
         read(&mut back, (&nfa, None), &event("B", 8, 5), [None; 2]);
-        let first = back.steps[0].step;
+        let first = back.steps[0].place;
         let may_take =
-            |step, event: &SharedEvent| step == first || event.get("k") != Some(&Value::Int(1));
+            |place, event: &SharedEvent| place == first || event.get("k") != Some(&Value::Int(1));
         back.hold_again(Some(since), may_take);
         assert!(back.completes_first(first_of_nine) && !back.completes_first(given));
         read(&mut back, (&nfa, None), &event("B", 5, 9), [None; 2]);
