@@ -430,6 +430,8 @@ pub(crate) fn compile_sequence(
             SasePattern::KleenePlus(Box::new(event))
         } else if clause.each {
             SasePattern::Each(Box::new(event))
+        } else if clause.strict {
+            SasePattern::Strict(Box::new(event))
         } else {
             event
         });
@@ -783,7 +785,11 @@ fn single_event(
 
     match part {
         SasePatternExpr::Seq(items) => match items.as_slice() {
-            [item] if item.kleene.is_none() && !item.each && !item.event_type.starts_with('!') => {
+            [item]
+                if item.kleene.is_none()
+                    && !(item.each || item.strict)
+                    && !item.event_type.starts_with('!') =>
+            {
                 Some(compile_sase_pattern_item(item, names))
             }
             _ => None,
@@ -875,6 +881,7 @@ fn compile_sase_pattern_item(
             SasePattern::KleeneStar(Box::new(base))
         }
         None if item.each => SasePattern::Each(Box::new(base)),
+        None if item.strict => SasePattern::Strict(Box::new(base)),
         None => base,
     }
 }

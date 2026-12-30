@@ -37,6 +37,8 @@
 //! collisions, `<` searched as `<=`, integers compared as `f64`), never a
 //! subset. A run is filed only when that guarantee is plain to see:
 //!
+//! - an event ends no run at its state for not being the next one
+//!   ([`State::strict`](crate::nfa::State::strict));
 //! - its state has exactly one outgoing transition and no epsilon
 //!   transition, to a plain (`Normal` or `Accept`, non-Kleene) step with an
 //!   event type, so the event's type and that step's predicate decide alone
@@ -59,7 +61,7 @@
 //!
 //! Every other run stays in the engine's list and is visited as before. The
 //! engine also keeps the index off when the shape of the whole pattern rules
-//! it out (strict contiguity, global negations): see
+//! it out (each state strict, global negations): see
 //! `SaseEngine::with_predicate_index`. Under `partition by`, each partition
 //! that holds enough runs has its own index, on one plan the engine computes
 //! once ([`IndexPlan`], IDX-03).
@@ -1905,7 +1907,8 @@ pub(crate) fn step_or_and(nfa: &Nfa, state_id: usize) -> Option<usize> {
 }
 
 /// The one state that follows a step of one event, or the join of an `and`, at
-/// `state_id`.
+/// `state_id`, where nothing but an event for it moves or ends a run
+/// ([`State::strict`](crate::nfa::State::strict)).
 fn only_next(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
@@ -1913,6 +1916,7 @@ fn only_next(nfa: &Nfa, state_id: usize) -> Option<usize> {
         || !state.epsilon_transitions.is_empty()
         || state.and_config.is_some()
         || state.negation_info.is_some()
+        || state.strict
     {
         return None;
     }
@@ -1948,7 +1952,8 @@ fn plan_state(
     expressions: bool,
     before: &[Vec<String>],
 ) -> Option<(Vec<(String, u64)>, StatePlan)> {
-    if let Some(config) = &nfa.states[state_id].and_config {
+    let state = &nfa.states[state_id];
+    if let Some(config) = state.and_config.as_ref().filter(|_| !state.strict) {
         return Some((config.types()?, StatePlan::default()));
     }
     let next_id = step_or_and(nfa, state_id)?;

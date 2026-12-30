@@ -39,7 +39,7 @@ use crate::advance::{holder, of_the_group, read_in_event, read_in_held};
 use crate::nfa::{GroupKey, Nfa, State};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, hash_eq_value};
-use crate::types::{CompareOp, Predicate, SelectionStrategy};
+use crate::types::{CompareOp, Predicate};
 
 /// The fingerprint of a group at a trend: a hash of the values its keys
 /// hold, in a run at the trend or waiting for it, or in an event.
@@ -156,11 +156,11 @@ impl Fingerprints {
     }
 
     /// Start the pass of an event over `runs` runs. It leaves none alone
-    /// when no trend has a fingerprint, the strategy is strict contiguity,
-    /// or there is one run, which reads the event as soon.
-    pub(crate) fn start_pass(&mut self, strategy: SelectionStrategy, runs: usize) {
-        self.used =
-            !self.trends.is_empty() && runs > 1 && strategy != SelectionStrategy::StrictContiguous;
+    /// when no trend has a fingerprint, a run takes the next event wherever it
+    /// waits in the pattern (`strict`, [`Nfa::strict`]), or there is one run, which reads
+    /// the event as soon.
+    pub(crate) fn start_pass(&mut self, strict: bool, runs: usize) {
+        self.used = !self.trends.is_empty() && runs > 1 && !strict;
         if self.used {
             self.of_event.copy_from_slice(&self.untaken);
         }
@@ -345,7 +345,7 @@ mod tests {
 
     use super::*;
     use crate::clock::set_now;
-    use crate::{SaseEngine, SasePattern};
+    use crate::{SaseEngine, SasePattern, SelectionStrategy};
 
     fn cref(field: &str, op: CompareOp, alias: &str, ref_field: &str) -> Predicate {
         Predicate::CompareRef {
@@ -602,6 +602,18 @@ mod tests {
         }
         assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 0);
         assert_eq!(engine.runs.len(), 1, "the runs of the others ended");
+    }
+
+    /// So does one that the trend and the step after it do not take, where that step comes
+    /// after `strict`.
+    #[test]
+    fn every_run_reads_every_event_where_a_step_is_strict() {
+        let next = SasePattern::Strict(Box::new(step("D", "d", None)));
+        let mut engine = three_groups(trend(and(rising(), key()), vec![next]));
+        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 0);
+        assert_eq!(engine.runs.len(), 3, "they wait for their first point");
+        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 0);
+        assert_eq!(engine.runs.len(), 2, "that of the first group ended");
     }
 
     /// A run past its `within` by the clock, or that the event has just

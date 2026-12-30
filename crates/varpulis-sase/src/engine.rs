@@ -574,21 +574,21 @@ impl OrPass {
         seqs
     }
 
-    /// Note that `run`, a member of `or` families, ended other than by its
+    /// Note that `run`, a member of `or` families, ended at `state` other than by its
     /// family settling (refuted, evicted): the alternative it followed is
-    /// open to the run before the `or` again.
-    fn release(&mut self, nfa: &Nfa, run: &Run) {
-        released_alternatives(nfa, run, &mut self.released);
+    /// open to the run before the `or` again. One that was to take the next event there
+    /// ([`State::strict`]) leaves it closed, as the run before would be over if it had no
+    /// other: under strict contiguity such a run is still there only in the closure before
+    /// the `or`, and its alternative was to start at the event that forked it.
+    fn release(&mut self, nfa: &Nfa, state: usize, run: &Run) {
+        if !nfa.states[state].strict {
+            released_alternatives(nfa, run, &mut self.released);
+        }
     }
 
     /// Give the released alternatives back to the runs before their `or`.
-    /// Under strict contiguity they stay closed: a run that forked is still
-    /// there only in the closure before the `or`, and its alternative was to
-    /// start at the event that forked it.
-    fn reopen(&mut self, nfa: &Nfa, strategy: SelectionStrategy, runs: &mut [Run]) {
-        if strategy != SelectionStrategy::StrictContiguous {
-            reopen_alternatives(nfa, runs, &self.forks, &self.released);
-        }
+    fn reopen(&mut self, nfa: &Nfa, runs: &mut [Run]) {
+        reopen_alternatives(nfa, runs, &self.forks, &self.released);
         self.released.clear();
     }
 }
@@ -1036,9 +1036,11 @@ impl Trends {
                         AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
                         AnchorStep::And(and) => first(*and),
                     };
-                    // After `each`, the run before the anchor opens one with the event.
-                    let of_each = matches!(anchor, AnchorStep::Single(at) if nfa.states[at].each);
-                    let rebind = (!at_first && !of_each && anchor.all_single(nfa)).then(|| {
+                    // After `each`, the run before the anchor opens one with the event; after
+                    // `strict`, the event is not the next one.
+                    let has_a_word = matches!(anchor, AnchorStep::Single(at)
+                        if nfa.states[at].each || nfa.is_the_next_at(at));
+                    let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
                         let from = rebinds.len() as u32;
                         rebinds.extend(anchor.singles(nfa));
                         (from, rebinds.len() as u32)
@@ -1580,7 +1582,8 @@ impl SaseEngine {
     /// always, `0` for never.
     ///
     /// Inactive (every run visited, as without it) under strict contiguity
-    /// or with global negations.
+    /// or with global negations. A run that waits for a step after `strict`
+    /// ([`SasePattern::Strict`]) is visited too.
     pub fn with_predicate_index(mut self, enabled: bool) -> Self {
         self.index_mode = if enabled {
             IndexMode::Always
@@ -1649,15 +1652,21 @@ impl SaseEngine {
     }
 
     /// Whether an event can do nothing to a run but through the step it waits
-    /// for: any event can break a run under strict contiguity, and one a
-    /// `.not()` forbids cancels it.
+    /// for, wherever that is: any event can end a run that takes the next one
+    /// ([`State::strict`]), and one a `.not()` forbids cancels it.
     fn steps_decide_alone(&self) -> bool {
-        self.strategy != SelectionStrategy::StrictContiguous && self.global_negations.is_empty()
+        !self.nfa.strict && self.files_runs()
+    }
+
+    /// Whether runs can be filed by the step they wait for, those of the states that
+    /// allow it: an event that a `.not()` forbids cancels a run at any.
+    fn files_runs(&self) -> bool {
+        self.global_negations.is_empty()
     }
 
     /// IDX-02: whether the shape of the engine allows an index at all.
     fn index_usable(&self) -> bool {
-        !self.index_unplannable && self.steps_decide_alone()
+        !self.index_unplannable && self.files_runs()
     }
 
     /// Whether comparisons written as expressions can be planned
@@ -1673,7 +1682,7 @@ impl SaseEngine {
     fn plan_kept(&mut self) {
         if self.steps.is_some() && !self.kept.is_planned() {
             let expressions = self.plans_expressions();
-            let filed = self.steps_decide_alone();
+            let filed = self.files_runs();
             self.kept.plan(&self.nfa, expressions, filed);
         }
     }
@@ -1750,7 +1759,7 @@ impl SaseEngine {
             self.set_run_index(files);
             return;
         }
-        let shape_allows = self.steps_decide_alone();
+        let shape_allows = self.files_runs();
         for (key, part) in &mut self.partitioned_runs {
             let on = shape_allows && !self.index_unplannable;
             sync_index(
@@ -1924,9 +1933,9 @@ impl SaseEngine {
             return Box::new([]);
         }
         let negations = self.global_negations.iter().map(|n| n.event_type.as_str());
-        let any_ends = closure_extends
-            && self.strategy == SelectionStrategy::StrictContiguous
-            && self.nfa.has_final_kleene();
+        let states = self.nfa.states.iter();
+        let any_ends =
+            closure_extends && { states }.any(|state| state.strict && state.is_final_kleene());
         let read = any_ends.then(|| self.nfa.types_read());
         let mut types: Vec<Arc<str>> = Vec::new();
         for ty in ending
@@ -2205,7 +2214,7 @@ impl SaseEngine {
                 && s.self_loop
                 && s.has_epsilon_to_accept
                 && !s.is_greedy
-                && (self.strategy != SelectionStrategy::StrictContiguous
+                && (!s.strict
                     || (s.predicate.is_none()
                         && read().all(|t| Some(t) == s.event_type.as_deref())))
         })
@@ -3530,6 +3539,9 @@ impl SaseEngine {
             (self.nfa.states.iter_mut()).for_each(|state| state.each = false);
             self.trends = Trends::of(&self.nfa);
         }
+        if strategy == SelectionStrategy::StrictContiguous {
+            self.nfa.wait_for_the_next(|_, _| true);
+        }
         self
     }
 
@@ -4124,7 +4136,6 @@ impl SaseEngine {
         };
         let reading = ReadingOn {
             nfa: &self.nfa,
-            strategy: self.strategy,
             limits: self.kleene_limits(),
             arrival: Arrival::in_time(),
             evaluator: self.evaluator.as_deref(),
@@ -5018,7 +5029,6 @@ impl SaseEngine {
         let mut effects = Effects::default();
         let nfa = &self.nfa;
         let trends = &self.trends;
-        let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let ahead = Ahead::after_the_event(&self.ahead);
         let deadlines = &mut self.partition_deadlines;
@@ -5102,7 +5112,6 @@ impl SaseEngine {
                 let was = run.held();
                 let advanced = offer(
                     nfa,
-                    strategy,
                     run,
                     Arc::clone(&event),
                     limits,
@@ -5125,7 +5134,7 @@ impl SaseEngine {
                     deadlines.moved(was, run, partition_key);
                 }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
-                    pass.release(nfa, run);
+                    pass.release(nfa, was.state, run);
                 }
                 // Cancelled by an event a `.not()` clause let pass.
                 if run.invalidated {
@@ -5144,7 +5153,7 @@ impl SaseEngine {
             // they were created, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
             // The runs of a trend's other groups are left alone.
-            fingerprints.start_pass(strategy, partition.runs.len());
+            fingerprints.start_pass(nfa.strict, partition.runs.len());
             let mut next = 0;
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
@@ -5181,13 +5190,13 @@ impl SaseEngine {
                         ending.end(run, &mut ended);
                         offered.ended += 1;
                         if !run.or_families.is_empty() {
-                            pass.release(nfa, run);
+                            pass.release(nfa, run.current_state, run);
                         }
                         leaving.end(i);
                     }
                     continue;
                 }
-                if passes_over(nfa, strategy, run, &event) {
+                if passes_over(nfa, run, &event) {
                     if let Some(site) = trends.site(run.current_state) {
                         if ordered && run.hides(event.timestamp) {
                             offered.hidden(trends, nfa, run, &event, evaluator);
@@ -5207,7 +5216,7 @@ impl SaseEngine {
                 {
                     if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                         if !run.or_families.is_empty() {
-                            pass.release(nfa, run);
+                            pass.release(nfa, run.current_state, run);
                         }
                         leaving.end(i);
                         continue;
@@ -5262,9 +5271,7 @@ impl SaseEngine {
                     }
                     continue;
                 }
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, run, &event)
-                {
+                if run.event_time_excludes(event.timestamp) || passes_over(nfa, run, &event) {
                     continue;
                 }
                 // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
@@ -5300,7 +5307,7 @@ impl SaseEngine {
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
             // visited runs.
-            pass.reopen(&self.nfa, strategy, &mut partition.runs);
+            pass.reopen(&self.nfa, &mut partition.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
                 let winners = pass.winners();
@@ -5748,7 +5755,8 @@ impl SaseEngine {
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
         // The runs of a trend's other groups are left alone.
-        self.fingerprints.start_pass(self.strategy, self.runs.len());
+        self.fingerprints
+            .start_pass(self.nfa.strict, self.runs.len());
         let leaving = &mut self.leaving;
         let mut next = 0;
         while let Some(i) = self
@@ -5802,13 +5810,13 @@ impl SaseEngine {
                     ending.end(run, &mut effects.completed);
                     offered.ended += 1;
                     if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run);
+                        pass.release(&self.nfa, run.current_state, run);
                     }
                     leaving.end(i);
                 }
                 continue;
             }
-            if passes_over(&self.nfa, self.strategy, run, &event) {
+            if passes_over(&self.nfa, run, &event) {
                 if let Some(site) = self.trends.site(run.current_state) {
                     if event_time && run.hides(event.timestamp) {
                         offered.hidden(
@@ -5850,7 +5858,7 @@ impl SaseEngine {
                     &self.parts,
                 ) {
                     if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run);
+                        pass.release(&self.nfa, run.current_state, run);
                     }
                     leaving.end(i);
                     continue;
@@ -5879,7 +5887,6 @@ impl SaseEngine {
             let was = run.held();
             let advanced = offer(
                 &self.nfa,
-                self.strategy,
                 run,
                 Arc::clone(&event),
                 limits,
@@ -5896,7 +5903,7 @@ impl SaseEngine {
                 pass.take(&mut effects);
             }
             if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
-                pass.release(&self.nfa, run);
+                pass.release(&self.nfa, was.state, run);
             }
             // Cancelled by an event a `.not()` clause let pass.
             if run.invalidated {
@@ -5960,9 +5967,7 @@ impl SaseEngine {
                 drop(apart.remove(at));
                 continue;
             }
-            if run.event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, run, &event)
-            {
+            if run.event_time_excludes(event.timestamp) || passes_over(&self.nfa, run, &event) {
                 continue;
             }
             // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
@@ -5980,7 +5985,6 @@ impl SaseEngine {
             let before = run.current_state;
             let advanced = offer(
                 &self.nfa,
-                self.strategy,
                 run,
                 Arc::clone(&event),
                 limits,
@@ -6029,7 +6033,7 @@ impl SaseEngine {
         // Runs of an `or` family stay listed (the index does not park them),
         // so ending a family's other members is a sweep of the list.
         if !self.nfa.or_groups.is_empty() {
-            pass.reopen(&self.nfa, self.strategy, &mut self.runs);
+            pass.reopen(&self.nfa, &mut self.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
                 let winners = pass.winners();
@@ -6181,7 +6185,7 @@ impl SaseEngine {
             evaluator: self.evaluator.as_deref(),
             parts: &self.parts,
             mode: self.resolved_emission_mode(),
-            strict: self.strategy == SelectionStrategy::StrictContiguous,
+            strict: self.nfa.states[and_id].strict,
         };
         match offer_to_and(&step, &mut run, and_id, None) {
             AndOffer::Held | AndOffer::Taken | AndOffer::Completed => {}

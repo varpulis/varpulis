@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::steps::TYPES;
+use common::steps::{given, TYPES};
 use common::{check_refused, refused, results, warnings};
 use serde_json::json;
 use varpulis_engine::Program;
@@ -14,6 +14,62 @@ fn named(pattern: &str) -> String {
 
 fn written(steps: &str) -> String {
     format!("stream S = A as a\n    {steps}\n    .within(5s)\n    .emit(x: a.x)\n")
+}
+
+/// In a stream and in a named pattern, one event at a time, restarted after each and in
+/// batches: the event right after is the step's, among those of the types that the pattern
+/// names and of the match's own key, or the match is over.
+#[test]
+fn the_event_right_after_continues_the_match_or_ends_it() {
+    let stream = |steps: &str, ops: &str, emit: &str| {
+        format!("stream S = {steps}\n    .within(1m)\n{ops}    .emit({emit})\n")
+    };
+    let pattern = |steps: &str, emit: &str| {
+        format!("pattern P = {steps} within 1m\n\nstream S = P\n    .emit({emit})\n")
+    };
+    let two = "a: a.x, b: b.x";
+    let three = "a: a.x, b: b.x, c: c.x";
+    for (program, text, expected) in [
+        // C is of a type that nothing here names.
+        (
+            stream("A as a -> strict B as b", "", two),
+            "A1 C1 B1 A2 A3 B2 B3",
+            &["a1 b1 @3", "a3 b2 @6"][..],
+        ),
+        (
+            pattern("A as a -> strict B as b", two),
+            "A1 C1 B1 A2 A3 B2 B3",
+            &["a1 b1 @3", "a3 b2 @6"],
+        ),
+        (
+            stream("A as a -> strict B where x > 1 as b", "", two),
+            "A1 B1 B2 A2 B3",
+            &["a2 b3 @5"],
+        ),
+        (
+            stream("A as a -> B as b -> strict C as c", "", three),
+            "A1 B1 A2 C1 B2 C2",
+            &["a2 b2 c2 @6"],
+        ),
+        // A key keeps the matches apart, and a condition does not.
+        (
+            stream("A as a -> strict B as b", "    .partition_by(k)\n", two),
+            "A1 B1v B2",
+            &["a1 b2 @3"],
+        ),
+        (
+            stream("A as a -> strict B where k == a.k as b", "", two),
+            "A1 B1v B2",
+            &[],
+        ),
+        (
+            pattern("A as a -> NOT D -> strict C as c", "a: a.x, c: c.x"),
+            "A1 C1 A2 D1 C2 A3 B1 C3",
+            &["a1 c1 @2", "a3 c3 @8"],
+        ),
+    ] {
+        assert_eq!(given(&program, text), expected, "{program}{text}");
+    }
 }
 
 /// The word is refused where no step takes an event after another, beside another word on one

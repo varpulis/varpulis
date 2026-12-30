@@ -449,8 +449,8 @@ impl KeptRuns {
     }
 
     /// Read how a late event finds the runs of `nfa`: by their next step when
-    /// `filed`, which a pattern where any event can end a run (`.strict()`,
-    /// `.not()`) does not allow. `expressions` as for the index
+    /// `filed`, which a pattern where an event can end a run wherever it waits
+    /// (`.not()`) does not allow. `expressions` as for the index
     /// ([`super::run_index::IndexPlan::new`]).
     pub(crate) fn plan(&mut self, nfa: &Nfa, expressions: bool, filed: bool) {
         debug_assert!(self.is_empty());

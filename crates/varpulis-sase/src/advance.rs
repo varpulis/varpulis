@@ -526,7 +526,7 @@ fn negated((truth, _): Verdict) -> Verdict {
     (truth.map(|holds| !holds), false)
 }
 use super::run::{Arrival, OrFamily, Run};
-use super::types::{EmissionMode, SelectionStrategy, SharedEvent};
+use super::types::{EmissionMode, SharedEvent};
 use crate::ExprEvaluator;
 
 /// What became of a run offered an event. The matches it gives are in
@@ -803,7 +803,6 @@ pub(crate) fn only_holds(run: &Run) -> bool {
 #[allow(dead_code)]
 pub(crate) fn advance_run(
     nfa: &Nfa,
-    strategy: SelectionStrategy,
     run: &mut Run,
     event: &varpulis_core::Event,
     limits: KleeneLimits,
@@ -812,7 +811,6 @@ pub(crate) fn advance_run(
     // Legacy wrapper — defaults to Each emission for compatibility with old tests
     advance_run_shared(
         nfa,
-        strategy,
         run,
         Arc::new(event.clone()),
         limits,
@@ -898,7 +896,6 @@ pub(crate) fn complete_at_deadline(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_run_shared(
     nfa: &Nfa,
-    strategy: SelectionStrategy,
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
@@ -911,7 +908,7 @@ pub(crate) fn advance_run_shared(
     let before = run.current_state;
     let completed = effects.completed.len();
     let result = advance_inner(
-        nfa, strategy, run, event, limits, arrival, evaluator, parts, mode, effects,
+        nfa, run, event, limits, arrival, evaluator, parts, mode, effects,
     );
     // The run took an event stamped at or before one a `.not()` clause let
     // pass (`Run::let_pass`): that event is inside the run, which is
@@ -954,7 +951,6 @@ pub(crate) fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>
 #[allow(clippy::too_many_arguments)]
 fn advance_inner(
     nfa: &Nfa,
-    strategy: SelectionStrategy,
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
@@ -965,7 +961,7 @@ fn advance_inner(
     effects: &mut Effects,
 ) -> RunAdvanceResult {
     let current_state = &nfa.states[run.current_state];
-    let strict = strategy == SelectionStrategy::StrictContiguous;
+    let strict = current_state.strict;
     let step = || Step {
         nfa,
         event: &event,
@@ -1073,12 +1069,9 @@ fn advance_inner(
         }
         return match follow_past_negation(&step(), run, run.current_state, effects) {
             Followed::Moved(result) => result,
-            Followed::Forked => forked_result(strategy, effects),
+            Followed::Forked => forked_result(strict, effects),
             Followed::Stays => RunAdvanceResult::Stays,
-            Followed::Nothing => match strategy {
-                SelectionStrategy::StrictContiguous => RunAdvanceResult::Invalidate,
-                _ => RunAdvanceResult::NoMatch,
-            },
+            Followed::Nothing => not_taken(strict),
         };
     }
 
@@ -1089,13 +1082,13 @@ fn advance_inner(
     }
 
     if current_state.state_type == StateType::Kleene && current_state.self_loop {
-        return advance_in_closure(&ctx, strategy, run, effects, stays);
+        return advance_in_closure(&ctx, run, effects, stays);
     }
 
     // Check transitions
     match follow(&ctx, run, run.current_state, false, effects) {
         Followed::Moved(result) => return result,
-        Followed::Forked => return forked_result(strategy, effects),
+        Followed::Forked => return forked_result(strict, effects),
         Followed::Stays => return RunAdvanceResult::Stays,
         Followed::Nothing => {}
     }
@@ -1110,15 +1103,23 @@ fn advance_inner(
 
         match follow(&ctx, run, eps_id, true, effects) {
             Followed::Moved(result) => return result,
-            Followed::Forked => return forked_result(strategy, effects),
+            Followed::Forked => return forked_result(strict, effects),
             Followed::Stays => return RunAdvanceResult::Stays,
             Followed::Nothing => {}
         }
     }
 
-    match strategy {
-        SelectionStrategy::StrictContiguous => RunAdvanceResult::Invalidate,
-        _ => RunAdvanceResult::NoMatch,
+    not_taken(strict)
+}
+
+/// What becomes of a run that did not take an event offered to the steps that it waits
+/// for: it waits on, or ends when it was to take the next one (`strict`,
+/// [`State::strict`]).
+const fn not_taken(strict: bool) -> RunAdvanceResult {
+    if strict {
+        RunAdvanceResult::Invalidate
+    } else {
+        RunAdvanceResult::NoMatch
     }
 }
 
@@ -1234,10 +1235,10 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
 /// An event that neither takes leaves the run as it is, open until its
 /// `within` elapses, or ends it:
 ///
-/// - under strict contiguity, any event. A closure that ends the pattern
-///   gives its match. One that an absence follows to the end of the pattern
-///   waits for the deadline of that absence, out of the closure. Any other
-///   run is over.
+/// - where the run takes the next event ([`State::strict`]), any event. A
+///   closure that ends the pattern gives its match. One that an absence
+///   follows to the end of the pattern waits for the deadline of that
+///   absence, out of the closure. Any other run is over.
 /// - an event of the type and the group of a trend that ends the pattern,
 ///   when it does not continue it: the trend gives its match. An event of
 ///   another group, or one without the value the trend compares, leaves the
@@ -1249,14 +1250,14 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
 /// then. `stays`: a copy has taken it already.
 fn advance_in_closure(
     ctx: &Step<'_>,
-    strategy: SelectionStrategy,
     run: &mut Run,
     effects: &mut Effects,
     mut stays: bool,
 ) -> RunAdvanceResult {
-    let &Step { nfa, event, .. } = ctx;
+    let &Step {
+        nfa, event, strict, ..
+    } = ctx;
     let closure = &nfa.states[run.current_state];
-    let strict = strategy == SelectionStrategy::StrictContiguous;
     let ends_pattern = closure.has_epsilon_to_accept;
     let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
@@ -1320,7 +1321,7 @@ fn advance_in_closure(
         }
     }
     if forked {
-        return forked_result(strategy, effects);
+        return forked_result(strict, effects);
     }
     if stays {
         return RunAdvanceResult::Stays;
@@ -1394,14 +1395,16 @@ fn grown(
 }
 
 /// What becomes of a run whose event went into `or` alternatives on its
-/// copies. It stays, open to the other alternatives; under strict
-/// contiguity it cannot take any (the next event would have to start one,
-/// and this one is already in its copies), so it ends, silently.
-fn forked_result(strategy: SelectionStrategy, effects: &Effects) -> RunAdvanceResult {
-    match strategy {
-        SelectionStrategy::StrictContiguous => RunAdvanceResult::Drained,
-        _ if effects.took() => RunAdvanceResult::Continue,
-        _ => RunAdvanceResult::Held,
+/// copies. It stays, open to the other alternatives; one that was to take
+/// the next event (`strict`) cannot take any (that event would have to start
+/// one, and this one is already in its copies), so it ends, silently.
+fn forked_result(strict: bool, effects: &Effects) -> RunAdvanceResult {
+    if strict {
+        RunAdvanceResult::Drained
+    } else if effects.took() {
+        RunAdvanceResult::Continue
+    } else {
+        RunAdvanceResult::Held
     }
 }
 
@@ -1416,7 +1419,7 @@ pub(crate) struct Step<'a> {
     /// for it.
     pub parts: &'a EventParts,
     pub mode: EmissionMode,
-    /// Under strict contiguity.
+    /// Whether the run was to take it, or to end ([`State::strict`]).
     pub strict: bool,
 }
 
@@ -1851,20 +1854,15 @@ fn other_type_named(state: &State, event_type: &str) -> bool {
 /// plain step, with no absence to watch and no closure exit, and each step
 /// it could take next is for another event type, or it is in an `and`, with
 /// no absence to watch, and no operand that it lacks takes this type. Checked before advancing,
-/// it spares most of the runs an event visits the whole advance (under
-/// strict contiguity such an event ends the run, so it is advanced).
+/// it spares most of the runs an event visits the whole advance (such an event ends a run
+/// that takes the next one, [`State::strict`], so it is advanced).
 #[inline]
-pub(crate) fn passes_over(
-    nfa: &Nfa,
-    strategy: SelectionStrategy,
-    run: &Run,
-    event: &SharedEvent,
-) -> bool {
+pub(crate) fn passes_over(nfa: &Nfa, run: &Run, event: &SharedEvent) -> bool {
+    let state = &nfa.states[run.current_state];
     // The type that a pending absence forbids is none that the state of the run takes.
-    if strategy == SelectionStrategy::StrictContiguous || !run.pending_negations.is_empty() {
+    if state.strict || !run.pending_negations.is_empty() {
         return false;
     }
-    let state = &nfa.states[run.current_state];
     match state.state_type {
         StateType::Normal => {
             state.epsilon_transitions.is_empty()
@@ -1902,8 +1900,8 @@ fn lacks_an_operand_for(state: &State, run: &Run, event: &SharedEvent) -> bool {
 /// the same whichever run answers first. The parts that read the event
 /// alone are those the engine read once for the event ([`EventParts`]),
 /// which counted them, the run hiding the event or not. An event it says yes to counts in
-/// `SaseEngine::total_steps_out_of_order`. A run at a closure, an
-/// absence or under strict contiguity is offered every event
+/// `SaseEngine::total_steps_out_of_order`. A run at a closure, at an
+/// absence or that takes the next event is offered every event
 /// ([`passes_over`]), and a run waits for the event of its own key in a
 /// `where`: an `A` hidden from a run at `all B`, a `C` hidden as an
 /// absence, an event hidden instead of breaking a run's contiguity, or a
@@ -2302,8 +2300,8 @@ fn may_take_for_one(ctx: &Step<'_>, run: &mut Run, next_state: &State) -> bool {
 
 /// [`enter`] where the step asks something of the events of the closure before it
 /// that wait ([`super::each`]). It takes the event for those that it fits, and a
-/// copy of the run waits on for the others: under strict contiguity there is none,
-/// for the event is not the next of theirs.
+/// copy of the run waits on for the others: there is none where the step takes the next
+/// event ([`State::strict`]), for it is not the next of theirs.
 #[inline(never)]
 fn enter_for_each(
     ctx: &Step<'_>,

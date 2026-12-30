@@ -50,7 +50,7 @@ use super::nfa::{aliases_before, Nfa, Place};
 use super::run::{Arrival, Run};
 use super::run_index::{step_or_and, Equal, Lookup};
 use super::steps::{position, StepClocks};
-use super::types::{EmissionMode, SelectionStrategy, SharedEvent};
+use super::types::{EmissionMode, SharedEvent};
 use crate::ExprEvaluator;
 
 /// How many events a pattern holds for one step, at most: past that, the
@@ -562,7 +562,8 @@ impl Ahead {
     /// steps that each take one event and of `and`s of such steps, and the absences
     /// that end it. The types whose clocks say how long go to `types`, where those of
     /// its runs are. `None` when it holds nothing: for any other form, for a step after
-    /// `each` (a run reads on to one event for a step), for an `and`
+    /// `each` (a run reads on to one event for a step) or after `strict` (what comes
+    /// next is what is read next), for an `and`
     /// whose operands take other events as the types come in another order
     /// ([`AndConfig::takes_alike_in_any_order`]), and for a type that opens runs taken
     /// at a later step, or by an `and` that opens the pattern, where an event that a
@@ -1080,7 +1081,6 @@ pub(crate) fn apart(evaluator: Option<&dyn ExprEvaluator>, ask: &mut dyn FnMut()
 #[inline(always)]
 pub(crate) fn offer(
     nfa: &Nfa,
-    strategy: SelectionStrategy,
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
@@ -1093,12 +1093,11 @@ pub(crate) fn offer(
     key: Option<&PartitionKey>,
 ) -> RunAdvanceResult {
     let advanced = advance_run_shared(
-        nfa, strategy, run, event, limits, arrival, evaluator, parts, mode, effects,
+        nfa, run, event, limits, arrival, evaluator, parts, mode, effects,
     );
     match ahead {
         Some(ahead) if has_moved_on(&advanced, run) => ReadingOn {
             nfa,
-            strategy,
             limits,
             arrival: Arrival {
                 late: Duration::ZERO,
@@ -1126,7 +1125,6 @@ fn has_moved_on(advanced: &RunAdvanceResult, run: &Run) -> bool {
 /// What a run that has just taken an event reads what `ahead` holds after it with.
 pub(crate) struct ReadingOn<'a> {
     pub(crate) nfa: &'a Nfa,
-    pub(crate) strategy: SelectionStrategy,
     pub(crate) limits: KleeneLimits,
     /// None of these events comes behind another.
     pub(crate) arrival: Arrival,
@@ -1176,7 +1174,6 @@ impl ReadingOn<'_> {
             };
             match advance_run_shared(
                 self.nfa,
-                self.strategy,
                 run,
                 Arc::clone(event),
                 self.limits,
