@@ -446,8 +446,9 @@ struct OtherTerm {
 /// run keeps which of its bounds are strings in one `u64`.
 const MAX_OTHER_TERMS: usize = 64;
 
-/// How the runs waiting in one NFA state are filed.
-#[derive(Debug, Clone)]
+/// How the runs waiting in one NFA state are filed. By nothing at all, the
+/// default, they are one bucket, which an event of the type they wait for wakes.
+#[derive(Debug, Clone, Default)]
 struct StatePlan {
     /// Equality dimensions, hashed together into the bucket key.
     eq: Vec<EqTerm>,
@@ -702,9 +703,10 @@ impl IndexPlan {
     ///
     /// `expressions`: whether comparisons written as expressions may be
     /// planned, which the engine's evaluator decides
-    /// (`ExprEvaluator::indexable_comparisons`). Without it, a step that
-    /// compares an expression with an earlier event is not planned: what
-    /// the comparison gives each run cannot be told from here.
+    /// (`ExprEvaluator::indexable_comparisons`). Without it, the runs that wait
+    /// for a step that compares an expression with an earlier event are filed by
+    /// the step's type alone: what the comparison gives each run cannot be told
+    /// from here.
     pub(crate) fn new(nfa: &Nfa, expressions: bool) -> Option<Arc<Self>> {
         let mut plans = Vec::with_capacity(nfa.states.len());
         let mut by_type: FxHashMap<String, Vec<usize>> = FxHashMap::default();
@@ -1091,7 +1093,7 @@ impl RunIndex {
     /// `event`, waits for it ([`Self::filed_states`]).
     fn one_waits(&self, state: usize, event: &Event, left: Option<&Left<'_>>) -> bool {
         let filed = &self.filed[state];
-        let Some(&(end, last)) = filed.ends.last() else {
+        let Some(&(end, _)) = filed.ends.last() else {
             return filed.runs > 0;
         };
         if filed.runs > filed.ends.len() {
@@ -1119,8 +1121,13 @@ impl RunIndex {
                 }
                 slots.into_iter().any(found)
             }
-            // Its values tell none apart: the last to end is found, or none.
-            Equal::Hashed | Equal::ToEach => found(last),
+            // Its values tell none apart. As a rule the last to end is found, or
+            // none; one that waits longer, for how late its events came
+            // (`Run::late`), can be before it.
+            Equal::Hashed | Equal::ToEach => {
+                let in_time = filed.ends.range((event.timestamp, 0)..).rev();
+                in_time.map(|&(_, slot)| slot).any(found)
+            }
         }
     }
 
@@ -1810,7 +1817,9 @@ pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
 }
 
 /// How runs waiting in `state_id` can be filed, and the event type they
-/// wait for; `None` when they cannot be.
+/// wait for; `None` when they cannot be. Where the step compares nothing with
+/// an earlier event, or nothing that finds a run, they are filed by that type
+/// alone.
 fn plan_state(
     nfa: &Nfa,
     state_id: usize,
@@ -1819,12 +1828,13 @@ fn plan_state(
 ) -> Option<(String, StatePlan)> {
     let next_id = plain_step(nfa, state_id)?;
     let (event_type, condition) = nfa.states[next_id].reads()?;
-    let plan = plan_condition(condition?, expressions, &before[next_id])?;
-    Some((event_type.to_string(), plan))
+    let plan = condition.and_then(|of| plan_condition(of, expressions, &before[next_id]));
+    Some((event_type.to_string(), plan.unwrap_or_default()))
 }
 
-/// How the runs that `condition` judges can be filed, `before` being the aliases
-/// that it reads an earlier event under; `None` when they cannot be.
+/// How the runs that `condition` judges can be filed by the values that it compares
+/// with, `before` being the aliases that it reads an earlier event under; `None` when
+/// none finds a run.
 fn plan_condition(
     condition: &Predicate,
     expressions: bool,
@@ -2065,10 +2075,11 @@ mod tests {
         assert!(found != hash_of(2, 2) && found != hash_of(1, 1));
     }
 
-    impl RunIndex {
-        fn new_test(nfa: &Nfa) -> Option<Self> {
-            Self::new(nfa, true)
-        }
+    /// Whether the runs that wait for a step of `nfa` are filed by its type alone.
+    fn by_the_type_alone(nfa: &Nfa, expressions: bool) -> bool {
+        let plan = IndexPlan::new(nfa, expressions).expect("a plain step");
+        let mut plans = plan.plans.iter().flatten();
+        plans.all(|plan| plan.eq.is_empty() && plan.range.is_none() && plan.others.is_empty())
     }
 
     #[test]
@@ -2083,7 +2094,7 @@ mod tests {
             right: Box::new(Expr::Ident("key".into())),
         }));
         let nfa = seq(swapped);
-        assert!(RunIndex::new(&nfa, false).is_none());
+        assert!(by_the_type_alone(&nfa, false));
         let mut index = RunIndex::new(&nfa, true).expect("plannable");
         for k in 0..10 {
             park(
@@ -2115,7 +2126,7 @@ mod tests {
                 left: Box::new(left),
                 right: Box::new(right),
             })));
-            assert!(RunIndex::new(&nfa, true).is_none());
+            assert!(by_the_type_alone(&nfa, true));
         }
     }
 
@@ -2463,7 +2474,7 @@ mod tests {
 
     #[test]
     fn what_a_stream_answers_files_no_run() {
-        assert!(RunIndex::new(&seq(Predicate::LetThrough(0)), true).is_none());
+        assert!(by_the_type_alone(&seq(Predicate::LetThrough(0)), true));
         // Beside a comparison of the step's own, that one files runs.
         let nfa = seq(and(
             Predicate::LetThrough(0),
@@ -2512,20 +2523,48 @@ mod tests {
     #[test]
     fn plans_refuse_what_they_cannot_narrow() {
         // No captured value to file under.
-        assert!(RunIndex::new_test(&seq(Predicate::Compare {
+        assert!(by_the_type_alone(&seq(on_its_own()), true));
+        // A disjunction cannot be narrowed by either side.
+        let either = Predicate::Or(
+            Box::new(cref("k", CompareOp::Eq, "a", "k")),
+            Box::new(cref("j", CompareOp::Eq, "a", "j")),
+        );
+        assert!(by_the_type_alone(&seq(either), true));
+        // Inequality says nothing about where to look.
+        let other = cref("k", CompareOp::NotEq, "a", "k");
+        assert!(by_the_type_alone(&seq(other), true));
+        assert!(!by_the_type_alone(&seq(cref("k", CompareOp::Eq, "a", "k")), true));
+    }
+
+    /// A condition that reads the event alone.
+    fn on_its_own() -> Predicate {
+        Predicate::Compare {
             field: "x".into(),
             op: CompareOp::Eq,
             value: Value::Int(1),
-        }))
-        .is_none());
-        // A disjunction cannot be narrowed by either side.
-        assert!(RunIndex::new_test(&seq(Predicate::Or(
-            Box::new(cref("k", CompareOp::Eq, "a", "k")),
-            Box::new(cref("j", CompareOp::Eq, "a", "j")),
-        )))
-        .is_none());
-        // Inequality says nothing about where to look.
-        assert!(RunIndex::new_test(&seq(cref("k", CompareOp::NotEq, "a", "k"))).is_none());
+        }
+    }
+
+    /// The runs that wait for a step that finds none of them by a value are all woken
+    /// by an event of its type, whatever it carries, and by no other.
+    #[test]
+    fn a_step_that_compares_nothing_wakes_its_runs_by_its_type() {
+        let other = cref("k", CompareOp::NotEq, "a", "k");
+        for condition in [on_its_own(), other, Predicate::LetThrough(0)] {
+            let nfa = seq(condition);
+            let mut index = RunIndex::new(&nfa, true).expect("a plain step");
+            for k in 0..5 {
+                let run = run_after(&nfa, ev("A", &[("k", Value::Int(k % 2))]));
+                park(&mut index, run);
+            }
+            // One that has no value to compare is filed as the others.
+            park(&mut index, run_after(&nfa, ev("A", &[])));
+            for ty in ["A", "C"] {
+                assert!(candidates(&mut index, &ev(ty, &[("k", Value::Int(1))])).is_empty());
+            }
+            assert_eq!(candidates(&mut index, &ev("B", &[])).len(), 6);
+            assert_eq!(index.len(), 0);
+        }
     }
 
     fn member(alias: &str, name: &str) -> varpulis_core::ast::Expr {
@@ -2868,7 +2907,7 @@ mod tests {
                 },
             ),
         ));
-        assert!(RunIndex::new(&nfa, false).is_none());
-        assert!(RunIndex::new(&nfa, true).is_some());
+        assert!(by_the_type_alone(&nfa, false));
+        assert!(!by_the_type_alone(&nfa, true));
     }
 }
