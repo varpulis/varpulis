@@ -121,17 +121,17 @@ const fn end_of(turn: u128) -> u64 {
 /// What needs a place at a bound.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RoomFor<'a> {
-    /// A run that an event opens: those that are not awaited make room for it, and those
-    /// that wait for time past their deadline.
+    /// A run that an event opens, or that goes into an alternative of an `or`: those that
+    /// are not awaited make room for it, and those that wait for time past their deadline.
     Start,
-    /// A copy that a run makes of itself: those that nothing can complete any more do,
-    /// and no other. With no room left the run itself takes the event, as it does
-    /// without the word, so a copy never costs a match that another run would give, nor
-    /// gives one that an event read late can still forbid.
+    /// The copy that takes the event for a step after `each`: those that nothing can
+    /// complete any more make room, and no other. With no room left the run itself takes
+    /// the event, as it does without the word, so such a copy never costs a match that
+    /// another run would give, nor gives one that an event read late can still forbid.
     Copy,
-    /// A copy where runs leave for others, under `.latest()` and the evicting strategies:
-    /// room is made as for a start, but by none of these, the runs that the event at hand
-    /// was taken by and their copies.
+    /// Such a copy where runs leave for others, under `.latest()` and the evicting
+    /// strategies: room is made as for a start, but by none of these, the runs that the
+    /// event at hand was taken by and their copies.
     Evicting(&'a FxHashSet<u64>),
 }
 
@@ -145,7 +145,8 @@ impl RoomFor<'_> {
 /// Of the runs past their end, those that make room at a bound. The awaited ones
 /// ([`Steps::awaited_from`]) are not among them. Of the others, those that are over
 /// leave, then the first to end, an eighth of them all: a pass over them would else
-/// come with each new run. For a copy, those that are over leave alone ([`RoomFor`]).
+/// come with each new run. For a step after `each`, those that are over leave alone
+/// ([`RoomFor`]).
 /// Under `.latest()`, runs that are not past their end make
 /// room too, the first to have begun before the others ([`Room::began`]).
 #[derive(Default)]

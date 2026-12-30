@@ -716,6 +716,8 @@ pub(crate) struct Fork {
     /// closure that this one does not fit ([`super::each`]). Another copy took the
     /// event: into an alternative of an `or`, or for a step after `each`.
     pub waits: bool,
+    /// It took the event for a step after `each` ([`State::each`]).
+    pub each: bool,
 }
 
 /// A member leaving its `or` family's `or`.
@@ -1212,6 +1214,7 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
             run: theirs,
             of: run.seq,
             waits: true,
+            each: false,
         });
     } else {
         *run = theirs;
@@ -1598,6 +1601,7 @@ fn follow(
                     run: copy,
                     of: run.seq,
                     waits: false,
+                    each: false,
                 });
                 forked = true;
             }
@@ -2227,6 +2231,7 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
             run: copy,
             of: run.seq,
             waits: false,
+            each: true,
         });
     }
     true
@@ -2298,6 +2303,7 @@ fn enter_for_each(
             run: waited.for_the_others(nfa, run, &answers.yes),
             of: run.seq,
             waits: true,
+            each: false,
         });
     }
     waited.keep(run, &answers.yes);
