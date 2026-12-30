@@ -9,11 +9,12 @@
 //! goes to stderr: diagnostics, what the program itself prints and logs, what
 //! the run lost.
 
-use std::io::Write;
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tempfile::spooled_tempfile;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
@@ -70,6 +71,10 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// How many bytes of results a run of `simulate` holds in memory. Past them,
+/// they wait in a file that has no name and ends with the run.
+const HELD_IN_MEMORY: usize = 16 << 20;
 
 /// What the CLI compiles with: `simulate` is a replay, so its timers fire on
 /// the events' own time, and `check` gives the verdict `simulate` would.
@@ -177,14 +182,14 @@ fn run() -> Result<(), String> {
             let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.
-            let mut results = Vec::new();
+            let unheld = |e: io::Error| format!("the results cannot wait in a temporary file: {e}");
+            let mut results = BufWriter::new(spooled_tempfile(HELD_IN_MEMORY));
             let (mut fed, mut emitted) = (0usize, 0usize);
             let mut keep = |emits: Vec<Emit>| {
                 emitted += emits.len();
-                for emit in emits {
-                    results.extend_from_slice(emit.to_json().to_string().as_bytes());
-                    results.push(b'\n');
-                }
+                (emits.iter())
+                    .try_for_each(|emit| writeln!(results, "{}", emit.to_json()))
+                    .map_err(unheld)
             };
             for event in read.by_ref() {
                 let event = event.map_err(in_file)?;
@@ -192,10 +197,12 @@ fn run() -> Result<(), String> {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
                 fed += 1;
-                keep(program.feed(event).map_err(|e| e.to_string())?);
+                keep(program.feed(event).map_err(|e| e.to_string())?)?;
             }
-            keep(program.end_of_input().map_err(|e| e.to_string())?);
-            (std::io::stdout().write_all(&results)).map_err(|e| e.to_string())?;
+            keep(program.end_of_input().map_err(|e| e.to_string())?)?;
+            let mut results = results.into_inner().map_err(|e| unheld(e.into_error()))?;
+            results.rewind().map_err(unheld)?;
+            io::copy(&mut results, &mut io::stdout().lock()).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
             losses.inputs_cut += read.inputs_cut();
             for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {

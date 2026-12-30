@@ -446,6 +446,43 @@ fn a_file_is_read_as_the_program_runs() {
     assert_eq!(fed, 2, "{said:?}");
 }
 
+/// Many results wait for the end of the file in a temporary one, and leave
+/// nothing there. Where none can be made the run says so; a run of few results
+/// needs none.
+#[test]
+fn many_results_wait_in_a_temporary_file() {
+    let dir = Dir::new("many");
+    dir.write("p.vpl", "stream S = A\n    .emit(n: n, text: text)\n");
+    let text = "x".repeat(200_000);
+    let events = |count: u32| {
+        let line = |n| json!({ "type": "A", "timestamp": n, "n": n, "text": text }).to_string();
+        (0..count).map(line).collect::<Vec<_>>().join("\n")
+    };
+    dir.write("few.jsonl", events(2));
+    dir.write("many.jsonl", events(100));
+    let place = dir.0.join("place");
+    std::fs::create_dir(&place).unwrap();
+    let run = |events: &str, place: PathBuf| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_varpulis"));
+        command.args(["simulate", "-p", "p.vpl", "-e", events]);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            command.env(name, &place);
+        }
+        Said::of(&command.current_dir(&dir.0).output().unwrap())
+    };
+    let given = run("many.jsonl", place.clone()).results();
+    let whole = given.iter().filter(|r| r["text"] == json!(text)).count();
+    let order: Vec<_> = given.iter().filter_map(|r| r["n"].as_u64()).collect();
+    assert_eq!((whole, order), (100, (0..100).collect()));
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+    let nowhere = place.join("none");
+    assert_eq!(run("few.jsonl", nowhere.clone()).results().len(), 2);
+    let said = run("many.jsonl", nowhere);
+    assert_eq!((said.ok, &*said.stdout), (false, ""));
+    let error = "error: the results cannot wait in a temporary file: ";
+    assert!(said.stderr.contains(error), "{}", said.stderr);
+}
+
 /// An event whose time fields hold no time in an accepted form prints with
 /// `@time_unreadable: true`, and only such an event. An event that comes in
 /// with that field set to `true` has no usable time either.

@@ -81,7 +81,8 @@ ServiceStart { host: "srv-9", image: 'C:\Windows\psexesvc.exe' }
 A line that is none of these is an error that gives its number, and the run
 stops there without a result: `simulate` prints its results once the file is
 read to its end. It reads the file as it goes: whatever the size of the file,
-a run holds in memory what the program keeps open, and those results.
+a run holds in memory what the program keeps open, and up to 16 MiB of results.
+More of them wait in a temporary file, which is gone when the run ends.
 
 ### `Type { field: value, ... }`
 
