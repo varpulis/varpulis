@@ -13,6 +13,11 @@ updates:
         update-types: ["version-update:semver-minor"]
       rust-major:
         update-types: ["version-update:semver-major"]
+    ignore:
+      # 48 is a long-term release of wasmtime: one version in twelve gets fixes
+      # for two years, the others for two months. The next one is 60.
+      - dependency-name: "wasmtime"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
