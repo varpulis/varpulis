@@ -17,7 +17,7 @@ use crate::run_index::RunIndex;
 pub struct Partition {
     /// The runs every event of this partition visits.
     pub runs: Vec<Run>,
-    /// Runs filed by the values their next step compares against, while the
+    /// Runs filed by what they wait for, while the
     /// partition holds enough runs for it (`SaseEngine::with_predicate_index`).
     /// Boxed: most partitions never have one, and a partition is moved each
     /// time the map of partitions takes it in or lets it go.

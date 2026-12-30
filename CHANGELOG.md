@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   either of two types, or two operands for one type, the first of which reads a sibling
   that the second does not.
   [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+- Once 64 open runs wait for a type alone, an event visits only those that wait for its
+  type: runs that wait for a step that compares nothing with an earlier event, and for
+  operands of an `and` that holds no event for later.
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results
   (more wait in a temporary file); it takes less time too. It prints the results

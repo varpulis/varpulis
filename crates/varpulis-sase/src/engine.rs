@@ -37,7 +37,7 @@ use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
-use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex, Woken};
+use super::run_index::{in_reading_order, Earlier, Files, IndexPlan, ParkKey, RunIndex, Woken};
 use super::steps::{is_wait, StepClocks, Steps};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
@@ -245,6 +245,9 @@ pub struct SaseEngine {
     /// How many partitions were looked over for runs past their end.
     #[cfg(test)]
     partitions_looked_over: u64,
+    /// How many runs the events have visited, listed or woken.
+    #[cfg(test)]
+    visited: u64,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -262,10 +265,24 @@ pub const INDEX_ON_RUNS: usize = 8;
 /// does not move runs back and forth.
 pub const INDEX_OFF_RUNS: usize = 4;
 
+/// IDX-02: in `Auto` mode, the number of listed runs (IDX-03: of one
+/// partition) from which those are filed too that a type alone finds.
+///
+/// The next step of such a run compares nothing with an earlier event. Well above [`INDEX_ON_RUNS`]: an event that is not for such a run passes
+/// it over at its type, which costs less than filing it does as long as they
+/// are few.
+pub const INDEX_BY_TYPE_ON_RUNS: usize = 64;
+
+/// IDX-02: in `Auto` mode, the number of these runs, with those listed, under
+/// which they are listed again as they move.
+pub const INDEX_BY_TYPE_OFF_RUNS: usize = 32;
+
 /// IDX-02: when the predicate index is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexMode {
-    /// From [`INDEX_ON_RUNS`] runs on, down to [`INDEX_OFF_RUNS`].
+    /// From [`INDEX_ON_RUNS`] runs on, down to [`INDEX_OFF_RUNS`], where a
+    /// step finds runs by a value; from [`INDEX_BY_TYPE_ON_RUNS`] on, down to
+    /// [`INDEX_BY_TYPE_OFF_RUNS`], for those that a type alone finds.
     Auto,
     /// Whatever the number of runs.
     Always,
@@ -274,14 +291,28 @@ enum IndexMode {
 }
 
 impl IndexMode {
-    /// Whether `runs` runs call for an index, given whether one is already
-    /// there (the thresholds differ, see [`INDEX_OFF_RUNS`]).
-    fn wants(self, runs: usize, indexed: bool) -> bool {
+    /// What the runs of a list call for, `listed` there and the others in its
+    /// `index`: whether there is to be one, and which runs it files (the
+    /// thresholds of one that is there differ, see [`INDEX_OFF_RUNS`]).
+    /// `by_value`: whether a step of the pattern finds runs by a value.
+    fn wants(self, listed: usize, index: Option<&RunIndex>, by_value: bool) -> Option<Files> {
         match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::Auto if indexed => runs >= INDEX_OFF_RUNS,
-            Self::Auto => runs >= INDEX_ON_RUNS,
+            Self::Never => return None,
+            Self::Always => return Some(Files::All),
+            Self::Auto => {}
+        }
+        let (runs, by_type) = index.map_or((listed, listed), |index| {
+            (listed + index.len(), listed + index.by_type_alone())
+        });
+        let (least, least_by_type) = match index.map(RunIndex::files) {
+            None => (INDEX_ON_RUNS, INDEX_BY_TYPE_ON_RUNS),
+            Some(Files::ByValue) => (INDEX_OFF_RUNS, INDEX_BY_TYPE_ON_RUNS),
+            Some(Files::All) => (INDEX_OFF_RUNS, INDEX_BY_TYPE_OFF_RUNS),
+        };
+        if by_type >= least_by_type {
+            Some(Files::All)
+        } else {
+            (by_value && runs >= least).then_some(Files::ByValue)
         }
     }
 
@@ -383,23 +414,28 @@ fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
 }
 
 /// IDX-02, IDX-03: build or release the index of `partition` so that it has
-/// one exactly when `wanted`. The plan is computed on the first build, from
-/// `nfa`, and shared by every index of the engine; when no state can be
-/// planned, `unplannable` is set and no index is built.
+/// one that files the runs `wanted`, or none. The plan is computed on the first
+/// build, from `nfa`, and shared by every index of the engine; when no state can
+/// be planned, `unplannable` is set and no index is built, as where only those
+/// that a value finds are wanted and none does.
 fn sync_index(
     partition: &mut Partition,
-    wanted: bool,
+    wanted: Option<Files>,
     plan: &mut Option<Arc<IndexPlan>>,
     unplannable: &mut bool,
     nfa: &Nfa,
     expressions: bool,
 ) {
-    if !wanted {
+    let Some(files) = wanted else {
         partition.release_index();
         return;
-    }
-    if partition.is_indexed() {
-        return;
+    };
+    if let Some(index) = partition.index.as_mut() {
+        let files_more = files == Files::All && index.files() != files;
+        index.file(files);
+        if !files_more {
+            return;
+        }
     }
     if plan.is_none() {
         *plan = IndexPlan::new(nfa, expressions);
@@ -409,7 +445,12 @@ fn sync_index(
         *unplannable = true;
         return;
     };
-    let mut index = RunIndex::with_plan(Arc::clone(plan));
+    if files == Files::ByValue && !plan.by_value {
+        return;
+    }
+    let mut index =
+        (partition.index.take()).unwrap_or_else(|| Box::new(RunIndex::with_plan(Arc::clone(plan))));
+    index.file(files);
     // The runs already waiting move in, as far as they can, with room for
     // half as many again (the threshold is crossed one run at a time).
     let waiting = partition.runs.len();
@@ -424,7 +465,7 @@ fn sync_index(
     // The list keeps its capacity otherwise: as many whole runs again, empty,
     // in every partition that moved its runs in.
     partition.runs.shrink_to(partition.runs.len());
-    partition.index = Some(Box::new(index));
+    partition.index = Some(index);
 }
 
 /// What happened to `or` families during one pass over the runs: the
@@ -462,9 +503,9 @@ impl OrPass {
     /// The members that win the `or`s left during the pass. In each, the leftmost
     /// alternative (lowest rank) wins, and one member for each of the ways that went
     /// through it ([`OrFamily::way`]). Two that leave it on one way are told apart by the
-    /// `or` inside it, which they leave too, then by the order the pass visited them in.
-    /// So the outcome does not depend on how the run forked, and one alternative wins
-    /// every `or` that its members left.
+    /// `or` inside it, which they leave too; the one created first wins among equals. So
+    /// the outcome depends neither on the order the pass visited them in nor on how the
+    /// run forked, and one alternative wins every `or` that its members left.
     fn winners(&self) -> OrsLeft {
         let all = &self.left;
         // The ranks of a member from an `or` it left inwards: what it left on
@@ -477,8 +518,9 @@ impl OrPass {
         let way = |at: &usize| (or(at), all[*at].way);
         // The first on each way, the ways of one `or` together.
         let mut first: Vec<usize> = (0..all.len()).collect();
-        first.sort_by(|one, other| {
-            let by_rank = || ranks(*one).cmp(ranks(*other));
+        first.sort_unstable_by(|one, other| {
+            let by_seq = || all[*one].seq.cmp(&all[*other].seq);
+            let by_rank = || ranks(*one).cmp(ranks(*other)).then_with(by_seq);
             way(one).cmp(&way(other)).then_with(by_rank)
         });
         first.dedup_by_key(|at| way(at));
@@ -519,9 +561,8 @@ impl OrPass {
     /// Whether the run numbered `seq` left an `or` during this pass. Such a
     /// run stays listed until the pass settles its families: it may lose a
     /// tie there, and the settle only sweeps the listed runs. The pass then
-    /// files it if it can be (`file_settled`), so that between two events a
-    /// run is filed exactly when its index is on and it has a key, as a
-    /// restore files it. Asked right after the visit of the run.
+    /// files it if it can be (`file_settled`), as a restore does. Asked right
+    /// after the visit of the run.
     fn left_now(&self, seq: u64) -> bool {
         self.left[self.last..].iter().any(|l| l.seq == seq)
     }
@@ -1491,6 +1532,8 @@ impl SaseEngine {
             looks_for_room: 0,
             #[cfg(test)]
             partitions_looked_over: 0,
+            #[cfg(test)]
+            visited: 0,
         };
         engine.let_each_wait();
         engine
@@ -1518,14 +1561,18 @@ impl SaseEngine {
     ///
     /// A run waiting for `B where id == a.id` is filed under `a.id`; one
     /// waiting for `B where price >= a.lo and price < a.hi` under the
-    /// interval. Runs the index cannot file, or whose state it cannot plan,
-    /// stay in the list every event visits. Matches, and their order, are
+    /// interval. One whose next step compares nothing with an earlier event is
+    /// filed by the type of the event it waits for, and one in an `and` by the
+    /// operands it lacks. Runs the index cannot file, or whose state it cannot
+    /// plan, stay in the list every event visits. Matches, and their order, are
     /// the same with and without it.
     ///
     /// By default the engine uses the index once it holds
     /// [`INDEX_ON_RUNS`] non-partitioned runs, and stops below
     /// [`INDEX_OFF_RUNS`]: under a few runs, visiting them all is cheaper.
-    /// Under `partition by` each partition decides alone, on its own runs:
+    /// The runs that a type alone finds are filed from
+    /// [`INDEX_BY_TYPE_ON_RUNS`] listed ones on, down to
+    /// [`INDEX_BY_TYPE_OFF_RUNS`]. Under `partition by` each partition decides alone, on its own runs:
     /// an event visits only its partition's runs, so that is the count the
     /// index saves visits on.
     /// `true` uses it whatever the number of runs, `false` never. The
@@ -1683,23 +1730,32 @@ impl SaseEngine {
         partition: impl Fn(&PartitionKey) -> Option<bool>,
     ) {
         let mode = self.index_mode;
-        let wanted = |recorded: Option<bool>, runs: usize| match mode {
-            IndexMode::Auto => recorded.unwrap_or_else(|| mode.wants(runs, false)),
-            forced => forced.wants(runs, false),
+        let expressions = self.plans_expressions();
+        if self.index_plan.is_none() {
+            self.index_plan = IndexPlan::new(&self.nfa, expressions);
+        }
+        let by_value = (self.index_plan.as_ref()).is_some_and(|plan| plan.by_value);
+        // Which runs an index that was on filed is not said: no result tells.
+        let wanted = |recorded: Option<bool>, runs: usize| match (mode, recorded) {
+            (IndexMode::Auto, Some(false)) => None,
+            (IndexMode::Auto, Some(true)) if by_value && runs < INDEX_BY_TYPE_OFF_RUNS => {
+                Some(Files::ByValue)
+            }
+            (IndexMode::Auto, Some(true)) => Some(Files::All),
+            _ => mode.wants(runs, None, by_value),
         };
         if self.partition_by.is_none() {
             let runs = self.runs.len() + self.listed_parked_count();
-            let on = self.index_usable() && wanted(listed, runs);
-            self.set_run_index(on);
+            let files = wanted(listed, runs).filter(|_| self.index_usable());
+            self.set_run_index(files);
             return;
         }
         let shape_allows = self.steps_decide_alone();
-        let expressions = self.plans_expressions();
         for (key, part) in &mut self.partitioned_runs {
-            let on = shape_allows && !self.index_unplannable && wanted(partition(key), part.len());
+            let on = shape_allows && !self.index_unplannable;
             sync_index(
                 part,
-                on,
+                wanted(partition(key), part.len()).filter(|_| on),
                 &mut self.index_plan,
                 &mut self.index_unplannable,
                 &self.nfa,
@@ -1711,14 +1767,19 @@ impl SaseEngine {
     /// IDX-02: build the index if it was asked for and the engine allows it;
     /// release it if the engine no longer does.
     fn sync_run_index(&mut self) {
-        let usable = self.index_usable() && self.partition_by.is_none();
-        let runs = self.runs.len() + self.listed_parked_count();
-        self.set_run_index(usable && self.index_mode.wants(runs, self.is_indexed()));
+        let wanted = if self.index_usable() && self.partition_by.is_none() {
+            let by_value = (self.index_plan.as_ref()).is_none_or(|plan| plan.by_value);
+            let index = self.run_index.as_deref();
+            self.index_mode.wants(self.runs.len(), index, by_value)
+        } else {
+            None
+        };
+        self.set_run_index(wanted);
     }
 
     /// IDX-02: [`sync_index`] for the runs not partitioned.
-    fn set_run_index(&mut self, wanted: bool) {
-        if wanted == self.is_indexed() {
+    fn set_run_index(&mut self, wanted: Option<Files>) {
+        if wanted == self.run_index.as_deref().map(RunIndex::files) {
             return;
         }
         let expressions = self.plans_expressions();
@@ -4970,9 +5031,11 @@ impl SaseEngine {
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
-            let indexed = partition.is_indexed();
-            let wanted = usable && self.index_mode.wants(partition.len(), indexed);
-            if wanted != indexed {
+            let index = partition.index.as_deref();
+            let by_value = (self.index_plan.as_ref()).is_none_or(|plan| plan.by_value);
+            let wants = |mode: IndexMode| mode.wants(partition.runs.len(), index, by_value);
+            let wanted = usable.then(|| wants(self.index_mode)).flatten();
+            if wanted != index.map(RunIndex::files) {
                 sync_index(
                     partition,
                     wanted,
@@ -5085,6 +5148,10 @@ impl SaseEngine {
             let mut next = 0;
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
+                #[cfg(test)]
+                {
+                    self.visited += 1;
+                }
                 let run = &mut partition.runs[i];
                 if run.is_timed_out() || run.invalidated {
                     leaving.end(i);
@@ -5183,6 +5250,10 @@ impl SaseEngine {
                 kept,
             };
             for &(_, at) in &woken {
+                #[cfg(test)]
+                {
+                    self.visited += 1;
+                }
                 let run = apart.run_mut(at);
                 if run.is_timed_out() || run.invalidated {
                     let run = apart.remove(at);
@@ -5196,7 +5267,9 @@ impl SaseEngine {
                 {
                     continue;
                 }
-                if ordered && run.hides(event.timestamp) {
+                // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
+                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
@@ -5683,6 +5756,10 @@ impl SaseEngine {
             .next_run(&self.nfa, &mut self.runs, next, &event)
         {
             next = i + 1;
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
                 // An absence, or a closure, that ends the pattern gives its
@@ -5874,6 +5951,10 @@ impl SaseEngine {
             kept: &mut self.kept,
         };
         for &(_, at) in &woken {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             let run = apart.run_mut(at);
             if run.is_timed_out() || run.invalidated {
                 drop(apart.remove(at));
@@ -5884,7 +5965,8 @@ impl SaseEngine {
             {
                 continue;
             }
-            if event_time && run.hides(event.timestamp) {
+            // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
+            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 hidden = hidden
                     || could_take(
                         &self.nfa,
@@ -6991,6 +7073,190 @@ mod tests {
             assert_eq!(looks, (2, 1), "index {index}");
             assert_eq!(engine.extended_stats().total_runs_dropped, 2);
         }
+    }
+
+    /// Where many runs are open, an event visits those that wait for its type: a step
+    /// that compares nothing, an `and` or the operands that they lack of the one they
+    /// are in. The same in a partition.
+    #[test]
+    fn an_event_visits_the_runs_that_wait_for_its_type() {
+        use crate::builder::PatternBuilder;
+        const OPEN: u64 = INDEX_BY_TYPE_ON_RUNS as u64;
+        // A pattern, the type that opens its runs, and each event after those with
+        // the runs that it visits.
+        type Row = (SasePattern, &'static str, &'static [(&'static str, u64)]);
+
+        let step = |ty: &str| PatternBuilder::event_as(ty, &ty.to_lowercase());
+        let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+        let steps = PatternBuilder::seq(vec![step("A"), step("B"), step("C")]);
+        let before = PatternBuilder::seq(vec![step("X"), and(step("A"), step("B"))]);
+        let three = and(and(step("A"), step("B")), step("C"));
+        let rows: [Row; 3] = [
+            // The second `B` comes once no run waits for it.
+            (
+                steps,
+                "A",
+                &[
+                    ("A", 0),
+                    ("C", 0),
+                    ("B", OPEN + 1),
+                    ("B", 0),
+                    ("A", 0),
+                    ("C", OPEN + 1),
+                ],
+            ),
+            // The last visits those that have an `A`, and the one that waits for the `and`.
+            (
+                before,
+                "X",
+                &[
+                    ("X", 0),
+                    ("A", OPEN + 1),
+                    ("A", 0),
+                    ("X", 0),
+                    ("B", OPEN + 2),
+                ],
+            ),
+            // Each `B` opens a run as well, which lacks an `A`.
+            (
+                three,
+                "A",
+                &[
+                    ("A", 0),
+                    ("B", OPEN + 1),
+                    ("B", 0),
+                    ("A", 2),
+                    ("C", OPEN + 4),
+                ],
+            ),
+        ];
+        for (pattern, first, events) in rows {
+            for keyed_by in [None, Some("k")] {
+                let mut engine = SaseEngine::new(pattern.clone());
+                if let Some(key) = keyed_by {
+                    engine = engine.with_partition_by(key.to_string());
+                }
+                let mut at = 0;
+                let mut visits = |ty: &str| {
+                    at += 1;
+                    let before = engine.visited;
+                    engine.process(&keyed(ty, "one", at));
+                    engine.visited - before
+                };
+                // One at a time until they are many.
+                for already in 0..OPEN {
+                    assert_eq!(visits(first), already, "{pattern:?}, by {keyed_by:?}");
+                }
+                for (nth, &(ty, expected)) in events.iter().enumerate() {
+                    let which = format!("{pattern:?}, by {keyed_by:?}: event {nth}, {ty}");
+                    assert_eq!(visits(ty), expected, "{which}");
+                }
+            }
+        }
+    }
+
+    /// The runs that a value finds are filed from a few on, those that a type alone finds
+    /// once many are listed, and as long as they are not few again.
+    #[test]
+    fn the_runs_that_a_type_alone_finds_are_filed_once_they_are_many() {
+        use crate::builder::PatternBuilder;
+        let same_key = Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "k".into(),
+        };
+        let mut engine = SaseEngine::new(PatternBuilder::seq(vec![
+            PatternBuilder::event_as("A", "a"),
+            PatternBuilder::event_where("B", same_key),
+            PatternBuilder::event("C"),
+        ]));
+        let mut at = 0;
+        // Which runs are filed once the event has come, how many, and how many are listed.
+        let mut after = |ty: &str, key: usize| {
+            at += 1;
+            engine.process(&keyed(ty, &format!("key {key}"), at));
+            let files = engine.run_index.as_deref().map(RunIndex::files);
+            (files, engine.parked_run_count(), engine.runs.len())
+        };
+        let (many, few) = (INDEX_BY_TYPE_ON_RUNS, INDEX_BY_TYPE_OFF_RUNS);
+        for open in 1..=2 * many {
+            let filed = open > INDEX_ON_RUNS;
+            let expected = (
+                filed.then_some(Files::ByValue),
+                if filed { open } else { 0 },
+            );
+            let (files, parked, listed) = after("A", open);
+            assert_eq!((files, parked), expected, "{open} open");
+            assert_eq!(parked + listed, open);
+        }
+        // Each `B` moves the run of its key on, to wait for any `C`.
+        for moved in 1..=many {
+            let expected = (Some(Files::ByValue), 2 * many - moved, moved);
+            assert_eq!(after("B", moved), expected, "{moved} moved on");
+        }
+        assert_eq!(after("B", many + 1), (Some(Files::All), 2 * many, 0));
+        // The `C` completes those that wait for it: the next are few, and listed.
+        assert_eq!(after("C", 0), (Some(Files::All), many - 1, 0));
+        assert_eq!(
+            after("B", many + 2),
+            (Some(Files::ByValue), many - 2, 1),
+            "under {few}"
+        );
+    }
+
+    /// Of the runs that leave one `or` at one event, the one in the leftmost
+    /// alternative wins, those of the `or`s inside it told apart by these, then the
+    /// one created first: the others lose, in whichever order they are noted.
+    #[test]
+    fn one_run_wins_each_or_that_is_left() {
+        let mut drawn = 1_u64;
+        let mut below = |most: u64| {
+            drawn = drawn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (drawn >> 33) % most
+        };
+        let mut lost = 0;
+        for _ in 0..500 {
+            // Each run leaves the `or` of its family, and one inside it or not.
+            let mut runs: Vec<Vec<OrLeft>> = Vec::new();
+            for seq in 0..=below(8) {
+                let (family, inside) = (below(3), below(2));
+                let or = |group: u64, rank: u64| OrLeft {
+                    family,
+                    group: group as usize,
+                    seq,
+                    rank: rank as usize,
+                    way: 0,
+                };
+                runs.push((0..=inside).map(|group| or(group, below(2))).collect());
+            }
+            let place = below(runs.len() as u64) as usize;
+            runs.rotate_left(place);
+            let ranks = |of: &[OrLeft]| of.iter().map(|l| l.rank).collect::<Vec<_>>();
+            let beaten = |(at, left): (usize, &OrLeft)| {
+                let of = |run: &Vec<OrLeft>, from: usize| (ranks(&run[from..]), run[0].seq);
+                let same = |l: &OrLeft| (l.family, l.group) == (left.family, left.group);
+                let one = |run: &&Vec<OrLeft>| run[0].seq == left.seq;
+                let own = of(runs.iter().find(one).unwrap(), at);
+                let there = |run: &Vec<OrLeft>| run.iter().position(same).map(|at| of(run, at));
+                runs.iter().filter_map(there).any(|other| other < own)
+            };
+            let each = |run: &Vec<OrLeft>| run.clone().into_iter().enumerate();
+            let all: Vec<(usize, OrLeft)> = runs.iter().flat_map(each).collect();
+            let expected = all.iter().filter(|(at, left)| beaten((*at, left)));
+            let expected: FxHashSet<u64> = expected.map(|(_, left)| left.seq).collect();
+            let mut pass = OrPass {
+                left: all.iter().map(|&(_, left)| left).collect(),
+                ..OrPass::default()
+            };
+            let winners = pass.winners();
+            let settled = pass.settle(&Nfa::new(), &mut [], &winners);
+            assert_eq!(settled, expected, "{runs:?}");
+            lost += expected.len();
+        }
+        assert!(lost > 500, "{lost} lost");
     }
 
     /// A base moves in place where the pattern starts with single steps

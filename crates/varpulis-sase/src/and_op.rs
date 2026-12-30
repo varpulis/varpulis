@@ -78,6 +78,24 @@ impl AndConfig {
         })
     }
 
+    /// The types of the events that its operands take, each with those of them that
+    /// take it, a bit each by their places ([`AndState::matched`]). `None` when there
+    /// are more operands than bits.
+    pub(crate) fn types(&self) -> Option<Vec<(String, u64)>> {
+        if self.branches.len() > u64::BITS as usize {
+            return None;
+        }
+        let mut types: Vec<(String, u64)> = Vec::new();
+        for ((idx, _), option) in self.options() {
+            let operand = 1 << idx;
+            match types.iter_mut().find(|(ty, _)| *ty == option.event_type) {
+                Some((_, operands)) => *operands |= operand,
+                None => types.push((option.event_type.clone(), operand)),
+            }
+        }
+        Some(types)
+    }
+
     /// Whether a run gives the same events to the same operands in whichever order it
     /// reads the types, the events of each in their own.
     ///
@@ -438,6 +456,13 @@ impl AndState {
     /// Check whether the branch at position `idx` has been completed.
     pub fn is_branch_completed(&self, idx: usize) -> bool {
         self.completed.get(idx).copied().unwrap_or(false)
+    }
+
+    /// The branches that have been completed, a bit each by their places, where there are
+    /// no more than bits ([`AndConfig::types`]).
+    pub(crate) fn matched(&self) -> u64 {
+        let completed = self.completed.iter().enumerate();
+        completed.fold(0, |all, (idx, &is)| all | u64::from(is) << idx)
     }
 
     /// Whether every sibling that `option` reads has matched.

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
-use crate::advance::{waits_at, Uncounted, Waiting};
+use crate::advance::{filed_waits_at, waits_at, Uncounted, Waiting};
 use crate::and_op::{AndBranch, AndOption, EqualFields};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
@@ -499,15 +499,16 @@ impl EventParts {
         }
         let filed = index.into_iter();
         let filed = filed.flat_map(|index| index.filed_states(event, left));
-        for state in filed.chain(late.iter().map(|late| late.state)) {
+        // None of those kept past their end is in an `and`.
+        for (state, lacked) in filed.chain(late.iter().map(|late| (late.state, 0))) {
             if found.get() == waited {
                 break;
             }
-            if let [next] = nfa.states[state].transitions[..] {
-                if let Some(site) = site_of(Waiting::Step(next)) {
+            filed_waits_at(nfa, state, lacked, ty, &mut |waiting| {
+                if let Some(site) = site_of(waiting) {
                     mark(site);
                 }
-            }
+            });
         }
         marked.sort_unstable();
         let nothing: FxHashMap<String, SharedEvent> = FxHashMap::default();
