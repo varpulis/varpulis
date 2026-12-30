@@ -381,7 +381,12 @@ impl SaseCheckpointExt for SaseEngine {
         // order written, and the clock sorts out those past their end again.
         let mut in_creation_order = |mut runs: Vec<&'a Run>| {
             runs.sort_by_key(|r| r.seq);
-            runs.into_iter().map(|r| r.checkpoint(list)).collect()
+            let written = runs.into_iter().map(|r| {
+                let mut written = r.checkpoint(list);
+                written.and_after_ns = self.and_after(r).map(time_range::nanos);
+                written
+            });
+            written.collect()
         };
         let mut runs: Vec<&Run> = self.runs.iter().chain(self.parked_runs()).collect();
         let mut partitions: BTreeMap<String, Vec<&Run>> = self

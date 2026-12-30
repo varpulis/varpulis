@@ -588,3 +588,63 @@ fn a_pattern_gives_the_same_as_its_runs_grow_many_and_few() {
     seen.print();
     assert!(seen.many_then_few > 0);
 }
+
+/// A snapshot says of no run that it still hides events in its `and` once it does
+/// not, whether an event has visited it since or not.
+#[test]
+fn a_snapshot_has_no_time_for_a_run_that_hides_nothing_any_more() {
+    let step = |ty: &str, name: &str| SasePattern::Event {
+        event_type: ty.into(),
+        predicate: None,
+        alias: Some(name.into()),
+    };
+    let both = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+    let operands = [("C", "e1"), ("A", "e2"), ("D", "e3"), ("B", "e4")];
+    let and = operands.into_iter().map(|(ty, name)| step(ty, name));
+    let steps = SasePattern::Seq(vec![and.reduce(both).unwrap(), step("C", "e5")]);
+    let program = Program {
+        pattern: SasePattern::Within(Box::new(steps), Duration::from_secs(60)),
+        strategy: SelectionStrategy::SkipTillAnyMatch,
+        partitioned: false,
+        latest: false,
+        most: 10_000,
+        at_the_most: BackpressureStrategy::Drop,
+        watermark: None,
+        clocks: true,
+        lags: ALL.to_vec(),
+    };
+    const START: i64 = 1_764_583_200_000;
+    let events = [
+        ("B", 53_650),
+        ("C", 53_650),
+        ("A", 53_850),
+        ("D", 55_450),
+        ("C", 44_100),
+    ];
+    for filed in [Some(false), None, Some(true)] {
+        let mut host = Host {
+            engine: program.engine(filed),
+            clocks: HashMap::new(),
+        };
+        for (id, (ty, at)) in (0..).zip(events) {
+            let mut event = Event::new(ty).with_field("id", Value::Int(id));
+            event.timestamp = DateTime::from_timestamp_millis(START + at).unwrap();
+            host.feed(&Arc::new(event));
+        }
+        let mut list = EventList::default();
+        let of = |step: usize| {
+            let types = host.engine.asked_types();
+            host.clocks.get(&*types[step]).copied()
+        };
+        let checkpoint = host.engine.checkpoint(&mut list, &StepClocks::new(&of));
+        let after = checkpoint.active_runs.iter().map(|run| {
+            let after = run.and_after_ns;
+            after.map(|nanos| nanos / 1_000_000 - START)
+        });
+        assert_eq!(
+            after.collect::<Vec<_>>(),
+            [None, None, Some(53_850), Some(55_450), None],
+            "filed: {filed:?}"
+        );
+    }
+}

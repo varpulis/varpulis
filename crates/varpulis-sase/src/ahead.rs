@@ -1011,20 +1011,25 @@ impl Ahead {
     /// is out of its own order, or it has left for want of room. As long as they are all
     /// held, that run finds them, and gives what this one would.
     pub(crate) fn hides_no_more(ahead: &Option<Self>, run: &mut Run) -> bool {
+        let no_more = Self::lets_go(ahead, run);
+        if let Some(and) = run.and_state.as_mut().filter(|_| no_more) {
+            and.after = None;
+        }
+        no_more
+    }
+
+    /// Whether `run` has nothing to hide any more, as [`Self::hides_no_more`] asks it.
+    pub(crate) fn lets_go(ahead: &Option<Self>, run: &Run) -> bool {
         let opened_there = |ahead: &&Self| ahead.opens == Some(run.current_state);
         let Some(ahead) = ahead.as_ref().filter(opened_there) else {
             return false;
         };
-        let Some(and) = run.and_state.as_mut().filter(|_| ahead.sorted) else {
+        let Some(and) = run.and_state.as_ref().filter(|_| ahead.sorted) else {
             return false;
         };
         let anchor = and.waiting_anchor().map(WaitingEvent::when);
         let is_held = |when| ahead.steps.iter().any(|step| step.has(when));
-        if and.taken.iter().chain(&anchor).all(is_held) {
-            return false;
-        }
-        and.after = None;
-        true
+        !and.taken.iter().chain(&anchor).all(is_held)
     }
 
     /// Up to when an event that has opened a run in an `and` may be held no more, by

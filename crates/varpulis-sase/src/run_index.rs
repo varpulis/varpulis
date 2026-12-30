@@ -708,7 +708,7 @@ pub(crate) enum Woken {
 /// A state's map of buckets is not shrunk below this many entries' room.
 const MIN_BUCKET_ROOM: usize = 64;
 
-/// Runs filed by the values their next step compares against.
+/// Runs filed by what they wait for.
 #[derive(Debug)]
 pub(crate) struct RunIndex {
     /// How each state's runs are filed, shared by every index of one engine
