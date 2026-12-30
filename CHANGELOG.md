@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `varpulis simulate` reads its file as it goes. Whatever the size of the file,
+  a run holds in memory what the program keeps open and up to 16 MiB of results
+  (more wait in a temporary file); it takes less time too. It prints the results
+  at the end of the file and, as before, none of a file that has a line it
+  cannot read.
+
 ## [0.12.0] - 2026-12-27
 
 Varpulis 0.12 is an engine: a library (`varpulis-engine`), a command
