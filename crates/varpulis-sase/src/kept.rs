@@ -222,6 +222,9 @@ struct Gone {
     state: usize,
     /// None of them takes an event stamped before this ([`Run::takes_from`]).
     from: DateTime<Utc>,
+    /// Nor before this, once an event that opened one of them in an `and` is held no
+    /// more.
+    then_from: DateTime<Utc>,
     /// None of them is over later, how late its events came counted in.
     to: DateTime<Utc>,
     runs: u64,
@@ -236,17 +239,19 @@ impl LetGo {
         self.0.clear();
     }
 
-    /// Remember the runs that leave together, each by its state, the earliest time
-    /// of its events and by when it is over. Past [`ENTRIES`], the two oldest entries of one state become one.
+    /// Remember the runs that leave together, each by its state, the earliest times
+    /// of its events ([`Run::takes_from`]) and by when it is over. Past [`ENTRIES`], the
+    /// two oldest entries of one state become one.
     pub(crate) fn add(
         &mut self,
-        runs: impl Iterator<Item = (usize, DateTime<Utc>, DateTime<Utc>)>,
+        runs: impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)>,
     ) {
         let first = self.0.len();
-        for (state, from, to) in runs {
+        for (state, (from, then_from), to) in runs {
             let one = Gone {
                 state,
                 from,
+                then_from,
                 to,
                 runs: 1,
             };
@@ -277,15 +282,20 @@ impl LetGo {
 
     /// How many are lost for an event stamped `at` that a run at one of these
     /// states waits for (`waits`). Those go. One whose time could not be read
-    /// (`timed` not) was given a time: a run takes it whatever its start.
+    /// (`timed` not) was given a time: a run takes it whatever its start. `no_more`: in
+    /// that `and`, an event that opened a run may be held no more, up to that time.
     pub(crate) fn lost(
         &mut self,
         at: DateTime<Utc>,
         timed: bool,
+        no_more: Option<(usize, DateTime<Utc>)>,
         waits: impl Fn(usize) -> bool,
     ) -> u64 {
-        let found =
-            |gone: &mut Gone| (!timed || gone.from <= at) && at <= gone.to && waits(gone.state);
+        let found = |gone: &mut Gone| {
+            let is_held = no_more.is_none_or(|(and, to)| gone.state != and || gone.from > to);
+            let from = if is_held { gone.from } else { gone.then_from };
+            (!timed || from <= at) && at <= gone.to && waits(gone.state)
+        };
         self.0.extract_if(.., found).map(|gone| gone.runs).sum()
     }
 }
@@ -293,6 +303,7 @@ impl LetGo {
 impl Gone {
     fn take_in(&mut self, other: Self) {
         self.from = self.from.min(other.from);
+        self.then_from = self.then_from.min(other.then_from);
         self.to = self.to.max(other.to);
         self.runs += other.runs;
     }
@@ -1200,12 +1211,19 @@ mod tests {
         assert!(kept.is_empty() && kept.cut(0).is_empty());
     }
 
-    /// Runs that left, each with its state and its end, which take no event
-    /// stamped before second 0.
+    /// Runs that left, each with its state, its start and its end.
+    fn from<const N: usize>(
+        runs: [(usize, i64, i64); N],
+    ) -> impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)> {
+        let of = |(state, from, to)| (state, (at(from), at(from)), at(to));
+        runs.into_iter().map(of)
+    }
+
+    /// Those that take no event stamped before second 0.
     fn from_the_first<const N: usize>(
         runs: [(usize, i64); N],
-    ) -> impl Iterator<Item = (usize, DateTime<Utc>, DateTime<Utc>)> {
-        runs.into_iter().map(|(state, to)| (state, at(0), at(to)))
+    ) -> impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)> {
+        from(runs.map(|(state, to)| (state, 0, to)))
     }
 
     /// An event counts the runs it can have been for: none that left together
@@ -1213,17 +1231,31 @@ mod tests {
     #[test]
     fn an_event_counts_no_run_that_starts_after_it() {
         let mut gone = LetGo::default();
-        gone.add([(1, at(5), at(15)), (1, at(3), at(13))].into_iter());
-        gone.add(std::iter::once((1, at(20), at(30))));
-        assert_eq!(gone.lost(at(2), true, |_| true), 0, "before every start");
-        assert_eq!(
-            gone.lost(at(16), true, |_| true),
-            0,
-            "between the two passes"
-        );
-        assert_eq!(gone.lost(at(3), true, |_| true), 2);
-        assert_eq!(gone.lost(at(19), true, |_| true), 0);
-        assert_eq!(gone.lost(at(2), false, |_| true), 1);
+        gone.add(from([(1, 5, 15), (1, 3, 13)]));
+        gone.add(from([(1, 20, 30)]));
+        let mut lost = |secs, timed| gone.lost(at(secs), timed, None, |_| true);
+        assert_eq!(lost(2, true), 0, "before every start");
+        assert_eq!(lost(16, true), 0, "between the two passes");
+        assert_eq!(lost(3, true), 2);
+        assert_eq!(lost(19, true), 0);
+        assert_eq!(lost(2, false), 1);
+    }
+
+    /// A run in the `and` that opened it takes what is stamped before its start once the
+    /// event that opened it is held no more: such an event counts it from then on, up to
+    /// the `within` before, and counts none in another state.
+    #[test]
+    fn an_event_counts_a_run_of_an_and_that_hides_it_no_more() {
+        let mut gone = LetGo::default();
+        let ten_before = |(state, from, to)| (state, (at(from), at(from - 10)), at(to));
+        gone.add([(1, 20, 30), (2, 20, 30)].into_iter().map(ten_before));
+        let held_from = |secs: i64| Some((1, at(secs - 1)));
+        assert_eq!(gone.lost(at(15), true, None, |_| true), 0);
+        assert_eq!(gone.lost(at(15), true, held_from(20), |_| true), 0);
+        assert_eq!(gone.lost(at(9), true, held_from(21), |_| true), 0);
+        assert_eq!(gone.lost(at(15), true, held_from(21), |_| true), 1);
+        assert_eq!(gone.lost(at(20), true, held_from(21), |_| true), 1);
+        assert!(gone.is_empty());
     }
 
     /// The runs that made room count once, when an event that one of them waited
@@ -1234,20 +1266,24 @@ mod tests {
         gone.add(from_the_first([(2, 5), (1, 9), (2, 7), (1, 3)]));
         gone.add(from_the_first([(1, 20)]));
         assert_eq!(
-            gone.lost(at(10), true, |state| state == 2),
+            gone.lost(at(10), true, None, |state| state == 2),
             0,
             "after the last end"
         );
-        assert_eq!(gone.lost(at(1), true, |_| false), 0, "none waits for it");
-        assert_eq!(gone.lost(at(7), true, |state| state == 2), 2);
         assert_eq!(
-            gone.lost(at(7), true, |state| state == 2),
+            gone.lost(at(1), true, None, |_| false),
+            0,
+            "none waits for it"
+        );
+        assert_eq!(gone.lost(at(7), true, None, |state| state == 2), 2);
+        assert_eq!(
+            gone.lost(at(7), true, None, |state| state == 2),
             0,
             "counted once"
         );
         gone.sort_out(|_, to| to < at(10));
         assert_eq!(
-            gone.lost(at(1), true, |state| state == 1),
+            gone.lost(at(1), true, None, |state| state == 1),
             1,
             "two were over"
         );
@@ -1270,18 +1306,24 @@ mod tests {
         let oldest = Gone {
             state,
             from,
+            then_from: from,
             to,
             runs,
         };
         assert_eq!(gone.0[0], oldest);
         assert_eq!(gone.0[1].state, 2);
-        assert_eq!(gone.lost(at(0), true, |_| true), 402);
+        assert_eq!(gone.lost(at(0), true, None, |_| true), 402);
 
         // One for each state: they all stay.
-        gone.add((0..100).map(|state| (state, at(0), at(1))));
+        gone.add(from_the_first::<100>(std::array::from_fn(|state| {
+            (state, 1)
+        })));
         assert_eq!(gone.0.len(), 100);
-        gone.add((0..100).map(|state| (state, at(0), at(2))));
-        assert_eq!((gone.0.len(), gone.lost(at(2), true, |_| true)), (100, 200));
+        gone.add(from_the_first::<100>(std::array::from_fn(|state| {
+            (state, 2)
+        })));
+        assert_eq!(gone.0.len(), 100);
+        assert_eq!(gone.lost(at(2), true, None, |_| true), 200);
     }
 
     /// The room of a burst is given back, and what stays is found as before.

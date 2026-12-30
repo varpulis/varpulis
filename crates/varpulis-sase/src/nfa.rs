@@ -50,6 +50,35 @@ pub enum StateType {
     Accept,
 }
 
+/// Where a pattern reads an event: a step, an absence, or an option of an operand
+/// of an `and`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The state of the step, of the absence or of the `and`.
+    pub(crate) state: usize,
+    /// In an `and`, the operand, by its branch, then its option.
+    pub(crate) option: Option<(usize, usize)>,
+}
+
+impl Place {
+    /// The step, or the absence, at `state`.
+    pub(crate) fn step(state: usize) -> Self {
+        let option = None;
+        Self { state, option }
+    }
+
+    /// Of the `and` at `state`, that option of that operand.
+    pub(crate) fn option(state: usize, option: (usize, usize)) -> Self {
+        let option = Some(option);
+        Self { state, option }
+    }
+
+    /// The operand that it is an option of, in an `and`.
+    pub(crate) fn operand(self) -> Option<usize> {
+        self.option.map(|(operand, _)| operand)
+    }
+}
+
 /// A single state in the SASE+ NFA.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -614,6 +643,16 @@ impl Nfa {
             Some((next, info.filter(|info| info.ends_pattern)?))
         };
         std::iter::successors(after(state), move |(_, info)| after(info.continue_state))
+    }
+
+    /// What is read at `place` ([`State::reads`]).
+    pub(crate) fn reads_at(&self, place: Place) -> Option<(&str, Option<&Predicate>)> {
+        let state = &self.states[place.state];
+        let Some((branch, option)) = place.option else {
+            return state.reads();
+        };
+        let option = &state.and_config.as_ref()?.branches[branch].options[option];
+        Some((&option.event_type, option.predicate.as_ref()))
     }
 
     /// Whether an event of type `ty` can open a run.

@@ -891,32 +891,17 @@ stream S = Both
     .latest()
     .emit(a: a.id, b: b.id)
 says: `.latest()`: "The event that completes a match is the latest of its
-  events, whichever was read last: an A that comes behind two Bs, in
-  `A and B`, gives a match for each."
+  events, whichever was read last: in `A and B`, an A that comes behind a B
+  gives the match that this B completes."
 events:
-@2s B { id: 1 }
-@3s B { id: 2 }
+@3s B { id: 1 }
+@5s B { id: 2 }
 @1s A { id: 1 }
-expect:
-S { a: 1, b: 1 }
-S { a: 1, b: 2 }
-
-statement: .latest() on a pattern that ends with an and, a source behind
-program:
-pattern Both = A as a -> (B as b and C as c) within 1m
-stream S = Both
-    .latest()
-    .emit(a: a.id, b: b.id, c: c.id)
-says: `.latest()`: "In a pattern that ends with an `and`, an event that has
-  given a match can give another with one that comes behind."
-events:
-@0s A { id: 1 }
-@3s A { id: 2 }
-@5s C { id: 1 }
-@2s B { id: 1 }
-=> S { a: 1, b: 1, c: 1 }
-@4s B { id: 2 }
-=> S { a: 2, b: 2, c: 1 }
+=> S { a: 1, b: 1 }
+@2s A { id: 2 }
+@4s A { id: 3 }
+=> S { a: 3, b: 1 }
+=> S { a: 3, b: 2 }
 end
 
 example: stream X = Start -> all Reading as b -> End
@@ -1514,6 +1499,23 @@ events:
 @601s Upload { user: "ana", bytes: 10 }
 @9m Upload { user: "ana", bytes: 20 }
 expect: nothing
+
+example: pattern Infected = (Logon where ok == false as l and Virus as v)
+says: Timeout Handling: "In `A and B` each A takes the first B after it, and
+  each B the first A after it, whichever of the two is read behind the
+  other"; "a logon at 9:02 finds, as it is read, the alert of 9:05 that was
+  read before it."
+events:
+@5m Virus { host: "pc1", file: "a.exe" }
+@7m Virus { host: "pc1", file: "b.exe" }
+@2m Logon { host: "pc1", user: "ann", ok: false }
+=> Suspect { host: "pc1", user: "ann", file: "a.exe" }
+@3m Logon { host: "pc2", user: "bob", ok: false }
+@4m Logon { host: "pc1", user: "eve", ok: true }
+@6m Logon { host: "pc1", user: "joe", ok: false }
+=> Suspect { host: "pc1", user: "joe", file: "a.exe" }
+=> Suspect { host: "pc1", user: "joe", file: "b.exe" }
+end
 
 example: stream Exfiltration = Login as l
 says: Timeout Handling: "an A takes the first B after it by their times,

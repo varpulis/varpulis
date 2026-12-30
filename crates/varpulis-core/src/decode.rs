@@ -300,8 +300,7 @@ impl EventDecoder {
         hint: TimeHint,
         arrival: DateTime<Utc>,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
-        let arrival = Some(arrival).filter(|&at| crate::time_range::holds(at));
-        self.decode_told(default_event_type, payload, Told { hint, arrival })
+        self.decode_told(default_event_type, payload, Told::at(hint, arrival))
     }
 
     fn decode_told(
@@ -325,7 +324,28 @@ impl EventDecoder {
         hint: TimeHint,
         type_of: impl FnOnce(&Event) -> Option<Arc<str>>,
     ) -> Result<Option<(Event, TimeTaken)>, serde_json::Error> {
-        let (mut event, taken) = self.read_exact(NO_EVENT_TYPE, payload, Told::hint(hint))?;
+        self.decode_typed_told(payload, Told::hint(hint), type_of)
+    }
+
+    /// [`EventDecoder::decode_typed_by`], for a payload whose host knows when
+    /// it came, as [`EventDecoder::decode_at`] reads one.
+    pub fn decode_typed_at(
+        &mut self,
+        payload: &[u8],
+        hint: TimeHint,
+        arrival: DateTime<Utc>,
+        type_of: impl FnOnce(&Event) -> Option<Arc<str>>,
+    ) -> Result<Option<(Event, TimeTaken)>, serde_json::Error> {
+        self.decode_typed_told(payload, Told::at(hint, arrival), type_of)
+    }
+
+    fn decode_typed_told(
+        &mut self,
+        payload: &[u8],
+        told: Told,
+        type_of: impl FnOnce(&Event) -> Option<Arc<str>>,
+    ) -> Result<Option<(Event, TimeTaken)>, serde_json::Error> {
+        let (mut event, taken) = self.read_exact(NO_EVENT_TYPE, payload, told)?;
         if &*event.event_type == NO_EVENT_TYPE {
             let Some(event_type) = type_of(&event) else {
                 return Ok(None);
@@ -585,6 +605,14 @@ impl Told {
         Self {
             hint,
             arrival: None,
+        }
+    }
+
+    /// A payload that came at `arrival`.
+    fn at(hint: TimeHint, arrival: DateTime<Utc>) -> Self {
+        Self {
+            hint,
+            arrival: Some(arrival).filter(|&at| crate::time_range::holds(at)),
         }
     }
 

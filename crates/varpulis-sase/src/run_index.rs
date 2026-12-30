@@ -96,7 +96,7 @@ use varpulis_core::{Event, Value};
 use crate::clock::Timestamp;
 use crate::interval_tree::{IntervalTree, Slot};
 use crate::kept::Left;
-use crate::nfa::{Nfa, StateType};
+use crate::nfa::{operand_names, Nfa, Place, StateType};
 use crate::predicate::{compare_values, predicate_references_alias};
 use crate::run::Run;
 use crate::types::{CompareOp, Predicate};
@@ -340,19 +340,27 @@ impl Lookup {
         expressions: bool,
         before: &[Vec<String>],
     ) -> Option<Self> {
-        Self::at(nfa, plain_step(nfa, state)?, expressions, before)
+        let step = Place::step(plain_step(nfa, state)?);
+        Self::at(nfa, step, expressions, before)
     }
 
-    /// The same for the runs that wait for the step at `state`, or watch for what
-    /// that one, negated, forbids. `None` when it takes no event of one type.
+    /// The same for the runs that wait for an event at `place`, or watch for what
+    /// the step there, negated, forbids. `None` when it takes no event of one type.
     pub(crate) fn at(
         nfa: &Nfa,
-        state: usize,
+        place: Place,
         expressions: bool,
         before: &[Vec<String>],
     ) -> Option<Self> {
-        let (event_type, condition) = nfa.states[state].reads()?;
-        let plan = condition.and_then(|of| plan_condition(of, expressions, &before[state]));
+        let (event_type, condition) = nfa.reads_at(place)?;
+        let before = &before[place.state];
+        let plan = condition.and_then(|of| {
+            let operands = nfa.states[place.state].and_config.as_ref();
+            let Some(((branch, _), config)) = place.option.zip(operands) else {
+                return plan_condition(of, expressions, before);
+            };
+            plan_condition(of, expressions, &operand_names(before, config)[branch])
+        });
         Some(Self {
             event_type: event_type.to_string(),
             eq: plan.map(|plan| plan.eq).unwrap_or_default(),
@@ -1768,9 +1776,16 @@ fn waits_for_its_step_alone(run: &Run) -> bool {
         && run.or_families.is_empty()
 }
 
-/// The one step the runs waiting in `state_id` can take next, when an event's
-/// type and that step's condition decide alone whether the event moves them.
-pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
+/// The state of the step, or of the `and`, that alone follows a step of one event
+/// or the `and` that joins at `state_id`.
+pub(crate) fn step_or_and(nfa: &Nfa, state_id: usize) -> Option<usize> {
+    let and = |next: &usize| nfa.states[*next].and_config.is_some();
+    plain_step(nfa, state_id).or_else(|| only_next(nfa, state_id).filter(and))
+}
+
+/// The one state that follows a step of one event, or the join of an `and`, at
+/// `state_id`.
+fn only_next(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
         || state.self_loop
@@ -1783,6 +1798,13 @@ pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let [next_id] = state.transitions[..] else {
         return None;
     };
+    Some(next_id)
+}
+
+/// The one step the runs waiting in `state_id` can take next, when an event's
+/// type and that step's condition decide alone whether the event moves them.
+pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
+    let next_id = only_next(nfa, state_id)?;
     let next = &nfa.states[next_id];
     if !matches!(next.state_type, StateType::Normal | StateType::Accept)
         || next.self_loop
@@ -1997,6 +2019,57 @@ mod tests {
         let mut run = Run::new(state);
         run.captured.insert("a".into(), Arc::new(a));
         run
+    }
+
+    /// An operand of an `and` is filed as a step is, by what its `where` compares
+    /// with the steps before the `and` and with its siblings: a run finds nothing by
+    /// it until it has taken the events of these.
+    #[test]
+    fn an_operand_is_filed_by_the_steps_before_and_its_siblings() {
+        let of = |ty: &str, predicate| {
+            Box::new(SasePattern::Event {
+                event_type: ty.into(),
+                predicate,
+                alias: Some(ty.to_lowercase()),
+            })
+        };
+        let condition = and(
+            cref("k", CompareOp::Eq, "x", "k"),
+            cref("j", CompareOp::Eq, "a", "j"),
+        );
+        let either = SasePattern::And(of("A", None), of("B", Some(condition)));
+        let nfa = NfaCompiler::new().compile(&SasePattern::Seq(vec![*of("X", None), either]));
+        let state = nfa.states.iter().find(|state| state.and_config.is_some());
+        let state = state.unwrap().id;
+        let at = |branch: usize| {
+            let place = Place::option(state, (branch, 0));
+            Lookup::at(&nfa, place, true, &crate::nfa::aliases_before(&nfa)).unwrap()
+        };
+        assert!(at(0).takes("A") && at(0).is_empty());
+
+        let of_b = at(1);
+        let hash_of = |k: i64, j: i64| {
+            let (event, mut hasher) = (
+                ev("B", &[("k", Value::Int(k)), ("j", Value::Int(j))]),
+                FxHasher::default(),
+            );
+            assert!(matches!(
+                of_b.hash_event(&event, &mut hasher),
+                Equal::Hashed
+            ));
+            hasher.finish()
+        };
+        let mut run = Run::new(state);
+        let of_x = ev("X", &[("k", Value::Int(1))]);
+        run.captured.insert("x".into(), Arc::new(of_x));
+        assert!(!of_b.hash_taken(&run, &mut FxHasher::default()));
+        let of_a = ev("A", &[("j", Value::Int(2))]);
+        run.captured.insert("a".into(), Arc::new(of_a));
+        let mut hasher = FxHasher::default();
+        assert!(of_b.takes("B") && of_b.hash_taken(&run, &mut hasher));
+        let found = hasher.finish();
+        assert_eq!(found, hash_of(1, 2));
+        assert!(found != hash_of(2, 2) && found != hash_of(1, 1));
     }
 
     impl RunIndex {

@@ -518,8 +518,10 @@ past its deadline has been read. A C that comes then, stamped inside the
 `within`, starts the wait. An `Ack` read before that C, stamped after it and
 inside the `within`, cancels the run there. Where there is none, and unless that C
 came behind another (below), the alert follows at once: the clock of `Ack` has
-passed the deadline. After a closure, an `and` or an `or`, with a `.not()` or
-under `.strict()`, only an `Ack` read after the event that starts the wait cancels.
+passed the deadline. After a closure or an `or`, with a `.not()` or under
+`.strict()`, only an `Ack` read after the event that starts the wait cancels. After
+an `and`, what it forbids is judged as [Sequence](../guides/sase-patterns.md#sequence)
+says: where the pattern keeps what it has read, an `Ack` read before cancels too.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So

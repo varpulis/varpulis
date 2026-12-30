@@ -352,7 +352,16 @@ impl<'a> EventList<'a> {
     /// is made of, when nothing had it so far.
     pub fn place(&mut self, event: &'a SharedEvent) -> usize {
         // What holds an event that nothing else does names it once.
-        let shared = Arc::strong_count(event) > 1;
+        self.place_as(event, Arc::strong_count(event) > 1)
+    }
+
+    /// The same for an event that is named twice, whether two parts hold it or one: a
+    /// run names what it has in its `and`, and so does what the pattern has read ahead.
+    pub(crate) fn place_named_twice(&mut self, event: &'a SharedEvent) -> usize {
+        self.place_as(event, true)
+    }
+
+    fn place_as(&mut self, event: &'a SharedEvent, shared: bool) -> usize {
         if shared {
             if let Some(place) = self.places.get(&Arc::as_ptr(event)) {
                 return *place;
@@ -1953,7 +1962,9 @@ pub struct SaseCheckpoint {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReadAheadCheckpoint {
-    /// Each event once, in time order, those of one time in the order they came.
+    /// Each event once, in time order, those of one time in the order they came. Those
+    /// that a run has in its `and` are among them where a step holds one of their time:
+    /// the run goes on from there after the last of its own.
     pub events: Vec<HeldEvent>,
     /// What each step that can hold some does, and each absence that ends the
     /// pattern, in its order.
@@ -2084,9 +2095,11 @@ pub struct RunCheckpoint {
     #[serde(default)]
     pub latest_event_ns: Option<i64>,
     /// For a run inside an `and`: the time of the latest event it took
-    /// before the `and`, to the nanosecond, which the `and`'s events must
-    /// not be stamped before. Absent from older checkpoints, whose `and`
-    /// takes its events whatever their time.
+    /// before the `and`, or of the one that opened it there, to the
+    /// nanosecond, which the `and`'s events must not be stamped before.
+    /// Absent from older checkpoints, and where the pattern holds the one
+    /// that opened the run no more: the `and` takes its events whatever
+    /// their time.
     #[serde(default)]
     pub and_after_ns: Option<i64>,
     /// The time of the earliest event the run took whose time was read, to

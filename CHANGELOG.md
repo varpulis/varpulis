@@ -9,10 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`varpulis run`**: a program over the events that come on the standard
+  input, one JSON object per line, each alert printed as it comes. `tail -F
+  app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
+  install. `--state <file>` keeps what is open from one run to the next
+  ([reference](docs/reference/cli-reference.md)).
+- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
+  have none of the fields a time is read from, and what time they took.
+- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
+  that names its own type, or takes the one the host gives, with the time it
+  came.
 - `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
   that began last of those that it completes. Three logons on a host and a service
   installed there give one alert, with the last logon. In a sequence whose steps each
-  take one event, the events that end a match are the same however late each source is.
+  take one event, or are an `and` of such steps, the events that end a match are the
+  same however late each source is.
   It goes with every selection and emission mode, and is refused (E094) where it cannot
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
@@ -28,9 +39,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to
   write.
+- The engine as a Python package, in `crates/varpulis-python`: a program takes
+  events as `dict`s or JSON and gives its results as `dict`s, on the time of
+  the events or, with `live=True`, on the clock of the machine; its state goes
+  out and back in as bytes. A time without a time zone is refused, and what a
+  program logs goes to the `logging` logger `varpulis`. One package for each
+  system serves every CPython from 3.10 on. It is built from the sources for now.
 
 ### Changed
 
+- A pattern with an `and` gives the matches of time order whichever of its sources is
+  read behind the others, as a sequence of steps does: alone, after a step, before one,
+  or before an absence at the end. In `A and B`, an event read late finds the first
+  partner after it, though that one was read before. A run takes nothing stamped before
+  the event that opened it, as long as the pattern keeps that one: such an event opens a
+  run of its own. An `and` keeps
+  nothing where the type that comes first decides what an operand takes: one that takes
+  either of two types, or two operands for one type, the first of which reads a sibling
+  that the second does not.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results
   (more wait in a temporary file); it takes less time too. It prints the results

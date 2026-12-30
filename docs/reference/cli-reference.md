@@ -1,7 +1,8 @@
 # CLI Reference
 
-The `varpulis` command is the engine's command line. Three things, all
-offline; running a program on a bus is a host's job — the reference host is
+The `varpulis` command is the engine's command line: it checks a program, runs
+it over a file, or over the events that come on its standard input. Running a
+program on a bus is a host's job — the reference host is
 [Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
 `detects/` is a unit ([ADR-008](../adr/008-engine-only-platform-retired.md)).
 
@@ -12,8 +13,9 @@ cargo install varpulis-cli
 The [releases](https://github.com/varpulis/varpulis/releases) have a binary for
 Linux, macOS and Windows.
 
-None of the three connects to anything, reads a credentials profile or
-creates a file: the connectors a program declares are checked, not used.
+The command connects to nothing and reads no credentials profile: the
+connectors a program declares are checked, not used. It writes no file but the
+one that [`run --state`](#the-state-of-a-run) names.
 
 ## `varpulis check <file>`
 
@@ -64,6 +66,85 @@ A simulation gives what a host gives with the same program and the same
 events. Time is the events' own: `.within()`, windows and timers go by it
 and never by the wall clock, so the same file gives the same output every
 run.
+
+## `varpulis run -p <program.vpl>`
+
+Runs the program over the events that come on the standard input, as they
+come, and prints each emit at once, in the form `simulate` prints it. A rule
+watches a log that grows with nothing else to install:
+
+```bash
+tail -n 0 -F /var/log/app.jsonl | varpulis run -p lateral.vpl
+journalctl -f -o json | varpulis run -p ssh.vpl --event-type Journal
+```
+
+A line is one event, a JSON object ([JSON lines](#json-lines)). One that holds
+no event, or one of more than 8 MiB, is left out, and the next one is read.
+Stderr has the number and the reason of the first, the second, the fourth and
+so on, and says at the end how many there were.
+
+| Option | What it does | Without it |
+|--------|--------------|------------|
+| `-t`, `--event-type <TYPE>` | names the type of a line that has no `event_type` | such a line takes its type as in a file |
+| `-s`, `--state <FILE>` | keeps the program's state in this file ([below](#the-state-of-a-run)) | what is open is lost when the command stops |
+| `--save-every <SECONDS>` | how long the state may go unwritten while events come | 5 |
+| `--idle <SECONDS>` | how long an event type sends nothing before its clock goes on without it; `0` waits for its next event | 10 |
+
+An event is at the time its fields give
+([The time of an event](../language/syntax.md#the-time-of-an-event)), or at the
+time it came when it has none. Timers go by the clock of the machine.
+
+**While nothing comes, time goes on.** A payment that never arrives is raised,
+and a window closes, about ten seconds after it is due: the time a source is
+given to be late. Where one source can lag another by more, give `--idle` that
+many seconds, or an event of the slower one can come after what waited for it
+has closed.
+
+Stderr has what `simulate` says there, and each minute the loss counters that
+have moved. One that is closed stops nothing; one that is open and never read
+holds the command once its pipe is full.
+
+The command ends well when its input ends, and on Ctrl-C or a SIGTERM. A second
+one ends it at once, as a kill does.
+
+A slow reader of the results holds the command, which reads on once they are
+taken. At a stop, the events already read from the input are taken first, and
+the reader has five seconds for what is left. What is still in the pipe that
+feeds the command is gone with it: to lose nothing, stop the source first, and
+the command ends by itself.
+
+It fails when the program does not load, when its state is refused or cannot be
+written, when its input gives an error, and when nobody reads what it prints any
+more. In these last two cases its state is written too. The results nobody took
+are lost, and the last line printed can be cut short.
+
+### The state of a run
+
+With `--state`, a sequence that is open when the command stops goes on in the
+next run, and so do windows, joins and timers:
+
+```bash
+tail -n 0 -F /var/log/app.jsonl | varpulis run -p lateral.vpl --state lateral.state
+```
+
+The state is written when the command stops, and every five seconds while
+events come. A command that is killed goes on from the last one written. What
+it read since is not in it, and a result given since can come again. An input
+that is a pipe is not read again: where no event may be missed, the program
+runs in a host whose input keeps its place, as Vejas does.
+
+Without `--state`, the end of the input is the end of the program: windows
+close with what they hold, as at the end of a file.
+
+The file goes with the program. A condition, an `.emit()` or another stream can
+change between two runs. A state that has no place in the changed program is
+refused, the command does not start, and the file stays as it is. It holds
+events: its owner alone can read it.
+
+Two files of the command's own stand beside it: `<file>.new`, where the state
+is written before it takes the place of the file, and `<file>.lock`, which says
+that a command is at work. Two commands do not share a state. Where `<file>` is
+a link, the link stays, and these two files are beside the file it leads to.
 
 ## Event files
 
@@ -146,4 +227,6 @@ the line has:
 4. the clock.
 
 So a file of events that carry their time needs no `BATCH`, and an event
-without one, in either form, is at the time of the event before it.
+without one, in either form, is at the time of the event before it. At its end,
+`simulate` says on stderr how many events of JSON lines took that time for having
+none of those fields.

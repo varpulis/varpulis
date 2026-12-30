@@ -370,8 +370,10 @@ pub struct LossCounters {
     /// taken them in a step: a `B` stamped before its run's `A` does not
     /// follow it. Such an event can still start a run, and be taken by a
     /// run whose latest event is not later than it, so a count here is a
-    /// match the sequence may have missed because its events came out of
-    /// order.
+    /// sign that events came out of order. Where the pattern holds what it
+    /// has read, the run that begins with such an event, or one that comes
+    /// behind it, finds what it is to follow; in the other forms a match may
+    /// be missing.
     ///
     /// Counted once per event at each pattern that hid it, however many of
     /// its runs did. An event that a run hid only as an absence it is
@@ -417,10 +419,11 @@ pub struct LossCounters {
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
     /// Runs of a sequence that may miss an event which had left for want of room.
-    /// A sequence whose steps each take one event keeps what it reads for a later
-    /// step, or that an absence at its end forbids, until the sources of the steps
-    /// before that one have come to its time: about 100,000 events for a program,
-    /// and 10,000 for a step. The bound is counted as each step takes an event, so
+    /// A sequence whose steps each take one event, or are an `and` of such steps,
+    /// keeps what it reads for a later step, or that an absence at its end forbids,
+    /// until the sources of the steps before that one, and of the other operands of an
+    /// `and`, have come to its time: about 100,000 events for a program, and 10,000 for
+    /// a step or an operand. The bound is counted as each step takes an event, so
     /// where the types are read one after another several times that can be held.
     /// Past it the earliest leave. An event stamped before one that left opens or
     /// moves on a run that no longer finds it: its match takes a later event, or is
