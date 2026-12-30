@@ -3139,8 +3139,15 @@ impl SaseEngine {
     /// that do not refuse it on what their `where` says of the event alone,
     /// read now, and counted nowhere. One that none takes leaves at the next
     /// operand to match; a run that it opened takes nothing more.
+    ///
+    /// A run that an `and` opened is to take nothing before its first event
+    /// ([`Self::start_in_and`]), which a snapshot may not say. Such a run may have
+    /// taken some from before the event that opened it: it is then the run of the
+    /// earliest.
     fn restore_what_waits(&mut self) {
         let evaluator = self.evaluator.as_deref();
+        let opens = &self.nfa.states[self.nfa.start_state].transitions;
+        let from_its_first = self.ahead.is_some();
         for run in self.runs.iter_mut().chain(
             self.partitioned_runs
                 .values_mut()
@@ -3149,6 +3156,13 @@ impl SaseEngine {
             let Some(and) = &mut run.and_state else {
                 continue;
             };
+            if from_its_first && and.after.is_none() && opens.contains(&run.current_state) {
+                let start = run.event_time_started_at;
+                let taken = run.stack.iter().map(|taken| &taken.event);
+                let mut its = taken.chain(&and.anchor);
+                let is_first = |e: &SharedEvent| Some(e.timestamp) == start && !e.time_unreadable();
+                and.after = start.filter(|_| its.any(is_first));
+            }
             let state = self.nfa.states.get(run.current_state);
             let config = state.and_then(|state| state.and_config.as_ref());
             // None in a run of another program, at a state that is no `and`.
@@ -5756,6 +5770,10 @@ impl SaseEngine {
     }
 
     /// A run opened by `event` in the AND state `and_id`, if a branch takes it.
+    ///
+    /// Where the pattern holds what it reads ahead of a source that lags, the run
+    /// takes nothing stamped before that event: what does opens a run of its own,
+    /// which reads on ([`ReadingOn`]).
     fn start_in_and(&self, and_id: usize, event: &SharedEvent) -> Option<Run> {
         let mut run = self.new_run_at(and_id, event);
         let step = Step {
@@ -5769,9 +5787,15 @@ impl SaseEngine {
             strict: self.strategy == SelectionStrategy::StrictContiguous,
         };
         match offer_to_and(&step, &mut run, and_id, None) {
-            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => Some(run),
-            AndOffer::NotTaken | AndOffer::Refuted => None,
+            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => {}
+            AndOffer::NotTaken | AndOffer::Refuted => return None,
         }
+        if self.ahead.is_some() && !event.time_unreadable() {
+            if let Some(and) = &mut run.and_state {
+                and.after = Some(event.timestamp);
+            }
+        }
+        Some(run)
     }
 
     /// The run `event` opens at `next_id`, a transition of the start state.
@@ -6708,6 +6732,119 @@ mod tests {
             assert!(engine.process(&keyed("C", "k", 63)).is_empty());
             assert_eq!(engine.earliest_wait(), None);
         }
+    }
+
+    /// `X as x`, then or not, `A as a and B where k == a.k as b and C as c`, within a
+    /// minute, with the clock of each type.
+    fn an_and(after_a_step: bool) -> SaseEngine {
+        let of = |ty: &str, predicate| SasePattern::Event {
+            event_type: ty.into(),
+            predicate,
+            alias: Some(ty.to_lowercase()),
+        };
+        let same_key = Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "k".into(),
+        };
+        let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+        let all = and(and(of("A", None), of("B", Some(same_key))), of("C", None));
+        let steps = after_a_step.then(|| of("X", None)).into_iter().chain([all]);
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(steps.collect())),
+            Duration::from_mins(1),
+        );
+        let mut engine = SaseEngine::new(pattern);
+        engine.follow_step_clocks(&HeldAhead::default());
+        engine.ahead = {
+            let steps = vec![of("P", None), of("Q", None)];
+            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
+            let room = HeldAhead::default();
+            Ahead::new(&nfa, false, &mut Vec::new(), &room, &|_| false)
+        };
+        engine
+    }
+
+    /// The time from which each open run of `engine` takes an event of its `and`.
+    fn takes_after(engine: &SaseEngine) -> Vec<Option<i64>> {
+        let after = |run: &Run| run.and_state.as_ref().unwrap().after;
+        let secs = |at: DateTime<Utc>| at.timestamp() - 1_790_000_000;
+        engine.runs.iter().map(|run| after(run).map(secs)).collect()
+    }
+
+    /// A run that an `and` opens takes nothing stamped before the event that opened it,
+    /// whether that one is taken or waits: what comes from before it opens a run of its
+    /// own. An event with no usable time opens one that takes what comes.
+    #[test]
+    fn a_run_that_an_and_opens_takes_nothing_from_before_its_first_event() {
+        let mut engine = an_and(false);
+        assert!(engine.process(&keyed("A", "x", 50)).is_empty());
+        assert!(engine.process(&keyed("B", "x", 40)).is_empty());
+        assert_eq!(takes_after(&engine), [Some(50), Some(40)]);
+        let taken = engine.runs.iter().map(|run| run.stack.len());
+        assert_eq!(taken.collect::<Vec<_>>(), [1, 0]);
+        assert!(engine.process(&keyed("C", "x", 60)).is_empty());
+        let given = engine.process(&keyed("B", "x", 70));
+        let of_a = given.iter().map(|one| one.captured["a"].timestamp);
+        assert_eq!(of_a.collect::<Vec<_>>(), [keyed("A", "x", 50).timestamp]);
+
+        let mut engine = an_and(false);
+        let mut unreadable = keyed("A", "x", 50);
+        let mark = varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let marked = varpulis_core::Value::Bool(true);
+        unreadable.data.insert(Arc::from(mark), marked);
+        engine.process(&unreadable);
+        assert_eq!(takes_after(&engine), [None]);
+        engine.process(&keyed("B", "x", 40));
+        assert_eq!(engine.runs[0].stack.len(), 2);
+    }
+
+    /// A snapshot that does not say from when a run takes the events of the `and` that
+    /// opened it: from the earliest that it has. A run that came to an `and`, or that an
+    /// event with no usable time opened, takes what comes.
+    #[test]
+    fn a_restored_run_of_an_and_takes_nothing_from_before_its_earliest_event() {
+        let restored = |mut engine: SaseEngine| {
+            for run in &mut engine.runs {
+                run.and_state.as_mut().unwrap().after = None;
+            }
+            engine.resume_after_restore();
+            takes_after(&engine)
+        };
+        let mut one_that_waits = an_and(false);
+        one_that_waits.process(&keyed("B", "x", 50));
+        assert_eq!(one_that_waits.runs[0].stack.len(), 0);
+        assert_eq!(restored(one_that_waits), [Some(50)]);
+
+        // As it was taken before the pattern held what it reads.
+        let mut one_from_before = an_and(false);
+        one_from_before.process(&keyed("A", "x", 50));
+        let run = &mut one_from_before.runs[0];
+        run.and_state.as_mut().unwrap().after = None;
+        run.start_no_later_than(keyed("C", "x", 45).timestamp);
+        run.push(Arc::new(keyed("C", "x", 45)), Some("c".into()));
+        assert_eq!(restored(one_from_before), [Some(45)]);
+
+        let mut in_the_middle = an_and(true);
+        in_the_middle.process(&keyed("X", "x", 30));
+        in_the_middle.process(&keyed("A", "x", 50));
+        assert_eq!(takes_after(&in_the_middle), [Some(30)]);
+        assert_eq!(restored(in_the_middle), [None]);
+
+        let mut with_no_time = an_and(false);
+        let mut unreadable = keyed("A", "x", 50);
+        let mark = varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let marked = varpulis_core::Value::Bool(true);
+        unreadable.data.insert(Arc::from(mark), marked);
+        with_no_time.process(&unreadable);
+        assert_eq!(restored(with_no_time), [None]);
+
+        // Its host says nothing of the clocks: the pattern holds nothing.
+        let mut without_clocks = an_and(false);
+        without_clocks.ahead = None;
+        without_clocks.process(&keyed("A", "x", 50));
+        assert_eq!(restored(without_clocks), [None]);
     }
 
     fn keyed(event_type: &str, key: &str, secs: i64) -> varpulis_core::Event {
