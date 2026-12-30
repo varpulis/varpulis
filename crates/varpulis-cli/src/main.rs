@@ -101,8 +101,6 @@ fn log_to_stderr() {
         .with_target(VALIDATOR_LOG_TARGET, LevelFilter::OFF);
     let lines = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        // A line that stderr does not take is not said again on stderr.
-        .log_internal_errors(false)
         .with_ansi(false)
         .with_target(false)
         .without_time();
