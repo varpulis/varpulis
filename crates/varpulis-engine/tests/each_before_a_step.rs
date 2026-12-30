@@ -367,8 +367,8 @@ fn each_is_refused_where_a_step_takes_no_event_after_another() {
             8,
             [
                 "`each` on `NOT B`",
-                "an absence takes no event, and a stream writes it `.not(B)` after its steps: \
-                 write `each` before a step that takes an event (`A -> each C`)",
+                "remove `each`: `.not(B)` after the steps watches the whole match, and a named \
+                 pattern watches one gap (`pattern P = A -> NOT B -> C`)",
             ],
         ),
     ] {

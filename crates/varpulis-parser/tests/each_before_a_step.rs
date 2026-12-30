@@ -388,8 +388,12 @@ fn the_word_is_refused_before_what_is_not_one_event() {
     );
     let absence = (
         "`each` on `NOT B`",
-        "an absence takes no event, and a stream writes it `.not(B)` after its steps: write \
-         `each` before a step that takes an event (`A -> each C`)",
+        "remove `each`: `.not(B)` after the steps watches the whole match, and a named pattern \
+         watches one gap (`pattern P = A -> NOT B -> C`)",
+    );
+    let sequence = (
+        "`each` is not read in `sequence(…)`",
+        "write the steps with `->`: `A as a -> each B as b`",
     );
     // `^` marks the place, and goes.
     let (stream, pattern) = ("stream S = A as a -> ", "pattern P = A -> ");
@@ -438,6 +442,24 @@ fn the_word_is_refused_before_what_is_not_one_event() {
         ("pattern P = ", "^each (A or B) -> C", first),
         ("pattern P = ", "(^each (A or B)) -> C", first),
         ("pattern P = ", "each ^each A -> B", twice),
+        ("stream S = sequence(a: A, b: ", "^each B)", sequence),
+        (
+            "stream S = sequence(a: A, b: ",
+            "^each B where x > a.x, c: C)",
+            sequence,
+        ),
+        (
+            "stream S = sequence(a: A where f(x) > 1, b: ",
+            "^each B)",
+            sequence,
+        ),
+        ("stream S = sequence(a: A, b: ", "^each all B)", sequence),
+        ("stream S = sequence(a: A, b: all ", "^each B)", sequence),
+        ("stream S = sequence(a: A, b: ", "^each NOT B)", sequence),
+        ("stream S = sequence(a: A, b: ", "^each (B or C))", sequence),
+        ("stream S = sequence(a: A, b: ", "^each each)", sequence),
+        ("stream S = sequence(a: ", "^each A, b: B)", first),
+        ("stream S = sequence(a: ", "^each (A or B), b: C)", first),
     ];
     let one = one.map(|(start, steps, says)| (format!("{start}{steps}"), says));
     for (marked, (message, hint)) in both.chain(one) {
@@ -485,6 +507,10 @@ fn another_mistake_is_not_the_word_s() {
         "stream S = A as a -> NOT each )\n",
         "pattern P = A -> (B or each -> )\n",
         "stream S = merge(A, B) each (C)\n",
+        "stream S = sequence(a: each b: B)\n",
+        "stream S = sequence(a: A, b: each as e)\n",
+        "stream S = sequence(a: A, b: B each C)\n",
+        "stream S = merge(a: each B)\n",
     ] {
         let Err(ParseError::Located { message, .. }) = parse(vpl) else {
             panic!("{vpl}");

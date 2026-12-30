@@ -28,14 +28,20 @@ pub const TWICE: &str = "`each` is written once before a step";
 /// What to write.
 pub const ONCE: &str = "remove one: in `A -> each B`, every B that follows continues the match";
 
+/// `each` among the steps of `sequence(…)`, after its first: the parser says that. Before
+/// the first it says [`BEFORE_THE_FIRST`].
+pub const NOT_IN_SEQUENCE: &str = "`each` is not read in `sequence(…)`";
+/// What to write.
+pub const WITH_ARROWS: &str = "write the steps with `->`: `A as a -> each B as b`";
+
 /// `each` before the absence of `name` among the steps of a stream, which has none there:
 /// why it is refused and what to write. The parser says that.
 pub fn before_an_absence_in_a_stream(name: &str) -> (String, String) {
     (
         on_an_absence(name),
         format!(
-            "an absence takes no event, and a stream writes it `.not({name})` after its steps: \
-             write `each` before a step that takes an event (`A -> each C`)"
+            "remove `each`: `.not({name})` after the steps watches the whole match, and a named \
+             pattern watches one gap (`pattern P = A -> NOT {name} -> C`)"
         ),
     )
 }

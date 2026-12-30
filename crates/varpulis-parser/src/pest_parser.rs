@@ -1140,8 +1140,8 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
 }
 
 /// The refusal of the word `each` where the grammar stops on `text`, at `position`, for
-/// what the word stands before: a group, `A -> each (B or C)`, or an absence among the
-/// steps of a stream, which have no `NOT`.
+/// where the word stands: before a group, `A -> each (B or C)`, before an absence among
+/// the steps of a stream, which have no `NOT`, or among the steps of `sequence(…)`.
 fn each_before_no_event(text: &str, position: usize) -> Option<ParseError> {
     let code = code_only(text);
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -1170,6 +1170,25 @@ fn each_before_no_event(text: &str, position: usize) -> Option<ParseError> {
         rest = next.trim_start();
     };
     let at = each?;
+    // `sequence(label: each B, …)`: the grammar read `each` as the type of the step. A
+    // `:` after the next name is a comma that is missing.
+    if let Some(first) = step_of_a_sequence(before) {
+        // In `each each` the second is the type.
+        let twice = code[at + "each".len()..].trim_start().starts_with("each");
+        let types = !matches!(name, "" | "as" | "where" | "within") || name.is_empty() && twice;
+        let label = rest
+            .trim_start_matches(is_name)
+            .trim_start()
+            .starts_with(':');
+        return (rest.starts_with('(') || types && !label).then(|| {
+            let (why, write) = if first {
+                (each::BEFORE_THE_FIRST, each::AFTER_A_STEP)
+            } else {
+                (each::NOT_IN_SEQUENCE, each::WITH_ARROWS)
+            };
+            each_refused(at, why, write)
+        });
+    }
     // What a step follows, behind the parentheses of its group or of a `.not()`.
     let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
     let after =
@@ -1188,6 +1207,30 @@ fn each_before_no_event(text: &str, position: usize) -> Option<ParseError> {
         let (why, write) = each::before_an_absence_in_a_stream(name);
         each_refused(at, &why, &write)
     })
+}
+
+/// Whether `before` ends with the `label:` of a step of `sequence(…)`, and then whether
+/// that step is the first.
+fn step_of_a_sequence(before: &str) -> Option<bool> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let labelled = before.strip_suffix(':')?.trim_end();
+    let before = labelled.trim_end_matches(is_name).trim_end();
+    let mut depth = 0usize;
+    let open = before.char_indices().rev().find(|&(_, c)| match c {
+        ')' => {
+            depth += 1;
+            false
+        }
+        '(' if depth == 0 => true,
+        '(' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })?;
+    let source = before[..open.0].trim_end();
+    let word = &source[source.trim_end_matches(is_name).len()..];
+    (word == "sequence").then(|| before.ends_with('('))
 }
 
 /// The word that the last line of code in `text` opens a block with.
