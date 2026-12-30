@@ -17,6 +17,8 @@ pub struct Outcome {
     /// `Program::losses()` at the end, every counter added up: zero when the
     /// engine says it let go of nothing.
     pub losses: u64,
+    /// Those of them that say an event came behind the last of a sequence.
+    pub out_of_order: u64,
 }
 
 /// How the events reach the program.
@@ -29,6 +31,8 @@ pub enum Feeding {
     /// `feed` per event, and after each one a snapshot restored into a
     /// program compiled afresh, which takes over.
     RestoreEachEvent,
+    /// The same, after two of the events alone, by their place.
+    RestoreAfter([usize; 2]),
 }
 
 fn val(json: &serde_json::Value) -> Val {
@@ -104,22 +108,27 @@ pub fn run_with(
     let mut program = compile_on(vpl, event_clock)?;
     let mut trace = Vec::new();
     let mut times = Vec::new();
-    let mut losses = 0;
+    let (mut losses, mut out_of_order) = (0, 0);
     let mut push = |emits: Vec<Emit>| {
         let (recs, at): (Vec<Rec>, Vec<i64>) = emits.iter().map(record).unzip();
         trace.push(recs);
         times.push(at);
     };
     match feeding {
-        Feeding::OneByOne | Feeding::RestoreEachEvent => {
-            for ev in events {
+        Feeding::OneByOne | Feeding::RestoreEachEvent | Feeding::RestoreAfter(_) => {
+            for (i, ev) in events.iter().enumerate() {
                 let emits = program
                     .feed_json(&ev.ty, ev.json().as_bytes())
                     .map_err(|e| e.to_string())?;
                 push(emits);
-                if feeding == Feeding::RestoreEachEvent {
+                let restarts = match feeding {
+                    Feeding::RestoreAfter(places) => places.contains(&i),
+                    _ => feeding == Feeding::RestoreEachEvent,
+                };
+                if restarts {
                     let snapshot = program.snapshot().map_err(|e| e.to_string())?;
                     losses += total(&program);
+                    out_of_order += program.losses().sequence_steps_out_of_order;
                     program = compile_on(vpl, event_clock)?;
                     program.restore(&snapshot).map_err(|e| e.to_string())?;
                 }
@@ -140,9 +149,11 @@ pub fn run_with(
     }
     push(program.end_of_input().map_err(|e| e.to_string())?);
     losses += total(&program);
+    out_of_order += program.losses().sequence_steps_out_of_order;
     Ok(Outcome {
         trace,
         times,
         losses,
+        out_of_order,
     })
 }
