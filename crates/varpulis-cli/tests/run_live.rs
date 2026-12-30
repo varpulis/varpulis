@@ -486,7 +486,15 @@ fn a_command_whose_reader_leaves_keeps_what_is_open() {
     drop(out);
     writeln!(input, "{}", connect("ws-3", "srv-2")).unwrap();
     writeln!(input, "{}", start_on("srv-2")).unwrap();
-    let status = command.ends_within(SOON);
+    // The source goes on: the command ends all the same.
+    let source = std::thread::spawn(move || {
+        let began = Instant::now();
+        while began.elapsed() < SOON && writeln!(input, "{}", start_on("srv-0")).is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let status = command.ends_within(Duration::from_secs(20));
+    source.join().unwrap();
     let said = command.said();
     assert!(
         !status.success() && said.contains("standard output"),
@@ -537,6 +545,31 @@ fn a_reader_that_takes_nothing_does_not_hold_a_stop() {
         "{said}"
     );
     drop(writer.join().unwrap());
+    assert_eq!(
+        next_run(&dir, &[START]),
+        [json!({"host": "srv-9", "from": "ws-1"})]
+    );
+}
+
+/// A result still to be printed is in no state: the command that is killed
+/// while its reader takes nothing gives it again.
+#[test]
+fn a_state_forgets_no_result_still_to_be_printed() {
+    let dir = Dir::new(
+        "pending",
+        &format!("{LATERAL}\nstream Echo = Noise\n    .emit(a: text, b: text, c: text)\n"),
+    );
+    let mut live = dir.run(&["--state", "s"]);
+    live.send(CONNECT);
+    live.end();
+    // One block of the input, whose results are more than a pipe holds.
+    let text = "x".repeat(1000);
+    let noise = format!("{{\"event_type\": \"Noise\", \"text\": \"{text}\"}}\n");
+    dir.write("e.jsonl", &format!("{}{START}\n", noise.repeat(50)));
+    let file = std::fs::File::open(dir.0.join("e.jsonl")).unwrap();
+    let command = Running::start(&dir, &["--state", "s", "--save-every", "0"], file.into());
+    std::thread::sleep(Duration::from_secs(2));
+    drop(command);
     assert_eq!(
         next_run(&dir, &[START]),
         [json!({"host": "srv-9", "from": "ws-1"})]
@@ -634,7 +667,7 @@ fn lines_that_hold_no_event_do_not_hold_the_time() {
 fn a_stderr_that_nobody_reads_stops_nothing() {
     let dir = Dir::new(
         "stderr",
-        &format!("{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host)\n    .print()\n"),
+        &format!("{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host, none: absent)\n    .print()\n"),
     );
     let mut command = Running::start(&dir, &["--state", "s"], Stdio::piped());
     drop(command.0.stderr.take());
