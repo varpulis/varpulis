@@ -123,7 +123,7 @@ impl Engine {
             if let Some(ahead) = &pattern.read_ahead {
                 let here = self.streams.get(name);
                 let here = here.and_then(|stream| stream.sase_engine.as_ref());
-                if !ahead_fits(ahead, pattern.layout, here, events) {
+                if !ahead_fits(ahead, pattern, here, events) {
                     return not_as_written(name, "had read ahead");
                 }
             }
@@ -753,16 +753,17 @@ fn pattern_fits(
     ))
 }
 
-/// Whether a pattern built as `layout` says can hold `ahead`, those of the
-/// snapshot's list being `events`: its events are in time order, each held for a
-/// step, and a step holds no more of them than it has room for, in that order.
+/// Whether the `pattern` of a snapshot can hold `ahead`, the events of the
+/// snapshot's list being `events`: its own are in time order, each held for a step
+/// or one that a match begun has in its `and`, and a step holds no more of them than
+/// it has room for, in that order.
 /// Where the pattern `here` is built so and holds events for its later steps,
 /// each is of the type of its step. A pattern that holds none, or that is built
 /// another way and has no match begun, leaves them out. Those that have completed a
 /// match are among them, each said once.
 fn ahead_fits(
     ahead: &ReadAheadCheckpoint,
-    layout: Option<u64>,
+    pattern: &SaseCheckpoint,
     here: Option<&SaseEngine>,
     events: &[SerializableEvent],
 ) -> bool {
@@ -781,7 +782,7 @@ fn ahead_fits(
             && holds.is_sorted_by(|one, next| one < next)
             && types.all(|of| of.is_some_and(|of| ty.is_none_or(|ty| of == ty)))
     };
-    let here = here.filter(|here| layout == Some(here.layout()));
+    let here = here.filter(|here| pattern.layout == Some(here.layout()));
     let types = here.and_then(SaseEngine::read_ahead_types);
     let types = types.map_or_else(
         || vec![None; steps.len()],
@@ -794,9 +795,29 @@ fn ahead_fits(
             .iter()
             .zip(types)
             .all(|(step, ty)| of_a_step(step, ty))
-        && places.len() == held.len()
+        && (places.len() == held.len() || the_others_are_of_ands(pattern, held, &places))
         && given.is_sorted_by(|one, next| one < next)
         && given.iter().all(|&at| at < held.len())
+}
+
+/// Whether each event of `held` that is at none of `places` is one that a match begun
+/// in `pattern` has in its `and`.
+fn the_others_are_of_ands(
+    pattern: &SaseCheckpoint,
+    held: &[HeldEvent],
+    places: &BTreeSet<usize>,
+) -> bool {
+    let partitions = pattern.partitioned_runs.values().flatten();
+    let runs = pattern.active_runs.iter().chain(partitions);
+    let in_an_and = runs.filter(|run| run.and_completed.is_some());
+    let of_ands: BTreeSet<usize> = in_an_and
+        .flat_map(|run| {
+            let taken = run.stack.iter().map(|entry| &entry.event);
+            taken.chain(&run.and_waiting).map(HeldEvent::place)
+        })
+        .collect();
+    let mut others = (0..).zip(held).filter(|(at, _)| !places.contains(at));
+    others.all(|(_, event)| of_ands.contains(&event.place()))
 }
 
 /// The events that `run` took, those of the snapshot's list being `events`, and

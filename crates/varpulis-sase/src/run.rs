@@ -16,6 +16,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::Nfa;
 use super::types::{SharedEvent, StackEntry, TimeSemantics};
+use crate::ahead::When;
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
 
@@ -75,6 +76,10 @@ pub struct Run {
     /// it moves no clock. A run restored from a checkpoint written before
     /// it was kept takes the latest time of its events.
     pub latest_event_time: Option<DateTime<Utc>>,
+    /// The place of that event among those that the pattern has read
+    /// ([`Arrival::place`]), the greatest of those of its time: a run that a late event
+    /// moves on goes on after it.
+    pub latest_event_place: u64,
     /// The time of the earliest event the run has taken whose time was
     /// read: a `.not()` clause does not cancel the run for an event stamped
     /// before it ([`Run::began_after`]). Kept as the latest is.
@@ -112,14 +117,21 @@ pub struct Arrival {
     /// How far the clock of the event's type was past its time as it was read
     /// ([`crate::StepClocks::late_by`]).
     pub late: Duration,
+    /// Its place among the events that the pattern has read, where it holds some of
+    /// them: of two events of one time, the one with the greater comes after the other.
+    pub place: u64,
 }
 
 impl Arrival {
+    /// The place of an event that comes after all that was read at its time.
+    const LAST: u64 = u64::MAX;
+
     /// That of an event that comes behind no other, at this moment.
     pub fn in_time() -> Self {
         Self {
             now: Timestamp::now(),
             late: Duration::ZERO,
+            place: Self::LAST,
         }
     }
 }
@@ -232,6 +244,7 @@ impl Default for Run {
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            latest_event_place: 0,
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
@@ -274,6 +287,7 @@ impl Run {
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            latest_event_place: 0,
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
@@ -294,7 +308,8 @@ impl Run {
     /// is taken in the order it arrives.
     ///
     /// Inside an `and`, whose events come in any order, the bound is the
-    /// latest event the run took before the `and`.
+    /// latest event the run took before the `and`, or the event that opened
+    /// the run there (`AndState::after`).
     #[inline]
     pub fn hides(&self, event_ts: DateTime<Utc>) -> bool {
         let latest = match &self.and_state {
@@ -302,6 +317,40 @@ impl Run {
             None => self.latest_event_time,
         };
         latest.is_some_and(|t| event_ts < t)
+    }
+
+    /// The events that it has in its `and`, those that wait there after those that it has
+    /// taken, each with when it was read.
+    pub(crate) fn of_its_and(&self) -> impl Iterator<Item = (When, &SharedEvent)> {
+        self.and_state.as_deref().into_iter().flat_map(|and| {
+            // They are the last that it took.
+            let taken = &self.stack[self.stack.len().saturating_sub(and.taken.len())..];
+            let taken = taken.iter().map(|entry| &entry.event);
+            let waiting = and.waiting.iter().map(|its| (its.when(), &its.event));
+            and.taken.iter().copied().zip(taken).chain(waiting)
+        })
+    }
+
+    /// After a restore: say when each event of its `and` was read, by the place that
+    /// `place_of` gives it.
+    pub(crate) fn read_again(&mut self, mut place_of: impl FnMut(&SharedEvent) -> u64) {
+        let Some(and) = &mut self.and_state else {
+            return;
+        };
+        for waiting in &mut and.waiting {
+            waiting.place = place_of(&waiting.event);
+        }
+        let taken = and.completed.iter().filter(|taken| **taken).count();
+        let first = self.stack.len().saturating_sub(taken);
+        and.taken.clear();
+        self.latest_event_place = 0;
+        for StackEntry { event, .. } in &self.stack[first..] {
+            let when = (event.timestamp, place_of(event));
+            and.taken.push(when);
+            if self.latest_event_time == Some(when.0) && !event.time_unreadable() {
+                self.latest_event_place = self.latest_event_place.max(when.1);
+            }
+        }
     }
 
     /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
@@ -388,14 +437,16 @@ impl Run {
     /// time at or before an event a `.not()` clause let pass puts that event
     /// inside the run, which is cancelled ([`Run::let_pass`]).
     #[inline]
-    fn took(&mut self, event: &SharedEvent, late: Duration) {
-        self.late = self.late.max(late);
+    fn took(&mut self, event: &SharedEvent, arrival: &Arrival) {
+        self.late = self.late.max(arrival.late);
         let ts = event.timestamp;
-        let later = self.latest_event_time.is_none_or(|t| ts > t);
+        let follows = |t| ts > t || (ts == t && arrival.place > self.latest_event_place);
+        let later = self.latest_event_time.is_none_or(follows);
         let earlier = self.earliest_event_time.is_none_or(|t| ts < t);
         if (later || earlier) && !event.time_unreadable() {
             if later {
                 self.latest_event_time = Some(ts);
+                self.latest_event_place = arrival.place;
             }
             if earlier {
                 self.earliest_event_time = Some(ts);
@@ -476,7 +527,7 @@ impl Run {
         alias: Option<&str>,
         arrival: Arrival,
     ) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         self.fingerprint = Fingerprint::default();
         if let Some(entry) = self.stack.last_mut() {
             if entry.alias.as_deref() != alias {
@@ -525,7 +576,8 @@ impl Run {
         };
         run.starts(semantics, event.timestamp, within);
         let now = run.started_at;
-        run.anchor_again(event, alias, Arrival { now, late });
+        let place = Arrival::LAST;
+        run.anchor_again(event, alias, Arrival { now, late, place });
         *self = run;
     }
 
@@ -554,7 +606,7 @@ impl Run {
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<Arc<str>>, arrival: Arrival) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         self.fingerprint = Fingerprint::default();
         if let Some(ref a) = alias {
             self.captured.insert(a.to_string(), Arc::clone(&event));
@@ -571,7 +623,7 @@ impl Run {
         alias: &Option<Arc<str>>,
         arrival: Arrival,
     ) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         if let Some(ref a) = alias {
             if let Some(entry) = self.captured.get_mut(&**a) {
                 *entry = Arc::clone(&event);
@@ -589,9 +641,9 @@ impl Run {
         &mut self,
         event: SharedEvent,
         alias: Option<&str>,
-        late: Duration,
+        arrival: &Arrival,
     ) {
-        self.took(&event, late);
+        self.took(&event, arrival);
         let Some(alias) = alias else {
             return;
         };
@@ -644,23 +696,21 @@ impl Run {
         self.event_time_deadline.is_some_and(|d| event_ts > d)
     }
 
-    /// The earliest time an event can have and still be this run's: its start.
-    /// In an `and` that opens the pattern, whose events come in any order, its
-    /// `within` before that. The least time for a run without a start.
-    pub(crate) fn takes_from(&self) -> DateTime<Utc> {
+    /// The earliest time an event can have and still be this run's: its start, or its
+    /// `within` before that in an `and` that opens the pattern and that can take what is
+    /// stamped before the event that opened the run (no `AndState::after`). Then what
+    /// that time is in an `and` once it can. The least time for a run without a start.
+    pub(crate) fn takes_from(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+        let least = DateTime::<Utc>::MIN_UTC;
         let Some(start) = self.event_time_started_at else {
-            return DateTime::<Utc>::MIN_UTC;
+            return (least, least);
         };
-        if self
-            .and_state
-            .as_ref()
-            .is_none_or(|and| and.after.is_some())
-        {
-            return start;
-        }
+        let Some(and) = &self.and_state else {
+            return (start, start);
+        };
         let before = self.event_time_span().unwrap_or(TimeDelta::MAX);
-        let from = start.checked_sub_signed(before);
-        from.unwrap_or(DateTime::<Utc>::MIN_UTC)
+        let from = start.checked_sub_signed(before).unwrap_or(least);
+        (and.after.map_or(from, |_| start), from)
     }
 
     /// Check if run has timed out based on event-time watermark
@@ -767,6 +817,7 @@ mod tests {
         let now = Arrival {
             now: Timestamp::from_datetime(at(50)),
             late: Duration::ZERO,
+            place: 0,
         };
         let takes: [fn(&mut Run, SharedEvent, Arrival); 3] = [
             |run, event, _| run.push(event, None),

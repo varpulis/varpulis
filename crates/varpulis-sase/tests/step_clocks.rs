@@ -66,6 +66,8 @@ struct Host {
     engine: SaseEngine,
     /// It gives the pattern the clocks of its steps.
     clocks: HashMap<String, DateTime<Utc>>,
+    /// The types whose clock stays behind their latest event, and by how much.
+    held_back: Vec<(&'static str, TimeDelta)>,
 }
 
 impl Host {
@@ -78,6 +80,7 @@ impl Host {
         Self {
             engine,
             clocks: HashMap::new(),
+            held_back: Vec::new(),
         }
     }
 
@@ -98,9 +101,12 @@ impl Host {
     /// The clock of the event's type moves, what it has passed completes,
     /// the pattern reads the event, and what the event made due completes.
     fn feed(&mut self, event: &Event) -> Vec<MatchResult> {
+        let mut held_back = self.held_back.iter();
+        let by = held_back.find(|(ty, _)| **ty == *event.event_type);
+        let come_to = event.timestamp - by.map_or(TimeDelta::zero(), |(_, by)| *by);
         let clock = self.clocks.entry(event.event_type.to_string());
-        let clock = clock.or_insert(event.timestamp);
-        *clock = (*clock).max(event.timestamp);
+        let clock = clock.or_insert(come_to);
+        *clock = (*clock).max(come_to);
         let mut given = self.complete();
         let steps: Vec<Arc<str>> = self.engine.asked_types().to_vec();
         let of = |step: usize| self.clocks.get(&*steps[step]).copied();
@@ -787,12 +793,20 @@ fn cases() -> Vec<Case> {
 }
 
 impl Case {
-    /// Whether it is a sequence of plain steps, or one that absences end, which
-    /// reads again what it has read before the event that a step follows.
+    /// Whether it is a sequence of plain steps, or of `and`s, or one that absences end,
+    /// which reads again what it has read before the event that a step follows.
     fn reads_again(&self) -> bool {
         let mut engine = (self.build)();
         engine.follow_step_clocks(&HeldAhead::default());
         engine.read_ahead_types().is_some()
+    }
+
+    /// The aliases of what opens a match.
+    fn opening(&self) -> &'static [&'static str] {
+        match self.name {
+            "an and, then a step" => &["a", "b"],
+            _ => &["a"],
+        }
     }
 
     /// Whether what has been `read` breaks an absence at the end of the pattern
@@ -972,11 +986,11 @@ fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
 
 /// Whatever the order events come in, inside a type too, the pattern gives
 /// at each event all it gives on its own clock, and what it gives beyond
-/// that is right by the events' times. A sequence of plain steps takes the
-/// earliest event it has read for a step, which can be another one: each event
-/// that has begun a match on the pattern's own clock has begun one here by
-/// then. So does one that absences end, but for the matches that what it has read
-/// by then breaks. All that is up to where the cap refuses a start here, or lets a
+/// that is right by the events' times. A sequence of plain steps, or of `and`s of
+/// them, takes the earliest event it has read for a step, which can be another one:
+/// each event that has opened a match on the pattern's own clock has begun one here by
+/// then, or another event of the same `and` has. So does one that absences end, but for the
+/// matches that what it has read by then breaks. All that is up to where the cap refuses a start here, or lets a
 /// run go: the runs that are awaited keep their places, and what is lost counts. A
 /// trend aside: its groups hold one run each, and an event that comes late can go
 /// on with the one kept for it, where it would open another.
@@ -1019,9 +1033,12 @@ fn an_input_out_of_order_gives_nothing_less() {
                     break;
                 }
                 if reads_again {
-                    let first = |m: &MatchResult| m.captured["a"].timestamp;
                     begun.extend(given.iter().map(first));
-                    let mut left_out = expected.iter().filter(|m| !begun.contains(&first(m)));
+                    let begins = |m: &&MatchResult| {
+                        let mut opening = case.opening().iter().map(|of| &m.captured[*of]);
+                        opening.any(|event| begun.contains(&event.timestamp))
+                    };
+                    let mut left_out = expected.iter().filter(|m| !begins(m));
                     let left_out = left_out.find(|m| !case.is_broken(m, &read));
                     let left_out = left_out.map(shown);
                     assert_eq!(left_out, None, "{}, round {round}", case.name);
@@ -1049,8 +1066,201 @@ fn an_input_out_of_order_gives_nothing_less() {
     }
 }
 
+/// When the earliest event of `m` happened.
+fn first(m: &MatchResult) -> DateTime<Utc> {
+    let times = m.captured.values().map(|event| event.timestamp);
+    times.min().unwrap()
+}
+
+/// The patterns that an `and` opens and that read again what they have read.
+fn opened_by_an_and() -> Vec<Case> {
+    fn case(
+        name: &'static str,
+        types: &'static [(&'static str, usize)],
+        build: fn() -> SaseEngine,
+    ) -> Case {
+        let order = Some(&[][..]);
+        Case {
+            name,
+            build,
+            types,
+            order,
+        }
+    }
+    const AB: &[(&str, usize)] = &[("A", 0), ("B", 1)];
+    const ABC: &[(&str, usize)] = &[("A", 0), ("B", 1), ("C", 2)];
+    vec![
+        case("two operands", AB, || {
+            engine(vec![and(step("A"), keyed("B", "b", "a"))], WITHIN)
+        }),
+        case("three operands", ABC, || {
+            let two = and(step("A"), keyed("B", "b", "a"));
+            engine(vec![and(two, keyed("C", "c", "a"))], WITHIN)
+        }),
+        case("two operands of one type", AB, || {
+            let two = and(keyed("A", "a2", "b"), keyed("A", "a", "b"));
+            engine(vec![and(two, step("B"))], WITHIN)
+        }),
+        case("two operands, then a step", ABC, || {
+            let two = and(step("A"), keyed("B", "b", "a"));
+            engine(vec![two, keyed("C", "c", "a")], WITHIN)
+        }),
+    ]
+}
+
+/// Whatever the order of the events of a source, and whether its clock allows for it or
+/// not, an `and` that opens a pattern gives no match twice, and nothing less than on the
+/// pattern's own clock, where nothing is held. For each match of time order that comes
+/// there, one of its events has begun one here by then: its earliest, but for one match
+/// in a hundred, whose other event found its own in what was read before.
+#[test]
+fn an_and_that_opens_gives_nothing_less_and_nothing_twice() {
+    for case in opened_by_an_and() {
+        assert!(case.reads_again(), "{}", case.name);
+        let (mut right, mut short, mut more) = (0, 0, 0);
+        for round in 0..64 {
+            let mut rng = Rng(round * 0x9E_37_79 + 7);
+            let input = in_time_order(&mut rng, case.types, 120, 1_500);
+            // Each source lags, and is out of its own order or not.
+            let sources: Vec<(u64, u64)> = (case.types.iter())
+                .map(|_| (rng.below(20_000), [1, 4_000, 40_000][rng.below(3) as usize]))
+                .collect();
+            let mut arriving: Vec<(i64, &Event)> = input
+                .iter()
+                .map(|event| {
+                    let mut types = case.types.iter();
+                    let of = types.position(|(ty, _)| *ty == &*event.event_type);
+                    let (lag, apart) = sources[of.unwrap()];
+                    let late = lag + rng.below(apart);
+                    (event.timestamp.timestamp_millis() + late as i64, event)
+                })
+                .collect();
+            arriving.sort_by_key(|(arrival, event)| (*arrival, event.timestamp));
+            let set = |engine: SaseEngine| match round % 4 {
+                0 | 1 => engine,
+                _ => engine.with_partition_by("k".into()),
+            };
+            let mut in_order = Host::new(set((case.build)()), false);
+            let of_time_order: HashSet<String> = (input.iter())
+                .flat_map(|event| in_order.feed(event))
+                .map(|m| by_alias(&m))
+                .collect();
+            let mut own = Host::new(set((case.build)()), false);
+            let mut by_step = Host::new(set((case.build)()), true);
+            // Every other time the clocks of some allow for their own order.
+            if !round.is_multiple_of(2) {
+                for (ty, _) in case.types {
+                    let by = [0, 0, 3_000, 40_000][rng.below(4) as usize];
+                    let by = TimeDelta::milliseconds(by);
+                    own.held_back.push((*ty, by));
+                    by_step.held_back.push((*ty, by));
+                }
+            }
+            let (mut begun, mut given_once) = (HashSet::new(), HashSet::new());
+            for (_, event) in &arriving {
+                let expected = own.feed(event);
+                for m in by_step.feed(event) {
+                    let of = format!("{}, round {round}: {}", case.name, by_alias(&m));
+                    assert!(case.right(&m), "{of}");
+                    begun.insert(first(&m));
+                    more += usize::from(of_time_order.contains(&by_alias(&m)));
+                    assert!(given_once.insert(by_alias(&m)), "{of}, twice");
+                }
+                let is_right = |m: &&MatchResult| of_time_order.contains(&by_alias(m));
+                for m in expected.iter().filter(is_right) {
+                    let of = format!("{}, round {round}: {}", case.name, by_alias(m));
+                    let mut its = m.captured.values();
+                    assert!(its.any(|e| begun.contains(&e.timestamp)), "{of}, not begun");
+                    right += 1;
+                    short += usize::from(!begun.contains(&first(m)));
+                }
+            }
+        }
+        let counts = format!("{}: {right}, {short} short, {more}", case.name);
+        assert!(
+            right > 100 && short * 100 <= right && more > 2 * right,
+            "{counts}"
+        );
+    }
+}
+
+/// A run in the `and` that opened it takes what is stamped before its first event once
+/// the pattern holds that one no more, and the match comes once: whether the clocks have
+/// passed it, one of them has and has gone back since, or it has left for want of room.
+/// While it is held, the run of what comes before finds it.
+#[test]
+fn a_run_of_an_and_takes_what_is_before_an_event_that_is_held_no_more() {
+    let two = || engine(vec![and(step("A"), keyed("B", "b", "a"))], WITHIN);
+    let given = |host: &mut Host, event: &Event| -> Vec<String> {
+        host.feed(event).iter().map(by_alias).collect()
+    };
+    let once = |a: i64, b: i64| [format!("[(\"a\", {a}), (\"b\", {b})] None")];
+    for steps in [false, true] {
+        // Held: `B` has not come to it.
+        let mut host = Host::new(two(), steps);
+        given(&mut host, &ev("A", 1, 0, secs(20)));
+        assert_eq!(given(&mut host, &ev("B", 2, 0, secs(15))), once(1, 2));
+        // `B`, of another key, has passed it.
+        let mut host = Host::new(two(), steps);
+        given(&mut host, &ev("A", 1, 0, secs(20)));
+        given(&mut host, &ev("B", 2, 1, secs(25)));
+        assert_eq!(given(&mut host, &ev("B", 3, 0, secs(15))), once(1, 3));
+        // Time alone had moved the clock of `B`, which is read for the first time.
+        let mut host = Host::new(two(), steps);
+        given(&mut host, &ev("A", 1, 0, secs(20)));
+        host.clocks.insert("B".into(), at(secs(25)));
+        host.keep();
+        host.clocks.remove("B");
+        assert_eq!(given(&mut host, &ev("B", 2, 0, secs(15))), once(1, 2));
+        // More of them than the pattern has room for, each of its own key: the first
+        // has left, the last is held.
+        let mut host = Host::new(two().with_partition_by("k".into()), steps);
+        for n in 0..10_050 {
+            given(&mut host, &ev("A", n, n, secs(20) + n / 2));
+        }
+        assert_eq!(given(&mut host, &ev("B", -1, 0, secs(15))), once(0, -1));
+        let last = given(&mut host, &ev("B", -2, 10_049, secs(16)));
+        assert_eq!(last, once(10_049, -2));
+    }
+}
+
+/// A run that made room at the cap in the `and` that opened it is lost to an event
+/// stamped before its first one, once that one is held no more: `B` has passed it, or
+/// time alone had moved its clock there. While it is held, the run of that event finds
+/// it, and nothing is lost.
+#[test]
+fn a_run_of_an_and_that_made_room_is_lost_once_its_event_is_held_no_more() {
+    for (passed, by_time) in [(false, false), (true, false), (true, true)] {
+        let two = engine(vec![and(step("A"), keyed("B", "b", "a"))], WITHIN);
+        let two = two.with_partition_by("k".into()).with_max_runs(2);
+        let mut host = Host::new(two, true);
+        host.feed(&ev("A", 1, 0, secs(20)));
+        host.feed(&ev("A", 2, 0, secs(21)));
+        if by_time {
+            host.clocks.insert("B".into(), at(secs(22)));
+            host.keep();
+            host.clocks.remove("B");
+            // The clock of `B` is asked again where it has gone back to.
+            host.feed(&ev("A", 3, 1, secs(23)));
+            host.feed(&ev("B", 4, 1, secs(16)));
+        } else if passed {
+            host.feed(&ev("B", 4, 1, secs(22)));
+        }
+        host.feed(&ev("A", 5, 0, secs(40)));
+        let before = lost(&host.engine);
+        let given = host.feed(&ev("B", 6, 0, secs(15)));
+        let counted = lost(&host.engine) - before;
+        // The first run has left, and the second is there.
+        let (a, runs) = if passed { (2, 1) } else { (1, 0) };
+        let given: Vec<String> = given.iter().map(by_alias).collect();
+        let expected = [format!("[(\"a\", {a}), (\"b\", 6)] None")];
+        assert_eq!((&given[..], counted), (&expected[..], runs));
+    }
+}
+
 /// What was read before the event that a step follows is read again by a sequence
-/// of steps that each take one event, and by one that absences end.
+/// of steps that each take one event, or of `and`s of them, and by one that absences
+/// end.
 #[test]
 fn a_sequence_reads_again_with_absences_at_its_end_or_without() {
     let cases = cases();
@@ -1063,6 +1273,8 @@ fn a_sequence_reads_again_with_absences_at_its_end_or_without() {
         "an absence at the end",
         "an absence after the first step",
         "two absences at the end",
+        "an and at the end",
+        "an and, then a step",
     ];
     assert_eq!(again, expected);
 }

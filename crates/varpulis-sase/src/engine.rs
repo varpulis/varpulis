@@ -32,7 +32,7 @@ use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
-use super::nfa::{Nfa, NfaCompiler, State, StateType};
+use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
@@ -1206,6 +1206,7 @@ impl Offered {
                 let arrival = Arrival {
                     now,
                     late: self.late,
+                    place: 0,
                 };
                 run.anchor_again(Arc::clone(event), step.alias.as_deref(), arrival);
                 if moves {
@@ -1845,13 +1846,13 @@ impl SaseEngine {
     /// no more than one cap of the runs past it stay in all, the awaited ones
     /// among them. The host sets it once the pattern has its modes.
     ///
-    /// A pattern that is a sequence of steps, each of one event, with absences at
-    /// its end or none, holds what it has read for a step, or that such an absence
-    /// forbids, while an event of an earlier step can still come before it, in the
-    /// `room` that it shares with the host's other patterns. An absence waits for
-    /// the type that it forbids too, where a step takes it. Where the steps take no
-    /// other, the host says whether that type can come behind its own events
-    /// ([`Self::follow_types_that_lag`]).
+    /// A pattern that is a sequence of steps, each of one event or an `and` of such
+    /// steps, with absences at its end or none, holds what it has read for a step, or
+    /// that such an absence forbids, while an event of an earlier step, or of another
+    /// operand, can still come before it, in the `room` that it shares with the host's
+    /// other patterns. An absence waits for the type that it forbids too, where a step
+    /// takes it. Where the steps take no other, the host says whether that type can come
+    /// behind its own events ([`Self::follow_types_that_lag`]).
     pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
@@ -1928,8 +1929,13 @@ impl SaseEngine {
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
         let evaluator = self.evaluator.as_deref();
-        self.ahead.as_ref()?.held(clocks, |step, event| {
-            self.parts.may_take(step, event, evaluator)
+        let runs = self.runs.iter().chain(self.parked_runs());
+        let partitions = self.partitioned_runs.values();
+        let runs = runs.chain(partitions.flat_map(|partition| partition.all_runs()));
+        let runs = runs.chain(self.kept_runs().map(|(_, run)| run));
+        let of_ands = runs.flat_map(Run::of_its_and);
+        self.ahead.as_ref()?.held(clocks, of_ands, |place, event| {
+            self.parts.may_take(place, event, evaluator)
         })
     }
 
@@ -1942,14 +1948,30 @@ impl SaseEngine {
 
     /// Hold what a snapshot has ([`Self::read_ahead`]) in place of what the
     /// pattern holds, but for the events that a condition of the program refuses
-    /// now. A pattern that holds none takes none.
+    /// now. A pattern that holds none takes none. The runs are back already: each
+    /// event of an `and` has its place among these, or was read after them.
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
-        if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, |step, event| {
-                self.parts.may_take(step, event, evaluator)
-            });
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        let mut places = FxHashMap::default();
+        let mut place_of = |event: &SharedEvent| {
+            let next = places.len() as u64;
+            *places.entry(Arc::as_ptr(event) as usize).or_insert(next)
+        };
+        for event in held.iter().flat_map(|held| &held.events) {
+            place_of(event);
         }
+        ahead.hold_again(held, |place, event| {
+            self.parts.may_take(place, event, evaluator)
+        });
+        let partitions = self.partitioned_runs.values_mut();
+        let of_keys = partitions.flat_map(|partition| &mut partition.runs);
+        for run in self.runs.iter_mut().chain(of_keys) {
+            run.read_again(&mut place_of);
+        }
+        ahead.goes_on_from(places.len() as u64);
     }
 
     /// How many times a run that takes a late event has gone on without all that
@@ -2705,7 +2727,12 @@ impl SaseEngine {
             self.let_go.sort_out(over);
             let waits = |state| steps.waits_for(state, &event.event_type);
             let timed = !event.time_unreadable();
-            self.total_runs_dropped += self.let_go.lost(event.timestamp, timed, waits);
+            let no_more = self
+                .ahead
+                .as_ref()
+                .and_then(|ahead| ahead.let_go_to(clocks));
+            let lost = self.let_go.lost(event.timestamp, timed, no_more, waits);
+            self.total_runs_dropped += lost;
         }
     }
 
@@ -3165,10 +3192,9 @@ impl SaseEngine {
                     let options = branches.iter().enumerate().flat_map(|(i, branch)| {
                         (0..branch.options.len()).map(move |option| (i, option))
                     });
-                    let may_take = |&(branch, option): &(usize, usize)| {
-                        let id = run.current_state;
-                        self.parts
-                            .option_may_take(id, branch, option, event, evaluator)
+                    let may_take = |&option: &(usize, usize)| {
+                        let place = Place::option(run.current_state, option);
+                        self.parts.may_take(place, event, evaluator)
                     };
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
@@ -3804,7 +3830,7 @@ impl SaseEngine {
 
         if let Some(ahead) = &mut self.ahead {
             let refused = self.parts.has_read_some()
-                && ahead.is_refused(&event, |step| self.parts.has_refused(step));
+                && ahead.is_refused(&event, |place| self.parts.has_refused(place));
             if !refused {
                 ahead.note(&event);
             }
@@ -3822,9 +3848,14 @@ impl SaseEngine {
         let field = self.partition_by.as_deref();
         let evaluator = self.evaluator.as_deref();
         apart(evaluator, &mut || {
-            ahead.ask(event, clocks, &self.nfa, field, evaluator, |step, event| {
-                self.parts.may_take(step, event, evaluator)
-            });
+            ahead.ask(
+                event,
+                clocks,
+                &self.nfa,
+                field,
+                evaluator,
+                |place, event| self.parts.may_take(place, event, evaluator),
+            );
         });
     }
 
@@ -4816,6 +4847,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         let processing_time = self.time_semantics == TimeSemantics::ProcessingTime;
@@ -5011,7 +5043,8 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered && run.hides(event.timestamp) {
+                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                {
                     if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
@@ -5293,6 +5326,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         // H45: whether some run hid the event, one that could have taken
@@ -5435,7 +5469,7 @@ impl SaseEngine {
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere.
-            if event_time && run.hides(event.timestamp) {
+            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 if run.absence_ends_with(
                     &self.nfa,
                     &event,
@@ -5752,22 +5786,35 @@ impl SaseEngine {
     }
 
     /// A run opened by `event` in the AND state `and_id`, if a branch takes it.
+    ///
+    /// Where the pattern holds what it reads ahead of a source that lags, the run
+    /// takes nothing stamped before that event: what does opens a run of its own,
+    /// which reads on ([`ReadingOn`]).
     fn start_in_and(&self, and_id: usize, event: &SharedEvent) -> Option<Run> {
         let mut run = self.new_run_at(and_id, event);
         let step = Step {
             nfa: &self.nfa,
             event,
             limits: self.kleene_limits(),
-            arrival: &Arrival::in_time(),
+            arrival: &Arrival {
+                place: Ahead::place_at_hand(&self.ahead),
+                ..Arrival::in_time()
+            },
             evaluator: self.evaluator.as_deref(),
             parts: &self.parts,
             mode: self.resolved_emission_mode(),
             strict: self.strategy == SelectionStrategy::StrictContiguous,
         };
         match offer_to_and(&step, &mut run, and_id, None) {
-            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => Some(run),
-            AndOffer::NotTaken | AndOffer::Refuted => None,
+            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => {}
+            AndOffer::NotTaken | AndOffer::Refuted => return None,
         }
+        if self.ahead.is_some() && !event.time_unreadable() {
+            if let Some(and) = &mut run.and_state {
+                and.after = Some(event.timestamp);
+            }
+        }
+        Some(run)
     }
 
     /// The run `event` opens at `next_id`, a transition of the start state.
@@ -6703,6 +6750,87 @@ mod tests {
             assert_eq!(engine.earliest_wait(), at(80));
             assert!(engine.process(&keyed("C", "k", 63)).is_empty());
             assert_eq!(engine.earliest_wait(), None);
+        }
+    }
+
+    /// `X as x`, then or not, `A as a and B where k == a.k as b and C as c`, within a
+    /// minute, with the clock of each type.
+    fn an_and(after_a_step: bool) -> SaseEngine {
+        let of = |ty: &str, predicate| SasePattern::Event {
+            event_type: ty.into(),
+            predicate,
+            alias: Some(ty.to_lowercase()),
+        };
+        let same_key = Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "k".into(),
+        };
+        let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+        let all = and(and(of("A", None), of("B", Some(same_key))), of("C", None));
+        let steps = after_a_step.then(|| of("X", None)).into_iter().chain([all]);
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(steps.collect())),
+            Duration::from_mins(1),
+        );
+        let mut engine = SaseEngine::new(pattern);
+        engine.follow_step_clocks(&HeldAhead::default());
+        engine
+    }
+
+    /// The time from which each open run of `engine` takes an event of its `and`.
+    fn takes_after(engine: &SaseEngine) -> Vec<Option<i64>> {
+        let after = |run: &Run| run.and_state.as_ref().unwrap().after;
+        let secs = |at: DateTime<Utc>| at.timestamp() - 1_790_000_000;
+        engine.runs.iter().map(|run| after(run).map(secs)).collect()
+    }
+
+    /// A run that an `and` opens takes nothing stamped before the event that opened it,
+    /// whether that one is taken or waits: what comes from before it opens a run of its
+    /// own. An event with no usable time opens one that takes what comes.
+    #[test]
+    fn a_run_that_an_and_opens_takes_nothing_from_before_its_first_event() {
+        let mut engine = an_and(false);
+        assert!(engine.process(&keyed("A", "x", 50)).is_empty());
+        assert!(engine.process(&keyed("B", "x", 40)).is_empty());
+        assert_eq!(takes_after(&engine), [Some(50), Some(40)]);
+        let taken = engine.runs.iter().map(|run| run.stack.len());
+        assert_eq!(taken.collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(engine.process(&keyed("C", "x", 60)).len(), 1);
+        let given = engine.process(&keyed("B", "x", 70));
+        let of_a = given.iter().map(|one| one.captured["a"].timestamp);
+        assert_eq!(of_a.collect::<Vec<_>>(), [keyed("A", "x", 50).timestamp]);
+
+        let mut engine = an_and(false);
+        let mut unreadable = keyed("A", "x", 50);
+        let mark = varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let marked = varpulis_core::Value::Bool(true);
+        unreadable.data.insert(Arc::from(mark), marked);
+        engine.process(&unreadable);
+        assert_eq!(takes_after(&engine), [None]);
+        engine.process(&keyed("B", "x", 40));
+        assert_eq!(engine.runs[0].stack.len(), 2);
+    }
+
+    /// A run comes back to its `and` with what its snapshot says: from when it takes the
+    /// events, or that it takes what comes, as the engine that wrote it did.
+    #[test]
+    fn a_restored_run_of_an_and_takes_what_it_took() {
+        for after in [Some(50), None] {
+            let mut engine = an_and(false);
+            engine.process(&keyed("A", "x", 50));
+            assert_eq!(takes_after(&engine), [Some(50)]);
+            if after.is_none() {
+                engine.runs[0].and_state.as_mut().unwrap().after = None;
+                engine.restore_read_ahead(None);
+            }
+            engine.resume_after_restore();
+            assert_eq!(takes_after(&engine), [after]);
+            engine.process(&keyed("B", "x", 40));
+            let taken = engine.runs.iter().map(|run| run.stack.len());
+            let expected = if after.is_some() { [1, 2] } else { [2, 0] };
+            assert_eq!(taken.collect::<Vec<_>>(), expected);
         }
     }
 
