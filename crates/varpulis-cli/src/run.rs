@@ -90,8 +90,12 @@ pub fn run(args: &Args) -> Result<(), String> {
         say!("reading events from the terminal, one JSON object per line");
     }
     let (sender, input) = sync_channel(AHEAD);
-    let stop = asked.clone();
-    std::thread::spawn(move || read_blocks(io::stdin().lock(), &sender, &stop));
+    // Set where the command stops by itself, nobody reading its results. The
+    // signals have a flag of their own, whose second one ends it at once.
+    let left = Arc::new(AtomicBool::new(false));
+    let stops = [asked.clone(), left.clone()];
+    let over = move || stops.iter().any(|stop| stop.load(Ordering::Relaxed));
+    std::thread::spawn(move || read_blocks(io::stdin().lock(), &sender, over));
 
     let mut live = Live::new(program, args.event_type.as_deref(), asked.clone());
     live.fire(Utc::now())?;
@@ -134,7 +138,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         // What was read of the input is taken: nothing more is read, and what
         // is on its way comes first. A reader that has gone stops the input as
         // a signal does.
-        asked.store(true, Ordering::Relaxed);
+        left.store(true, Ordering::Relaxed);
         while let Ok(came) = input.recv_timeout(LOOK) {
             if let Some(e) = live.take(came)? {
                 say!("standard input: {e}");
@@ -178,9 +182,9 @@ enum Came {
 }
 
 /// Read `input` to its end by blocks of whole lines: all that has come, so
-/// that a line waits for no other. Once `stop` is set, no more is read: what
+/// that a line waits for no other. Once it is `over`, no more is read: what
 /// was read is handed over, and a line whose end was not read is not taken.
-fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
+fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, over: impl Fn() -> bool) {
     let mut block = Vec::new();
     // Whether the line being read is too long: it is passed over to its end.
     let mut passing = false;
@@ -189,7 +193,7 @@ fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
         block.resize(held + BLOCK, 0);
         let read = input.read(&mut block[held..]);
         block.truncate(held + *read.as_ref().unwrap_or(&0));
-        let over = match read {
+        let ended = match read {
             Ok(read) => read == 0,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -201,7 +205,7 @@ fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
         let fresh = if passing {
             let Some(end) = block.iter().position(|&byte| byte == b'\n') else {
                 block.clear();
-                if over {
+                if ended {
                     return;
                 }
                 continue;
@@ -212,7 +216,7 @@ fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
         } else {
             held
         };
-        let came = if over {
+        let came = if ended {
             Some(std::mem::take(&mut block))
         } else if let Some(end) = block[fresh..].iter().rposition(|&byte| byte == b'\n') {
             let begun = block.split_off(fresh + end + 1);
@@ -231,10 +235,10 @@ fn read_blocks(mut input: impl Read, to: &SyncSender<Came>, stop: &AtomicBool) {
             None => None,
         };
         let handed = came.is_some();
-        if came.is_some_and(|came| to.send(came).is_err()) || over {
+        if came.is_some_and(|came| to.send(came).is_err()) || ended {
             return;
         }
-        if handed && stop.load(Ordering::Relaxed) {
+        if handed && over() {
             return;
         }
     }
@@ -567,11 +571,7 @@ impl Kept {
     fn open(path: &Path, every: u64, program: &mut Program) -> Result<Self, String> {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         // A link stays one, and the lock is that of the file.
-        let file = match std::fs::canonicalize(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => path.to_path_buf(),
-            Err(e) => return Err(at(&e)),
-        };
+        let file = leads_to(path).map_err(|e| at(&e))?;
         let lock = private(&beside(&file, "lock")).map_err(|e| at(&e))?;
         if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
             return Err(at(&"another `varpulis run` keeps its state there"));
@@ -617,6 +617,20 @@ impl Kept {
     }
 }
 
+/// The file that `path` leads to through its links, there or not yet.
+fn leads_to(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        found => return found,
+    }
+    let mut file = path.to_path_buf();
+    while let Ok(to) = std::fs::read_link(&file) {
+        file.pop();
+        file.push(to);
+    }
+    Ok(file)
+}
+
 /// `path` with `.<end>` after its name.
 fn beside(path: &Path, end: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -632,4 +646,48 @@ fn private(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command that somebody has asked to stop, waiting since `leave` for the
+    /// results it handed over; and what says that they are printed.
+    fn stopping(leave: Instant) -> (Live<'static>, Sender<io::Result<()>>) {
+        let program = Program::compile("stream S = A\n    .emit(x: x)\n").unwrap();
+        let mut live = Live::new(program, None, Arc::new(AtomicBool::new(true)));
+        let (done, printed) = channel();
+        live.printed = printed;
+        live.printing = true;
+        live.leave = Some(leave);
+        (live, done)
+    }
+
+    /// The time a reader has is one for the whole of the stop, not one for each
+    /// of the results.
+    #[test]
+    fn a_reader_has_its_time_once() {
+        let began = Instant::now();
+        let (mut live, _done) = stopping(began + Duration::from_millis(100));
+        live.settle();
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < LEAVE, "{waited:?}");
+        assert_eq!(live.unread.as_ref().unwrap().kind(), ErrorKind::TimedOut);
+    }
+
+    /// Once that time is over, a reader that takes its results as they come is
+    /// not one that has left.
+    #[test]
+    fn a_reader_on_time_is_waited_for_when_its_time_is_over() {
+        let (mut live, done) = stopping(Instant::now());
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            done.send(Ok(()))
+        });
+        live.settle();
+        assert!(live.unread.is_none() && !live.printing);
+        assert!(reader.join().unwrap().is_ok());
+    }
 }

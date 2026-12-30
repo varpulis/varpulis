@@ -79,8 +79,9 @@ journalctl -f -o json | varpulis run -p ssh.vpl --event-type Journal
 ```
 
 A line is one event, a JSON object ([JSON lines](#json-lines)). One that holds
-no event, or one of more than 8 MiB, is left out, the next one is read, and
-stderr has its number and the reason.
+no event, or one of more than 8 MiB, is left out, and the next one is read.
+Stderr has the number and the reason of the first, the second, the fourth and
+so on, and says at the end how many there were.
 
 | Option | What it does | Without it |
 |--------|--------------|------------|
@@ -100,8 +101,11 @@ many seconds, or an event of the slower one can come after what waited for it
 has closed.
 
 Stderr has what `simulate` says there, and each minute the loss counters that
-have moved; a stderr that nobody reads stops nothing. The command ends well
-when its input ends, and on Ctrl-C or a SIGTERM.
+have moved. One that is closed stops nothing; one that is open and never read
+holds the command once its pipe is full.
+
+The command ends well when its input ends, and on Ctrl-C or a SIGTERM. A second
+one ends it at once, as a kill does.
 
 A slow reader of the results holds the command, which reads on once they are
 taken. At a stop, the events already read from the input are taken first, and
@@ -109,9 +113,10 @@ the reader has five seconds for what is left. What is still in the pipe that
 feeds the command is gone with it: to lose nothing, stop the source first, and
 the command ends by itself.
 
-It fails when the program does not load, when its state is refused, and when
-nobody reads what it prints any more; its state is written then too, and the
-results nobody took are lost.
+It fails when the program does not load, when its state is refused or cannot be
+written, when its input gives an error, and when nobody reads what it prints any
+more. In these last two cases its state is written too. The results nobody took
+are lost, and the last line printed can be cut short.
 
 ### The state of a run
 

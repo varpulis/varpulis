@@ -144,11 +144,16 @@ impl Live {
     }
 
     #[cfg(unix)]
-    fn signal(&self, signal: &str) {
-        let pid = self.child.id().to_string();
-        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
-        assert!(sent.success());
+    fn signal(&self, sent: &str) {
+        signal(&self.child, sent);
     }
+}
+
+#[cfg(unix)]
+fn signal(child: &Child, signal: &str) {
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+    assert!(sent.success());
 }
 
 /// Wait until `done`, which must come.
@@ -506,6 +511,39 @@ fn a_command_whose_reader_leaves_keeps_what_is_open() {
     );
 }
 
+/// A signal that comes while the command stops by itself, its reader gone, does
+/// not end it before its state is written.
+#[cfg(unix)]
+#[test]
+fn a_signal_once_the_reader_has_gone_loses_no_state() {
+    for after in [50, 100, 150, 200, 250, 300, 350] {
+        let dir = Dir::new(&format!("late-{after}"), LATERAL);
+        let mut command = Running::start(
+            &dir,
+            &["--state", "s", "--save-every", "100000"],
+            Stdio::piped(),
+        );
+        let mut input = command.0.stdin.take().unwrap();
+        writeln!(input, "{}", connect("ws-2", "srv-1")).unwrap();
+        writeln!(input, "{}", start_on("srv-1")).unwrap();
+        let mut out = BufReader::new(command.0.stdout.take().unwrap());
+        out.read_line(&mut String::new()).unwrap();
+        drop(out);
+        writeln!(input, "{CONNECT}").unwrap();
+        writeln!(input, "{}", connect("ws-3", "srv-2")).unwrap();
+        writeln!(input, "{}", start_on("srv-2")).unwrap();
+        std::thread::sleep(Duration::from_millis(after));
+        signal(&command.0, "-TERM");
+        let status = command.ends_within(Duration::from_secs(20));
+        assert_eq!(status.code(), Some(1), "after {after} ms");
+        assert_eq!(
+            next_run(&dir, &[START]),
+            [json!({"host": "srv-9", "from": "ws-1"})],
+            "after {after} ms"
+        );
+    }
+}
+
 /// A reader that takes nothing does not hold a stop: the command ends, says
 /// that the last results were not read, and writes its state.
 #[cfg(unix)]
@@ -532,11 +570,7 @@ fn a_reader_that_takes_nothing_does_not_hold_a_stop() {
     });
     until(|| dir.0.join("s").exists());
     std::thread::sleep(Duration::from_secs(1));
-    let sent = Command::new("kill")
-        .args(["-TERM", &command.0.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    signal(&command.0, "-TERM");
     let status = command.ends_within(Duration::from_secs(8));
     let said = command.said();
     assert_eq!(status.code(), Some(1), "{said}");
@@ -661,10 +695,10 @@ fn lines_that_hold_no_event_do_not_hold_the_time() {
     live.end();
 }
 
-/// Stderr that nobody reads stops nothing: the command reads on and writes its
+/// Stderr that is closed stops nothing: the command reads on and writes its
 /// state.
 #[test]
-fn a_stderr_that_nobody_reads_stops_nothing() {
+fn a_stderr_that_is_closed_stops_nothing() {
     let dir = Dir::new(
         "stderr",
         &format!("{LATERAL}\nstream Said = SmbConnect\n    .emit(host: host, none: absent)\n    .print()\n"),
@@ -706,6 +740,21 @@ fn a_state_named_through_a_link_is_that_of_the_file() {
     let link = std::fs::symlink_metadata(dir.0.join("s")).unwrap();
     assert!(link.file_type().is_symlink());
     let mut live = dir.run(&["--state", "kept/s"]);
+    live.send(START);
+    assert_eq!(live.alert()["from"], "ws-1");
+    live.end();
+
+    // So is one to a file that is not there yet.
+    std::os::unix::fs::symlink("kept/later", dir.0.join("later")).unwrap();
+    std::os::unix::fs::symlink("later", dir.0.join("to-later")).unwrap();
+    let mut live = dir.run(&["--state", "to-later"]);
+    live.send(CONNECT);
+    live.end();
+    for link in ["later", "to-later"] {
+        let link = std::fs::symlink_metadata(dir.0.join(link)).unwrap();
+        assert!(link.file_type().is_symlink());
+    }
+    let mut live = dir.run(&["--state", "kept/later"]);
     live.send(START);
     assert_eq!(live.alert()["from"], "ws-1");
     live.end();
