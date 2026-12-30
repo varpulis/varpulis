@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to
   write.
+- The engine as a Python package, in `crates/varpulis-python`: a program takes
+  events as `dict`s or JSON and gives its results as `dict`s, on the time of
+  the events or, with `live=True`, on the clock of the machine; its state goes
+  out and back in as bytes. A time without a time zone is refused, and what a
+  program logs goes to the `logging` logger `varpulis`. One package for each
+  system serves every CPython from 3.10 on. It is built from the sources for now.
 
 ### Changed
 
