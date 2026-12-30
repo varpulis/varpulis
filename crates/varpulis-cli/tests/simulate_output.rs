@@ -226,7 +226,7 @@ stream S = A
 "#;
     let text = "x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
     let written = r"x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
-    let event = json!({"event_type": "A", "s": text, "l": [text]});
+    let event = json!({"event_type": "A", "s": text, "l": [text], "ts": 0});
     let said = dir.simulate(program, format!("{event}\n"));
     assert_eq!(said.results()[0]["s"], text);
     assert!(said.losses().is_empty(), "{said:?}");
@@ -285,6 +285,34 @@ fn the_warning_of_a_cut_names_the_type() {
         let named = format!("event_type={event_type} ");
         assert!(warning.contains(&named), "{warning}");
     }
+}
+
+/// Events with no time field are said once, on stderr, and change nothing
+/// else. A file whose events have a time gets no such line.
+#[test]
+fn events_without_a_time_are_said() {
+    let dir = Dir::new("no-time");
+    let program = "stream S = A\n    .emit(v: v)\n";
+    let file = |field: &str| {
+        (1..=3).fold(String::new(), |mut file, v| {
+            let event = json!({"type": "A", "v": v, field: 0});
+            writeln!(file, "{event}").unwrap();
+            file
+        })
+    };
+    let said = |said: &Said| {
+        let lines = said.stderr.lines();
+        lines.filter(|l| l.contains("without a time")).count()
+    };
+    let without = dir.simulate(program, file("time"));
+    assert_eq!(said(&without), 1, "{}", without.stderr);
+    let line = "events without a time: 3 of 3 (none of the fields read for one: \
+                @timestamp, timestamp, ts, UtcTime, TimeCreated)";
+    assert!(without.stderr.contains(line), "{}", without.stderr);
+    let with = dir.simulate(program, file("ts"));
+    assert_eq!(said(&with), 0, "{}", with.stderr);
+    assert_eq!(without.results().len(), 3);
+    assert_eq!(without.stdout, with.stdout);
 }
 
 /// Each kind of loss a replay can have, on a program that has that one: a

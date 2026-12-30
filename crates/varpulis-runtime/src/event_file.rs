@@ -67,6 +67,8 @@ use std::{fmt, fs};
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::decode::EventDecoder;
+/// The names of the fields an event's time is read from.
+pub use varpulis_core::event_time::TIME_FIELDS;
 use varpulis_core::event_time::{
     event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
 };
@@ -149,6 +151,9 @@ struct LineReader {
     batch: bool,
     /// The offset of the last `@` or `BATCH`.
     offset_ms: u64,
+    /// The events of JSON lines that have no time field and were given the
+    /// clock's time, unmarked.
+    without_time: u64,
 }
 
 impl LineReader {
@@ -160,6 +165,7 @@ impl LineReader {
             out_of_range: false,
             batch: false,
             offset_ms: 0,
+            without_time: 0,
         }
     }
 
@@ -206,7 +212,12 @@ impl LineReader {
             TimeHint::None
         };
         let (mut event, taken) = if line.starts_with('{') {
-            self.json_event(line, hint)?
+            let (event, taken) = self.json_event(line, hint)?;
+            // Past the range of the engine's clocks, the event is marked below.
+            if taken == TimeTaken::Fields(EventTime::Absent) && !self.out_of_range {
+                self.without_time += 1;
+            }
+            (event, taken)
         } else {
             own_form_event(line, hint)?
         };
@@ -410,6 +421,16 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
     pub fn inputs_cut(&self) -> u64 {
         self.lines.decoder.inputs_cut()
     }
+
+    /// The events read so far from JSON lines that have none of the
+    /// [`TIME_FIELDS`], each placed at the time of the file's clock: that of
+    /// the last line that has one, the epoch before it.
+    ///
+    /// A line at an `@` or a `BATCH` has its time from it and is not counted,
+    /// nor is an event that is marked as having no usable time.
+    pub const fn events_without_time(&self) -> u64 {
+        self.lines.without_time
+    }
 }
 
 impl StreamingEventReader<std::io::BufReader<fs::File>> {
@@ -459,6 +480,35 @@ mod tests {
         EventFileParser::parse_line(line)
             .unwrap_or_else(|e| panic!("{line}: {e}"))
             .unwrap_or_else(|| panic!("{line}: no event"))
+    }
+
+    #[test]
+    fn json_events_with_no_time_field_are_counted() {
+        let json = |fields: &str| format!("{{\"event_type\": \"A\"{fields}}}\n");
+        let timed = [
+            r#", "@timestamp": "2026-01-02T03:04:05Z""#,
+            r#", "timestamp": 1000"#,
+            r#", "ts": 1000"#,
+            r#", "UtcTime": "2026-01-02 03:04:05""#,
+            r#", "TimeCreated": "2026-01-02T03:04:05Z""#,
+        ];
+        let none = json("") + &json(r#", "time": 1000"#);
+        let cases = [
+            (timed.map(json).concat(), 0),
+            (none.clone(), 2),
+            (json(r#", "ts": "soon""#), 0),
+            (json(r#", "@time_unreadable": true"#), 0),
+            ("A { v: 1 }\n@5s A { v: 1 }\n".to_string(), 0),
+            (format!("@5s {}", json("")), 0),
+            (format!("BATCH 100\n{none}"), 0),
+            (format!("@9999999999999999999 A {{ v: 1 }}\n{none}"), 0),
+            (format!("@5s A {{ v: 1 }}\n{none}"), 2),
+        ];
+        for (file, count) in cases {
+            let mut reader = StreamingEventReader::new(file.as_bytes());
+            assert!(reader.by_ref().all(|event| event.is_ok()), "{file}");
+            assert_eq!(reader.events_without_time(), count, "{file}");
+        }
     }
 
     #[test]
