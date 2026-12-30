@@ -428,6 +428,8 @@ fn sync_index(
 struct OrPass {
     forks: Vec<Fork>,
     left: Vec<OrLeft>,
+    /// From where on `left` is what the last run to have left an `or` left, and its copies.
+    last: usize,
     released: Vec<(u64, usize)>,
 }
 
@@ -436,6 +438,7 @@ impl OrPass {
     /// of it in `effects` for the next run.
     fn take(&mut self, effects: &mut Effects) {
         self.forks.append(&mut effects.forks);
+        self.last = self.left.len();
         self.left.append(&mut effects.left);
     }
 
@@ -492,6 +495,7 @@ impl OrPass {
         };
         self.forks.retain(|fork| !lost(fork));
         self.left.clear();
+        self.last = 0;
         losers
     }
 
@@ -500,9 +504,9 @@ impl OrPass {
     /// tie there, and the settle only sweeps the listed runs. The pass then
     /// files it if it can be (`file_settled`), so that between two events a
     /// run is filed exactly when its index is on and it has a key, as a
-    /// restore files it.
+    /// restore files it. Asked right after the visit of the run.
     fn left_now(&self, seq: u64) -> bool {
-        self.left.iter().any(|l| l.seq == seq)
+        self.left[self.last..].iter().any(|l| l.seq == seq)
     }
 
     /// The `seq` of each run that left an `or` during this pass, sorted.
