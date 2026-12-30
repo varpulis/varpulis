@@ -1541,12 +1541,6 @@ impl SaseEngine {
         self.run_index.as_deref().map_or(0, RunIndex::len)
     }
 
-    /// Up to when `run` still hides events in its `and`, for a snapshot.
-    pub fn and_after(&self, run: &Run) -> Option<DateTime<Utc>> {
-        let and = run.and_state.as_ref();
-        and.filter(|_| !Ahead::lets_go(&self.ahead, run))?.after
-    }
-
     /// IDX-02: the runs held by the index of the non-partitioned runs, in no
     /// particular order. A checkpoint must include them: they are not in
     /// `runs`. A partition's are [`Partition::parked_runs`].
@@ -5177,6 +5171,7 @@ impl SaseEngine {
                 {
                     continue;
                 }
+                // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
                 if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
                 {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
@@ -5672,6 +5667,7 @@ impl SaseEngine {
             {
                 continue;
             }
+            // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
             if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 hidden = hidden
                     || could_take(
