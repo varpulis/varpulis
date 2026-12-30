@@ -1372,27 +1372,26 @@ fn an_event_gives_one_match_once_a_clock_has_gone_back() {
         ["70: Alerts a=60 b=70 @70"]
     );
 
-    let mut program = compile(alerts);
-    program.set_idle_grace(Some(Duration::from_secs(10)));
-    let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
-    let mut given = Vec::new();
-    for (ty, n, arrival) in [
-        ("B", 50, 50),
-        ("", 0, 110),
-        ("A", 60, 111),
-        ("B", 70, 112),
-        ("A", 65, 113),
-    ] {
-        let emits = if ty.is_empty() {
-            program.tick_at(at(arrival)).unwrap()
-        } else {
+    // The clock that silence gives, whether or not the host still counts it.
+    for counted in [true, false] {
+        let mut program = compile(alerts);
+        program.set_idle_grace(Some(Duration::from_secs(10)));
+        let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+        let event = |ty: &str, n: i64| {
             let mut event = Event::new(ty).with_field("n", n);
             event.timestamp = at(n);
-            program.feed_at(event, at(arrival)).unwrap()
+            event
         };
-        given.extend(shown(&emits));
+        let mut given = shown(&program.feed_at(event("B", 50), at(50)).unwrap());
+        given.extend(shown(&program.tick_at(at(110)).unwrap()));
+        if !counted {
+            program.set_idle_grace(None);
+        }
+        for (ty, n, arrival) in [("A", 60, 111), ("B", 70, 112), ("A", 65, 113)] {
+            given.extend(shown(&program.feed_at(event(ty, n), at(arrival)).unwrap()));
+        }
+        assert_eq!(given, ["Alerts a=60 b=70 @70"], "counted: {counted}");
     }
-    assert_eq!(given, ["Alerts a=60 b=70 @70"]);
 }
 
 /// Under `.latest()`, a start with no usable time gives way to the others, and ends no

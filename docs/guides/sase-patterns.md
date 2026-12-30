@@ -466,7 +466,7 @@ It is refused (E094) where it cannot keep the match that is meant:
 
 - on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: no event completes the matches, and each has a deadline of its own;
 - on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, which keeps one run for them all: each A begins a match, with those that follow it, and the last to begin has the last A alone;
-- beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`: it would judge the match that began last alone. Write it in a stream that reads this one.
+- beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`, a `.window()` or a `.process()`: it would judge the match that began last alone. Write it in a stream that reads this one.
 
 ### Combining Modes
 

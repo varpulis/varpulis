@@ -1831,6 +1831,10 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
             format!("    .latest()\n{select}\n    .print()\n    .where(more > 0)"),
             7,
         ),
+        (
+            format!("    .latest()\n{select}\n    .window(3)\n    .where(more > 0)"),
+            7,
+        ),
     ] {
         for pattern in [
             "stream S = A as a\n    -> B as b\n    .within(5s)\n",
@@ -1846,6 +1850,32 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
             "stream S = A as a\n    -> B as b\n    .within(5s)\n{without}\n    .emit(x: x)\n"
         );
         Program::check(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    }
+    // So does one on a match that a window takes, or on what a function makes of it.
+    let made = "fn made(x: int, more: int):\n    emit Made(x: x, more: more)\n\n";
+    for (before, ops, at) in [
+        (
+            "",
+            "    .window(3)\n    .where(b.x > a.x)\n    .aggregate(x: count())",
+            6,
+        ),
+        (
+            made,
+            "    .process(made(a.x, b.x - a.x))\n    .where(more > 0)",
+            9,
+        ),
+    ] {
+        let vpl = format!(
+            "{before}stream S = A as a\n    -> B as b\n    .within(5s)\n    .latest()\n{ops}\n    \
+             .emit(x: x)\n"
+        );
+        let refused = Program::check(&vpl).unwrap_err().to_string();
+        let message = format!("{at}:5: error[E094] this `.where()` filters the match");
+        assert!(refused.contains(&message), "{vpl}\n{refused}");
+        assert!(
+            Program::check(&vpl.replace("    .latest()\n", "")).is_ok(),
+            "{vpl}"
+        );
     }
     // Where an event completes them, it is not.
     for stream in [
