@@ -342,8 +342,8 @@ impl Names<'_> {
 
     /// The event that ends a closure, `until`, which has no alias. Its condition reads the
     /// closure's last event by the closure's alias.
-    fn end(&self, until: Option<&UntilClause>) -> Option<SasePattern> {
-        until.map(|end| self.event(&end.event_type, end.filter.as_ref(), None, None))
+    fn end(&self, until: &UntilClause) -> SasePattern {
+        self.event(&until.event_type, until.filter.as_ref(), None, None)
     }
 
     /// The event of a step that names `name`, with its own `where`, its trend
@@ -423,7 +423,7 @@ pub(crate) fn compile_sequence(
         } => {
             // match_all -> Kleene+
             let event = names.event(name, None, None, alias.as_deref());
-            let end = names.end(until.as_deref());
+            let end = until.as_deref().map(|until| names.end(until));
             vec![closure_of(event, (false, *all_strict), end)]
         }
         _ => return None,
@@ -439,7 +439,7 @@ pub(crate) fn compile_sequence(
         );
         // Handle match_all (or monotonic which implies match_all)
         steps.push(if clause.match_all || clause.monotonic.is_some() {
-            let end = names.end(clause.until.as_deref());
+            let end = clause.until.as_deref().map(|until| names.end(until));
             closure_of(event, (clause.strict, clause.all_strict), end)
         } else if clause.each {
             SasePattern::Each(Box::new(event))
@@ -922,7 +922,7 @@ fn compile_sase_pattern_item(
 
     match &item.kleene {
         Some(varpulis_core::ast::KleeneOp::Plus) => {
-            let end = names.end(item.until.as_deref());
+            let end = item.until.as_deref().map(|until| names.end(until));
             closure_of(base, (item.strict, item.all_strict), end)
         }
         Some(varpulis_core::ast::KleeneOp::Star) => SasePattern::KleeneStar(Box::new(base)),

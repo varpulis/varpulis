@@ -21,15 +21,13 @@ fn condition(text: &str) -> Expr {
 }
 
 /// The event that ends a step: its type, and its condition.
-type End<'a> = Option<(&'a str, Option<&'a str>)>;
+type End<'a> = (&'a str, Option<&'a str>);
 
-fn until(end: End<'_>) -> Option<Box<UntilClause>> {
-    end.map(|(event_type, filter)| {
-        Box::new(UntilClause {
-            event_type: event_type.to_string(),
-            filter: filter.map(condition),
-        })
-    })
+fn until((event_type, filter): End<'_>) -> UntilClause {
+    UntilClause {
+        event_type: event_type.to_string(),
+        filter: filter.map(condition),
+    }
 }
 
 /// A step as it was read: whether it is a closure, its type, its condition, its alias, and
@@ -77,7 +75,13 @@ fn steps(program: &Program) -> Vec<Step> {
 
 /// A step as a test writes it: whether it is a closure, its type, its condition, its alias, and
 /// what ends it.
-type Written<'a> = (bool, &'a str, Option<&'a str>, Option<&'a str>, End<'a>);
+type Written<'a> = (
+    bool,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<End<'a>>,
+);
 
 fn step((all, name, filter, alias, end): Written<'_>) -> Step {
     (
@@ -85,7 +89,7 @@ fn step((all, name, filter, alias, end): Written<'_>) -> Step {
         name.to_string(),
         filter.map(condition),
         alias.map(str::to_string),
-        until(end),
+        end.map(until).map(Box::new),
     )
 }
 
@@ -158,7 +162,7 @@ fn it_is_read_after_any_step() {
         panic!("{ops:?}");
     };
     assert_eq!(clause.filter, Some(condition("x > 1")));
-    assert_eq!(clause.until, until(Some(("C", Some("y > 2")))));
+    assert_eq!(clause.until, Some(Box::new(until(("C", Some("y > 2"))))));
 }
 
 /// A closure that is the source of a stream.
@@ -190,7 +194,7 @@ fn a_source_ends_at_an_event() {
                 name: "B".to_string(),
                 alias: alias.map(str::to_string),
                 all_strict,
-                until: until(Some(end)),
+                until: Some(Box::new(until(end))),
             };
             assert_eq!(source, &expected, "{vpl}");
         }

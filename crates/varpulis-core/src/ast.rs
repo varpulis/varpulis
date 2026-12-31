@@ -741,10 +741,10 @@ impl SasePatternItem {
     }
 }
 
-/// The event that ends a closure, `until C` after it: `all B until C where ...`. From the
-/// first such event past the step before it, the closure takes no other. That event is not
-/// in the match, so it has no alias. Its condition may read the steps before the closure,
-/// and the last event that the closure took.
+/// The event that ends a closure, `until C` after it: `all B until C where ...`.
+///
+/// From the first such event past the step before it, the closure takes no other. That event is
+/// not in the match, and has no alias.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UntilClause {
     /// Event type, or stream, to end at
