@@ -1308,6 +1308,10 @@ a login stamped 10:25 has been read by then.
   `B and C`. In `all A -> B` under `.stnm()`, an A that an open run takes opens
   none: the run ends once the clocks of B and of A both have, so an A that comes
   late, but inside its `within`, is still taken by it.
+- In `A -> all T.increasing(v) -> NOT Z`, a run that no event of its
+  [group](#one-run-per-trend) has come past stays open until the clock of Z has
+  passed its deadline too: a T that comes late, but inside its `within`, still
+  starts its trend.
 - An event that comes behind another of its own type gives its run as much
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes

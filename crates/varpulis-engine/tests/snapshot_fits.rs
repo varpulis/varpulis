@@ -1058,16 +1058,14 @@ stream S = P
     let mut snapshot = taken_after(vpl, &events[..4]);
     let runs = &mut snapshot["sase_states"]["S"]["active_runs"];
     let runs = runs.as_array_mut().unwrap();
-    let said = |run: &Value| ["late_ns", "base_stays"].map(|name| run[name].clone());
+    let said = |run: &Value| ["late_ns", "in_a_trend"].map(|name| run[name].clone());
+    let stays = json!({ "base_stays": true, "aside": false });
     assert_eq!(
         runs.iter().map(said).collect::<Vec<_>>(),
-        [
-            [Value::Null, json!(true)],
-            [json!(2_000_000_000), json!(true)]
-        ]
+        [[Value::Null, stays.clone()], [json!(2_000_000_000), stays]]
     );
     for run in runs {
-        run.as_object_mut().unwrap().remove("base_stays");
+        run.as_object_mut().unwrap().remove("in_a_trend");
     }
     let given = of(feed_each(&mut restored(vpl, &snapshot), &events[4..]));
     assert_eq!(given, matches_from(1));
@@ -1076,7 +1074,7 @@ stream S = P
     let past = taken_after(vpl, &events);
     let runs = past["sase_states"]["S"]["active_runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
-    assert!(runs.iter().all(|run| run.get("base_stays").is_none()));
+    assert!(runs.iter().all(|run| run.get("in_a_trend").is_none()));
 }
 
 /// A snapshot has the events that a step's condition lets through, and says the

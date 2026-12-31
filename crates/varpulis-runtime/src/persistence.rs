@@ -1860,7 +1860,7 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         and_waits_for: _,
         and_before_forbidden: _,
         late_ns: _,
-        base_stays: _,
+        in_a_trend: _,
     } = run;
     let stacked = stack
         .iter()
@@ -2169,14 +2169,38 @@ pub struct RunCheckpoint {
     /// deadline.
     #[serde(default)]
     pub late_ns: Option<u64>,
-    /// For a run that waits for the first point of a trend: whether an event
-    /// that an absence before the trend's anchor step forbids has come, so that
-    /// the run keeps the anchor that it has. Left out when none has, and absent
-    /// from older checkpoints, whose runs go on as though none had.
+    /// What a run at a trend, or that waits for one, holds beside its events and
+    /// its times. Left out when it holds nothing, and absent from older
+    /// checkpoints, whose runs go on as though they held nothing.
     // A field that comes after this one has it written always: a positional
     // array leaves out no place but the last.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_a_trend: Option<TrendCheckpoint>,
+}
+
+/// What a run at a trend, or that waits for one, holds in a [`RunCheckpoint`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrendCheckpoint {
+    /// Whether an event that an absence before the trend's anchor step forbids has
+    /// come, so that the run, which waits for the trend's first point, keeps the
+    /// anchor that it has.
     pub base_stays: bool,
+    /// Whether an event of its group came past its `within`, so that the run, which
+    /// waits on for the step that it needs, is of its group no more.
+    // New fields go last: a positional array, as `RunCheckpoint`.
+    pub aside: bool,
+}
+
+impl TrendCheckpoint {
+    /// `None` when there is nothing to say.
+    pub(crate) fn of(run: &varpulis_sase::Run) -> Option<Self> {
+        let of = Self {
+            base_stays: run.base_stays,
+            aside: run.aside,
+        };
+        (of != Self::default()).then_some(of)
+    }
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].
