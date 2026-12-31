@@ -634,6 +634,40 @@ fn matches_come_back(source: &str, events: &[Event]) {
     assert!(given > 0, "nothing given after any cut");
 }
 
+/// A trend that waits for its first point keeps its base once an event that
+/// the absence before it forbids has come. The run says so in a field that
+/// comes after one that has no value.
+#[test]
+fn a_trend_whose_base_an_absence_holds_comes_back() {
+    const SOURCE: &str = "
+pattern Rise =
+    A as a
+    -> NOT X
+    -> B as b
+    -> all C.increasing(v) as c
+    within 1h
+
+stream Rises = Rise
+    .each()
+    .emit(base: b.v, v: c.v)
+";
+    let events: Vec<Event> = [("A", 0), ("B", 10), ("X", 0), ("B", 5), ("C", 7), ("C", 12)]
+        .into_iter()
+        .zip(0..)
+        .map(|((of, v), second)| {
+            let at = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, second).unwrap();
+            Event::new_at(of, at).with_field("v", v)
+        })
+        .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(
+        given.concat().len(),
+        1,
+        "the rise from the first B: {given:?}"
+    );
+    matches_come_back(SOURCE, &events);
+}
+
 /// A pattern's matches of events that hold a value 64 levels deep, passed
 /// on whole to a window, which reads the value of an event they took: the
 /// snapshot is written, and the program comes back from it.

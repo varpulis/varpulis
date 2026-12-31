@@ -1108,6 +1108,7 @@ impl Trends {
     /// `hidden`: the run hides the event ([`Run::hides`]), so its time says whether it is
     /// in the gap, after the step before. The conditions read what the run held there.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn holds_the_base(
         &self,
         site: TrendSite,
@@ -1118,8 +1119,28 @@ impl Trends {
         evaluator: Option<&dyn ExprEvaluator>,
         parts: &EventParts,
     ) -> bool {
-        let hold_the_base = nfa.states[run.current_state].hold_the_base.iter();
-        let mut absences = hold_the_base
+        // Asked for each open run: most patterns have no such absence.
+        let absences = &nfa.states[run.current_state].hold_the_base;
+        !absences.is_empty()
+            && self.one_holds_the_base(absences, site, nfa, run, event, hidden, evaluator, parts)
+    }
+
+    /// [`Self::holds_the_base`], where the states of `absences` are there.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn one_holds_the_base(
+        &self,
+        absences: &[usize],
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        hidden: bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        let mut absences = absences
+            .iter()
             .filter_map(|&at| nfa.states[at].negation_info.as_ref())
             .filter(|absence| absence.forbidden_type == *event.event_type)
             .peekable();
