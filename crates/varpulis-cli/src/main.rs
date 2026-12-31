@@ -23,6 +23,7 @@ use varpulis_runtime::event_file::TIME_FIELDS;
 use varpulis_runtime::{LossCounters, StreamingEventReader};
 
 mod run;
+mod types;
 
 #[derive(Parser)]
 #[command(
@@ -139,7 +140,10 @@ fn meaning(counter: &str) -> &'static str {
             "events past the twenty that a closure lists: they wait for nothing"
         }
         "late_runs_cut" => {
-            "late pattern runs cut short for want of room: a match missing, or not forbidden in time"
+            "late pattern runs cut short for want of room: a match missing, shorter, or not forbidden in time"
+        }
+        "events_by_one_name" => {
+            "Windows events that streams read by two names: they came under one, their own if it is read"
         }
         _ => "see the documentation of the engine's loss counters",
     }
@@ -205,7 +209,10 @@ fn command() -> Result<(), String> {
                 eprintln!("{warning}");
             }
             let in_file = |e: String| format!("{}: {e}", events.display());
-            let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
+            let mut read = StreamingEventReader::from_file(&events)
+                .map_err(in_file)?
+                .for_types(program.types_read(), program.event_types());
+            let mut came = types::Came::default();
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.
             let unheld = |e: io::Error| format!("the results cannot wait in a temporary file: {e}");
@@ -223,6 +230,7 @@ fn command() -> Result<(), String> {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
                 fed += 1;
+                came.count(&program, &event.event_type);
                 keep(program.feed(event).map_err(|e| e.to_string())?)?;
             }
             keep(program.end_of_input().map_err(|e| e.to_string())?)?;
@@ -231,8 +239,10 @@ fn command() -> Result<(), String> {
             io::copy(&mut results, &mut io::stdout().lock()).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
             losses.inputs_cut += read.inputs_cut();
+            losses.events_by_one_name += read.events_by_one_name();
             say_losses(&losses);
             say_without_time(read.events_without_time(), fed);
+            came.say(&program, "file");
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
         }

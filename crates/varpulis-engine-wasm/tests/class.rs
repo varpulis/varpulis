@@ -146,6 +146,14 @@ fn an_event_says_its_type_as_a_line_of_a_file_does() {
         let file = simulate::run(vpl, payload);
         assert_eq!(file.emits[0]["event_type"], stream, "{payload}");
     }
+    // What reads a stream that is called as a log reads that stream alone.
+    let called = "stream WindowsSecurity = WinEvent4624\n    .emit(n: n)\n\
+                  stream Log = WindowsSecurity\n    .emit(n: n)\n";
+    for (id, came) in [(4624, 2), (5145, 0)] {
+        let payload = format!(r#"{{"EventID": {id}, "Channel": "Security", "n": 1}}"#);
+        assert_eq!(outputs(&loaded(called).process_event(&payload)).len(), came);
+        assert_eq!(simulate::run(called, &payload).emits.len(), came, "{id}");
+    }
     let no_type = "event: Missing event_type field (or a text under 'type', or an 'EventID')";
     for payload in [
         r#"{"n": 1}"#,
@@ -334,8 +342,9 @@ fn losses_count_what_was_left_out() {
     assert_eq!(read(&engine.losses()), none, "a new program");
 }
 
-/// An array that is refused counts nothing: what a limit cuts from an event
-/// counts when the program takes the event.
+/// An array that is refused counts nothing: what a limit cuts from an event,
+/// or a name that streams read it by and that it does not take, counts when the
+/// program takes the event.
 #[test]
 fn a_refused_array_counts_no_loss() {
     let vpl = "stream S = A\n    .emit(v: v)\n";
@@ -355,6 +364,21 @@ fn a_refused_array_counts_no_loss() {
     engine.load(vpl);
     outputs(&engine.process_event(&cut));
     assert_eq!(read(&engine.losses())["inputs_cut"], 1, "a new program");
+
+    let mut engine = loaded(
+        "stream Share = WinEvent5145\n    .emit(id: EventID)\n\
+         stream Log = WindowsSecurity\n    .emit(id: EventID)\n",
+    );
+    let share = r#"{"EventID": 5145, "Channel": "Security"}"#;
+    for (given, ok, count) in [
+        (format!(r#"[{share}, {share}, {{"v": 2}}]"#), false, 0),
+        (format!("[{share}]"), true, 1),
+        (format!(r#"[{share}, {{"v": 2}}]"#), false, 1),
+    ] {
+        assert_eq!(read(&engine.process_batch(&given))["ok"], ok, "{given}");
+        let losses = read(&engine.losses());
+        assert_eq!(losses["events_by_one_name"], count, "{given}");
+    }
 }
 
 /// A page reads every counter of the engine under its name, but those that stay
@@ -381,6 +405,7 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         &mut counters.inputs_cut,
         &mut counters.closure_events_unasked,
         &mut counters.late_runs_cut,
+        &mut counters.events_by_one_name,
     ];
     for (counter, n) in each.into_iter().zip(1..) {
         *counter = n;

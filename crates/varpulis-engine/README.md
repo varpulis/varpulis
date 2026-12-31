@@ -65,6 +65,10 @@ also tries a rule from a script, in any language.
   minute ahead counts in `losses().times_ahead`. An event with no time takes its
   arrival. Under an idle grace, silence is counted on the arrivals (see [A live
   host](#a-live-host)).
+- **`Program::event_types`**: the types the program reads and does not make, in
+  the order its streams read them. The names of its streams are not there, nor
+  a type that one of them (`.emit as`) or a timer makes: an event fed under
+  such a type is read all the same. A host compares them with what it feeds.
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
   together with `feed_batch`. It feeds nothing. The events that a program reads,
@@ -140,7 +144,8 @@ also tries a rule from a script, in any language.
   (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
   several times the first where the types are read one after another; and at the
   maximum of open runs, one that waits past its deadline gives its match before what
-  could still forbid it), and JSON payloads
+  could still forbid it, or go into its closure), Windows events that streams read by
+  two names and that took one (`events_by_one_name`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was

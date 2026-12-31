@@ -60,6 +60,13 @@ What there is to say of the run goes to stderr:
   zero, as `late_events: 2 (events dropped for coming too late)`. These are
   the counters a host reads with `Program::losses`
   ([what each one counts](../language/syntax.md#conditions-without-a-value));
+- at the end, when a type that the program reads had no event, a line that
+  names those types, and the types of the file that the program does not read,
+  the most frequent first, five of each at most (past a thousand types, those
+  that came first are counted; a name past 200 bytes is cut and ends in `…`):
+  `event types without an event: WindowsSecurity (the program reads 3). In the file and not read: SysmonProcessAccess (57024), WinEvent4658 (8830) and 41 others`.
+  A type that a stream (`.emit as`) or a timer of the program makes is not
+  counted among those it reads, though it can come from the file too;
 - last, the number of events in and of emits out.
 
 A simulation gives what a host gives with the same program and the same
@@ -100,8 +107,9 @@ given to be late. Where one source can lag another by more, give `--idle` that
 many seconds, or an event of the slower one can come after what waited for it
 has closed.
 
-Stderr has what `simulate` says there, and each minute the loss counters that
-have moved. One that is closed stops nothing; one that is open and never read
+Stderr has what `simulate` says there, the types without an event being those
+of this run (`In the input and not read`), and each minute the loss counters
+that have moved. One that is closed stops nothing; one that is open and never read
 holds the command once its pipe is full.
 
 The command ends well when its input ends, and on Ctrl-C or a SIGTERM. A second
@@ -206,6 +214,37 @@ or from the `EventID` and `Channel` of a Windows event: `EventID` 1 of a
 Sysmon channel is a `SysmonProcessCreate`, `EventID` 4624 of another one a
 `WinEvent4624`. These stay fields of the event. A line that names no type
 is an error.
+
+A Windows event has the name of its log too, the one a Sigma rule reads it
+by. The event is read under that name when the program reads it and does not
+read the event's own: a program on `WindowsSecurity` reads
+`{"EventID": 5145, "Channel": "Security"}`, and one on `WinEvent5145` reads it
+under that name. The channel is compared without case. Where a stream of the
+program is called `WindowsSecurity`, or makes that type, what reads that name
+reads the stream alone. Call no stream by an event's own name: what reads
+`stream WinEvent4624 = WindowsSecurity .where(EventID == 4624)` receives the raw
+events, and the stream none.
+
+An event takes one name. Of a program that reads both, this one is a
+`WinEvent5145`, the streams on `WindowsSecurity` do not see it, and
+`events_by_one_name` counts it on stderr. To add a rule of yours to rules that
+read a log by its name, read that name too:
+`WindowsSecurity .where(EventID == 5145)`.
+
+| `Channel` | Type |
+|---|---|
+| `Security` | `WindowsSecurity` |
+| `System` | `WindowsSystem` |
+| `Application` | `WindowsApplication` |
+| `Microsoft-Windows-Sysmon/Operational` | `WindowsSysmon` |
+| `Microsoft-Windows-PowerShell/Operational`, `PowerShellCore/Operational` | `WindowsPowershell` |
+| `Windows PowerShell` | `WindowsPowershellClassic` |
+| `Microsoft-Windows-TaskScheduler/Operational` | `WindowsTaskscheduler` |
+| `Microsoft-Windows-WMI-Activity/Operational` | `WindowsWmi` |
+| `Microsoft-Windows-Windows Defender/Operational` | `WindowsWindefend` |
+
+The other logs that have a name are listed in
+[the table of the reader](https://github.com/varpulis/varpulis/blob/main/crates/varpulis-runtime/src/event_file/windows.rs).
 
 A host and a file cut the same payloads to the same
 [limits](../language/types.md#what-one-json-event-may-hold).

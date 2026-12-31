@@ -442,6 +442,18 @@ pub struct LossCounters {
     /// then, though an event still to come could have forbidden it, or have been for its
     /// closure. It counts once.
     pub late_runs_cut: u64,
+    /// Events that streams of the program read by another name than the one they took.
+    ///
+    /// A Windows event that names no type has two names: its own, `WinEvent5145`, and
+    /// that of its log, `WindowsSecurity`. Where the program reads both, it takes its
+    /// own, and the streams on the name of its log do not see it. A log with two names
+    /// gives its events to the streams on one of them in the same way. To read the log
+    /// whole, read it by its name everywhere, with a condition on `EventID`.
+    ///
+    /// Counted where a payload is given a name: `varpulis-engine`'s `Program` gives the
+    /// count of its `read_json`, and `varpulis simulate` that of its event file. An
+    /// [`crate::Engine`] is given events, and leaves it at 0.
+    pub events_by_one_name: u64,
 }
 
 impl LossCounters {
@@ -475,6 +487,7 @@ impl LossCounters {
             inputs_cut,
             closure_events_unasked,
             late_runs_cut,
+            events_by_one_name,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -497,6 +510,7 @@ impl LossCounters {
             ("inputs_cut", inputs_cut),
             ("closure_events_unasked", closure_events_unasked),
             ("late_runs_cut", late_runs_cut),
+            ("events_by_one_name", events_by_one_name),
         ]
         .into_iter()
     }
@@ -526,6 +540,7 @@ impl LossCounters {
             inputs_cut,
             closure_events_unasked,
             late_runs_cut,
+            events_by_one_name,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -554,6 +569,7 @@ impl LossCounters {
             inputs_cut: f(inputs_cut, other.inputs_cut),
             closure_events_unasked: f(closure_events_unasked, other.closure_events_unasked),
             late_runs_cut: f(late_runs_cut, other.late_runs_cut),
+            events_by_one_name: f(events_by_one_name, other.events_by_one_name),
         }
     }
 }
@@ -1738,6 +1754,7 @@ mod loss_counters_tests {
             inputs_cut: 18,
             closure_events_unasked: 19,
             late_runs_cut: 20,
+            events_by_one_name: 21,
         }
     }
 
@@ -1758,9 +1775,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=21).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 20);
+        assert_eq!(LossCounters::default().iter().count(), 21);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1779,7 +1796,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 }

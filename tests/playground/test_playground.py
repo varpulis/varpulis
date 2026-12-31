@@ -52,6 +52,7 @@ LOSSES = [
     "closure_events_unasked",
     "late_runs_cut",
     "inputs_cut",
+    "events_by_one_name",
 ]
 
 

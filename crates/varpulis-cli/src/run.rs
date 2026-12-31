@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use varpulis_engine::{CompileOptions, DateTime, Emit, Error, Program, TimerClock, Utc};
 
+use super::types;
+
 /// How much is read of the input at once.
 const BLOCK: usize = 64 << 10;
 /// The longest line that is read as an event: the size of a payload is for the
@@ -268,6 +270,8 @@ struct Live<'a> {
     /// The lines of the input, those that held an event, and those left out.
     lines: u64,
     events: u64,
+    /// The types of the events read.
+    came: types::Came,
     left_out: u64,
     emitted: u64,
     /// Whether the program has read or given something since its state was
@@ -314,6 +318,7 @@ impl<'a> Live<'a> {
             told: Instant::now(),
             lines: 0,
             events: 0,
+            came: types::Came::default(),
             left_out: 0,
             emitted: 0,
             moved: false,
@@ -371,7 +376,10 @@ impl<'a> Live<'a> {
         let now = Utc::now();
         self.fire(now)?;
         let emits = match self.program.read_json_at(self.event_type, line, now) {
-            Ok(event) => self.program.feed_at(event, now),
+            Ok(event) => {
+                self.came.count(&self.program, &event.event_type);
+                self.program.feed_at(event, now)
+            }
             Err(e) => Err(e),
         };
         match emits {
@@ -547,6 +555,7 @@ impl<'a> Live<'a> {
     fn say_the_end(&self) {
         super::say_losses(&self.program.losses());
         self.say_left_out();
+        self.came.say(&self.program, "input");
         say!("{} events in, {} emitted", self.events, self.emitted);
     }
 }

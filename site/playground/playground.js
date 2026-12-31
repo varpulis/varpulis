@@ -62,6 +62,7 @@ const LOSSES = [
   ["closure_events_unasked", "Events past the twenty that a closure lists, which wait for nothing"],
   ["late_runs_cut", "Late pattern runs cut short for want of room"],
   ["inputs_cut", "Events cut to the limits of an input"],
+  ["events_by_one_name", "Windows events that streams read by two names, which came under one"],
 ];
 const SHARED = "__shared__";
 let current = null; // the example on screen, or null for a shared program
