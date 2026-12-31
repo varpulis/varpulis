@@ -3132,7 +3132,7 @@ impl SaseEngine {
                         let event = at_hand.as_ref().filter(|_| *state != waited.closure);
                         !holds(&it.condition, event.unwrap_or(taken), captured)
                     });
-                    waited.let_go(run, &answers.yes);
+                    waited.let_go(nfa, run, &answers.yes);
                     return !waited.is_over(nfa, run, most);
                 }
                 let event = match &it.alias {
@@ -7083,7 +7083,7 @@ fn judge_not_of_each(
             !(ordered && taken.timestamp > event.timestamp)
                 && rest_holds(Some(rest), event, captured, evaluator)
         });
-        waited.let_go(run, &answers.yes);
+        waited.let_go(nfa, run, &answers.yes);
     }
     if waited.is_over(nfa, run, limits.max_events) {
         run.invalidated = true;

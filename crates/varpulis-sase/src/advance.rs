@@ -16,7 +16,9 @@ use super::event_parts::{rest_holds, EventParts};
 use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, Place, State, StateType};
-use super::open_closure::{comes_too_late, end_closure_at, had_taken, open_closure, HadTaken};
+use super::open_closure::{
+    comes_too_late, end_closure_at, had_taken, in_time, open_closure, HadTaken,
+};
 use super::predicate::{
     equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes, takes_after_base, WasCut,
@@ -1031,17 +1033,6 @@ fn advance_inner(
     // AND-01: Handle AND states specially
     if in_and {
         let closure = open_closure(nfa, run);
-        let none_waits = || nfa.waited_in(run).is_some_and(|of| !of.one_waits(run));
-        if let Some(closure) = closure.filter(|_| none_waits()) {
-            if inside_gap || !run.or_families.is_empty() {
-                return RunAdvanceResult::Invalidate;
-            }
-            // Nothing comes of what the `and` holds: it came before the events that the
-            // closure takes from now on.
-            run.current_state = closure.id;
-            run.and_state = None;
-            return advance_in_closure(&step(), run, effects, false);
-        }
         let offer = offer_to_and(&step(), run, run.current_state, closure);
         let and_state = run.and_state.as_mut();
         if inside_gap
@@ -1157,9 +1148,12 @@ fn forbidden_to(ctx: &Step<'_>, waited: &Waited, run: &mut Run) -> Vec<u32> {
         return Vec::new();
     }
     let watched = std::mem::take(&mut run.pending_negations);
-    let answers = waited.ask(run, |_, captured| {
+    let by_time = in_time(run, ctx.event);
+    let answers = waited.ask(run, |taken, captured| {
+        // Beside an `and`, the closure can have taken one stamped after the event at hand.
+        let comes_after = !by_time || taken.timestamp <= ctx.event.timestamp;
         let mut of_each = watched.iter().filter(|absence| absence.asks_each);
-        of_each.any(|a| a.violated_in(ctx.event, captured, ctx.evaluator, ctx.parts))
+        comes_after && of_each.any(|a| a.violated_in(ctx.event, captured, ctx.evaluator, ctx.parts))
     });
     run.pending_negations = watched;
     answers.yes
@@ -1192,7 +1186,7 @@ fn forbid_each(
     };
     for fork in &mut effects.forks {
         if fork.waits {
-            waited.let_go(&mut fork.run, &forbidden);
+            waited.let_go(ctx.nfa, &mut fork.run, &forbidden);
         } else if let Some(and) = fork.run.and_state.as_mut().filter(|and| and.only_holds()) {
             and.note_forbidden();
         }
@@ -1201,16 +1195,17 @@ fn forbid_each(
     match followed {
         Followed::Moved(RunAdvanceResult::Held) => {
             hold_apart(ctx.nfa, waited, run, &forbidden, effects);
-            Some(if waited.one_waits(run) {
-                RunAdvanceResult::Held
-            } else {
+            let over = waited.is_over(ctx.nfa, run, ctx.limits.max_events);
+            Some(if over {
                 RunAdvanceResult::Invalidate
+            } else {
+                RunAdvanceResult::Held
             })
         }
         Followed::Moved(result) => Some(result),
         Followed::Forked | Followed::Stays | Followed::Nothing => {
             *stays = matches!(followed, Followed::Stays);
-            waited.let_go(run, &forbidden);
+            waited.let_go(ctx.nfa, run, &forbidden);
             let over = waited.is_over(ctx.nfa, run, ctx.limits.max_events);
             over.then_some(RunAdvanceResult::Invalidate)
         }
@@ -1227,11 +1222,11 @@ fn hold_apart(nfa: &Nfa, waited: &Waited, run: &mut Run, places: &[u32], effects
         return;
     }
     let mut theirs = run.clone();
-    waited.let_go(run, places);
+    waited.let_go(nfa, run, places);
+    waited.keep(nfa, &mut theirs, places);
     if !(theirs.and_state.as_mut()).is_some_and(|and| and.note_forbidden()) {
         return;
     }
-    waited.keep(&mut theirs, places);
     if waited.one_waits(run) {
         theirs.seq = waited.number_after(run);
     } else if waited.takes_more(nfa, run) {
@@ -1377,12 +1372,18 @@ fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -
 
 /// The closure before the `and` where `run` is takes the event, which the `and` has not, when
 /// it goes on ([`open_closure`]) and the event is one of its own: `None` when it does not.
+/// The run is back in the closure where the event has left nothing that waits in the `and`.
 fn take_beside_the_and(
     ctx: &Step<'_>,
     run: &mut Run,
     effects: &mut Effects,
 ) -> Option<RunAdvanceResult> {
-    let closure = open_closure(ctx.nfa, run)?;
+    let at = &ctx.nfa.states[run.current_state];
+    let closure = if at.self_loop {
+        at
+    } else {
+        open_closure(ctx.nfa, run)?
+    };
     if comes_too_late(run, ctx.event) {
         // As one in its closure, which hides the event.
         effects.hidden |= could_grow(run, ctx.event, closure, ctx.evaluator, ctx.parts);
@@ -2452,7 +2453,7 @@ fn enter_for_each(
             each: false,
         });
     }
-    waited.keep(run, &answers.yes);
+    waited.keep(nfa, run, &answers.yes);
     Some(take(ctx, run, next_id, effects))
 }
 
@@ -2692,7 +2693,9 @@ pub(crate) fn offer_to_and(
             run.late = run.late.max(arrival.late);
         }
         let untouched = and_state.only_holds() && and_state.waiting.is_empty();
-        run.and_state = (!untouched).then_some(and_state);
+        // At the `and`, the closure goes on beside it though nothing waits there.
+        let goes_on = closure.is_some() && run.current_state == and_id;
+        run.and_state = (goes_on || !untouched).then_some(and_state);
         return offer;
     }
 

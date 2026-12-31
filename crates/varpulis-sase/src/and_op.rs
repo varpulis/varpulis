@@ -429,11 +429,12 @@ pub struct AndState {
     /// forbidden event has come, and once one of these is taken.
     pub before_forbidden: Option<usize>,
     /// The time of the latest event the run took before this `and`: its
-    /// branches come in any order, but after that event (`Run::hides`). For
-    /// an `and` that starts the pattern, that of the event that opened the
-    /// run, where the pattern holds what it reads ahead: one stamped before
-    /// opens a run of its own. `None` where it holds nothing, and where that
-    /// time was not read.
+    /// branches come in any order, but after that event (`Run::hides`), or
+    /// after the first that waits of the closure before it, once older ones
+    /// wait no more. For an `and` that starts the pattern, that of the event
+    /// that opened the run, where the pattern holds what it reads ahead: one
+    /// stamped before opens a run of its own. `None` where it holds nothing,
+    /// and where that time was not read.
     pub after: Option<DateTime<Utc>>,
     /// Whether the closure right before the `and`, which goes on while the `and` only holds
     /// events ([`super::open_closure`]), is over for the run all the same: a run that waits

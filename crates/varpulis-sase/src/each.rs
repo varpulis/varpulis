@@ -34,7 +34,7 @@ use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
-use super::open_closure::open_closure;
+use super::open_closure::{open_closure, wait_from_the_first};
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::Run;
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
@@ -431,7 +431,7 @@ impl State {
         let taken = run.kleene_capture.as_deref();
         let place = taken.and_then(|taken| taken.place_of(self.alias.as_deref(), event));
         if let Some((waited, place)) = nfa.waited_in(run).zip(place) {
-            waited.let_go(run, &[place]);
+            waited.let_go(nfa, run, &[place]);
         }
     }
 }
@@ -548,8 +548,9 @@ impl Waited {
         self.is_open(run) || (run.or_families.is_empty() && open_closure(nfa, run).is_some())
     }
 
-    /// The events at `places` wait no more.
-    pub(crate) fn let_go(&self, run: &mut Run, places: &[u32]) {
+    /// The events at `places` wait no more, nor does what came before all the others in the
+    /// `and` after the closure ([`wait_from_the_first`]).
+    pub(crate) fn let_go(&self, nfa: &Nfa, run: &mut Run, places: &[u32]) {
         if places.is_empty() {
             return;
         }
@@ -559,14 +560,16 @@ impl Waited {
         if !self.is_open(run) && self.has_the_alias(run) {
             self.name_the_last(run);
         }
+        wait_from_the_first(nfa, run, &self.alias);
     }
 
-    /// Only the events at `places` wait from now on.
-    pub(crate) fn keep(&self, run: &mut Run, places: &[u32]) {
+    /// Only the events at `places` wait from now on, as [`Self::let_go`] has it.
+    pub(crate) fn keep(&self, nfa: &Nfa, run: &mut Run, places: &[u32]) {
         if let Some(taken) = run.kleene_capture.as_deref_mut() {
             taken.let_the_others_go(&self.alias, places);
         }
         self.name_the_last(run);
+        wait_from_the_first(nfa, run, &self.alias);
     }
 
     /// Have the alias name the last event that waits, for the conditions that are
@@ -607,7 +610,7 @@ impl Waited {
         if let Some(and) = copy.and_state.as_deref_mut() {
             and.closure_is_over = true;
         }
-        self.let_go(&mut copy, places);
+        self.let_go(nfa, &mut copy, places);
         // The run leaves with this event the `or`s that the closure ends.
         let state = copy.current_state;
         (copy.or_families).retain(|m| !nfa.or_groups[m.group].is_left_at(state));
@@ -625,9 +628,11 @@ impl Waited {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
             self.for_the_others(nfa, &run, &others)
         };
-        let copies: Vec<Run> = places.iter().map(alone).collect();
-        self.let_go(&mut run, places);
-        let goes_on = self.is_open(&run) || self.one_waits(&run);
+        let mut copies: Vec<Run> = places.iter().map(alone).collect();
+        copies.retain(|copy| self.one_waits(copy));
+        let is_open = self.is_open(&run);
+        self.let_go(nfa, &mut run, places);
+        let goes_on = is_open || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()
     }
 }
