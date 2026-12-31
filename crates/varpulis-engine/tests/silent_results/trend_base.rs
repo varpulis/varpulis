@@ -1,0 +1,618 @@
+//! The base of a trend past an absence, `A -> NOT X -> B -> all C.increasing(v)`, against its rule.
+//!
+//! The rule, point 2 of "One run per trend" in sase-patterns.md: until the trend's first point,
+//! the base moves to each event that completes the anchor step for the run. Past an absence, an
+//! event completes it only when nothing that the absence forbids has come since the step before:
+//!
+//! - an event that takes the step closes the gap and is not inside it, when the absence forbids it
+//!   too: it is the base, and no later one is;
+//! - the run is not cancelled by what comes once its gap is closed;
+//! - what the trend does not take as its first point can be what the absence forbids.
+//!
+//! The model plays each run by hand, from the event that opens it, and looks at every event of the
+//! gap each time an event could be the base. An event stamped before the latest that the run took is
+//! hidden from the run, and lies in the gap when it is stamped after the step before the absence. No
+//! event is stamped at a `within` deadline.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::differential::{evt_text, reduce};
+use crate::engine::{self, Feeding};
+use crate::model::{Ev, Rec, Val, T0};
+use crate::rng::Rng;
+
+/// What a step takes, or what an absence forbids.
+#[derive(Clone, Copy, Debug)]
+struct Filter {
+    ty: &'static str,
+    /// `v < 3`, which reads the event alone.
+    low: bool,
+    /// `g == a.g`, which reads the first step.
+    same: bool,
+}
+
+impl Filter {
+    fn text(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.low.then_some("v < 3"));
+        parts.extend(self.same.then_some("g == a.g"));
+        let condition = parts.join(" and ");
+        let word = if parts.is_empty() { "" } else { " where " };
+        format!("{}{word}{condition}", self.ty)
+    }
+
+    fn fits(&self, event: &Ev, first: &Ev) -> bool {
+        event.ty == self.ty
+            && (!self.low || num(event, "v").is_some_and(|v| v < 3))
+            && (!self.same || num(event, "g") == num(first, "g"))
+    }
+}
+
+fn num(event: &Ev, field: &str) -> Option<i64> {
+    match event.fields.get(field) {
+        Some(Val::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// `a -> all B as x -> NOT .. -> NOT .. -> anchor -> NOT .. -> all C.increasing(v) as c -> d`.
+#[derive(Clone, Debug)]
+struct Case {
+    first: &'static str,
+    /// `all B as x`, before the absences.
+    closure: bool,
+    /// Those before the anchor.
+    absences: Vec<Filter>,
+    /// `each` before the anchor.
+    each: bool,
+    /// One step, `b`, or the two of an `or`, `b` and `e`.
+    anchor: Vec<Filter>,
+    /// The absence between the anchor and the trend.
+    between: Option<Filter>,
+    /// The step through which the trend's condition reads its key, `g`.
+    key: Option<&'static str>,
+    /// The step after the trend, `d`.
+    then: Option<Filter>,
+    /// `.each()`, or `.longest()`.
+    of_each: bool,
+    /// `partition by k`.
+    keyed: bool,
+    within: Option<i64>,
+    watermark: Option<i64>,
+    /// In the order that they are read.
+    events: Vec<Ev>,
+    lagging: bool,
+    /// The events after which the program restarts from its snapshot, by their place.
+    restarts: [usize; 2],
+}
+
+/// The aliases of the steps, in their order.
+const STEPS: [&str; 6] = ["a", "x", "b", "e", "c", "d"];
+
+/// A match: the event of each of [`STEPS`] by its place, counted from 1, 0 for none, how many the
+/// trend took, and the place of the event that completes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Match {
+    took: [usize; 6],
+    points: usize,
+    by: usize,
+}
+
+impl Case {
+    fn vpl(&self) -> String {
+        let mut steps = vec![format!("{} as a", self.first)];
+        steps.extend(self.closure.then(|| "all B as x".to_string()));
+        let not = |filter: &Filter| format!("NOT {}", filter.text());
+        steps.extend(self.absences.iter().map(not));
+        let aliases = ["b", "e"].iter().zip(&self.anchor);
+        let anchor: Vec<String> = aliases
+            .map(|(alias, filter)| format!("{} as {alias}", filter.text()))
+            .collect();
+        steps.push(match &anchor[..] {
+            [one] if self.each => format!("each {one}"),
+            [one] => one.clone(),
+            two => format!("({})", two.join(" or ")),
+        });
+        steps.extend(self.between.iter().map(not));
+        steps.push(match self.key {
+            None => "all C.increasing(v) as c".to_string(),
+            Some(of) => format!("all C where v > c.v and g == {of}.g as c"),
+        });
+        steps.extend(self.then.iter().map(|then| format!("{} as d", then.text())));
+        let mut out = format!("pattern P = {}", steps.join("\n    -> "));
+        if let Some(within) = self.within {
+            let _ = write!(out, "\n    within {within}ms");
+        }
+        if self.keyed {
+            out.push_str("\n    partition by k");
+        }
+        out.push_str("\n\nstream S = P\n");
+        out.push_str(if self.of_each {
+            "    .each()\n"
+        } else {
+            "    .longest()\n"
+        });
+        if let Some(held_back) = self.watermark {
+            let _ = writeln!(out, "    .watermark(out_of_order: {held_back}ms)");
+        }
+        let fields: Vec<String> = self
+            .aliases()
+            .iter()
+            .map(|a| format!("{a}: {a}.n ?? 0"))
+            .collect();
+        let _ = writeln!(out, "    .emit({}, points: count(c))\n", fields.join(", "));
+        out
+    }
+
+    fn aliases(&self) -> Vec<&'static str> {
+        let has = |alias: &&str| match *alias {
+            "x" => self.closure,
+            "e" => self.anchor.len() > 1,
+            "d" => self.then.is_some(),
+            _ => true,
+        };
+        STEPS.iter().copied().filter(has).collect()
+    }
+
+    /// Every match, by the event that completes it. The base moves to any event that the anchor
+    /// step takes when `asks` is false: what came before that event is not asked.
+    fn play(&self, asks: bool) -> Vec<Match> {
+        let mut found = Vec::new();
+        for at in 0..self.events.len() {
+            if self.events[at].ty == self.first {
+                self.play_from(at, asks, &mut found);
+            }
+        }
+        found
+    }
+
+    /// The matches of the run that the event at `start` opens.
+    fn play_from(&self, start: usize, asks: bool, found: &mut Vec<Match>) {
+        let events = &self.events;
+        let first = &events[start];
+        // Those that the run is offered: of its key, and inside its `within`.
+        let offered: Vec<usize> = (start + 1..events.len())
+            .filter(|&i| !self.keyed || events[i].fields["k"] == first.fields["k"])
+            .filter(|&i| self.within.is_none_or(|w| events[i].ts <= first.ts + w))
+            .collect();
+        let mut run = Run {
+            took: [start + 1, 0, 0, 0, 0, 0],
+            latest: first.ts,
+        };
+        // Where the gap of the absences starts: at the step before them, or at the closure's first
+        // event.
+        let mut from = (!self.closure).then_some(start);
+        let anchors = |i: usize| {
+            let fits = |filter: &Filter| filter.fits(&events[i], first);
+            self.anchor.iter().position(fits)
+        };
+        let forbidden = |i: usize| self.absences.iter().any(|not| not.fits(&events[i], first));
+        // Whether nothing that is forbidden has come since `from`, up to the event at `to`.
+        let clear = |from: usize, to: usize| {
+            let mut gap = offered.iter().filter(|&&i| from < i && i < to);
+            !gap.any(|&i| events[i].ts >= events[from].ts && forbidden(i))
+        };
+        for &i in &offered {
+            if self.closure && events[i].ty == "B" && events[i].ts >= run.latest {
+                from.get_or_insert(i);
+                run.latest = events[i].ts;
+                run.took[1] = i + 1;
+                continue;
+            }
+            let Some(from) = from else {
+                continue;
+            };
+            // Hidden from the step, it can lie in the gap.
+            let which = anchors(i).filter(|_| events[i].ts >= run.latest);
+            if which.is_none() && !clear(from, i + 1) {
+                return;
+            }
+            let Some(which) = which else {
+                continue;
+            };
+            let mut waiting = run.clone();
+            waiting.anchored(&events[i], i, which);
+            let base = |i: usize| (!asks || clear(from, i)).then(|| anchors(i)).flatten();
+            self.play_trend(waiting, &offered, base, found);
+            if !self.each || !clear(from, i + 1) {
+                return;
+            }
+        }
+    }
+
+    /// The matches of a run that waits for the first point of its trend; `base` says which
+    /// alternative of the anchor an event completes for it.
+    fn play_trend(
+        &self,
+        mut run: Run,
+        offered: &[usize],
+        base: impl Fn(usize) -> Option<usize>,
+        found: &mut Vec<Match>,
+    ) {
+        let events = &self.events;
+        let first = &events[run.took[0] - 1];
+        let mut last = run.took[2].max(run.took[3]) - 1;
+        let since = last;
+        let of_the_group = |i: usize, last: usize| match self.key {
+            None => true,
+            Some("a") => num(&events[i], "g") == num(first, "g"),
+            Some(_) => num(&events[i], "g") == num(&events[last], "g"),
+        };
+        let rises = |i: usize, last: usize| {
+            let (own, before) = (num(&events[i], "v"), num(&events[last], "v"));
+            let above = own.is_some() && before.is_none_or(|before| own > Some(before));
+            events[i].ty == "C" && above && of_the_group(i, last)
+        };
+        let mut points: Vec<usize> = Vec::new();
+        let mut give = |run: &Run, points: &[usize], by: usize| {
+            let whole = if self.of_each { 0 } else { points.len() - 1 };
+            for (nth, point) in points.iter().enumerate().skip(whole) {
+                let mut took = run.took;
+                took[4] = point + 1;
+                // One of `.each()` counts the events up to its own, and waits for the step after.
+                let points = nth + 1;
+                let at_once = self.of_each && self.then.is_none();
+                let by = if at_once { *point } else { by };
+                found.push(Match { took, points, by });
+            }
+        };
+        for &i in offered.iter().filter(|&&i| i > since) {
+            if events[i].ts < run.latest {
+                continue;
+            }
+            if points.is_empty() {
+                if rises(i, last) {
+                    points.push(i);
+                } else if self.between.is_some_and(|not| not.fits(&events[i], first)) {
+                    return;
+                } else if let Some(which) = base(i).filter(|_| {
+                    let says_something = events[i].ty != "C" || num(&events[i], "v").is_some();
+                    !self.each && says_something && of_the_group(i, last)
+                }) {
+                    run.anchored(&events[i], i, which);
+                    last = i;
+                    continue;
+                } else {
+                    continue;
+                }
+            } else if self.then.is_some_and(|then| then.fits(&events[i], first)) {
+                run.took[5] = i + 1;
+                return give(&run, &points, i);
+            } else if rises(i, last) {
+                points.push(i);
+            } else if self.then.is_none()
+                && events[i].ty == "C"
+                && num(&events[i], "v").is_some()
+                && of_the_group(i, last)
+            {
+                return give(&run, &points, i);
+            } else {
+                continue;
+            }
+            last = i;
+            run.latest = events[i].ts;
+        }
+        // The last events are past its `within`. Without one the trend goes on: it has given what
+        // `.each()` gives, and `.longest()` nothing.
+        if self.then.is_none() && !points.is_empty() && (self.of_each || self.within.is_some()) {
+            give(&run, &points, events.len());
+        }
+    }
+
+    fn shown(&self, found: &Match) -> String {
+        let mut fields = BTreeMap::new();
+        for alias in self.aliases() {
+            let at = STEPS.iter().position(|step| *step == alias).unwrap();
+            let taken = found.took[at].checked_sub(1);
+            let number = taken.and_then(|at| num(&self.events[at], "n")).unwrap_or(0);
+            fields.insert(alias.to_string(), Val::Int(number));
+        }
+        fields.insert("points".to_string(), Val::Int(found.points as i64));
+        let stream = "S".to_string();
+        Rec { stream, fields }.canon()
+    }
+
+    /// The forms that the case is of.
+    fn forms(&self) -> Vec<&'static str> {
+        let some = |test: &dyn Fn(&Filter) -> bool| self.absences.iter().any(test);
+        let of_type = |ty: &'static str| move |not: &Filter| not.ty == ty;
+        let anchors = |not: &Filter| self.anchor.iter().any(|step| step.ty == not.ty);
+        let then = self.then.map_or("", |then| then.ty);
+        [
+            ("no absence before the anchor", self.absences.is_empty()),
+            ("one absence", self.absences.len() == 1),
+            ("two absences", self.absences.len() == 2),
+            ("a type of its own is forbidden", some(&of_type("X"))),
+            ("the type of the trend is", some(&of_type("C"))),
+            ("the type of the anchor is", some(&anchors)),
+            ("the type of the first step is", some(&of_type(self.first))),
+            ("the type of the last step is", some(&of_type(then))),
+            (
+                "an absence without a filter",
+                some(&|not| !not.low && !not.same),
+            ),
+            ("a filter on the event alone", some(&|not| not.low)),
+            ("a filter that reads an earlier step", some(&|not| not.same)),
+            (
+                "a closure before the absences",
+                self.closure && !self.absences.is_empty(),
+            ),
+            ("`or` for the anchor", self.anchor.len() > 1),
+            ("`each` before the anchor", self.each),
+            ("an absence before the trend", self.between.is_some()),
+            (
+                "one type for the anchor and the trend",
+                self.anchor.iter().any(|step| step.ty == "C"),
+            ),
+            (
+                "one type for the first step and the anchor",
+                self.anchor.iter().any(|step| step.ty == self.first),
+            ),
+            (".each()", self.of_each),
+            (".longest()", !self.of_each),
+            ("a step after the trend", self.then.is_some()),
+            ("the trend ends the pattern", self.then.is_none()),
+            ("a key of the partition", self.keyed),
+            ("a key of the trend", self.key.is_some()),
+            ("a within", self.within.is_some()),
+            ("a lag", self.lagging && self.watermark.is_none()),
+            (
+                "a lag and a watermark",
+                self.lagging && self.watermark.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(form, is)| is.then_some(form))
+        .collect()
+    }
+}
+
+/// What a run took, until its trend.
+#[derive(Clone, Debug)]
+struct Run {
+    took: [usize; 6],
+    /// The time of the latest: an event stamped before it is hidden.
+    latest: i64,
+}
+
+impl Run {
+    /// It takes `event`, at the place `at`, at the alternative `which` of the anchor.
+    fn anchored(&mut self, event: &Ev, at: usize, which: usize) {
+        self.took[2] = 0;
+        self.took[3] = 0;
+        self.took[2 + which] = at + 1;
+        self.latest = event.ts;
+    }
+}
+
+fn gen(rng: &mut Rng) -> Case {
+    let first = *rng.pick(&["A", "A", "A", "D", "C"]);
+    let or = rng.chance(20);
+    let filter = |rng: &mut Rng, ty: &'static str, some: u32| Filter {
+        ty,
+        low: rng.chance(some),
+        same: rng.chance(some),
+    };
+    let anchor = if or {
+        vec![filter(rng, "D", 15), filter(rng, "F", 15)]
+    } else {
+        let ty = *rng.pick(&["D", "D", "D", "C"]);
+        vec![filter(rng, ty, 15)]
+    };
+    let closure = rng.chance(20);
+    let count = *rng.pick(&[0, 1, 1, 1, 2]);
+    let then = rng.chance(35).then(|| {
+        let ty = *rng.pick(&["Z", "Z", "D"]);
+        filter(rng, ty, 10)
+    });
+    let forbidden = |rng: &mut Rng| {
+        let mut types = vec!["X", "X", "X", "C", "C", first, "Z"];
+        types.extend(anchor.iter().map(|step| step.ty));
+        let ty = *rng.pick(&types);
+        filter(rng, ty, 35)
+    };
+    let absences: Vec<Filter> = (0..count).map(|_| forbidden(rng)).collect();
+    let between = rng.chance(12).then(|| {
+        let ty = *rng.pick(&["Y", "C", "D"]);
+        filter(rng, ty, 40)
+    });
+    let key = *rng.pick(&[None, None, Some("a"), Some("c"), Some("b")]);
+    let mut case = Case {
+        first,
+        closure,
+        absences,
+        each: !or && !closure && rng.chance(10),
+        between,
+        key: key.filter(|of| !(or && *of == "b")),
+        then,
+        of_each: rng.chance(50),
+        keyed: rng.chance(35),
+        within: rng.chance(25).then(|| 500 + 1000 * rng.range(6, 25)),
+        watermark: None,
+        events: Vec::new(),
+        lagging: false,
+        restarts: [0, 0],
+        anchor,
+    };
+    case.lagging = case.within.is_none() && rng.chance(20);
+    draw_events(&mut case, rng);
+    case
+}
+
+/// Events of the types that the case names, most of them where they can move its base.
+fn draw_events(case: &mut Case, rng: &mut Rng) {
+    let anchors: Vec<&'static str> = case.anchor.iter().map(|step| step.ty).collect();
+    let mut noise: Vec<&'static str> = vec!["C", "X", case.first];
+    noise.extend(&anchors);
+    noise.extend(case.absences.iter().flat_map(|not| [not.ty, not.ty]));
+    noise.extend(case.between.iter().map(|not| not.ty));
+    // The pattern, walked once or twice: the step before, the anchor and what can come between two
+    // of its events, the points of a trend, the step after it.
+    let mut walk: Vec<(&'static str, i64)> = Vec::new();
+    while walk.len() < 9 {
+        walk.push((case.first, rng.range(0, 4)));
+        let closed = if case.closure { rng.range(1, 2) } else { 0 };
+        walk.extend((0..closed).map(|_| ("B", 0)));
+        for _ in 0..rng.range(1, 3) {
+            walk.push((*rng.pick(&anchors), rng.range(0, 4)));
+            let between = rng.below(3);
+            walk.extend((0..between).map(|_| (*rng.pick(&noise), rng.range(0, 3))));
+        }
+        for point in 0..rng.range(1, 3) {
+            walk.push(("C", 4 + 2 * point + rng.range(0, 2)));
+            if rng.chance(15) {
+                walk.push((*rng.pick(&noise), rng.range(0, 6)));
+            }
+        }
+        walk.extend(case.then.iter().map(|then| (then.ty, rng.range(0, 3))));
+    }
+    let mut ts = T0;
+    let mut events = Vec::new();
+    let several = case.key.is_some() || rng.chance(40);
+    for (ty, v) in walk {
+        ts += *rng.pick(&[0, 1000, 1000, 2000, 3000]);
+        let mut fields = BTreeMap::from([
+            ("v".to_string(), Val::Int(v)),
+            (
+                "g".to_string(),
+                Val::Int(i64::from(several && rng.chance(20))),
+            ),
+            (
+                "k".to_string(),
+                Val::Int(i64::from(case.keyed && rng.chance(20))),
+            ),
+        ]);
+        if ty == "C" && rng.chance(4) {
+            fields.remove("v");
+        }
+        let ty = ty.to_string();
+        events.push(Ev { ty, ts, fields });
+    }
+    // The end of every trend, in each group.
+    for (k, g) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let ends = [("v", -1000), ("g", g), ("k", k)];
+        let fields = ends.map(|(name, n)| (name.to_string(), Val::Int(n)));
+        events.push(Ev {
+            ty: "C".to_string(),
+            ts: ts + 200_000,
+            fields: BTreeMap::from(fields),
+        });
+    }
+    if case.lagging {
+        // Each source comes late by as much as another time, in its own order or, where a
+        // watermark covers it, behind it.
+        let types: BTreeSet<String> = events.iter().map(|ev| ev.ty.clone()).collect();
+        let lag = |ty: String| (ty, *rng.pick(&[0, 0, 2500, 6500]));
+        let lags: BTreeMap<String, i64> = types.into_iter().map(lag).collect();
+        case.watermark = rng.chance(50).then_some(10_000);
+        let jitter = if case.watermark.is_some() { 4 } else { 0 };
+        let mut read: Vec<(i64, Ev)> = events
+            .into_iter()
+            .map(|ev| (ev.ts + lags[&ev.ty] + 2100 * rng.range(0, jitter), ev))
+            .collect();
+        read.sort_by_key(|(at, _)| *at);
+        events = read.into_iter().map(|(_, ev)| ev).collect();
+    }
+    for (n, event) in events.iter_mut().enumerate() {
+        event.fields.insert("n".to_string(), Val::Int(n as i64 + 1));
+    }
+    case.restarts = [(); 2].map(|()| rng.below(events.len()));
+    case.events = events;
+}
+
+/// `None` when the engine gives the matches of the rule, played whole and restarted twice.
+fn differs(case: &Case) -> Option<String> {
+    let ordered = !case.lagging && case.within.is_none();
+    let calls = if ordered { case.events.len() + 1 } else { 1 };
+    let mut want: Vec<Vec<String>> = vec![Vec::new(); calls];
+    for found in case.play(true) {
+        want[if ordered { found.by } else { 0 }].push(case.shown(&found));
+    }
+    for of in &mut want {
+        of.sort();
+    }
+    let has_no_value = |event: &Ev| !event.fields.contains_key("v");
+    let mut out = String::new();
+    for feeding in [Feeding::OneByOne, Feeding::RestoreAfter(case.restarts)] {
+        let got = match engine::run(&case.vpl(), &case.events, feeding) {
+            Ok(got) => got,
+            Err(e) => return Some(format!("the run failed: {e}")),
+        };
+        if got.losses != 0 && !case.lagging && !case.events.iter().any(has_no_value) {
+            let _ = writeln!(out, "{feeding:?}: {} losses", got.losses);
+        }
+        let mut given: Vec<Vec<String>> = vec![Vec::new(); calls];
+        for (call, recs) in got.trace.iter().enumerate() {
+            given[if ordered { call } else { 0 }].extend(recs.iter().map(Rec::canon));
+        }
+        for of in &mut given {
+            of.sort();
+        }
+        for (call, (want, given)) in want.iter().zip(&given).enumerate() {
+            if want != given {
+                let _ = writeln!(
+                    out,
+                    "{feeding:?}, call {}:\n  the rule: {want:?}\n  the engine: {given:?}",
+                    call + 1
+                );
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Patterns with an absence or two before the step that a trend starts from, or none, read in time
+/// order or not, whole and restarted twice.
+#[test]
+fn the_base_of_a_trend_moves_where_nothing_forbidden_has_come() {
+    let total = crate::cases();
+    let first = std::env::var("VARPULIS_SILENT_SEED").map_or(71_500, |_| crate::first_seed(0));
+    let mut wrong = Vec::new();
+    // Of each form, its cases, those with a match, those where an absence holds a base where it is,
+    // and those that differ.
+    let mut by: BTreeMap<&str, [u64; 4]> = BTreeMap::new();
+    let (mut matched, mut differ) = (0u64, Vec::new());
+    for seed in first..first + total {
+        let case = gen(&mut Rng::new(seed));
+        let rule = case.play(true);
+        let decides = case.play(false) != rule;
+        let gives = !rule.is_empty();
+        matched += u64::from(gives);
+        let why = differs(&case);
+        differ.extend(why.is_some().then_some(seed));
+        for form in case.forms() {
+            let of = by.entry(form).or_default();
+            of[0] += 1;
+            of[1] += u64::from(gives);
+            of[2] += u64::from(decides);
+            of[3] += u64::from(why.is_some());
+        }
+        if let Some(why) = why.filter(|_| wrong.len() < 3) {
+            let with = |events: &[Ev]| Case {
+                events: events.to_vec(),
+                ..case.clone()
+            };
+            let small = with(&reduce(&case.events, |evs| differs(&with(evs)).is_some()));
+            let why = differs(&small).unwrap_or(why);
+            let (vpl, events) = (small.vpl(), evt_text(&small.events));
+            let restarts = small.restarts;
+            wrong.push(format!(
+                "--- seed {seed} ---\n{vpl}{events}{why}\n{restarts:?}"
+            ));
+        }
+    }
+    let count = differ.len();
+    println!("{total} cases from seed {first}, {matched} with a match, {count} differ");
+    println!("{:?}", &differ[..count.min(60)]);
+    for (form, [cases, gives, decides, differ]) in &by {
+        println!(
+            "{form}: {cases} cases, {gives} match, the rule decides in {decides}, {differ} differ"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        matched * 2 >= total,
+        "the generator has drifted: {matched} of {total} match"
+    );
+}
