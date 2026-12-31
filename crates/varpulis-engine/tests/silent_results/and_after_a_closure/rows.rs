@@ -326,11 +326,8 @@ fn rows() -> Vec<(Case, String)> {
 #[test]
 fn the_simulator_gives_what_the_rule_gives_by_hand() {
     for (case, gives) in rows() {
-        let given: Vec<String> = case
-            .play()
-            .iter()
-            .map(|found| case.written(found))
-            .collect();
+        let (matches, _) = case.play();
+        let given: Vec<String> = matches.iter().map(|found| case.written(found)).collect();
         assert_eq!(given.join("; "), gives, "{}{:?}", case.vpl(), case.log);
     }
 }
