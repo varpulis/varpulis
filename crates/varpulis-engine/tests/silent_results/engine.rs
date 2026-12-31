@@ -105,7 +105,34 @@ pub fn run_with(
     feeding: Feeding,
     event_clock: bool,
 ) -> Result<Outcome, String> {
-    let mut program = compile_on(vpl, event_clock)?;
+    run_on(vpl, events, feeding, event_clock, None)
+}
+
+/// As [`run`], with at most `max_runs` open runs for a key.
+pub fn run_at_most(
+    vpl: &str,
+    events: &[Ev],
+    feeding: Feeding,
+    max_runs: Option<usize>,
+) -> Result<Outcome, String> {
+    run_on(vpl, events, feeding, false, max_runs)
+}
+
+fn run_on(
+    vpl: &str,
+    events: &[Ev],
+    feeding: Feeding,
+    event_clock: bool,
+    max_runs: Option<usize>,
+) -> Result<Outcome, String> {
+    let compiled = || {
+        let mut program = compile_on(vpl, event_clock)?;
+        if let Some(max_runs) = max_runs {
+            program.set_max_runs(max_runs);
+        }
+        Ok::<_, String>(program)
+    };
+    let mut program = compiled()?;
     let mut trace = Vec::new();
     let mut times = Vec::new();
     let (mut losses, mut out_of_order) = (0, 0);
@@ -129,7 +156,7 @@ pub fn run_with(
                     let snapshot = program.snapshot().map_err(|e| e.to_string())?;
                     losses += total(&program);
                     out_of_order += program.losses().sequence_steps_out_of_order;
-                    program = compile_on(vpl, event_clock)?;
+                    program = compiled()?;
                     program.restore(&snapshot).map_err(|e| e.to_string())?;
                 }
             }
