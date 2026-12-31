@@ -5397,10 +5397,10 @@ impl SaseEngine {
     /// costs a match that another run would give. Once one has found no place, no later one
     /// does, and none looks again before a run leaves for another reason.
     ///
-    /// So the copies of one event look over the open runs a few times, however many they are:
-    /// where none could leave for a start, none can for a later copy either, before one takes
-    /// a place that could itself leave ([`Self::can_leave`]). The copies that take the place
-    /// of their run take it together, before the runs are looked over again.
+    /// Where no run could leave for a start, none can for a later copy of the same event, before
+    /// one takes a place that could itself leave ([`Self::can_leave`]): the open runs are not
+    /// looked over again for it. The copies that take the place of their run take it together,
+    /// before the next look.
     ///
     /// Where runs leave for others, under `.latest()` and the evicting strategies, each of
     /// these looks for itself ([`RoomFor::Evicting`]), and an evicting strategy evicts a run
@@ -5421,9 +5421,15 @@ impl SaseEngine {
         // Cancelled as it was copied (`Run::let_pass`).
         copies.retain(|copy| !copy.run.invalidated);
         let evicting = self.evicts();
-        let one_by_one = (evicting || self.latest) && copies.iter().any(|copy| copy.each);
+        // Where runs leave for others, each copy looks for itself.
+        let each_looks = self.latest || evicting;
+        let one_by_one = each_looks && copies.iter().any(|copy| copy.each);
         let mut taken = FxHashSet::default();
         let held = self.runs_of(key).map_or(0, |(runs, index)| {
+            debug_assert!(
+                runs.iter().all(|run| !run.invalidated),
+                "a cancelled run leaves with its event"
+            );
             runs.len() + index.map_or(0, RunIndex::len) + self.kept.len()
         });
         if one_by_one && held + copies.len() > self.max_runs {
@@ -5434,9 +5440,6 @@ impl SaseEngine {
         } else {
             RoomFor::Copy
         };
-        // Where runs leave for others, each copy looks for itself.
-        let each_looks = self.latest || evicting;
-        let steps_after_each = copies.iter().any(|copy| copy.each);
         // Whether a look over the runs would find none to leave: the last one, for a start,
         // found none, and no copy that has a place since can leave.
         let mut in_vain = false;
@@ -5458,13 +5461,12 @@ impl SaseEngine {
                         placed = 0;
                         continue;
                     }
-                    // A run that is cancelled leaves with a copy for a step after `each`.
-                    in_vain = !(each_looks || steps_after_each && self.holds_a_cancelled_run(key));
+                    in_vain = !each_looks;
                 }
                 if copy.waits {
                     self.total_runs_dropped += 1;
                 } else {
-                    in_vain &= !self.can_leave(&copy.run, key, clocks);
+                    in_vain = in_vain && !self.can_leave(&copy.run, key, clocks);
                     without.push(copy);
                 }
                 placed = without.len();
@@ -5491,7 +5493,7 @@ impl SaseEngine {
                 self.total_runs_created += 1;
                 continue;
             }
-            in_vain &= !self.can_leave(&copy.run, key, clocks);
+            in_vain = in_vain && !self.can_leave(&copy.run, key, clocks);
             without.push(copy);
             if one_by_one {
                 self.take_the_places(std::mem::take(&mut without), key, woken);
@@ -5556,16 +5558,6 @@ impl SaseEngine {
         let awaited_from = |read| steps.awaited_from(run.current_state, read, clocks);
         (by_the_clock || read.is_some_and(passed))
             && read.is_none_or(|read| passed(awaited_from(read)))
-    }
-
-    /// Whether a run that a `.not()` clause cancelled is still among those of the partition
-    /// `key` (among all without one).
-    fn holds_a_cancelled_run(&self, key: Option<&PartitionKey>) -> bool {
-        self.runs_of(key).is_some_and(|(runs, index)| {
-            let filed = index.iter().flat_map(|index| index.runs_by_slot());
-            let runs = runs.iter().chain(filed.map(|(_, run)| run));
-            runs.into_iter().any(|run| run.invalidated)
-        })
     }
 
     /// Whether a run is evicted for another that finds no room.
