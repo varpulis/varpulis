@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once 64 open runs wait for a type alone, an event visits only those that wait for its
   type: runs that wait for a step that compares nothing with an earlier event, and for
   operands of an `and` that holds no event for later.
+- `late_runs_cut` counts a run that gives its match before its time at the maximum of open
+  runs: one that waits past its deadline for an absence, or in a closure that ends the
+  pattern, because its events came behind others of their type. An event read later could
+  have forbidden that match.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results
   (more wait in a temporary file); it takes less time too. It prints the results

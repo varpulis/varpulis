@@ -436,7 +436,10 @@ and of the other operands of an `and`, have come as far: about 100,000 events fo
 program, and 10,000 for a step or an operand, several times the first where the types
 are read one after another. Past that, the earliest go. A run that comes from before
 one that has gone may take a later event, find none, or give the alert of an absence
-that was answered. It counts in `late_runs_cut`. See [Timeout
+that was answered. It counts in `late_runs_cut`. So does a run that waits past its
+deadline, for an absence or in a closure that ends the pattern, because its events came
+behind others of their type, and that ends at the pattern's maximum of open runs: it
+gives its match though an event still to come could forbid it. See [Timeout
 Handling](../guides/sase-patterns.md#timeout-handling).
 
 A statement of a function body that decides on a value it lacks counts in

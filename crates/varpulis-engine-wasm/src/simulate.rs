@@ -108,8 +108,9 @@ pub struct Losses {
     /// Events that a closure took past the twenty it lists, where what comes after it
     /// asks each: such an event waits for nothing. Once per event at each stream.
     pub closure_events_unasked: u64,
-    /// Runs opened or moved on by an event so far behind that some of what their
-    /// sequence had read after it is gone. Once per run for each such event.
+    /// Runs that came behind others of their sequence and went on, or ended, without all
+    /// that was to come to them, for want of room. Once per run that ends so, and for
+    /// each event that one takes from before what its sequence has let go.
     pub late_runs_cut: u64,
 }
 
