@@ -1735,7 +1735,7 @@ impl SaseEngine {
 
     /// Whether an event can do nothing to a run but through the step it waits
     /// for, wherever that is: any event can end a run that takes the next one
-    /// ([`State::strict`]), and one a `.not()` forbids cancels it.
+    /// or its closure ([`Nfa::strict`]), and one a `.not()` forbids cancels it.
     fn steps_decide_alone(&self) -> bool {
         !self.nfa.strict && self.files_runs()
     }
@@ -2281,8 +2281,8 @@ impl SaseEngine {
     ///
     /// Under `.strict()` the closure ends at the first event it refuses: one
     /// its condition refuses, or one of another type the pattern reads (a
-    /// step's, or a `.not()`'s). With no condition and no other type, it
-    /// refuses none.
+    /// step's, an absence's or a `.not()`'s). With no condition and no other
+    /// type, it refuses none.
     ///
     /// The validator finds the same closure on the syntax tree, as the
     /// runtime compiles it (`check_closure_end` in
@@ -2292,11 +2292,8 @@ impl SaseEngine {
             return false;
         }
         let read = || {
-            self.nfa
-                .states
-                .iter()
-                .filter_map(|s| s.event_type.as_deref())
-                .chain(self.global_negations.iter().map(|n| n.event_type.as_str()))
+            let forbidden = self.global_negations.iter().map(|n| n.event_type.as_str());
+            self.nfa.types_read().chain(forbidden)
         };
         self.nfa.states.iter().any(|s| {
             s.state_type == StateType::Kleene
@@ -3549,7 +3546,7 @@ impl SaseEngine {
     /// On a negated step, that is its latest event: the step before took
     /// it, and the run takes none while it waits, so watching again gives
     /// the time back. After a closure, in it or on the negated step once
-    /// strict contiguity has ended it or the run waits there for some of the
+    /// an event has ended it or the run waits there for some of the
     /// closure's events ([`super::each`]), it is the closure's first event,
     /// which the run's times do not give: the checkpoint keeps it, and an
     /// older checkpoint, written without it, gives the run's earliest event.
@@ -3580,10 +3577,13 @@ impl SaseEngine {
             {
                 let negated = run.current_state;
                 super::advance::watch_negations(nfa, run, negated);
-                let left = |state| super::advance::absence_after_closure(nfa, state);
+                let left = |state: &State| {
+                    let closed = state.unbroken && nfa.after_closure(state) == Some(negated);
+                    closed || super::advance::absence_after_closure(nfa, state) == Some(negated)
+                };
                 let waited = nfa.waited.as_deref();
                 if waited.is_some_and(|waited| waited.after == negated)
-                    || nfa.states.iter().any(|state| left(state) == Some(negated))
+                    || nfa.states.iter().any(left)
                 {
                     run.absences_from = absences_from;
                 }
@@ -4771,7 +4771,8 @@ impl SaseEngine {
         };
         let filed = index.iter().flat_map(|index| index.runs_by_slot());
         let filed = filed.map(|(slot, run)| (runs.len() + slot as usize, run));
-        // How far a run has come: its step, and which operands of an `and` it has.
+        // How far a run has come: its step, and which operands of an `and` it has. A closure
+        // that an event has ended is a step further.
         let mut come: FxHashMap<(usize, &[bool]), Room> = FxHashMap::default();
         for (at, run) in runs.iter().enumerate().chain(filed) {
             let has = run.and_state.as_ref().map_or(&[][..], |and| &and.completed);

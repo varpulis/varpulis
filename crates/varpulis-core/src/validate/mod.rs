@@ -630,6 +630,7 @@ mod tests {
                         monotonic: None,
                         each: false,
                         strict: false,
+                        all_strict: false,
                     }),
                     StreamOp::Within(Expr::Str("bad".into())),
                 ],

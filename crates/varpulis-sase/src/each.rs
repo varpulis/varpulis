@@ -62,9 +62,7 @@ pub(crate) struct Waited {
     asks_each: bool,
     pub(crate) closure: usize,
     pub(crate) alias: Arc<str>,
-    /// Where a run waits once the closure is over and before the next step has
-    /// taken an event: at the negated step right after the closure, or else at
-    /// the closure's exit.
+    /// Where a run waits once the closure is over ([`Nfa::after_closure`]).
     pub(crate) after: usize,
     /// By state, the look at a run before its step asks each.
     steps: Vec<Look>,
@@ -224,7 +222,7 @@ pub(crate) fn take_unasked() -> bool {
 impl Nfa {
     /// The closure whose events can each wait for their own, by the shape of the
     /// pattern alone: its state, its alias, and where a run waits for them once it is
-    /// over ([`Waited::after`]). `None` when no closure is followed by a step, or when
+    /// over ([`Self::after_closure`]). `None` when no closure is followed by a step, or when
     /// another before it has its alias.
     pub(crate) fn waits_apart(&self) -> Option<(usize, &Arc<str>, usize)> {
         if self.has_final_kleene() {
@@ -237,15 +235,7 @@ impl Nfa {
         if closures.any(|state| takes_the_alias(state, alias)) {
             return None;
         }
-        let mut exits = last.epsilon_transitions.iter();
-        let exit = *exits.find(|&&to| to != last.id)?;
-        // An `or` right after the closure can start with an absence: the run is
-        // before all its alternatives.
-        let after = match self.states[exit].transitions[..] {
-            [next] if self.states[next].negation_info.is_some() => next,
-            _ => exit,
-        };
-        Some((last.id, alias, after))
+        Some((last.id, alias, self.after_closure(last)?))
     }
 
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the

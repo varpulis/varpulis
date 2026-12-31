@@ -65,9 +65,13 @@ pub enum SasePattern {
     Each(Box<SasePattern>),
     /// The step takes the event right after the one before it, or the run ends there
     /// (`A -> strict B`): the next one that the pattern receives in the run's partition. It
-    /// holds an [`Event`](Self::Event) that follows another step; anywhere else it says
-    /// nothing. [`SelectionStrategy::StrictContiguous`] says it of every step, of the
-    /// operands of an `and` and of the events of a closure.
+    /// holds an [`Event`](Self::Event) that follows another step, or a closure
+    /// ([`KleenePlus`](Self::KleenePlus)), of which it says it of the first event
+    /// (`A -> strict all B`). Around the event of a closure it says it of those that follow
+    /// the first (`A -> all strict B`): one that the closure does not take ends the closure,
+    /// and the run waits for the step after it. Anywhere else it says nothing.
+    /// [`SelectionStrategy::StrictContiguous`] says it of every step, of the operands of an
+    /// `and` and of the events of a closure.
     Strict(Box<SasePattern>),
     /// Temporal constraint: pattern within duration
     Within(Box<SasePattern>, Duration),

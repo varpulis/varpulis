@@ -1224,6 +1224,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 if let Some(idx) = type_indices_map.get(name) {
                     type_indices_map.insert(alias.clone(), *idx);
@@ -1319,6 +1320,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 alias_to_event_type.insert(alias.clone(), name.clone());
             }

@@ -409,10 +409,14 @@ pub(crate) fn compile_sequence(
             filter,
             alias,
         } => vec![names.event(name, Some(filter), None, alias.as_deref())],
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias {
+            name,
+            alias,
+            all_strict,
+        } => {
             // match_all -> Kleene+
             let event = names.event(name, None, None, alias.as_deref());
-            vec![SasePattern::KleenePlus(Box::new(event))]
+            vec![closure_of(event, false, *all_strict)]
         }
         _ => return None,
     };
@@ -427,7 +431,7 @@ pub(crate) fn compile_sequence(
         );
         // Handle match_all (or monotonic which implies match_all)
         steps.push(if clause.match_all || clause.monotonic.is_some() {
-            SasePattern::KleenePlus(Box::new(event))
+            closure_of(event, clause.strict, clause.all_strict)
         } else if clause.each {
             SasePattern::Each(Box::new(event))
         } else if clause.strict {
@@ -456,6 +460,22 @@ pub(crate) fn compile_sequence(
     }
 }
 
+/// The closure that takes `event`: `all B`. `strict` before it is said of its first event
+/// (`strict all B`), and after its `all` of those past that one (`all strict B`).
+fn closure_of(event: SasePattern, strict: bool, all_strict: bool) -> SasePattern {
+    let taken = if all_strict {
+        SasePattern::Strict(Box::new(event))
+    } else {
+        event
+    };
+    let closure = SasePattern::KleenePlus(Box::new(taken));
+    if strict {
+        SasePattern::Strict(Box::new(closure))
+    } else {
+        closure
+    }
+}
+
 /// `pattern` with `condition` added to its first step's, for an `all` first
 /// step whose `.where()` the syntax tree has no place for
 /// (`all A as a .where(x > 5) -> B`).
@@ -474,6 +494,10 @@ pub(crate) fn with_first_step_condition(pattern: SasePattern, condition: Predica
         }
         SasePattern::KleenePlus(inner) => {
             SasePattern::KleenePlus(Box::new(with_first_step_condition(*inner, condition)))
+        }
+        // `all strict A as a .where(x > 5) -> B`.
+        SasePattern::Strict(inner) => {
+            SasePattern::Strict(Box::new(with_first_step_condition(*inner, condition)))
         }
         SasePattern::Event {
             event_type,
@@ -874,7 +898,7 @@ fn compile_sase_pattern_item(
     }
 
     match &item.kleene {
-        Some(varpulis_core::ast::KleeneOp::Plus) => SasePattern::KleenePlus(Box::new(base)),
+        Some(varpulis_core::ast::KleeneOp::Plus) => closure_of(base, item.strict, item.all_strict),
         Some(varpulis_core::ast::KleeneOp::Star) => SasePattern::KleeneStar(Box::new(base)),
         Some(varpulis_core::ast::KleeneOp::Optional) => {
             // Optional is equivalent to Or(base, empty match) — use KleeneStar for now

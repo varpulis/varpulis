@@ -19,8 +19,10 @@ fn read(source: &str) -> Program {
 /// closure, its type (with `!` for an absence) and its alias.
 type Read<'a> = (bool, bool, &'a str, Option<&'a str>);
 
-/// Whether a step has `word`, and the other one with it never.
-fn has(word: &str, each: bool, strict: bool) -> bool {
+/// Whether a step has `word`, `strict` on either side of its `all`, and the other one with it
+/// never.
+fn has(word: &str, each: bool, (strict, all_strict): (bool, bool)) -> bool {
+    let strict = strict || all_strict;
     let (it, other) = match word {
         "each" => (each, strict),
         _ => (strict, each),
@@ -31,7 +33,7 @@ fn has(word: &str, each: bool, strict: bool) -> bool {
 
 fn step<'a>(word: &str, step: &'a FollowedByClause) -> Read<'a> {
     (
-        has(word, step.each, step.strict),
+        has(word, step.each, (step.strict, step.all_strict)),
         step.match_all,
         &step.event_type,
         step.alias.as_deref(),
@@ -40,7 +42,7 @@ fn step<'a>(word: &str, step: &'a FollowedByClause) -> Read<'a> {
 
 fn item<'a>(word: &str, item: &'a SasePatternItem) -> Read<'a> {
     (
-        has(word, item.each, item.strict),
+        has(word, item.each, (item.strict, item.all_strict)),
         item.kleene.is_some(),
         &item.event_type,
         item.alias.as_deref(),
@@ -372,33 +374,106 @@ fn the_word_stands_before_a_type_called_as_another_word() {
     }
 }
 
+/// The words of a step: `each`, `strict` before it, `all`, and `strict` after that one.
+type Words = (bool, bool, bool, bool);
+
+/// The words of a step written `written`, among those of a stream and in a named pattern.
+fn words(written: &str) -> [Words; 2] {
+    let stream = read(&format!(
+        "stream S = A as a -> {written}\n    .within(5m)\n"
+    ));
+    let pattern = read(&format!("pattern P = A -> {written} within 5m\n"));
+    let Stmt::StreamDecl { ops, .. } = &stream.statements[0].node else {
+        panic!("{written}");
+    };
+    let StreamOp::FollowedBy(step) = &ops[0] else {
+        panic!("{written}");
+    };
+    let Stmt::PatternDecl { expr, .. } = &pattern.statements[0].node else {
+        panic!("{written}");
+    };
+    let item = expr.items()[1];
+    [
+        (step.each, step.strict, step.match_all, step.all_strict),
+        (
+            item.each,
+            item.strict,
+            item.kleene.is_some(),
+            item.all_strict,
+        ),
+    ]
+}
+
 /// The two words are read before one step, in both orders: the checker refuses them together.
 #[test]
 fn both_words_are_read_before_a_step() {
-    for (written, closure) in [
-        ("each strict B", false),
-        ("strict each B", false),
-        ("each all strict B", true),
-        ("strict all each B", true),
+    for (written, expected) in [
+        ("each strict B", (true, true, false, false)),
+        ("strict each B", (true, true, false, false)),
+        ("each strict all B", (true, true, true, false)),
+        ("each all strict B", (true, false, true, true)),
+        ("strict all each B", (true, true, true, false)),
+        ("strict all each strict B", (true, true, true, true)),
     ] {
-        let stream = read(&format!(
-            "stream S = A as a -> {written}\n    .within(5m)\n"
-        ));
-        let pattern = read(&format!("pattern P = A -> {written} as b within 5m\n"));
-        let Stmt::StreamDecl { ops, .. } = &stream.statements[0].node else {
-            panic!("{written}");
-        };
-        let StreamOp::FollowedBy(step) = &ops[0] else {
-            panic!("{written}");
-        };
-        let both = (true, true, closure);
-        assert_eq!((step.each, step.strict, step.match_all), both, "{written}");
-        let Stmt::PatternDecl { expr, .. } = &pattern.statements[0].node else {
-            panic!("{written}");
-        };
-        let item = expr.items()[1];
-        let read = (item.each, item.strict, item.kleene.is_some());
-        assert_eq!(read, both, "{written}");
+        assert_eq!(words(written), [expected; 2], "{written}");
+    }
+}
+
+/// Before `all`, `strict` is said of the first event of the closure, and after it of those
+/// past that one: it is read where it stands. The type can have its name.
+#[test]
+fn strict_is_read_on_either_side_of_all() {
+    for (written, strict, all, all_strict) in [
+        ("strict B as b", true, false, false),
+        ("all B as b", false, true, false),
+        ("strict all B as b", true, true, false),
+        ("all strict B as b", false, true, true),
+        ("strict all strict B as b", true, true, true),
+        (
+            "strict\n    all # one after the other\n    strict B where x > 1 as b",
+            true,
+            true,
+            true,
+        ),
+        ("strict B.increasing(x)", true, true, false),
+        ("all strict B.increasing(x)", false, true, true),
+        ("strict strict", true, false, false),
+        ("all strict", false, true, false),
+        ("all strict as e", false, true, false),
+        ("all strict strict", false, true, true),
+        ("strict all strict", true, true, false),
+        ("strict all strict where x > 1", true, true, false),
+        ("strict all strict strict as e", true, true, true),
+    ] {
+        let expected = (false, strict, all, all_strict);
+        assert_eq!(words(written), [expected; 2], "{written}");
+    }
+}
+
+/// A closure that is the source of a stream has `strict` after its `all`.
+#[test]
+fn a_source_has_strict_after_all() {
+    for (written, name, alias, all_strict) in [
+        ("all B", "B", None, false),
+        ("all strict B", "B", None, true),
+        ("all strict B as b", "B", Some("b"), true),
+        ("all strict", "strict", None, false),
+        ("all strict as s", "strict", Some("s"), false),
+        ("all strict strict as s", "strict", Some("s"), true),
+    ] {
+        for rest in [" -> C as c\n    .within(5m)", ""] {
+            let vpl = format!("stream S = {written}{rest}\n");
+            let program = read(&vpl);
+            let Stmt::StreamDecl { source, .. } = &program.statements[0].node else {
+                panic!("{vpl}");
+            };
+            let expected = StreamSource::AllWithAlias {
+                name: name.to_string(),
+                alias: alias.map(str::to_string),
+                all_strict,
+            };
+            assert_eq!(source, &expected, "{vpl}");
+        }
     }
 }
 
@@ -475,28 +550,46 @@ const STRICT: Says = Says {
 const SAID: [(&str, Says); 2] = [("each", EACH), ("strict", STRICT)];
 
 /// The first event of a stream follows none: the parser refuses the word there, with
-/// the words of the checker for a named pattern.
+/// the words of the checker for a named pattern. `strict` can be meant for the events of a
+/// closure, which it is said of after `all`.
 #[test]
 fn the_word_is_refused_before_the_first_event() {
-    for (word, says) in SAID {
-        let (why, write) = says.first;
-        for source in [
-            "each A",
-            "each A as a",
-            "each A where x > 1 as a",
-            "each all A",
-            "all each A as a",
-        ] {
-            let source = source.replace("each", word);
-            for rest in [" -> B as b\n    .within(5m)", "\n    .where(x > 1)", ""] {
-                let vpl = format!("event A:\n    x: int\n\nstream S = {source}{rest}\n");
-                assert_eq!(refused(&vpl), ((4, 12), why.into(), write.into()), "{vpl}");
-            }
+    let closure = (
+        STRICT.first.0,
+        "remove it, or write it after `all`: in `all strict B`, each B past the first comes \
+         right after the one before it",
+    );
+    for (source, (why, write)) in [
+        ("each A", EACH.first),
+        ("each A as a", EACH.first),
+        ("each A where x > 1 as a", EACH.first),
+        ("each all A", EACH.first),
+        ("all each A as a", EACH.first),
+        ("all strict each A as a", EACH.first),
+        ("strict A", STRICT.first),
+        ("strict A as a", STRICT.first),
+        ("strict A where x > 1 as a", STRICT.first),
+        ("strict all A", closure),
+        ("strict all strict A as a", closure),
+    ] {
+        for rest in [" -> B as b\n    .within(5m)", "\n    .where(x > 1)", ""] {
+            let vpl = format!("event A:\n    x: int\n\nstream S = {source}{rest}\n");
+            assert_eq!(refused(&vpl), ((4, 12), why.into(), write.into()), "{vpl}");
         }
-        let vpl = format!("pattern P = {word} A -> B within 5m\n");
+    }
+    for (first, (why, write)) in [
+        ("each A", EACH.first),
+        ("strict A", STRICT.first),
+        ("strict all A", closure),
+        ("strict all strict A", closure),
+    ] {
+        let vpl = format!("pattern P = {first} -> B within 5m\n");
         let result = validate(&vpl, &read(&vpl));
-        let refused = result.diagnostics.iter().find(|d| d.code == Some("E095"));
-        let refused = refused.expect("refused");
+        let said = result.diagnostics.iter();
+        let said: Vec<_> = said.filter(|d| d.code == Some("E095")).collect();
+        let [refused] = said[..] else {
+            panic!("{vpl}{said:?}");
+        };
         assert_eq!(refused.message, why);
         assert_eq!(refused.hint.as_deref(), Some(write));
     }
@@ -548,7 +641,6 @@ fn the_word_is_refused_before_what_is_not_one_event() {
             ("each ^each B as b -> C", twice),
             ("each ^each each B", twice),
             ("each ^each each each each B", twice),
-            ("each all ^each B", twice),
             ("all each ^each B", twice),
             ("each\n    ^each B", twice),
             ("each ^each each", twice),
@@ -572,7 +664,6 @@ fn the_word_is_refused_before_what_is_not_one_event() {
             (pattern, "(D or each ^each B)", twice),
             ("stream S = ", "^each (A or B)", first),
             ("stream S = ", "^each each A as a -> B", first),
-            ("stream S = ", "all ^each (A or B) as a -> B", first),
             ("pattern P = ", "^each (A or B) -> C", first),
             ("pattern P = ", "(^each (A or B)) -> C", first),
             ("pattern P = ", "each ^each A -> B", twice),
@@ -593,6 +684,7 @@ fn the_word_is_refused_before_what_is_not_one_event() {
             ("stream S = sequence(a: A, b: ", "^each (B or C))", sequence),
             ("stream S = sequence(a: A, b: ", "^each each)", sequence),
             ("stream S = sequence(a: ", "^each A, b: B)", first),
+            ("stream S = sequence(a: ", "^each all A, b: B)", first),
             ("stream S = sequence(a: ", "^each (A or B), b: C)", first),
         ];
         let one = one.map(|(start, steps, says)| (format!("{start}{steps}"), says));
@@ -608,6 +700,34 @@ fn the_word_is_refused_before_what_is_not_one_event() {
             let expected = (place, message.into(), hint.into());
             assert_eq!(refused(&vpl), expected, "{vpl}");
         }
+    }
+}
+
+/// On both sides of `all`, `each` is written twice, and `strict` is not. After it, `strict`
+/// says nothing of what comes before, and the first step may have it.
+#[test]
+fn a_word_after_all_is_refused_for_what_it_says_there() {
+    let sequence = "stream S = sequence(a: ";
+    for (marked, (message, hint)) in [
+        ("stream S = A as a -> each all ^each B", EACH.twice),
+        ("pattern P = A -> each all ^each B", EACH.twice),
+        (
+            "stream S = A as a -> strict all strict ^strict B",
+            STRICT.twice,
+        ),
+        ("pattern P = A -> strict ^strict all strict B", STRICT.twice),
+        ("stream S = all strict ^strict A as a -> B", STRICT.twice),
+        ("stream S = all ^each (A or B) as a -> B", EACH.first),
+        ("stream S = all ^strict (A or B) as a -> B", STRICT.group),
+        ("pattern P = all ^strict (A or B) -> C", STRICT.group),
+        ("stream S = ^strict all (A or B) as a -> B", STRICT.first),
+        (&format!("{sequence}all ^each A, b: B)"), EACH.first),
+        (&format!("{sequence}all ^strict A, b: B)"), STRICT.sequence),
+    ] {
+        let place = (1, marked.find('^').expect("a place") + 1);
+        let vpl = format!("{}\n", marked.replace('^', ""));
+        let expected = (place, message.into(), hint.into());
+        assert_eq!(refused(&vpl), expected, "{vpl}");
     }
 }
 
@@ -683,4 +803,18 @@ fn a_tree_keeps_the_word() {
         let back: Program = serde_json::from_value(written.clone()).expect("a tree");
         assert_eq!(back, program);
     }
+    // Three closures, each after its own words.
+    let program = read(
+        "stream S = all strict A as a -> strict all B as b -> all strict C as c\n    \
+         .within(5m)\n",
+    );
+    let written = serde_json::to_value(&program).expect("a tree");
+    let said = |text: &str| written.to_string().matches(text).count();
+    assert_eq!((said("\"strict\":true"), said("\"strict\"")), (1, 1));
+    assert_eq!(
+        (said("\"all_strict\":true"), said("\"all_strict\"")),
+        (2, 2)
+    );
+    let back: Program = serde_json::from_value(written.clone()).expect("a tree");
+    assert_eq!(back, program);
 }

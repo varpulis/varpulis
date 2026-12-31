@@ -403,7 +403,7 @@ stream Transfers = Login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, which can be of any type the pattern reads: there, the `within` passes on the slowest clock of all these types. The match also comes out with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
+Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, which can be of any type the pattern reads: there, the `within` passes on the slowest clock of all these types. With [`strict` after its `all`](#in-a-closure), the match also comes out at the first event that the closure does not take, and there too the `within` passes on the slowest clock of all these types. The match also comes out with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of these nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
@@ -464,8 +464,8 @@ A flood of logons on one host opens a run for each, and a pattern holds 10,000 o
 
 It is refused (E094) where it cannot keep the match that is meant:
 
-- on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: no event completes the matches, and each has a deadline of its own;
-- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, which keeps one run for them all: each A begins a match, with those that follow it, and the last to begin has the last A alone;
+- on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: time can complete the matches, each at its own deadline, where there is nothing to choose from;
+- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, where an A that a match holds begins no other: each A begins a match, with those that follow it, and the last to begin has the last A alone;
 - beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`, a `.window()` or a `.process()`: it would judge the match that began last alone. Write it in a stream that reads this one.
 
 ### Combining Modes
@@ -777,16 +777,16 @@ one, from 20 to 50, which two readings that follow each other never made. The
 three steps.
 
 - **What comes next is counted among the events that the pattern reads**: the types that it
-  names, in the run's own key. An event of another type, or of another key, passes unseen. To
-  have one end the match, name it in an absence: in `A -> NOT X -> strict B`, neither an X nor
-  anything else that the pattern names comes between. A B that the condition refuses ends the
-  match, whether the condition is written in the step or in
-  [a stream that only filters](#steps-that-name-streams).
+  names, those of its `.not()` too, in the run's own key. An event of another type, or of
+  another key, passes unseen. To have one end the match, name it in an absence: in
+  `A -> NOT X -> strict B`, neither an X nor anything else that the pattern names comes between.
+  A B that the condition refuses ends the match, whether the condition is written in the step or
+  in [a stream that only filters](#steps-that-name-streams).
 - **A key keeps matches apart, a condition does not.** `A as a -> strict B where user == a.user`
   ends at a B of another user. Write `.partition_by(user)`.
 - **An event that ends a run can open its own**: with `A -> strict B` and A1, A2, B1, the match
   is (A2, B1).
-- **It is said of one step.** The others take the next event that fits them.
+- **It is said of one step, or of one closure.** The others take the next event that fits them.
   [`.strict()`](#strict-strict-contiguity) says it of every step, of the events that a closure
   takes and of the operands of an `and` too.
 - **After an `and`**, it is the event right after the one that completes it. **After a
@@ -798,16 +798,68 @@ three steps.
   hidden from the run and is not the one that comes next. Write the word for events of one log,
   or of logs that keep the same pace.
 
-It is refused (E095, or by the parser) on the first event of a pattern, on the first step of an
-alternative, on an operand of an `and`, on an absence, a closure or a trend, in `.not()` and
-`sequence(…)`, beside `each`, and under `.strict()`, which says it already. It stands before one
-event, and once: `A -> strict (B or C)` is written as two patterns, `A -> NOT C -> strict B` and
-`A -> NOT B -> strict C`. An event type called `strict` is still one.
+#### In a closure
+
+`A -> all B` takes each B that fits, whatever comes between two of them, and `strict` on either
+side of its `all` says what must come without a gap:
+
+| Written | What must come without a gap |
+|---|---|
+| `A -> strict all B` | the A and the first B |
+| `A -> all strict B` | the Bs, one after the other; the first may come later |
+| `A -> strict all strict B` | the A and all the Bs |
+
+```vpl
+# How many hot readings a machine gave between its start and its stop
+stream Hot = Started as start
+    -> all strict Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+```
+
+A machine starts, gives the readings below, in degrees Celsius, and stops. Each writing put
+before `Reading` gives these `readings`:
+
+| Written | 40, 95, 96, 80, 97 | 95, 96, 80, 97 |
+|---|---|---|
+| `all` | 3 | 3 |
+| `all strict` | 2 | 2 |
+| `strict all` | no match | 3 |
+| `strict all strict` | no match | 2 |
+
+- **After `all strict`, an event can end the closure without ending the match.** Once a B is
+  taken, the first event that the closure does not take ends it: the run keeps its Bs, takes no
+  more, and waits for what the pattern asks next. That event is offered to the next step first:
+  `A -> all strict B -> C` gives its match at the next C, right after the Bs or later. An event
+  that an `and` only keeps waiting ends the closure too. In `A -> all strict B -> each C`, the
+  first C ends it: the run goes on past each C with the Bs that it has.
+- **At the end of a pattern**, `all strict B` gives a match at each B under `.each()`, the
+  default, as without the word. Under `.longest()` and `.subsets()` the closure gives its match
+  as soon as an event ends it, and otherwise when the `within` passes.
+- **Before an absence that ends the pattern**, `A -> all strict B -> NOT C`, a run whose
+  closure has ended waits for the deadline. As without the word, the deadline has passed once
+  both B and C have been read past it.
+- **With `strict C` after `all strict B`**, the C comes right after the last B taken, or the
+  match is over.
+
+Before a step or before `all`, `strict` is refused (E095, or by the parser) on the first event
+of a pattern, on the first step of an alternative, on an operand of an `and`, on an absence or a
+trend, in `.not()` and `sequence(…)`, beside `each`, and under `.strict()`, which says it
+already. After `all` it is refused under `.strict()`, beside `each` and on a trend, so
+`all strict B -> C` may open a pattern, where `strict all B -> C` may not. A pattern that ends
+with `all strict B` is refused (E045) when nothing could end the closure: no `within`, no
+condition on B, and no other type than B read. `strict` stands before one event, and once on
+each side of `all`: `A -> strict (B or C)` is written as two patterns,
+`A -> NOT C -> strict B` and `A -> NOT B -> strict C`. An event type called `strict` is still
+one.
 
 ### Kleene Plus (`all`)
 
 One or more occurrences of an event type. `all X` is the only closure: there is
-no postfix `X+` or `X*`.
+no postfix `X+` or `X*`. To ask for Bs in a row, write [`all strict B`](#in-a-closure).
 
 ```vpl
 # Named pattern syntax
@@ -1491,9 +1543,10 @@ the same events in time order:
 - An `and` that starts the pattern, where nothing stays, takes the first partner
   read, though it may be stamped before the run's own first event, and has no room
   for the next one.
-- Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
-  An event of the closure that lags behind others of its own type, read once the
-  run it belongs to is over, opens the next one, sooner than in time order.
+- Under `.stnm()`, a pattern that starts with a closure holds one run at a time,
+  and beside it, with `all strict`, those whose closure has ended. An event of the
+  closure that lags behind others of its own type, read once the run it belongs to
+  takes no more, opens the next one, sooner than in time order.
 
 Two runs are matches when their `within` passes:
 

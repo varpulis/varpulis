@@ -127,6 +127,10 @@ pub struct State {
     /// that it waits for comes after `strict` ([`SasePattern::Strict`]), or every step does
     /// ([`super::types::SelectionStrategy::StrictContiguous`]).
     pub(crate) strict: bool,
+    /// For a closure whose event is written after `strict` (`all strict B`): once it has its
+    /// first, an event that it does not take ends it, and the run goes on without it
+    /// ([`Nfa::after_closure`]).
+    pub(crate) unbroken: bool,
     /// What it asks of the events of the last closure, each of which waits for
     /// its own ([`Nfa::let_each_wait`]).
     pub(crate) asks: Asks,
@@ -452,6 +456,7 @@ impl State {
             excludes_next: false,
             each: false,
             strict: false,
+            unbroken: false,
             asks: Asks::Nothing,
             gives: None,
             hold_the_base: Box::default(),
@@ -515,7 +520,8 @@ pub struct Nfa {
     /// The closure whose events each wait for their own
     /// ([`Self::let_each_wait`]). `None` for a pattern that asks nothing of each.
     pub(crate) waited: Option<Box<Waited>>,
-    /// Whether a run waits for the next event at one state or more ([`State::strict`]).
+    /// Whether an event that no step takes can change a run: one that waits for the next event
+    /// at a state ([`State::strict`]), or in a closure ([`State::unbroken`]).
     pub(crate) strict: bool,
 }
 
@@ -816,8 +822,21 @@ impl Nfa {
         for at in 0..self.states.len() {
             let strict = is_strict(self, at);
             self.states[at].strict |= strict;
-            self.strict |= strict;
+            self.strict |= strict || self.states[at].unbroken;
         }
+    }
+
+    /// Where a run waits once `closure` is over and before the next step has taken an event:
+    /// at the negated step right after the closure, or else at the closure's exit.
+    pub(crate) fn after_closure(&self, closure: &State) -> Option<usize> {
+        let mut exits = closure.epsilon_transitions.iter();
+        let exit = *exits.find(|&&to| to != closure.id)?;
+        // An `or` right after the closure can start with an absence: the run is
+        // before all its alternatives.
+        Some(match self.states[exit].transitions[..] {
+            [next] if self.states[next].negation_info.is_some() => next,
+            _ => exit,
+        })
     }
 
     /// Whether `step` takes the event right after the one before it, or none
@@ -926,10 +945,12 @@ impl NfaCompiler {
                 info.ends_pattern = ends_pattern;
             }
         }
-        // The start waits for no event after another.
+        // The start waits for no event after another. Nothing is left to a run whose closure
+        // is over at the end of the pattern.
         let strict = std::mem::take(&mut self.strict);
         self.nfa.wait_for_the_next(|nfa, at| {
-            at != start && (nfa.steps_after(at).iter()).any(|step| strict.contains(step))
+            nfa.states[at].unbroken && nfa.states[at].is_final_kleene()
+                || at != start && (nfa.steps_after(at).iter()).any(|step| strict.contains(step))
         });
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
@@ -1176,7 +1197,9 @@ impl NfaCompiler {
 
             SasePattern::Strict(inner) => {
                 let frag = self.compile_pattern(inner, prevs);
-                if let (SasePattern::Event { .. }, [step]) = (&**inner, &frag.entries[..]) {
+                if let (SasePattern::Event { .. } | SasePattern::KleenePlus(_), [step]) =
+                    (&**inner, &frag.entries[..])
+                {
                     self.strict.push(*step);
                 }
                 frag
@@ -1207,11 +1230,16 @@ impl NfaCompiler {
     /// the end of the closure, the expression would be judged on its
     /// combinations instead, and `v > x.v * 1.0` would match otherwise than
     /// `v > x.v`.
+    ///
+    /// `strict` before that event is said of those that follow the first
+    /// ([`State::unbroken`]).
     fn mark_kleene(&mut self, state_id: usize) {
+        let unbroken = self.strict.contains(&state_id);
         self.strict.retain(|&step| step != state_id);
         if let Some(state) = self.nfa.states.get_mut(state_id) {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
+            state.unbroken = unbroken;
             if state.alias.is_none() {
                 let alias = format!("{UNNAMED_CLOSURE}{state_id}");
                 if let Some(condition) = &mut state.predicate {

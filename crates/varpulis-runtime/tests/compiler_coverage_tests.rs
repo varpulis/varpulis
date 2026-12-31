@@ -483,6 +483,7 @@ fn pattern_expr_single_event_via_seq() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -510,6 +511,7 @@ fn pattern_expr_seq_single_item() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -536,6 +538,7 @@ fn pattern_expr_seq_multiple_items() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -545,6 +548,7 @@ fn pattern_expr_seq_multiple_items() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "C".to_string(),
@@ -554,6 +558,7 @@ fn pattern_expr_seq_multiple_items() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -585,6 +590,7 @@ fn pattern_expr_with_within_duration() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let duration = Duration::from_secs(30);
@@ -611,6 +617,7 @@ fn pattern_expr_kleene_plus() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -634,6 +641,7 @@ fn pattern_expr_kleene_star() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -656,6 +664,7 @@ fn pattern_expr_kleene_optional() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -680,6 +689,7 @@ fn pattern_expr_seq_with_filter() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let pattern = compile_sase_pattern_expr(&expr, None).unwrap();
@@ -715,6 +725,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "Middle".to_string(),
@@ -724,6 +735,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "End".to_string(),
@@ -733,6 +745,7 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -755,6 +768,80 @@ fn pattern_expr_seq_mixed_kleene_and_plain() {
     }
 }
 
+/// `strict` before the `all` of a closure is said of its first event, and after it of those
+/// past that one, whether the closure is a step of a stream, its source or a step of a named
+/// pattern.
+#[test]
+fn strict_is_built_on_either_side_of_all() {
+    fn built(pattern: &SasePattern) -> String {
+        match pattern {
+            SasePattern::Event {
+                event_type, alias, ..
+            } => format!("{event_type} as {}", alias.as_deref().unwrap_or("none")),
+            SasePattern::KleenePlus(taken) => format!("all({})", built(taken)),
+            SasePattern::Strict(step) => format!("strict({})", built(step)),
+            SasePattern::Seq(steps) => {
+                let steps: Vec<String> = steps.iter().map(built).collect();
+                steps.join(" -> ")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    for (strict, all_strict, expected) in [
+        (false, false, "all(Tick as t)"),
+        (true, false, "strict(all(Tick as t))"),
+        (false, true, "all(strict(Tick as t))"),
+        (true, true, "strict(all(strict(Tick as t)))"),
+    ] {
+        let clause = FollowedByClause {
+            event_type: "Tick".to_string(),
+            filter: None,
+            alias: Some("t".to_string()),
+            match_all: true,
+            each: false,
+            strict,
+            all_strict,
+            monotonic: None,
+        };
+        let start = StreamSource::Ident("Start".to_string());
+        let pattern =
+            compile_to_sase_pattern_with_resolver(&start, &[clause], &[], None, &no_resolve);
+        let after_a_step = format!("Start as none -> {expected}");
+        assert_eq!(built(&pattern.unwrap()), after_a_step);
+
+        let item =
+            |event_type: &str, kleene: Option<KleeneOp>, words: (bool, bool)| SasePatternItem {
+                event_type: event_type.to_string(),
+                alias: kleene.is_some().then(|| "t".to_string()),
+                kleene,
+                filter: None,
+                monotonic: None,
+                each: false,
+                strict: words.0,
+                all_strict: words.1,
+            };
+        let steps = vec![
+            item("Start", None, (false, false)),
+            item("Tick", Some(KleeneOp::Plus), (strict, all_strict)),
+        ];
+        let pattern = compile_sase_pattern_expr(&SasePatternExpr::Seq(steps), None);
+        assert_eq!(built(&pattern.unwrap()), after_a_step);
+
+        // Nothing comes before the source of a stream.
+        if !strict {
+            let source = StreamSource::AllWithAlias {
+                name: "Tick".to_string(),
+                alias: Some("t".to_string()),
+                all_strict,
+            };
+            let pattern =
+                compile_to_sase_pattern_with_resolver(&source, &[], &[], None, &no_resolve);
+            assert_eq!(built(&pattern.unwrap()), expected);
+        }
+    }
+}
+
 // =============================================================================
 // 4. extract_event_types_from_pattern_expr tests
 // =============================================================================
@@ -770,6 +857,7 @@ fn extract_types_from_seq() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -779,6 +867,7 @@ fn extract_types_from_seq() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "C".to_string(),
@@ -788,6 +877,7 @@ fn extract_types_from_seq() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -806,6 +896,7 @@ fn extract_types_from_seq_deduplicates() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "A".to_string(),
@@ -815,6 +906,7 @@ fn extract_types_from_seq_deduplicates() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "B".to_string(),
@@ -824,6 +916,7 @@ fn extract_types_from_seq_deduplicates() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -841,6 +934,7 @@ fn extract_types_from_single_item_seq() {
         monotonic: None,
         each: false,
         strict: false,
+        all_strict: false,
     };
     let expr = SasePatternExpr::Seq(vec![item]);
     let types = extract_event_types_from_pattern_expr(&expr);
@@ -858,6 +952,7 @@ fn extract_types_dedup() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "X".to_string(),
@@ -867,6 +962,7 @@ fn extract_types_dedup() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -887,6 +983,7 @@ fn extract_types_strips_negation_prefix() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
         SasePatternItem {
             event_type: "!Logout".to_string(),
@@ -896,6 +993,7 @@ fn extract_types_strips_negation_prefix() {
             monotonic: None,
             each: false,
             strict: false,
+            all_strict: false,
         },
     ];
     let expr = SasePatternExpr::Seq(items);
@@ -950,6 +1048,7 @@ fn resolver_all_with_alias_source() {
     let source = StreamSource::AllWithAlias {
         name: "Tick".to_string(),
         alias: Some("ticks".to_string()),
+        all_strict: false,
     };
     let pattern =
         compile_to_sase_pattern_with_resolver(&source, &[], &[], None, &no_resolve).unwrap();
@@ -1027,6 +1126,7 @@ fn resolver_with_followed_by_clauses() {
             match_all: false,
             each: false,
             strict: false,
+            all_strict: false,
             monotonic: None,
         },
         FollowedByClause {
@@ -1036,6 +1136,7 @@ fn resolver_with_followed_by_clauses() {
             match_all: false,
             each: false,
             strict: false,
+            all_strict: false,
             monotonic: None,
         },
     ];
@@ -1113,6 +1214,7 @@ fn resolver_followed_by_match_all_creates_kleene_plus() {
         match_all: true,
         each: false,
         strict: false,
+        all_strict: false,
         monotonic: None,
     }];
     let pattern =
@@ -1218,6 +1320,7 @@ fn resolver_all_with_alias_derived_stream() {
     let source = StreamSource::AllWithAlias {
         name: "FastTicks".to_string(),
         alias: Some("ft".to_string()),
+        all_strict: false,
     };
     let pattern =
         compile_to_sase_pattern_with_resolver(&source, &[], &[], None, &resolver).unwrap();
@@ -1265,6 +1368,7 @@ fn resolver_followed_by_with_derived_stream_combines_predicates() {
         match_all: false,
         each: false,
         strict: false,
+        all_strict: false,
         monotonic: None,
     }];
 

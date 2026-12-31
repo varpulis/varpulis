@@ -38,6 +38,8 @@ use crate::engine::{self, Feeding};
 use crate::model::{Ev, Rec, Val, T0};
 use crate::rng::Rng;
 
+mod closures;
+
 /// A pattern without a `within`.
 const NO_END: i64 = 1 << 50;
 
@@ -77,11 +79,23 @@ struct Step {
     alias: String,
 }
 
+/// `strict all strict B as e1`.
+#[derive(Clone, Debug)]
+struct All {
+    /// The absence before it.
+    no: Option<Filter>,
+    /// `strict` before `all`, which is said of the first event.
+    first: bool,
+    /// `strict` after `all`, which is said of those that follow it.
+    next: bool,
+    takes: Filter,
+    alias: String,
+}
+
 #[derive(Clone, Debug)]
 enum Part {
     One(Step),
-    /// `all B as e1`.
-    All(Filter, String),
+    All(All),
     /// `((B -> strict C) or D)`, and the absence before it.
     Either(Option<Filter>, Vec<Vec<Step>>),
     /// `(B and C)`, and the absence before it.
@@ -216,6 +230,18 @@ impl Step {
     }
 }
 
+impl All {
+    fn of(takes: Filter, alias: String) -> Self {
+        Self {
+            no: None,
+            first: false,
+            next: false,
+            takes,
+            alias,
+        }
+    }
+}
+
 impl Part {
     fn text(&self) -> String {
         let not = |no: &Option<Filter>| match no {
@@ -224,7 +250,12 @@ impl Part {
         };
         match self {
             Self::One(step) => step.text(),
-            Self::All(takes, alias) => format!("all {} as {alias}", takes.text()),
+            Self::All(all) => {
+                let word = |strict| if strict { "strict " } else { "" };
+                let (first, next) = (word(all.first), word(all.next));
+                let (no, takes, alias) = (not(&all.no), all.takes.text(), &all.alias);
+                format!("{no}{first}all {next}{takes} as {alias}")
+            }
             Self::Either(no, alternatives) => {
                 let of = |steps: &Vec<Step>| {
                     let steps: Vec<String> = steps.iter().map(Step::text).collect();
@@ -251,7 +282,7 @@ impl Part {
     fn takes(&self) -> Vec<&Filter> {
         match self {
             Self::One(step) => vec![&step.takes],
-            Self::All(takes, _) => vec![takes],
+            Self::All(all) => vec![&all.takes],
             Self::Either(_, alternatives) => {
                 alternatives.iter().flatten().map(|s| &s.takes).collect()
             }
@@ -261,15 +292,17 @@ impl Part {
 
     fn absence(&self) -> Option<&Filter> {
         match self {
-            Self::One(Step { no, .. }) | Self::Either(no, _) | Self::Both(no, _) => no.as_ref(),
-            Self::All(..) => None,
+            Self::One(Step { no, .. })
+            | Self::All(All { no, .. })
+            | Self::Either(no, _)
+            | Self::Both(no, _) => no.as_ref(),
         }
     }
 
     fn aliases(&self) -> Vec<&String> {
         match self {
             Self::One(step) => vec![&step.alias],
-            Self::All(_, alias) => vec![alias],
+            Self::All(all) => vec![&all.alias],
             Self::Either(_, alternatives) => {
                 alternatives.iter().flatten().map(|s| &s.alias).collect()
             }
@@ -301,11 +334,16 @@ impl Case {
         parts.chain(&self.last).chain(&self.not).collect()
     }
 
-    fn closure(&self) -> Option<(&Filter, &String)> {
-        self.parts.iter().find_map(|part| match part {
-            Part::All(takes, alias) => Some((takes, alias)),
+    fn closures(&self) -> impl DoubleEndedIterator<Item = &All> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::All(all) => Some(all),
             _ => None,
         })
+    }
+
+    /// The last one, whose events give a match each: one before it is over by then, and whole.
+    fn closure(&self) -> Option<&All> {
+        self.closures().next_back()
     }
 
     /// A closure ends the pattern.
@@ -321,7 +359,7 @@ impl Case {
     /// Something after the closure is asked of each of its events.
     fn asks_each(&self) -> bool {
         let reads = |alias: &String| self.filters().iter().any(|filter| filter.reads(alias));
-        self.closure().is_some_and(|(_, alias)| reads(alias))
+        self.closure().is_some_and(|all| reads(&all.alias))
     }
 
     fn vpl(&self) -> String {
@@ -379,7 +417,7 @@ impl Case {
         for part in &self.parts {
             // Nothing is 0: the aliases of an alternative that the match did not take.
             fields.extend(part.aliases().iter().map(|a| format!("{a}: {a}.n ?? 0")));
-            if let Part::All(_, alias) = part {
+            if let Part::All(All { alias, .. }) = part {
                 fields.push(format!("of_{alias}: count({alias})"));
                 fields.push(format!("in_{alias}: sum({alias}.p)"));
             }
@@ -457,21 +495,32 @@ impl Case {
         }
     }
 
+    /// The closure that `run` is in, while it takes events.
+    fn open(&self, run: &Run) -> Option<&All> {
+        match run.at.checked_sub(1).map(|i| &self.parts[i]) {
+            Some(Part::All(all)) if run.grows => Some(all),
+            _ => None,
+        }
+    }
+
     /// The closure that `run` is in takes `event`, where it fits it.
     fn grows(&self, run: &mut Run, event: usize) -> bool {
-        let before = run.at.checked_sub(1).map(|i| &self.parts[i]);
-        let Some(Part::All(takes, alias)) = before.filter(|_| run.grows) else {
+        let Some(all) = self.open(run) else {
             return false;
         };
-        if !self.fits(takes, event, &run.took) {
+        if !self.fits(&all.takes, event, &run.took) {
             return false;
         }
         run.held |= 1 << event;
-        if self.emission != Emission::Each || self.ends_open() {
+        let mut way = run.took.clone();
+        way.insert(all.alias.clone(), (event, run.held));
+        let the_last = self.closure().is_some_and(|last| last.alias == all.alias);
+        if self.emission != Emission::Each || self.ends_open() || !the_last {
             run.ways.clear();
         }
-        let mut way = run.took.clone();
-        way.insert(alias.clone(), (event, run.held));
+        if !the_last {
+            run.took = way.clone();
+        }
         run.ways.push(way);
         run.latest = self.ts(event);
         true
@@ -484,10 +533,10 @@ impl Case {
         if ts > run.from + self.within {
             return true;
         }
-        let asked = self.closure().filter(|(takes, alias)| {
-            no.reads(alias) && !matches!(takes.pred, Pred::Same(_)) //
+        let asked = self.closure().filter(|all| {
+            no.reads(&all.alias) && !matches!(all.takes.pred, Pred::Same(_)) //
         });
-        let Some((_, alias)) = asked else {
+        let Some(All { alias, .. }) = asked else {
             let way = run.ways.last().unwrap_or(&run.took);
             return ts < run.watched || !self.fits(no, event, way);
         };
@@ -525,12 +574,14 @@ impl Case {
         }
         let hidden = ts < run.latest;
         let seen = !hidden && in_time;
+        // A run in a closure none of whose events waits any more has nothing to go on with.
+        let waits = !run.ways.is_empty();
         let mut out = Vec::new();
         let mut stays = Some(run.clone());
         // Whether the run is held to the next event, and where it is if it goes on.
         let (mut strict, mut place) = (self.strict, Place::Here);
         let mut taken = false;
-        let mut no = None;
+        let no;
         let step = match (self.parts.get(run.at), run.inside) {
             (Some(Part::One(step)), _) => Some(step),
             (Some(Part::Either(_, of)), Some((a, step))) => Some(&of[a][step]),
@@ -564,7 +615,8 @@ impl Case {
             }
             Some(Part::Either(before, of)) => {
                 no = before.as_ref();
-                let starts = |a: &usize| seen && self.fits(&of[*a][0].takes, event, &run.took);
+                let starts =
+                    |a: &usize| seen && waits && self.fits(&of[*a][0].takes, event, &run.took);
                 let (starts, open): (Vec<usize>, Vec<usize>) =
                     run.open.iter().partition(|a| starts(a));
                 for (i, &a) in starts.iter().enumerate() {
@@ -586,7 +638,7 @@ impl Case {
             Some(Part::Both(before, two)) => {
                 no = before.as_ref().filter(|_| run.has == [false; 2]);
                 let fits = |i: &usize| {
-                    seen && !run.has[*i] && self.fits(&two[*i].0, event, &run.took)
+                    seen && waits && !run.has[*i] && self.fits(&two[*i].0, event, &run.took)
                     //
                 };
                 if let Some(i) = (0..2).find(fits) {
@@ -595,10 +647,12 @@ impl Case {
                     return (out, true);
                 }
             }
-            Some(Part::All(takes, _)) => {
-                if seen && self.fits(takes, event, &run.took) {
+            Some(Part::All(all)) => {
+                if seen && self.fits(&all.takes, event, &run.took) {
                     return (self.enters(run, event), true);
                 }
+                strict |= all.first;
+                no = all.no.as_ref();
             }
             _ => no = self.last.as_ref(),
         }
@@ -611,10 +665,13 @@ impl Case {
         let grew = stays
             .as_mut()
             .is_some_and(|run| seen && self.grows(run, event));
-        if strict && seen && !grew {
-            // At the end of the pattern the closure alone is over.
-            let holds = stays.take().filter(|_| run.at == self.parts.len());
-            if self.last.is_some() {
+        let ended = self.open(run).is_some_and(|all| all.next);
+        if (strict || ended) && seen && !grew {
+            // The closure alone is over, but where a step is held to the word.
+            let at_the_end = run.at == self.parts.len();
+            let holds = stays.take().filter(|_| at_the_end || !strict);
+            if self.last.is_some() || !at_the_end {
+                let holds = holds.filter(|run| !run.ways.is_empty());
                 stays = holds.map(|run| Run {
                     grows: false,
                     ..run
@@ -670,7 +727,8 @@ impl Case {
             through: None,
             completes: false,
         };
-        let gives = self.ends_open() && self.emission == Emission::Each;
+        let at_the_end = on.at == self.parts.len() && self.last.is_none();
+        let gives = at_the_end && self.emission == Emission::Each;
         let gives = gives.then(|| then(Place::Gives));
         gives.into_iter().chain([then(Place::Here)]).collect()
     }
@@ -699,7 +757,17 @@ impl Case {
                 let on = self.goes_on(&empty, empty.ways.clone(), &step.alias, event);
                 vec![self.then(&empty, 0, on, Place::Made)]
             }
-            Part::All(takes, _) if fits(takes) => self.enters(&empty, event),
+            Part::All(all) if fits(&all.takes) => {
+                // As every start, after the copies that the event makes.
+                let place = |then: Then| match then.place {
+                    Place::Here => Then {
+                        place: Place::Made,
+                        ..then
+                    },
+                    _ => then,
+                };
+                self.enters(&empty, event).into_iter().map(place).collect()
+            }
             Part::Either(_, of) => {
                 let mut out = Vec::new();
                 for (a, steps) in of.iter().enumerate().filter(|(_, s)| fits(&s[0].takes)) {
@@ -731,30 +799,47 @@ impl Case {
     }
 
     /// The time that says, once `event` is read, whether `run` is past its `within`: that of
-    /// the event, or for a run that its deadline completes the latest time read of each type
-    /// that can still cancel it or extend it.
+    /// the event, or for a run that its deadline completes the pattern's one clock, the latest
+    /// time read of each type that can cancel or extend such a run: the type of a closure that
+    /// an absence follows, whether the run's has ended or not, and any of the pattern's for a
+    /// closure held to the word at the end of the pattern.
     fn clock(&self, run: &Run, event: usize) -> i64 {
         if run.at < self.parts.len() || !self.at_the_deadline() {
             return self.ts(event);
         }
-        let closure = self.closure().filter(|_| run.grows).map(|(takes, _)| takes);
-        let types = self.last.iter().chain(&self.not).chain(closure);
+        let closure = match self.parts.last() {
+            Some(Part::All(all)) => Some(all),
+            _ => None,
+        };
+        let held = closure.is_some_and(|all| all.next || self.strict);
+        let types: Vec<&Filter> = if held && self.ends_open() {
+            self.filters()
+        } else {
+            let closure = closure.map(|all| &all.takes);
+            self.last.iter().chain(&self.not).chain(closure).collect()
+        };
         let read = |ty: &str| {
             let of = self.events[..=event].iter().filter(|ev| ev.ty == ty);
             of.map(|ev| ev.ts).max().unwrap_or(i64::MIN)
         };
         types
+            .iter()
             .map(|filter| read(filter.ty))
             .min()
             .unwrap_or(i64::MIN)
     }
 
+    /// Whether a word says something of `run`: at a step, at a closure, or in one, which it may
+    /// have ended.
     fn waits_strictly(&self, run: &Run) -> bool {
-        match (self.parts.get(run.at), run.inside) {
+        let before = run.at.checked_sub(1).map(|i| &self.parts[i]);
+        let at = match (self.parts.get(run.at), run.inside) {
             (Some(Part::One(step)), _) => step.word == Word::Strict,
             (Some(Part::Either(_, of)), Some((a, step))) => of[a][step].word == Word::Strict,
+            (Some(Part::All(all)), _) => all.first,
             _ => false,
-        }
+        };
+        at || matches!(before, Some(Part::All(all)) if all.next)
     }
 
     fn play(&self) -> Played {
@@ -836,22 +921,22 @@ impl Case {
     /// The matches of a run that is complete.
     fn gives(&self, run: &Run, by: Option<usize>, time: Option<i64>, matches: &mut Vec<Match>) {
         for way in &run.ways {
-            let subsets = self
-                .closure()
-                .filter(|_| self.emission == Emission::Subsets);
-            let Some((_, alias)) = subsets else {
-                let took = way.clone();
-                matches.push(Match { by, time, took });
-                continue;
-            };
-            let all = way[alias].1;
-            let mut of = all;
-            while of != 0 {
-                let mut took = way.clone();
-                took.insert(alias.clone(), (63 - of.leading_zeros() as usize, of));
-                matches.push(Match { by, time, took });
-                of = (of - 1) & all;
+            let mut given = vec![way.clone()];
+            let subsets = self.closures();
+            for All { alias, .. } in subsets.filter(|_| self.emission == Emission::Subsets) {
+                let all = way[alias].1;
+                let mut of = all;
+                let whole = std::mem::take(&mut given);
+                while of != 0 {
+                    let last = 63 - of.leading_zeros() as usize;
+                    given.extend(whole.iter().cloned().map(|mut took| {
+                        took.insert(alias.clone(), (last, of));
+                        took
+                    }));
+                    of = (of - 1) & all;
+                }
             }
+            matches.extend(given.into_iter().map(|took| Match { by, time, took }));
         }
     }
 
@@ -878,9 +963,10 @@ impl Case {
     }
 
     /// Whether the page gives a time to every match: not to that of a closure which an event
-    /// ends before its `within`, under `.strict()`.
+    /// ends before its `within`, by its word or under `.strict()`.
     fn has_times(&self) -> bool {
-        !(self.strict && self.ends_open() && self.emission != Emission::Each)
+        let ends = self.strict || self.closure().is_some_and(|all| all.next);
+        !(ends && self.ends_open() && self.emission != Emission::Each)
     }
 
     /// With the words `of` taken away.
@@ -910,7 +996,7 @@ impl Case {
                     let reads = |alias: &String| step.takes.reads(alias);
                     forms.extend(step.no.is_some().then_some("after an absence"));
                     forms.insert(match before {
-                        Some(Part::All(_, alias)) if reads(alias) => "after a closure it reads",
+                        Some(Part::All(all)) if reads(&all.alias) => "after a closure it reads",
                         Some(Part::All(..)) => "after a closure",
                         Some(Part::Both(..)) => "after an `and`",
                         Some(Part::Either(..)) => "after an `or`",
@@ -944,7 +1030,13 @@ impl Case {
             Part::Both(..) => Some("an `and` first"),
         };
         forms.extend(first);
-        for (form, holds) in [
+        forms.extend(self.settings());
+        forms
+    }
+
+    /// The names of what goes with the steps.
+    fn settings(&self) -> impl Iterator<Item = &'static str> {
+        let with = [
             (".strict()", self.strict),
             ("an absence at the end", self.last.is_some()),
             (".not()", self.not.is_some()),
@@ -964,10 +1056,9 @@ impl Case {
                 "a step on a stream",
                 self.filters().iter().any(|filter| filter.stream),
             ),
-        ] {
-            forms.extend(holds.then_some(form));
-        }
-        forms
+        ];
+        with.into_iter()
+            .filter_map(|(form, holds)| holds.then_some(form))
     }
 }
 
@@ -1004,8 +1095,36 @@ fn filter(rng: &mut Rng, types: &[&'static str], read: &[String]) -> Filter {
     Filter { ty, pred, stream }
 }
 
+/// The alternatives of an `or`, each of one step to three.
+fn either(
+    rng: &mut Rng,
+    types: &[&'static str],
+    read: &[String],
+    alias: &mut dyn FnMut() -> String,
+) -> Vec<Vec<Step>> {
+    let alternatives = rng.range(2, 3);
+    let of = |_| {
+        let mut own = read.to_vec();
+        let count = [1, 2, 2, 3][rng.below(4)];
+        let step = |_| {
+            let takes = filter(rng, types, &own);
+            let (no, word, alias) = (None, Word::Nothing, alias());
+            own.push(alias.clone());
+            Step {
+                no,
+                word,
+                takes,
+                alias,
+            }
+        };
+        (0..count).map(step).collect()
+    };
+    (0..alternatives).map(of).collect()
+}
+
+const FORBIDDEN: [&str; 5] = ["X", "X", "X", "B", "C"];
+
 fn gen(rng: &mut Rng) -> Case {
-    const FORBIDDEN: [&str; 5] = ["X", "X", "X", "B", "C"];
     let strict = rng.chance(12);
     let stnm = !strict && rng.chance(15);
     let steps: &[&'static str] = if stnm {
@@ -1023,32 +1142,12 @@ fn gen(rng: &mut Rng) -> Case {
         names += 1;
         format!("e{}", names - 1)
     };
-    let either = |rng: &mut Rng, read: &[String], alias: &mut dyn FnMut() -> String| {
-        let alternatives = rng.range(2, 3);
-        let of = |_| {
-            let mut own = read.to_vec();
-            let count = [1, 2, 2, 3][rng.below(4)];
-            let step = |_| {
-                let takes = filter(rng, steps, &own);
-                let (no, word, alias) = (None, Word::Nothing, alias());
-                own.push(alias.clone());
-                Step {
-                    no,
-                    word,
-                    takes,
-                    alias,
-                }
-            };
-            (0..count).map(step).collect()
-        };
-        (0..alternatives).map(of).collect::<Vec<Vec<Step>>>()
-    };
     // The aliases that a condition can read, but that of the closure.
     let mut read: Vec<String> = Vec::new();
     let mut closure: Option<String> = None;
     let mut parts = Vec::new();
     match rng.below(20) {
-        0 | 1 => parts.push(Part::Either(None, either(rng, &[], &mut alias))),
+        0 | 1 => parts.push(Part::Either(None, either(rng, steps, &[], &mut alias))),
         2 | 3 => {
             let mut operand = || (filter(rng, &["A", "B"], &[]), alias());
             let two = [operand(), operand()];
@@ -1057,7 +1156,7 @@ fn gen(rng: &mut Rng) -> Case {
         }
         4 | 5 => {
             let name = alias();
-            parts.push(Part::All(filter(rng, &["A"], &[]), name.clone()));
+            parts.push(Part::All(All::of(filter(rng, &["A"], &[]), name.clone())));
             closure = Some(name);
         }
         _ => {
@@ -1080,12 +1179,12 @@ fn gen(rng: &mut Rng) -> Case {
         match kind {
             0..=3 if closure.is_none() => {
                 let name = alias();
-                parts.push(Part::All(filter(rng, steps, &read), name.clone()));
+                parts.push(Part::All(All::of(filter(rng, steps, &read), name.clone())));
                 closure = Some(name);
             }
             4..=6 => {
                 let no = no(rng, &read);
-                parts.push(Part::Either(no, either(rng, &read, &mut alias)));
+                parts.push(Part::Either(no, either(rng, steps, &read, &mut alias)));
             }
             7 | 8 => {
                 let no = no(rng, &read);
@@ -1207,6 +1306,13 @@ fn events(rng: &mut Rng, case: &mut Case) {
             };
             match part {
                 Part::Both(..) if rng.chance(50) => of.reverse(),
+                Part::All(all) if all.first || all.next => {
+                    of.extend((0..rng.range(0, 2)).map(|_| all.takes.ty));
+                    if rng.chance(35) {
+                        // Now and then an event that ends it, and one more that fits it.
+                        of.extend([*rng.pick(&types), all.takes.ty]);
+                    }
+                }
                 Part::All(..) if rng.chance(50) => of.push(of[0]),
                 _ => {}
             }
@@ -1349,8 +1455,9 @@ fn differs(case: &Case) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The steps that `text` writes, `A strict:B`: `X!B` is `NOT X -> B`, `*B` is `all B`, `(A&B)` is
-/// `(A and B)` and `(B>strict:C|D)` is `((B -> strict C) or D)`. The aliases are `e0` on.
+/// The steps that `text` writes, `A strict:B`: `X!B` is `NOT X -> B`, `*B` is `all B` and
+/// `strict:*strict:B` is `strict all strict B`, `(A&B)` is `(A and B)` and `(B>strict:C|D)` is
+/// `((B -> strict C) or D)`. The aliases are `e0` on.
 fn written(text: &str) -> Vec<Part> {
     let types = ["A", "B", "C", "D", "X"];
     let of = |ty: &str| Filter {
@@ -1382,8 +1489,18 @@ fn written(text: &str) -> Vec<Part> {
     };
     let part = |text: &str| {
         let inner = text.trim_start_matches('(').trim_end_matches(')');
-        if let Some(ty) = text.strip_prefix('*') {
-            Part::All(of(ty), step(ty).alias)
+        if let Some((before, after)) = text.split_once('*') {
+            let absence = before.split_once('!');
+            let (takes, next) = match after.strip_prefix("strict:") {
+                Some(ty) => (ty, true),
+                None => (after, false),
+            };
+            Part::All(All {
+                no: absence.map(|(no, _)| of(no)),
+                first: before.ends_with("strict:"),
+                next,
+                ..All::of(of(takes), step(takes).alias)
+            })
         } else if let Some((one, two)) = inner.split_once('&') {
             let mut operand = |ty: &str| (of(ty), step(ty).alias);
             Part::Both(None, [operand(one), operand(two)])
@@ -1400,8 +1517,15 @@ fn written(text: &str) -> Vec<Part> {
 /// What the rule says, by hand: the steps, what goes with them, the events as they are read and
 /// the matches. An event is its type, of a second key where it is written small, and its second:
 /// where there is none, one after the event before. A match is the places of its events, those of
-/// the aliases in their order, 0 for none.
-fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
+/// the aliases in their order, `2+3` for a closure of two and 0 for none.
+type Row = (
+    &'static str,
+    fn(&mut Case),
+    &'static str,
+    &'static [&'static str],
+);
+
+fn by_hand() -> Vec<Row> {
     type Set = fn(&mut Case);
     let plain: Set = |_| {};
     let strict: Set = |case| case.strict = true;
@@ -1413,7 +1537,7 @@ fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
     let one_run: Set = |case| case.max_runs = Some(1);
     let then_no_x: Set = |case| case.last = Some(written("X")[0].takes()[0].clone());
     let not_x: Set = |case| case.not = Some(written("X")[0].takes()[0].clone());
-    let rows: [(&str, Set, &str, &[&str]); 48] = [
+    vec![
         ("A strict:B", plain, "AB", &["1 2"]),
         // A type that the pattern does not name is not read.
         ("A strict:B", plain, "ADB", &["1 3"]),
@@ -1449,17 +1573,17 @@ fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
         // Right after the last event of the closure, which the word does not hold.
         ("A *B strict:C", plain, "ACBC", &["1 3 4"]),
         ("A *B C", strict, "ACBC", &[]),
-        ("A *B strict:C", plain, "ABBC", &["1 2 4", "1 3 4"]),
-        ("A *B strict:C", longest, "ABBC", &["1 3 4"]),
+        ("A *B strict:C", plain, "ABBC", &["1 2 4", "1 2+3 4"]),
+        ("A *B strict:C", longest, "ABBC", &["1 2+3 4"]),
         (
             "A *B strict:C",
             subsets,
             "ABBC",
-            &["1 3 4", "1 3 4", "1 2 4"],
+            &["1 2+3 4", "1 3 4", "1 2 4"],
         ),
         ("A *B strict:C", plain, "ABABC", &["3 4 5"]),
         ("A *B strict:B", plain, "ABBB", &["1 2 3"]),
-        ("*A strict:B", plain, "AAB", &["1 3", "2 3", "2 3"]),
+        ("*A strict:B", plain, "AAB", &["1 3", "1+2 3", "2 3"]),
         // The copy is held to the word, and the run that stays is not.
         ("A each:B strict:C", plain, "ABBCC", &["1 3 4"]),
         ("A each:B strict:C", plain, "ABCBC", &["1 2 3", "1 4 5"]),
@@ -1479,71 +1603,89 @@ fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
         ("A strict:A", stnm, "AAAA", &["1 2", "3 4"]),
         // The place of a run that has ended is free.
         ("A strict:B", one_run, "AAB", &["2 3"]),
-    ];
-    let case = |(steps, set, read, expected): (&'static str, Set, &str, &[&'static str])| {
-        let mut events: Vec<Ev> = Vec::new();
-        for (at, ty) in read.char_indices().filter(|(_, c)| c.is_ascii_alphabetic()) {
-            let digits = read[at + 1..].split(|c: char| !c.is_ascii_digit()).next();
-            let after = events.last().map_or(T0, |before| before.ts + 1000);
-            let ts = digits
-                .and_then(|d| d.parse::<i64>().ok())
-                .map_or(after, |s| T0 + 1000 * s);
-            let n = events.len() as i64;
-            let key = if ty.is_ascii_lowercase() { "v" } else { "u" };
-            let fields = BTreeMap::from([
-                ("n".to_string(), Val::Int(n + 1)),
-                ("p".to_string(), Val::Int(1 << n)),
-                ("x".to_string(), Val::Int(0)),
-                ("k".to_string(), Val::Str(key.to_string())),
-            ]);
-            let ty = ty.to_ascii_uppercase().to_string();
-            events.push(Ev { ty, ts, fields });
-        }
-        let mut case = Case {
-            parts: written(steps),
-            last: None,
-            not: None,
-            emission: Emission::Each,
-            latest: false,
-            stnm: false,
-            strict: false,
-            keyed: false,
-            inline: false,
-            within: 12_500,
-            watermark: None,
-            max_runs: None,
-            restarts: [events.len() / 2, events.len() - 2],
-            lagging: events.windows(2).any(|two| two[0].ts > two[1].ts),
-            events,
-        };
-        set(&mut case);
-        (steps, case, expected.to_vec())
-    };
-    rows.into_iter().map(case).collect()
+    ]
 }
 
-#[test]
-fn the_model_gives_what_the_rule_says() {
-    for (steps, case, expected) in by_hand() {
+/// The case of a row.
+fn case((steps, set, read, _): Row) -> Case {
+    let mut events: Vec<Ev> = Vec::new();
+    for (at, ty) in read.char_indices().filter(|(_, c)| c.is_ascii_alphabetic()) {
+        let digits = read[at + 1..].split(|c: char| !c.is_ascii_digit()).next();
+        let after = events.last().map_or(T0, |before| before.ts + 1000);
+        let ts = digits
+            .and_then(|d| d.parse::<i64>().ok())
+            .map_or(after, |s| T0 + 1000 * s);
+        let n = events.len() as i64;
+        let key = if ty.is_ascii_lowercase() { "v" } else { "u" };
+        let fields = BTreeMap::from([
+            ("n".to_string(), Val::Int(n + 1)),
+            ("p".to_string(), Val::Int(1 << n)),
+            ("x".to_string(), Val::Int(0)),
+            ("k".to_string(), Val::Str(key.to_string())),
+        ]);
+        let ty = ty.to_ascii_uppercase().to_string();
+        events.push(Ev { ty, ts, fields });
+    }
+    let mut case = Case {
+        parts: written(steps),
+        last: None,
+        not: None,
+        emission: Emission::Each,
+        latest: false,
+        stnm: false,
+        strict: false,
+        keyed: false,
+        inline: false,
+        within: 12_500,
+        watermark: None,
+        max_runs: None,
+        restarts: [events.len() / 2, events.len() - 2],
+        lagging: events.windows(2).any(|two| two[0].ts > two[1].ts),
+        events,
+    };
+    set(&mut case);
+    case
+}
+
+fn the_model_gives(rows: Vec<Row>) {
+    for row in rows {
+        let ((steps, _, read, expected), case) = (row, case(row));
+        let of = |(at, held): &(usize, u64)| match held {
+            0 => (at + 1).to_string(),
+            _ => {
+                let held = (0..64).filter(|e| held & (1 << e) != 0);
+                let places: Vec<String> = held.map(|e| (e + 1).to_string()).collect();
+                places.join("+")
+            }
+        };
         let places = |found: &Match| {
             let aliases = case.parts.iter().flat_map(Part::aliases);
-            let of = |alias: &String| found.took.get(alias).map_or(0, |(at, _)| at + 1);
-            let places: Vec<String> = aliases.map(|alias| of(alias).to_string()).collect();
-            places.join(" ")
+            let of = |alias: &String| found.took.get(alias).map_or("0".to_string(), of);
+            aliases.map(of).collect::<Vec<String>>().join(" ")
         };
         let given: Vec<String> = case.play().matches.iter().map(places).collect();
-        let read: String = case.events.iter().map(|ev| ev.ty.as_str()).collect();
         assert_eq!(given, expected, "{steps}: {read}\n{}", case.vpl());
     }
 }
 
+fn the_engine_gives(rows: Vec<Row>) {
+    let differ = |row: Row| {
+        let case = case(row);
+        let (steps, vpl, events) = (row.0, case.vpl(), evt_text(&case.events));
+        differs(&case).map(|why| format!("{steps}\n{vpl}{events}{why}"))
+    };
+    let wrong: Vec<String> = rows.into_iter().filter_map(differ).collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_model_gives_what_the_rule_says() {
+    the_model_gives(by_hand());
+}
+
 #[test]
 fn the_engine_gives_what_the_rule_says() {
-    let differ = |(steps, case, _): (&str, Case, Vec<&str>)| {
-        differs(&case).map(|why| format!("{steps}\n{}{}{why}", case.vpl(), evt_text(&case.events)))
-    };
-    let wrong: Vec<String> = by_hand().into_iter().filter_map(differ).collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    the_engine_gives(by_hand());
 }
 
 /// Patterns with the word in each place where it can stand, beside `each`, or under `.strict()`,
@@ -1551,8 +1693,19 @@ fn the_engine_gives_what_the_rule_says() {
 /// whole, restarted twice and in batches.
 #[test]
 fn a_step_after_strict_takes_the_very_next_event_or_the_run_is_over() {
+    let without = |case: &Case| case.without(Word::Strict);
+    play_all(61_500, gen, without, Case::forms);
+}
+
+/// The cases of `gen` from the seed `first`, `without` the words to say where they decide.
+fn play_all(
+    first: u64,
+    gen: fn(&mut Rng) -> Case,
+    without: fn(&Case) -> Case,
+    forms: fn(&Case) -> BTreeSet<&'static str>,
+) {
     let total = crate::cases();
-    let first = std::env::var("VARPULIS_SILENT_SEED").map_or(61_500, |_| crate::first_seed(0));
+    let first = std::env::var("VARPULIS_SILENT_SEED").map_or(first, |_| crate::first_seed(0));
     let mut wrong = Vec::new();
     // Of each form, its cases, those with a match, those that differ, and those where the word
     // decides.
@@ -1565,11 +1718,11 @@ fn a_step_after_strict_takes_the_very_next_event_or_the_run_is_over() {
             matches.iter().map(|found| case.shown(found)).collect()
         };
         let want = shown(&case);
-        let decides = shown(&case.without(Word::Strict)) != want;
+        let decides = shown(&without(&case)) != want;
         matched += u64::from(!want.is_empty());
         let why = differs(&case);
         differ.extend(why.is_some().then_some(seed));
-        for form in case.forms() {
+        for form in forms(&case) {
             let of = by.entry(form).or_default();
             of[0] += 1;
             of[1] += u64::from(!want.is_empty());

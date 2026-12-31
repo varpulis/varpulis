@@ -293,7 +293,7 @@ fn stream_steps<'a>(
             filter,
             alias,
         } if has_arrow => steps.push(step(name, alias.as_deref(), false, Some(filter))),
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias { name, alias, .. } => {
             steps.push(step(name, alias.as_deref(), true, None));
         }
         StreamSource::Sequence(decl) => {
@@ -706,7 +706,7 @@ pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTree
             names.extend([name.as_str(), alias]);
         }
         StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-        | StreamSource::AllWithAlias { name, alias } => {
+        | StreamSource::AllWithAlias { name, alias, .. } => {
             names.insert(name);
             names.extend(alias.as_deref());
         }

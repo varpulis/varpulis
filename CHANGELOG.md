@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match is over. The other steps take the next event that fits them. An event type called
   `strict` is still one.
   [The Very Next Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#the-very-next-event-strict).
+- `strict` on either side of a closure's `all`: in `A -> strict all B` the first
+  B comes right after the A, in `A -> all strict B` each next B comes right
+  after the one before it, and `strict all strict` says both. After `all
+  strict`, the first event that the closure does not take ends the closure, not
+  the match. [In a closure](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#in-a-closure).
 - A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to

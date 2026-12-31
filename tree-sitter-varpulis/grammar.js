@@ -253,6 +253,7 @@ module.exports = grammar({
 
         all_source: $ => seq(
             'all',
+            optional('strict'),
             field('name', $.identifier),
             optional(seq('as', field('alias', $.identifier))),
         ),
@@ -370,7 +371,11 @@ module.exports = grammar({
 
         followed_by_operation: $ => prec.right(seq(
             '->',
-            optional(choice('all', 'each', 'strict')),
+            optional(choice(
+                'each',
+                'strict',
+                seq(optional('strict'), 'all', optional('strict')),
+            )),
             field('event_type', $.identifier),
             optional(seq('where', field('filter', $._expression))),
             optional(seq('as', field('alias', $.identifier))),

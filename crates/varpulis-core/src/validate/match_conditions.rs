@@ -132,7 +132,8 @@ struct Step<'p> {
     beside: Beside,
     /// Whether its event may come after the one that starts the run.
     waited_for: bool,
-    /// Whether `strict` stands before it.
+    /// Whether each event that it takes comes right after the one before it: `strict`
+    /// stands before it, and after the `all` of a closure too.
     strict: bool,
 }
 
@@ -362,7 +363,7 @@ impl<'p> Pattern<'p> {
                         rank: steps.len(),
                         beside: Rc::from([]),
                         waited_for: true,
-                        strict: clause.strict,
+                        strict: clause.strict && (closure.is_none() || clause.all_strict),
                     });
                 }
             }
@@ -652,7 +653,7 @@ impl<'p> Pattern<'p> {
             _ => !closure,
         };
         // Under `.strict()`, and at a step after `strict`, a run takes the next
-        // event or ends, but where a closure takes what the step refuses.
+        // event or ends, but where a closure before takes what the step refuses.
         let mut before = self.steps[..at].iter();
         let strict = step.strict || self.selection == Some(SelectionMode::Strict);
         let passes_over = !strict || before.any(|step| step.takes.is_a_closure());
@@ -1245,7 +1246,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
             filter,
             alias,
         } => (name.as_str(), Some(filter), alias.as_ref(), Takes::One),
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias { name, alias, .. } => {
             (name.as_str(), None, alias.as_ref(), Takes::Several)
         }
         // It starts no sequence.
@@ -1291,7 +1292,7 @@ fn of_a_pattern<'p>(
                     rank: group.map_or(steps.len(), |(_, rank)| rank),
                     beside: Rc::from([]),
                     waited_for: after || at > 0,
-                    strict: item.strict,
+                    strict: item.strict && (closure.is_none() || item.all_strict),
                 });
             }
             return;
