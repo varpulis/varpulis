@@ -150,6 +150,16 @@ pub(crate) struct NoMoreLate {
     pub(crate) held: u32,
 }
 
+impl NoMoreLate {
+    /// How many of them are not over yet: too many wait on past their deadline.
+    pub(crate) const fn too_many(&self) -> usize {
+        match self.which {
+            Which::Over(_) => 0,
+            Which::Due(_) => self.held as usize,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Which {
     /// Those over at this time.

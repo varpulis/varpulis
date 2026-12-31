@@ -530,9 +530,9 @@ impl Program {
     /// the run's latest event (`sequence_steps_out_of_order`), events a
     /// stream read before what was due before them, once as many as may
     /// were waiting (`events_read_early`, see
-    /// [`Program::set_max_waiting`]), runs opened or moved on by an event
-    /// further behind than what their sequence has room to keep
-    /// (`late_runs_cut`), and payloads that a limit of an input cut
+    /// [`Program::set_max_waiting`]), runs of a sequence that came behind
+    /// others and went on, or ended, without all that was to come to them,
+    /// for want of room (`late_runs_cut`), and payloads that a limit of an input cut
     /// (`inputs_cut`, see [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.

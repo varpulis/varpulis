@@ -1,16 +1,15 @@
 name: Python Package
 
 # The engine as a Python package: built from this commit, installed, and its
-# tests played on it. On Linux for each pull request, and on the three systems,
-# in release, when it is started by hand:
+# tests played on it. A quick build, on Linux. The wheels for each system, in
+# release, are python-release.yml:
 #
-#     gh workflow run python.yml --ref <branch>
+#     gh workflow run python-release.yml --ref <branch>
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 concurrency:
   group: python-${{ github.event_name }}-${{ github.ref }}
@@ -25,12 +24,8 @@ env:
 
 jobs:
   package:
-    name: Python Package (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    name: Python Package (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -50,14 +45,8 @@ jobs:
       - name: Build the package
         run: |
           python -m pip install maturin==1.17.1
-          maturin build --locked ${{ github.event_name == 'workflow_dispatch' && '--release' || '' }} -m crates/varpulis-python/Cargo.toml --out dist
+          maturin build --locked -m crates/varpulis-python/Cargo.toml --out dist
       - name: Play its tests on the package as it installs
         run: |
           python -m pip install --no-index --find-links dist varpulis
           python -m unittest discover -v crates/varpulis-python/tests
-      - uses: actions/upload-artifact@v7
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: varpulis-python-${{ matrix.os }}
-          path: dist/*.whl
-          retention-days: 7

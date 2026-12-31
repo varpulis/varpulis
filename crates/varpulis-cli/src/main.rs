@@ -140,7 +140,7 @@ fn meaning(counter: &str) -> &'static str {
             "events past the twenty that a closure lists: they wait for nothing"
         }
         "late_runs_cut" => {
-            "pattern runs so late that some of what the pattern read after them is gone"
+            "late pattern runs cut short for want of room: a match missing, or not forbidden in time"
         }
         _ => "see the documentation of the engine's loss counters",
     }

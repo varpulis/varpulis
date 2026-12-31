@@ -1,0 +1,230 @@
+name: Python Release
+
+# The files of the Python package, as PyPI takes them: one wheel for each system
+# and the sources, each installed and tested before it is kept.
+#
+#     gh workflow run python-release.yml --ref <branch>
+#
+# A pull request that changes the packaging builds them all. They are sent to
+# PyPI by a run started by hand on the tag of their version, and by nothing else:
+#
+#     gh workflow run python-release.yml --ref v<version> -f publish=true
+#
+# The Linux wheels are for glibc 2.17 and later (manylinux2014). A musl system
+# builds from the sources.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Send the files to PyPI (on the tag of their version)"
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/python-release.yml
+      - crates/varpulis-python/**
+      - "!crates/varpulis-python/tests/**"
+
+concurrency:
+  group: python-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2014"
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2014"
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      # The oldest Python that the package serves.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.1
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked -m crates/varpulis-python/Cargo.toml --out dist
+
+      - name: Play the tests on the wheel, oldest Python
+        shell: bash
+        run: |
+          python --version
+          python -m pip install --no-index --find-links dist varpulis
+          python -m unittest discover -v crates/varpulis-python/tests
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Play the tests on the wheel, newest Python
+        shell: bash
+        run: |
+          python --version
+          python -m pip install --no-index --find-links dist varpulis
+          python -m unittest discover -v crates/varpulis-python/tests
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-release-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  sdist:
+    name: Sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pack the sources
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.1
+          command: sdist
+          args: -m crates/varpulis-python/Cargo.toml --out dist
+      # A container that has a Rust toolchain and nothing of this checkout but
+      # the archive and the tests.
+      - name: Install from the sources and play the tests
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/crates/varpulis-python:/package:ro" rust:1-slim sh -ec '
+            apt-get update -q
+            apt-get install -y -q --no-install-recommends python3-venv
+            python3 -m venv /venv
+            /venv/bin/pip install /dist/*.tar.gz
+            cd /tmp
+            /venv/bin/python -m unittest discover -v /package/tests
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-release-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  files:
+    name: Check the files
+    needs: [wheel, sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-release-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: twine check
+        run: |
+          python -m pip install twine
+          python -m twine check --strict dist/*
+      # A wheel holds the module, the Python files and the metadata, and the
+      # archives both hold the two licences of the repository.
+      - name: Look inside the archives
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys, tarfile, zipfile
+
+          licences = {name: pathlib.Path(name).read_bytes() for name in ("LICENSE-APACHE", "LICENSE-MIT")}
+          wrong = []
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          sources = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          if len(wheels) != 5 or len(sources) != 1:
+              wrong.append(f"expected 5 wheels and 1 source archive, got {len(wheels)} and {len(sources)}")
+
+          for path in wheels:
+              with zipfile.ZipFile(path) as wheel:
+                  names = wheel.namelist()
+                  print(f"{path.name}: {path.stat().st_size} bytes")
+                  for info in wheel.infolist():
+                      print(f"    {info.file_size:>10}  {info.filename}")
+                  info = "-".join(path.name.split("-")[:2]) + ".dist-info"
+                  module = [n for n in names if re.fullmatch(r"varpulis/_varpulis(\.[\w-]+)*\.(so|pyd)", n)]
+                  expected = {"varpulis/__init__.py", "varpulis/_varpulis.pyi", "varpulis/py.typed"}
+                  expected |= {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD")}
+                  expected |= {f"{info}/licenses/{n}" for n in licences}
+                  if len(module) != 1 or set(names) != expected | set(module):
+                      wrong.append(f"{path.name}: unexpected {set(names) - expected}, missing {expected - set(names)}")
+                  for name, text in licences.items():
+                      member = f"{info}/licenses/{name}"
+                      if member in names and wheel.read(member) != text:
+                          wrong.append(f"{path.name}: {name} is not that of the repository")
+
+          for path in sources:
+              with tarfile.open(path) as archive:
+                  print(f"{path.name}: {path.stat().st_size} bytes")
+                  for member in archive.getmembers():
+                      print(f"    {member.size:>10}  {member.name}")
+                  root = path.name.removesuffix(".tar.gz")
+                  for name, text in licences.items():
+                      try:
+                          found = archive.extractfile(f"{root}/{name}").read()
+                      except KeyError:
+                          found = None
+                      if found != text:
+                          wrong.append(f"{path.name}: {name} is missing or is not that of the repository")
+
+          sys.exit("\n".join(wrong) or None)
+          PY
+
+  publish:
+    name: Send to PyPI
+    needs: [wheel, sdist, files]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/varpulis
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-release-*
+          path: dist
+          merge-multiple: true
+      - name: The tag is the version of the files
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test -f "dist/varpulis-$version.tar.gz"
+          for file in dist/*; do
+            case "$file" in
+              "dist/varpulis-$version.tar.gz" | "dist/varpulis-$version-"*.whl) ;;
+              *) echo "$file is not of $GITHUB_REF_NAME"; exit 1 ;;
+            esac
+          done
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true

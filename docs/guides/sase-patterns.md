@@ -1320,13 +1320,15 @@ a login stamped 10:25 has been read by then.
   is what to raise.
 - Before all these go the waits of an absence, or of a closure that ends the
   pattern, whose deadline the clock has passed and that wait on for a slow key:
-  each gives its match then.
+  each gives its match then, though an event of that key still to come could have
+  forbidden it, or gone into the closure, and counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
 - With `partition by`, each key has a maximum of its own. Over all the keys, the
   runs that wait for a step past their deadline are at most as many: they make
   room in the same way, and where more than that wait for an event on its way, those
   with the latest deadlines go too, and count at once. The waits that wait on past
   theirs are at most as many as well: beyond that, those with the earliest deadlines
-  go, with their match.
+  go, with their match, and count in `late_runs_cut`.
 
 A sequence whose steps each take one event, without `each`, or are an
 [`and`](#both-in-any-order-and) of such steps, gives the matches of time order

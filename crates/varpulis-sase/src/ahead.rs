@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -242,10 +242,36 @@ pub(crate) struct Ahead {
     sorted: bool,
     /// The `and` that opens the pattern, by its state.
     opens: Option<usize>,
-    /// How many times a run has read on that may miss an event
-    /// ([`Awaited::cut`]), and whether the log says so.
-    runs_cut: AtomicU64,
-    told: Once,
+    /// The times that a run has read on that may miss an event ([`Awaited::cut`]).
+    runs_cut: Arc<LateRunsCut>,
+}
+
+/// How many times a run behind the clocks has gone on, or has ended, without all that
+/// was to come to it, for want of room ([`crate::SaseEngine::late_runs_cut`]).
+#[derive(Debug, Default)]
+pub(crate) struct LateRunsCut(AtomicU64);
+
+impl LateRunsCut {
+    /// How many.
+    pub(crate) fn runs(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Count `runs` more. The log says the first.
+    #[cold]
+    pub(crate) fn note(&self, runs: u64) {
+        if self.0.fetch_add(runs, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                step = MOST,
+                program = SHARED,
+                "a run comes further behind than its pattern has room for: at most this many \
+                 events stay for a step or an absence, and for a program, and as many open \
+                 runs as its maximum. Past them the earliest leave: such a run counts in \
+                 `late_runs_cut`, and may miss its match, or give one that an event still to \
+                 come would have forbidden"
+            );
+        }
+    }
 }
 
 /// What it holds for one of them.
@@ -678,9 +704,14 @@ impl Ahead {
             reads_on: false,
             sorted: true,
             opens: and_at(first).map(|_| first),
-            runs_cut: AtomicU64::new(0),
-            told: Once::new(),
+            runs_cut: Arc::default(),
         })
+    }
+
+    /// The runs that may miss an event count in `runs_cut`, with the other runs of the
+    /// pattern that go on without all that was to come to them.
+    pub(crate) fn count_in(&mut self, runs_cut: &Arc<LateRunsCut>) {
+        self.runs_cut = Arc::clone(runs_cut);
     }
 
     /// The pattern is to read `event`, which no run reads on from as yet. Whether it
@@ -1040,27 +1071,6 @@ impl Ahead {
         let gone = there.map(|step| step.gone.max(step.cut).max(step.passed_by(clocks)));
         Some((opens, gone.max().flatten()?))
     }
-
-    /// How many times a run has read on from before what had gone for want of
-    /// room.
-    pub(crate) fn runs_cut(&self) -> u64 {
-        self.runs_cut.load(Ordering::Relaxed)
-    }
-
-    /// Count one, and say it once in the log.
-    fn note_cut(&self) {
-        self.runs_cut.fetch_add(1, Ordering::Relaxed);
-        self.told.call_once(|| {
-            tracing::warn!(
-                step = MOST,
-                program = SHARED,
-                "a run comes further behind than what its pattern has room to keep for it: at \
-                 most this many events for a step or an absence, and for a program. Past them \
-                 the earliest leave: such a run counts in `late_runs_cut`, and may miss its \
-                 match, or give the alert of an absence that was answered"
-            );
-        });
-    }
 }
 
 /// Run `ask`, which reads conditions of events that a pattern has kept, at the
@@ -1210,7 +1220,7 @@ impl ReadingOn<'_> {
             }
             if !*cut && step.cut > Some(after.0) {
                 *cut = true;
-                self.ahead.note_cut();
+                self.ahead.runs_cut.note(1);
             }
             let next = step.next(run, self.key, after);
             if let Some(next) = next.filter(|(when, _)| first.is_none_or(|(_, is)| *when < is.0)) {
