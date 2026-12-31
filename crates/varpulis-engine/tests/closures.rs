@@ -731,8 +731,116 @@ fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
     }
 }
 
+/// Under `.each()` each event of the closure waits for an `and` of its own. Once the older ones
+/// wait no more, the `and` takes nothing that came before the first that still does: neither
+/// what waited there nor what comes late. Where none waits, the closure goes on by itself.
+#[test]
+fn the_and_takes_nothing_that_came_before_all_the_events_that_wait() {
+    const NONE: [&str; 0] = [];
+    let and = "(E as c and D where v == c.v as d)";
+    let vpl = |absence: &str, not: &str, and: &str, also: &str| {
+        format!(
+            "pattern P = A as a -> all B as b {absence} -> {and} within 1m
+            stream S = P{not}.emit(b: b.id, c: c.id, d: d.id{also})"
+        )
+    };
+    let of_each = vpl("", ".not(X where v == b.v)", and, "");
+    let not = |text: &str| given(&of_each, &named(text));
+    // The D came before the B that waits.
+    let its_own = ["b=4 c=6 d=7 @7"];
+    assert_eq!(not("A1 B2:7 D3:2 B4:8 X5:7 E6:2 D7:2"), its_own);
+    // Also at its time, when it was read before, and late.
+    assert_eq!(not("A1 B2:7 D4:2 B4:8 X5:7 E6:2 D7:2"), its_own);
+    assert_eq!(not("A1 B2:7 B4:8 D4:2 X5:7 E6:2"), ["b=4 c=6 d=4 @6"]);
+    assert_eq!(not("A1 B2:7 D3:0 B4:8 D3.5:2 X5:7 E6:2 D7:2"), its_own);
+    // An E that comes late, once the B before it waits no more.
+    let late = "A1 B2:7 D3:0 B4:8 X5:7 E3.5:2 D6:3 E7:3";
+    assert_eq!(not(late), ["b=4 c=7 d=6 @7"]);
+    // Nothing waits in the `and` any more: the closure goes on by itself, and hides a D that
+    // comes late.
+    let two = |b: u32| ["4".to_string(), b.to_string()].map(|b| format!("b={b} c=7 d=8 @8"));
+    assert_eq!(not("A1 B2:7 D3:2 B4:8 X5:7 B6:8 E7:2 D8:2"), two(6));
+    assert_eq!(not("A1 B2:7 D3:0 B4:8 B5:8 X6:7 D4.5:2 E7:2 D8:2"), two(5));
+    // The `and` had begun at the D, for the first B: the second has left the closure.
+    let begun = "A1 B2:7 D3:2 B4:8 E5:2 X6:7 D7:2";
+    assert_eq!(not(begun), ["b=2 c=5 d=3 @5"]);
+    // An event can wait while the `and` has another.
+    let three = "(E as c and D where v == c.v as d and F where v == d.v as f)";
+    let three = vpl("", ".not(X where v == b.v)", three, ", f: f.id");
+    let text = "A1 B2:7 F3:2 B4:8 E5:2 X6:7 D7:2 F8:2";
+    assert_eq!(given(&three, &named(text)), ["b=4 c=5 d=7 f=8 @8"]);
+
+    // None waits: the closure hides a B that comes late, as where no D waited.
+    for d in ["D3:0", ""] {
+        let text = format!("A1 B2:7 {d} B4:7 X5:7 B3.5:9 E6:2 D7:2");
+        assert_eq!(not(&text), NONE, "{text}");
+        let mut program = compile(&of_each);
+        program.feed_batch(events(&named(&text))).unwrap();
+        assert_eq!(program.losses().sequence_steps_out_of_order, 1, "{text}");
+    }
+
+    // Before an absence, what waited by then can have ended it for the older ones.
+    let both = ["b=2 c=6 d=3 @6", "b=4 c=6 d=7 @7"];
+    let absent = |forbids: &str, text: &str| {
+        let absence = format!("-> NOT {forbids}");
+        given(&vpl(&absence, "", and, ""), &named(text))
+    };
+    let same = "X where v == b.v";
+    assert_eq!(absent(same, "A1 B2:7 D3:2 B4:8 X5:7 E6:2 D7:2"), both);
+    // One that comes late forbids nothing to the Bs after it.
+    assert_eq!(absent(same, "A1 B2:7 D3:2 B4:7 X3.5:7 E6:2 D7:2"), both);
+    // The event forbidden can be the closure's next, or an operand's.
+    let higher = "A1 B2:7 D3:2 B4:9 E6:2 D7:2";
+    assert_eq!(absent("B where v > b.v", higher), both);
+    let same = "D where v == b.v";
+    assert_eq!(absent(same, "A1 B2:7 D3:7 B4:9 E6:7 D7:7"), both);
+    assert_eq!(absent(same, "A1 B2:7 D3:7 B4:9 E6:2 D7:2"), its_own);
+
+    // In an alternative of an `or`, the closure goes on beside an `and` where nothing waits.
+    let text = "A1 B2:7 D3:0 B4:8 X5:7 B6:8 E7:2 D8:2";
+    let or = format!("({and} or F as f)");
+    let of_a_not = vpl("", ".not(X where v == b.v)", &or, "");
+    let of_an_absence = vpl("-> NOT X where v == b.v", "", &or, "");
+    for of_the_or in [of_a_not, of_an_absence] {
+        assert_eq!(given(&of_the_or, &named(text)), two(6), "{of_the_or}");
+    }
+
+    // Asked once for the run, it had not ended for the B after the D as the X came.
+    let once = vpl("-> NOT X", ".not(Y where v == b.v)", and, "");
+    let once = |text: &str| given(&once, &named(text));
+    assert_eq!(once("A1 B2:7 D3:2 B4:8 X5 Y6:7 E7:2 D8:2"), NONE);
+    assert_eq!(once("A1 B2:7 B3:8 D4:2 X5 Y6:7 E7:2"), ["b=3 c=7 d=4 @7"]);
+}
+
+/// The closure goes on beside an `and` that held a D when an X ends the wait of all its events:
+/// those to come find a D and an E of their own, in an alternative of an `or` as without one.
+/// What is read while none waits is for none of them.
+#[test]
+fn an_and_that_only_held_events_is_open_to_those_of_the_closure_to_come() {
+    let and = "(E as c and D where v == c.v as d)";
+    let beside_a_step = format!("({and} or F as f)");
+    let beside_an_and = format!("((H as h and G where v == h.v as g) or {and})");
+    for steps in [and, &beside_a_step, &beside_an_and] {
+        let absent = format!("-> NOT X where v == b.v -> {steps} within 1m stream S = P");
+        let not = format!("-> {steps} within 1m stream S = P.not(X where v == b.v)");
+        for steps in [absent, not] {
+            let vpl =
+                format!("pattern P = A as a -> all B as b {steps}.emit(b: b.id, c: c.id, d: d.id)");
+            let given = |text: &str| given(&vpl, &named(text));
+            let its_own = given("A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2");
+            assert_eq!(its_own, ["b=5 c=7 d=6 @7"], "{vpl}");
+            let after_a_d = given("A1 B2:7 D3:0 X4:7 D5:2 B6:8 E7:2 D8:2");
+            assert_eq!(after_a_d, ["b=6 c=7 d=8 @8"], "{vpl}");
+            let after_an_e = given("A1 B2:7 D3:0 G4:0 X5:7 E6:2 B7:8 D8:2 E9:2");
+            assert_eq!(after_an_e, ["b=7 c=9 d=8 @9"], "{vpl}");
+        }
+    }
+}
+
 /// A snapshot taken as an event waits, nothing having come to the closure since, says nothing
-/// of the closure, as one of 0.12.0: the closure goes on from there.
+/// of the closure, as one of 0.12.0: the closure goes on from there. Once an event has come to
+/// the closure it does, and is of version 4: an engine that knows no closure beside an `and`
+/// refuses it.
 #[test]
 fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
     let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 1m
@@ -745,11 +853,15 @@ fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
     let runs = written.sase_states.values();
     let mut runs = runs.flat_map(|sase| &sase.active_runs);
     assert!(runs.all(|run| run.and_had_taken.is_empty() && run.and_waiting.len() == 1));
-    let written = codec::serialize(&written, format).unwrap();
     let mut program = compile(vpl);
-    program.restore(&written).unwrap();
+    let again = codec::serialize(&written, format).unwrap();
+    program.restore(&again).unwrap();
     let rest = program.feed_batch(events(&named("B4 D5:2 E6:2"))).unwrap();
     assert_eq!(shown(&rest), ["b=[2,4] c=6 d=5 @6"]);
+
+    before.feed_batch(events(&named("B4"))).unwrap();
+    let since: EngineCheckpoint = codec::deserialize(&before.snapshot().unwrap()).unwrap();
+    assert_eq!((written.version, since.version), (3, 4));
 }
 
 /// Unchanged by an event that waits: `.strict()`, `all strict` and a trend end at it.

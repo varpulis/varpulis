@@ -108,6 +108,47 @@ pub(crate) fn resume_beside_the_closure(nfa: &Nfa, run: &mut Run) {
     }
 }
 
+/// Events of the closure `alias` have been let go, and each that still waits is to find an
+/// `and` of its own. What waits in the `and` of `run` and came before them all is for none of
+/// them: it leaves, and the `and` takes nothing stamped before the first of them
+/// ([`AndState::after`]). Where nothing is left there, a closure that goes on has the run back.
+/// A run in an alternative of an `or` stays at its `and`, where the closure goes on: the `and`
+/// takes nothing until an event of the closure waits again.
+pub(crate) fn wait_from_the_first(nfa: &Nfa, run: &mut Run, alias: &str) {
+    let goes_on = open_closure(nfa, run).filter(|_| run.or_families.is_empty());
+    let under_event_time = run.event_time_started_at.is_some();
+    let by_time = |event: &Event| under_event_time && !event.time_unreadable();
+    let and = run.and_state.as_deref_mut();
+    let Some((and, taken)) = and.zip(run.kleene_capture.as_deref_mut()) else {
+        return;
+    };
+    let first = taken.first_waiting(alias);
+    let is_for_none = |its: &WaitingEvent| {
+        let (event, by_time) = (&its.event, by_time(&its.event));
+        let had = its.had_taken.as_ref();
+        let end = End {
+            event,
+            by_time,
+            had,
+        };
+        first.is_none_or(|(place, first)| !end.comes_after(place, first))
+    };
+    while let Some(at) = and.waiting.iter().position(is_for_none) {
+        and.leaves(at, false);
+    }
+    if let Some((_, first)) = first.filter(|(_, first)| by_time(first)) {
+        and.after = and.after.max(Some(first.timestamp));
+    }
+    // The absence before the `and` had not ended for them as an event came that it forbids.
+    if and.before_forbidden == Some(0) {
+        taken.let_the_others_go(alias, &[]);
+    }
+    if let Some(closure) = goes_on.filter(|_| and.waiting.is_empty()) {
+        run.current_state = closure.id;
+        run.and_state = None;
+    }
+}
+
 /// Whether `run` took its last event in `closure`, but for those that `in_and` operands have.
 fn is_right_before(closure: &State, run: &Run, in_and: usize) -> bool {
     let last = run.stack.iter().rev().nth(in_and);
@@ -125,7 +166,7 @@ pub(crate) fn comes_too_late(run: &Run, event: &Event) -> bool {
 }
 
 /// Whether the time of `event` says when it came: under event time, where it was read.
-fn in_time(run: &Run, event: &Event) -> bool {
+pub(crate) fn in_time(run: &Run, event: &Event) -> bool {
     run.event_time_started_at.is_some() && !event.time_unreadable()
 }
 

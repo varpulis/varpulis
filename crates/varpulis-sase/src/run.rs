@@ -428,7 +428,7 @@ impl Run {
             taken.timestamp <= event.timestamp && of_each.any(|n| forbids(n, captured))
         });
         self.pending_negations = watched;
-        waited.let_go(self, &answers.yes);
+        waited.let_go(nfa, self, &answers.yes);
         waited.is_over(nfa, self, limits.max_events)
     }
 

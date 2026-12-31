@@ -1437,6 +1437,84 @@ events:
 => S { n: 2, low: 9 }
 end
 
+example: stream Exports = Covered
+says: Kleene Plus, Before an `and`: "login, file, upload for ticket 7, file, ticket 7 |
+  1: the `and` began at the upload"; "login, file, upload for ticket 8, file, upload for
+  ticket 7, file, ticket 7 | 2: the upload for ticket 8 waits, and is not taken".
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 1, ticket: 7 }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 2, ticket: 7 }
+end
+losses: none
+
+statement: a closure before an `and`, one match per file
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number as up)
+    within 1h
+stream Exports = Covered
+    .emit(user: l.user, file: read.file)
+says: Kleene Plus, Before an `and`: "Under `.each()`, each event that the closure holds in
+  the end gives its match: here one, then two."
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", file: "a" }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", file: "a" }
+=> Exports { user: "bo", file: "b" }
+end
+
+statement: a closure before an `and` of which an operand reads the size of a file
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number and size > read.size as up)
+    within 1h
+stream Exports = Covered
+    .longest()
+    .emit(user: l.user, files: count(read))
+says: Kleene Plus, Before an `and`: "So does a closure where a field that can differ from
+  one of its events to the next is read by an operand".
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 1 }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 1 }
+end
+
 statement: an alternative that starts at an event the closure before it takes too
 program:
 pattern P = X -> all B as b -> ((B where v > 5 -> C as c) or D as d) within 1m
@@ -2015,6 +2093,46 @@ events:
 @5m Upload { user: "ana", bytes: 10 }
 expect: nothing
 
+statement: a trend before an absence, a step and the first point read behind another key
+program:
+pattern P = Start as s -> Load as l -> all Temp.increasing(v) as t -> NOT Stop
+    within 10s partition by k
+stream S = P
+    .emit(k: s.k, load: l.n, temps: collect(t.v))
+says: Timeout Handling: "a run that no event of its group has come past stays open,
+  whichever step it is at, until the clocks that its match waits for have passed its
+  deadline too"; "A B or a T that comes late, but inside its `within`, is still taken."
+events:
+@0s Start { k: "u" }
+@20s Load { k: "w", n: 1 }
+@4s Load { k: "u", n: 2 }
+@20s Temp { k: "w", v: 1 }
+@5s Temp { k: "u", v: 3 }
+@30s Stop { k: "w" }
+@40s Temp { k: "w", v: 1 }
+=> S { k: "u", load: 2, temps: [3] }
+end
+
+statement: a closure that ends the pattern, its login read behind another
+program:
+stream Sent = Login as l
+    -> all Upload where user == l.user as u
+    .within(10m)
+    .longest()
+    .emit(user: l.user, files: count(u))
+says: Timeout Handling: "A match that time gives, that of an absence or of a closure that
+  ends the pattern, comes as much later". The login of bo comes 8 minutes behind that of
+  ana, and its deadline is at 22 minutes.
+events:
+@20m Login { user: "ana" }
+@12m Login { user: "bo" }
+@13m Upload { user: "bo" }
+@25m Upload { user: "cy" }
+@21m Upload { user: "bo" }
+@31m Upload { user: "cy" }
+=> Sent { user: "bo", files: 2 }
+end
+
 statement: a login behind more uploads than a step keeps
 program:
 stream Exfiltration = Login as l
@@ -2304,6 +2422,29 @@ events:
 @4s TempReading { sensor_id: "s1", temperature: 12.0 }
 @5s TempReading { sensor_id: "s1", temperature: 11.0 }
 => Warming { sensor: "s1", start: 8.0, peak: 12.0, steps: 2 }
+end
+
+statement: a trend under .strict(), a reading without its value
+program:
+stream Warming = TempReading as first
+    -> all TempReading.increasing(temperature) as rising
+    .partition_by(sensor_id)
+    .strict()
+    .emit(start: first.temperature, peak: rising.temperature, steps: count(rising))
+says: One run per trend: "Under `.strict()`, an event of the trend's type that the
+  condition does not take ends the trend whatever it lacks, unless it is hidden from the
+  run."
+events:
+@1s TempReading { sensor_id: 1, temperature: 10 }
+@2s TempReading { sensor_id: 1, temperature: 12 }
+@3s TempReading { sensor_id: 1 }
+=> Warming { start: 10, peak: 12, steps: 1 }
+@11s TempReading { sensor_id: 2, temperature: 10 }
+@13s TempReading { sensor_id: 2, temperature: 12 }
+@12s TempReading { sensor_id: 2 }
+@14s TempReading { sensor_id: 2, temperature: 14 }
+@15s TempReading { sensor_id: 2, temperature: 3 }
+=> Warming { start: 10, peak: 14, steps: 2 }
 end
 
 example: pattern StrictlyRising = SensorReading as first
