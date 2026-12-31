@@ -574,6 +574,8 @@ impl Case {
         }
         let hidden = ts < run.latest;
         let seen = !hidden && in_time;
+        // A run in a closure none of whose events waits any more has nothing to go on with.
+        let waits = !run.ways.is_empty();
         let mut out = Vec::new();
         let mut stays = Some(run.clone());
         // Whether the run is held to the next event, and where it is if it goes on.
@@ -613,7 +615,8 @@ impl Case {
             }
             Some(Part::Either(before, of)) => {
                 no = before.as_ref();
-                let starts = |a: &usize| seen && self.fits(&of[*a][0].takes, event, &run.took);
+                let starts =
+                    |a: &usize| seen && waits && self.fits(&of[*a][0].takes, event, &run.took);
                 let (starts, open): (Vec<usize>, Vec<usize>) =
                     run.open.iter().partition(|a| starts(a));
                 for (i, &a) in starts.iter().enumerate() {
@@ -635,7 +638,7 @@ impl Case {
             Some(Part::Both(before, two)) => {
                 no = before.as_ref().filter(|_| run.has == [false; 2]);
                 let fits = |i: &usize| {
-                    seen && !run.has[*i] && self.fits(&two[*i].0, event, &run.took)
+                    seen && waits && !run.has[*i] && self.fits(&two[*i].0, event, &run.took)
                     //
                 };
                 if let Some(i) = (0..2).find(fits) {
