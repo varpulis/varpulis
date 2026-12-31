@@ -76,6 +76,7 @@ fn a_closed_closure_reads_the_events_without_the_b_s_that_come_later() {
         " -> all strict C -> D",
         " -> all C>c -> D",
         " -> NOT D -> strict all C -> E",
+        " -> NOT D -> (C or (E -> C))",
     ];
     let (mut matches, mut changed) = (0, 0);
     for round in 0..800 {

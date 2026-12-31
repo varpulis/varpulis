@@ -247,6 +247,11 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         let one = error.contains("error[E035] `all strict B` inside `and` / `or`");
         assert!(one && !error.contains("E095"), "{error}");
     }
+    // Nor does an alternative start with an absence, as after any other step: a run whose
+    // closure is over never waits at one with another step beside it.
+    let error = refused(&named("A as a -> all strict B -> ((NOT D -> C) or E)"));
+    let one = error.contains("error[E035] `NOT D` inside `and` / `or`");
+    assert!(one, "{error}");
     // What the parser refuses: a group, a second word, an absence among a stream's steps, the
     // steps of `sequence(…)`.
     let group = [

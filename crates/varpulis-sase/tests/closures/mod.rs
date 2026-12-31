@@ -181,6 +181,11 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all strict B -> (C or (D -> E))", "", "A1 B1 D1 X1 C1 E1", &["c1: a1b1c1"]),
             case("A -> all strict B -> (C or (D -> E))", "", "A1 B1 D1 X1 D2 E1 E2 C1", &["e1: a1b1d1e1"]),
             case("A -> all strict B -> ((C -> E) or (D -> E))", "", "A1 B1 C1 D1 B2 D2 E1", &["e1: a1b1c1e1"]),
+            // After an absence, which the copies are past.
+            case("A -> all strict B -> NOT D -> (C or (E -> F))", "", "A1 B1 E1 X1 B2 C1", &["c1: a1b1c1"]),
+            case("A -> all strict B -> NOT D -> (C or (E -> F))", "", "A1 B1 E1 X1 B2 F1", &["f1: a1b1e1f1"]),
+            case("A -> all strict B -> NOT D -> (C or (E -> F))", "", "A1 B1 E1 X1 D1 C1 F1", &["f1: a1b1e1f1"]),
+            case("A -> all strict B -> NOT D -> (C or (E -> F))", "", "A1 B1 X1 E1 E2 F1 F2", &["f1: a1b1e1f1"]),
         ],
     ),
     (
@@ -315,6 +320,19 @@ fn split<'t>(text: &'t str, by: &str) -> Vec<&'t str> {
     }
     parts.push(&text[from..]);
     parts
+}
+
+/// The alias of each step of `text` that takes events, and whether the step is a closure.
+pub fn steps(text: &str) -> Vec<(String, bool)> {
+    let read = text.replace(['(', ')'], "");
+    let parts = read.split(" -> ").flat_map(|part| part.split(" and "));
+    let parts = parts.flat_map(|part| part.split(" or "));
+    let taking = parts.filter(|part| !part.starts_with("NOT"));
+    let step = |part: &str| {
+        let event = part.rsplit(' ').next().expect("an event");
+        (event_of(event).2, part.contains("all "))
+    };
+    taking.map(step).collect()
 }
 
 /// A step's event, taken apart: its type, what its `k` is compared with, and its alias.
