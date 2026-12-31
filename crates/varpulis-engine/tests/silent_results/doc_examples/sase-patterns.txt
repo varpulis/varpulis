@@ -2596,3 +2596,270 @@ events:
 @0s Login { user_id: "ana", status: "failed" }
 expect: nothing
 losses: none
+
+example: stream Hot = Started as start
+says: In a closure: "| `all strict` | 2 | 2 |". The machine m1 gives the first line of
+  readings, m2 the second.
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 2 }
+Hot { readings: 2 }
+
+statement: hot readings under `all`
+program:
+stream Hot = Started as start
+    -> all Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `all` | 3 | 3 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 3 }
+Hot { readings: 3 }
+
+statement: hot readings under `strict all`
+program:
+stream Hot = Started as start
+    -> strict all Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `strict all` | no match | 3 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 3 }
+
+statement: hot readings under `strict all strict`
+program:
+stream Hot = Started as start
+    -> strict all strict Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `strict all strict` | no match | 2 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 2 }
+
+statement: all strict before a step, a later C
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "`A -> all strict B -> C` gives its match at a C right after the Bs, and at a later C too."
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+@4s B { id: 3 }
+@5s C { }
+=> S { n: 2 }
+end
+
+statement: all strict before a step, a C right after the Bs
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "`A -> all strict B -> C` gives its match at a C right after the Bs"
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: all strict at the end, under .each()
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .emit(n: count(b))
+says: In a closure: "`all strict B` gives a match at each B under `.each()`"
+events:
+@0s A { }
+@1s B { id: 1 }
+=> S { n: 1 }
+@2s B { id: 2 }
+=> S { n: 2 }
+@3s B { id: 0 }
+@4s B { id: 3 }
+end
+
+statement: all strict at the end, an event ends it
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "Under `.longest()` and `.subsets()` the closure gives its match as soon as an event ends it"
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+=> S { n: 2 }
+@4s B { id: 3 }
+end
+
+statement: all strict at the end, the within passes
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "and otherwise when the `within` passes." The pattern reads A and B, so the
+  match waits for both to be read past the deadline, on the slowest clock of the two.
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@2m B { id: 3 }
+@2m A { }
+=> S { n: 2 }
+end
+
+statement: all strict at the end under .subsets()
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .subsets()
+    .emit(n: count(b))
+says: In a closure: "Under `.longest()` and `.subsets()`"
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+=> S { n: 1 }
+=> S { n: 1 }
+=> S { n: 2 }
+end
+
+statement: all strict before an absence
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> NOT C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "the deadline has passed once both B and C have been read past it."
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+@2m B { id: 0 }
+@2m C { }
+=> S { n: 2 }
+end
+
+statement: strict C after all strict B
+program:
+pattern P = A as a -> all strict B as b -> strict C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "the C comes right after the last B taken"
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: strict C after all strict B, an event between
+program:
+pattern P = A as a -> all strict B as b -> strict C as c -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "or the match is over."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s D { }
+@4s C { }
+@5s D { }
+expect: nothing

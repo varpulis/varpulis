@@ -342,10 +342,10 @@ takes the next event that fits it (skip-till-next-match).
 | Word | Description | Example |
 |------|-------------|---------|
 | `each` | Before a step: [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself, where `A -> B` goes on with the first | `stream X = A -> each B .within(5m).emit(...)` |
-| `strict` | Before a step: the event [right after the one just taken](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over | `stream X = A -> strict B .within(5m).emit(...)` |
+| `strict` | Before a step: the event [right after the one just taken](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over. Beside the `all` of a closure, it says [which of its events come without a gap](../guides/sase-patterns.md#in-a-closure) | `stream X = A -> strict B .within(5m).emit(...)` |
 
 `each` is not `.each()`, which says what the events of a closure give. `strict` is said of one
-step, and `.strict()` of the whole pattern.
+step or closure, and `.strict()` of the whole pattern.
 
 ### One match per event
 
