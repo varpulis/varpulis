@@ -111,8 +111,9 @@ pub(crate) fn resume_beside_the_closure(nfa: &Nfa, run: &mut Run) {
 /// Events of the closure `alias` have been let go, and each that still waits is to find an
 /// `and` of its own. What waits in the `and` of `run` and came before them all is for none of
 /// them: it leaves, and the `and` takes nothing stamped before the first of them
-/// ([`AndState::after`]). Where nothing is left there, a closure that goes on has the run back;
-/// but for a copy in an alternative of an `or`, since the run before the `or` is there.
+/// ([`AndState::after`]). Where nothing is left there, a closure that goes on has the run back.
+/// A run in an alternative of an `or` stays at its `and`, where the closure goes on: the `and`
+/// takes nothing until an event of the closure waits again.
 pub(crate) fn wait_from_the_first(nfa: &Nfa, run: &mut Run, alias: &str) {
     let goes_on = open_closure(nfa, run).filter(|_| run.or_families.is_empty());
     let under_event_time = run.event_time_started_at.is_some();

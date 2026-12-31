@@ -812,6 +812,31 @@ fn the_and_takes_nothing_that_came_before_all_the_events_that_wait() {
     assert_eq!(once("A1 B2:7 B3:8 D4:2 X5 Y6:7 E7:2"), ["b=3 c=7 d=4 @7"]);
 }
 
+/// The closure goes on beside an `and` that held a D when an X ends the wait of all its events:
+/// those to come find a D and an E of their own, in an alternative of an `or` as without one.
+/// What is read while none waits is for none of them.
+#[test]
+fn an_and_that_only_held_events_is_open_to_those_of_the_closure_to_come() {
+    let and = "(E as c and D where v == c.v as d)";
+    let beside_a_step = format!("({and} or F as f)");
+    let beside_an_and = format!("((H as h and G where v == h.v as g) or {and})");
+    for steps in [and, &beside_a_step, &beside_an_and] {
+        let absent = format!("-> NOT X where v == b.v -> {steps} within 1m stream S = P");
+        let not = format!("-> {steps} within 1m stream S = P.not(X where v == b.v)");
+        for steps in [absent, not] {
+            let vpl =
+                format!("pattern P = A as a -> all B as b {steps}.emit(b: b.id, c: c.id, d: d.id)");
+            let given = |text: &str| given(&vpl, &named(text));
+            let its_own = given("A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2");
+            assert_eq!(its_own, ["b=5 c=7 d=6 @7"], "{vpl}");
+            let after_a_d = given("A1 B2:7 D3:0 X4:7 D5:2 B6:8 E7:2 D8:2");
+            assert_eq!(after_a_d, ["b=6 c=7 d=8 @8"], "{vpl}");
+            let after_an_e = given("A1 B2:7 D3:0 G4:0 X5:7 E6:2 B7:8 D8:2 E9:2");
+            assert_eq!(after_an_e, ["b=7 c=9 d=8 @9"], "{vpl}");
+        }
+    }
+}
+
 /// A snapshot taken as an event waits, nothing having come to the closure since, says nothing
 /// of the closure, as one of 0.12.0: the closure goes on from there. Once an event has come to
 /// the closure it does, and is of version 4: an engine that knows no closure beside an `and`

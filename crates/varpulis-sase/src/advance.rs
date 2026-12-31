@@ -2620,6 +2620,12 @@ pub(crate) fn offer_to_and(
     let Some(config) = nfa.states[and_id].and_config.as_ref() else {
         return AndOffer::NotTaken;
     };
+    // A run beside its closure of which no event waits takes nothing for those to come, as one
+    // in the closure.
+    let waited = closure.filter(|_| run.current_state == and_id);
+    if (waited.and_then(|_| nfa.waited_in(run))).is_some_and(|waited| !waited.one_waits(run)) {
+        return AndOffer::NotTaken;
+    }
     let operands = Operands {
         nfa,
         id: and_id,

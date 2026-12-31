@@ -541,11 +541,10 @@ impl Waited {
         !self.one_waits(run) && (!self.takes_more(nfa, run) || self.listed(run) >= most)
     }
 
-    /// Whether events to come can wait in `run`: it is in the closure, or can go back there
-    /// from the `and` after it, which only holds events ([`open_closure`]). A run in an
-    /// alternative of an `or` cannot: the run before the `or` stands for those events.
+    /// Whether events to come can wait in `run`: it is in the closure, or at the `and` after
+    /// it, which only holds events, and the closure goes on beside it ([`open_closure`]).
     pub(crate) fn takes_more(&self, nfa: &Nfa, run: &Run) -> bool {
-        self.is_open(run) || (run.or_families.is_empty() && open_closure(nfa, run).is_some())
+        self.is_open(run) || open_closure(nfa, run).is_some()
     }
 
     /// The events at `places` wait no more, nor does what came before all the others in the
