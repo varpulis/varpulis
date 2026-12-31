@@ -1071,6 +1071,12 @@ stream S = P
     }
     let given = of(feed_each(&mut restored(vpl, &snapshot), &events[4..]));
     assert_eq!(given, matches_from(1));
+
+    // In its trend a run has no base to keep.
+    let past = taken_after(vpl, &events);
+    let runs = past["sase_states"]["S"]["active_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.get("base_stays").is_none()));
 }
 
 /// A snapshot has the events that a step's condition lets through, and says the

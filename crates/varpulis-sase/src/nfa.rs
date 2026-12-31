@@ -766,7 +766,7 @@ impl Nfa {
             infos.any(|info| info.continue_state == at)
         };
         let from = |to: usize| -> Vec<usize> {
-            let leads = |at: &usize| *at != step && self.states[*at].transitions.contains(&to);
+            let leads = |at: &usize| self.states[*at].transitions.contains(&to);
             let leading = (0..self.states.len()).filter(leads);
             leading.filter(|&at| !after_an_absence(at)).collect()
         };
