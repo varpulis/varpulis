@@ -33,8 +33,8 @@
 //!   when they leave it nothing has them to offer.
 //!
 //! The simulator below plays each run by hand, one event after another. Logs are in time order,
-//! no event is stamped at a deadline, and none of the logs holds the twenty events that can wait
-//! in a run.
+//! no event is stamped at a deadline, and fewer than the twenty events that a run can hold wait at
+//! once.
 
 mod rows;
 
@@ -583,23 +583,25 @@ impl Way {
 
 /// A pattern with a closure before an `and`, and a log.
 fn gen(rng: &mut Rng) -> Case {
-    // One in five is a control: no operand reads a sibling, or the closure is held to `strict`.
-    // Another tenth has an operand that reads `b`.
-    let control = rng.below(10);
-    let (reads, strict, reads_b) = (control != 0, control == 1, control == 2);
     let emission = match rng.below(10) {
         0..=4 => Emission::Each,
         5..=7 => Emission::Longest,
         _ => Emission::Subsets,
     };
-    let long = emission != Emission::Subsets && rng.chance(6);
+    // One case in fifteen begins with enough events of the closure to fill its list, or nearly.
+    let long = emission != Emission::Subsets && rng.chance(8);
+    let opening = if long { rng.range(17, 26) } else { 1 } as usize;
+    // Of the others, one in five is a control: no operand reads a sibling, or the closure is held
+    // to `strict`. Another tenth has an operand that reads `b`.
+    let control = if long { 9 } else { rng.below(10) };
+    let (reads, strict, reads_b) = (control != 0, control == 1, control == 2);
     let of_closure = if rng.chance(25) { "A" } else { "B" };
     let both = |rng: &mut Rng, count: usize| {
         let mut operands: Vec<Filter> = Vec::new();
         for i in 0..count {
             let ty = match rng.below(12) {
-                0 | 1 if !long => of_closure,
-                2 if !long => "A",
+                0 | 1 => of_closure,
+                2 => "A",
                 n => ["C", "D", "E"][n % 3],
             };
             let mut asks: Vec<Ask> = Vec::new();
@@ -616,6 +618,12 @@ fn gen(rng: &mut Rng) -> Case {
                 let is = *rng.pick(&["==", "==", "==", "==", ">=", "<="]);
                 asks.push((field, is, with));
             }
+            // The events that fill the list are no operand's as they come.
+            let (ty, asks) = match i {
+                _ if !long || ty != of_closure => (ty, asks),
+                0 => ("C", asks),
+                _ => (ty, vec![("v", "==", With::Sibling(rng.below(i)))]),
+            };
             operands.push(Filter { ty, asks });
         }
         let sibling = |ask: &Ask| matches!(ask.2, With::Sibling(_));
@@ -655,14 +663,15 @@ fn gen(rng: &mut Rng) -> Case {
         asks: own(rng, &some),
     });
     let count = match emission {
-        _ if long => rng.range(26, 36),
-        Emission::Subsets => rng.range(6, 10),
-        _ => rng.range(8, 17),
-    } as usize;
+        Emission::Subsets => rng.range(5, 9),
+        _ => rng.range(7, 16),
+    } as usize
+        + opening;
     // The log goes through an alternative, its operands in any order, then through another. Before
     // the event of each come some that an operand which reads a sibling refuses, and some of the
     // closure's. The others have the values that satisfy a condition.
-    let mut types: Vec<(&'static str, bool)> = vec![("A", true), (of_closure, true)];
+    let mut types: Vec<(&'static str, bool)> = vec![(of_closure, true); opening + 1];
+    types[0].0 = "A";
     while types.len() < count {
         let way = rng.pick(&ways);
         let sibling = |of: &&Filter| of.asks.iter().any(|ask| matches!(ask.2, With::Sibling(_)));
@@ -671,15 +680,12 @@ fn gen(rng: &mut Rng) -> Case {
         while !operands.is_empty() {
             let operand = operands.remove(rng.below(operands.len()));
             for _ in 0..rng.range(1, 2) {
-                if !reads.is_empty() && rng.chance(75) {
+                if !reads.is_empty() && (long || rng.chance(75)) {
                     types.push((rng.pick(&reads).ty, false));
                 }
-                let closure = if long {
-                    rng.range(3, 9)
-                } else {
-                    i64::from(rng.chance(60))
-                };
-                types.extend((0..closure).map(|_| (of_closure, rng.chance(90))));
+                if long || rng.chance(60) {
+                    types.push((of_closure, rng.chance(90)));
+                }
             }
             if rng.chance(10) {
                 types.push((*rng.pick(&["A", "X", "Z"]), true));
@@ -785,7 +791,7 @@ fn an_event_that_waits_ends_no_closure() {
     let seed = std::env::var("VARPULIS_SILENT_SEED").map_or(3_000_000, |_| crate::first_seed(0));
     // Of each form, its cases, those with a match, those where the rule decides, those that differ.
     let mut by: BTreeMap<&str, [u64; 4]> = BTreeMap::new();
-    let (mut wrong, mut differ) = (Vec::new(), Vec::new());
+    let (mut wrong, mut differ, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
     for seed in seed..seed + total {
         let case = gen(&mut Rng::new(seed));
         let restarts = |case: &Case| case.differs(Feeding::RestoreAfter([case.restart; 2]));
@@ -808,6 +814,7 @@ fn an_event_that_waits_ends_no_closure() {
         }
         let Some(mut why) = why else { continue };
         differ.push(seed);
+        elsewhere.extend((!decides).then_some(seed));
         if wrong.len() < 3 {
             let mut small = case;
             while let Some((less, w)) = (small.smaller().into_iter())
@@ -820,9 +827,11 @@ fn an_event_that_waits_ends_no_closure() {
         }
     }
     println!(
-        "{total} cases from seed {seed}, {} differ: {:?}",
+        "{total} cases from seed {seed}, {} differ: {:?}\nthe rule decides none of these {}: {:?}",
         differ.len(),
-        &differ[..differ.len().min(60)]
+        &differ[..differ.len().min(60)],
+        elsewhere.len(),
+        &elsewhere[..elsewhere.len().min(60)]
     );
     for (form, [cases, matched, decides, differ]) in &by {
         println!(
@@ -830,9 +839,17 @@ fn an_event_that_waits_ends_no_closure() {
         );
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Counts of few cases say nothing.
     let [_, matched, decides, _] = by["all"];
+    let past = by
+        .get("past the list")
+        .map_or(0, |[_, _, decides, _]| *decides);
     assert!(
-        matched * 2 >= total && decides * 25 >= total,
+        total < 250 || matched * 2 >= total && decides * 25 >= total,
         "the generator has drifted: {matched} match, {decides} decide, of {total}"
+    );
+    assert!(
+        total < 2500 || past * 250 >= total,
+        "the generator has drifted: {past} decide past the list, of {total}"
     );
 }
