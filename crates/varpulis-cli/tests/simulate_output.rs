@@ -694,6 +694,22 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
     let all = "OfWinEvent51451 OfWinEvent51452 OfWinEvent51453";
     assert_eq!(read_by(&["WinEvent5145"]), all);
     assert_eq!(read_by(&["WinEvent5145", "WindowsSecurity"]), all);
+
+    // An event takes one name. The two that a stream reads by the other count.
+    let both = "stream Share = WinEvent5145\n    .emit(at: ts)\n\
+                stream Log = WindowsSecurity\n    .emit(at: ts)\n";
+    let said = dir.simulate(both, lines);
+    assert_eq!(said.losses(), [("events_by_one_name", 2)], "{said:?}");
+    // It is the name that a stream reads, also when one of the program has it.
+    let named = "stream WinEvent5145 = Trigger\n    .emit(ts: ts)\n";
+    let said = dir.simulate(&format!("{named}{both}"), lines);
+    let given: Vec<_> = said
+        .results()
+        .iter()
+        .map(|r| r["event_type"].clone())
+        .collect();
+    assert_eq!(given, ["Share"; 3], "{said:?}");
+    assert_eq!(said.losses(), [("events_by_one_name", 2)], "{said:?}");
 }
 
 /// The types a program reads and no event had are said once, at the end, with
@@ -727,6 +743,18 @@ fn the_types_that_never_came_are_said() {
         sentence(&dir.simulate(derived, "")),
         "event types without an event: Login (the program reads 1)"
     );
+    // Nor does a type that a stream makes, or a timer, wherever it is read.
+    let made = "event Raw:\n    u: str\n\
+                event Login:\n    user: str\n\
+                stream Normal = Raw\n    .emit as Login(user: u)\n\
+                stream Seen = Login\n    .emit(user: user)\n";
+    let raw = "@5s Raw { u: \"ana\" }\n";
+    assert_eq!(sentence(&dir.simulate(made, raw)), "");
+    let timer = "stream Tick = timer(1s)\n    .emit(k: 1)\n\
+                 stream Then = Timer_Tick\n    .emit(k: 2)\n\
+                 stream Seen = Login\n    .emit(user: user)\n";
+    let login = "@5s Login { user: \"ana\" }\n";
+    assert_eq!(sentence(&dir.simulate(timer, login)), "");
     // Past five names, the others are counted; the most frequent comes first.
     let program = (1..=7)
         .map(|i| format!("stream S{i} = R{i}\n    .emit(v: v)\n"))
@@ -739,5 +767,18 @@ fn the_types_that_never_came_are_said() {
         sentence(&dir.simulate(&program, events)),
         "event types without an event: R1, R2, R3, R4, R5 and 2 others (the program reads 7). \
          In the file and not read: U6 (6), U5 (5), U4 (4), U3 (3), U2 (2) and 1 other"
+    );
+    // Whatever a file writes as a name stays on the line, 200 bytes at most.
+    let long = "é".repeat(150);
+    let written = format!(
+        "{{\"type\": \"{long}\"}}\n{{\"type\": \"\"}}\n{{\"type\": \"a\\nb\"}}\n{{\"type\": \"{long}!\"}}\n"
+    );
+    assert_eq!(
+        sentence(&dir.simulate("stream S = R\n    .emit(v: v)\n", written)),
+        format!(
+            "event types without an event: R (the program reads 1). \
+             In the file and not read: {} (2), \"\" (1), a\\nb (1)",
+            "é".repeat(100)
+        )
     );
 }

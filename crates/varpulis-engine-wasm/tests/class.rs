@@ -381,6 +381,7 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         &mut counters.inputs_cut,
         &mut counters.closure_events_unasked,
         &mut counters.late_runs_cut,
+        &mut counters.events_by_one_name,
     ];
     for (counter, n) in each.into_iter().zip(1..) {
         *counter = n;

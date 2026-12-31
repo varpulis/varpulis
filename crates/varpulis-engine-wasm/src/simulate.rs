@@ -112,6 +112,10 @@ pub struct Losses {
     /// that was to come to them, for want of room. Once per run that ends so, and for
     /// each event that one takes from before what its sequence has let go.
     pub late_runs_cut: u64,
+    /// Windows events that a stream reads by the name of their log
+    /// (`WindowsSecurity`) and that came under their own (`WinEvent5145`), which
+    /// another stream reads. Once per event.
+    pub events_by_one_name: u64,
 }
 
 impl From<LossCounters> for Losses {
@@ -134,6 +138,7 @@ impl From<LossCounters> for Losses {
             inputs_cut: l.inputs_cut,
             closure_events_unasked: l.closure_events_unasked,
             late_runs_cut: l.late_runs_cut,
+            events_by_one_name: l.events_by_one_name,
         }
     }
 }
@@ -280,7 +285,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     };
     // All the events first, so that a line that is none stops the run
     // before it gives anything.
-    let mut reader = StreamingEventReader::new(events.as_bytes()).for_types(program.event_types());
+    let mut reader = StreamingEventReader::new(events.as_bytes()).for_types(program.types_read());
     let events = match reader.by_ref().collect::<Result<Vec<_>, _>>() {
         Ok(events) => events,
         Err(e) => {
@@ -316,8 +321,10 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
         }
     }
     let mut losses = Losses::from(program.losses());
-    // The events were cut as the file was read, before the program had them.
+    // The events were cut, and named, as the file was read, before the program
+    // had them.
     losses.inputs_cut += reader.inputs_cut();
+    losses.events_by_one_name += reader.events_by_one_name();
     let ok = failed.is_none();
     if let Some(e) = failed {
         notes.push(error("events", e.to_string()));

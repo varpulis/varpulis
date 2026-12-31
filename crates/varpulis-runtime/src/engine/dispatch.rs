@@ -1383,8 +1383,16 @@ impl Engine {
         self.made_unclocked.clear();
     }
 
-    /// The types the program reads from outside, in the order it reads them:
-    /// what its streams do not make, its timers aside. For a host.
+    /// The types the program's streams read, in the order each was first given
+    /// a stream: those that its streams and timers make too. For a host.
+    #[doc(hidden)]
+    pub fn types_read(&self) -> &[String] {
+        self.router.types()
+    }
+
+    /// The types the program reads and does not make, in the same order:
+    /// neither its streams, nor an `.emit as` of one, nor its timers. For a
+    /// host.
     #[doc(hidden)]
     pub fn types_from_outside(&self) -> Vec<String> {
         let made: FxHashSet<&str> = (self.streams.iter())
@@ -1393,8 +1401,14 @@ impl Engine {
                 carried.chain([name.as_str()])
             })
             .collect();
+        let is_a_timer = |ty: &str| {
+            let of = ty
+                .strip_prefix("Timer_")
+                .and_then(|of| self.streams.get(of));
+            of.is_some_and(|stream| matches!(stream.source, RuntimeSource::Timer(_)))
+        };
         (self.router.types().iter())
-            .filter(|ty| !made.contains(ty.as_str()) && !self.is_timer_event(ty))
+            .filter(|ty| !made.contains(ty.as_str()) && !is_a_timer(ty))
             .cloned()
             .collect()
     }

@@ -77,7 +77,8 @@ use varpulis_core::event_time::{
     event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
 };
 use varpulis_core::Value;
-use windows::{log_event_type, windows_event_type};
+#[doc(hidden)]
+pub use windows::WindowsTypes;
 
 use crate::event::Event;
 use crate::limits::MAX_LINE_LENGTH;
@@ -159,8 +160,8 @@ struct LineReader {
     /// The events of JSON lines that have no time field and were given the
     /// clock's time, unmarked.
     without_time: u64,
-    /// The types the program reads, when the reader is told them.
-    types: Vec<Box<str>>,
+    /// How the program reads the events of Windows, when the reader is told it.
+    windows: WindowsTypes,
 }
 
 impl LineReader {
@@ -173,7 +174,7 @@ impl LineReader {
             batch: false,
             offset_ms: 0,
             without_time: 0,
-            types: Vec::new(),
+            windows: WindowsTypes::new(),
         }
     }
 
@@ -258,11 +259,10 @@ impl LineReader {
     /// The event of a JSON line, as a host reads it, and where its time came
     /// from.
     fn json_event(&mut self, line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
-        let types = &self.types;
-        let reads = |name: &str| types.iter().any(|read| **read == *name);
+        let windows = &mut self.windows;
         self.decoder
             .decode_typed_by(line.as_bytes(), hint, |event| {
-                other_event_type(event, reads)
+                other_event_type(event, windows)
             })
             .map_err(|e| format!("Invalid JSON: {e}"))?
             .ok_or_else(|| NO_EVENT_TYPE_ERROR.to_string())
@@ -346,12 +346,11 @@ pub const NO_EVENT_TYPE_ERROR: &str =
     "Missing event_type field (or a text under 'type', or an 'EventID')";
 
 /// The type that the fields of a JSON event name without an `event_type`: the
-/// text under `type`, or that of a Windows event. `reads` says which types
-/// the program reads: a Windows event whose own name it does not read takes
-/// the name of its log, when it reads that one. `varpulis-engine` shares it:
-/// its `Program::read_json` types a payload as a file types a line.
+/// text under `type`, or that of a Windows event, by the names that the
+/// program reads those by. `varpulis-engine` shares it: its
+/// `Program::read_json` types a payload as a file types a line.
 #[doc(hidden)]
-pub fn other_event_type(event: &Event, reads: impl Fn(&str) -> bool) -> Option<Arc<str>> {
+pub fn other_event_type(event: &Event, windows: &mut WindowsTypes) -> Option<Arc<str>> {
     if let Some(event_type) = event.get_str("type") {
         return Some(event_type.into());
     }
@@ -362,13 +361,7 @@ pub fn other_event_type(event: &Event, reads: impl Fn(&str) -> bool) -> Option<A
         _ => return None,
     };
     let channel = event.get_str("Channel").unwrap_or_default();
-    let own = windows_event_type(id, channel);
-    if !reads(&own) {
-        if let Some(log) = log_event_type(channel, reads) {
-            return Some(log.into());
-        }
-    }
-    Some(own.into())
+    Some(windows.type_of(id, channel))
 }
 
 /// Reads an event file one event at a time, without holding the file.
@@ -401,13 +394,13 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
         }
     }
 
-    /// The same reader, told the types its program reads: a JSON line of a
-    /// Windows event that names no type takes the name of its log
-    /// (`WindowsSecurity`) when `types` has that name and not the event's own
-    /// (`WinEvent5145`).
+    /// The same reader, told the types that its program reads, those that
+    /// streams of the program make included: a JSON line of a Windows event
+    /// that names no type takes the name of its log (`WindowsSecurity`) when
+    /// `types` has that name and not the event's own (`WinEvent5145`).
     #[must_use]
     pub fn for_types<T: AsRef<str>>(mut self, types: &[T]) -> Self {
-        self.lines.types = types.iter().map(|name| name.as_ref().into()).collect();
+        self.lines.windows = WindowsTypes::of(types);
         self
     }
 
@@ -424,6 +417,16 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
     /// file for it adds this to the loss counters.
     pub fn inputs_cut(&self) -> u64 {
         self.lines.decoder.inputs_cut()
+    }
+
+    /// The events read so far that the program reads by another name than the
+    /// one they took: the name of a Windows event's log, when it reads the
+    /// event's own too. The streams on that other name do not see them.
+    ///
+    /// Whoever reads a file for a program adds this to the loss counters, as
+    /// [`StreamingEventReader::inputs_cut`].
+    pub const fn events_by_one_name(&self) -> u64 {
+        self.lines.windows.by_one_name()
     }
 
     /// The events read so far from JSON lines that have none of the

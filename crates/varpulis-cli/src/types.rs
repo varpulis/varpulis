@@ -2,28 +2,29 @@
 //! at their end.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use varpulis_engine::Program;
 
 /// The names a list of the sentence gives.
 const NAMED: usize = 5;
 /// The most types that the program does not read which are counted, and the
-/// longest name one of them has: an input can write a type of its own in each
-/// event, and `run` goes on for as long as its input does.
+/// bytes that each is known by, the first of a longer name: an input can write
+/// a type of its own in each event, and `run` goes on for as long as its input
+/// does.
 const UNREAD_MAX: usize = 1_000;
 const NAME_MAX: usize = 200;
 
 /// How many events of each type came.
 #[derive(Default)]
 pub struct Came {
-    events: HashMap<Arc<str>, u64>,
+    events: FxHashMap<Arc<str>, u64>,
     /// The types counted that the program does not read.
     unread: usize,
-    /// Whether one was not counted, past the limits.
+    /// Whether one was not counted, past the most.
     more: bool,
 }
 
@@ -34,14 +35,20 @@ impl Came {
             *n += 1;
             return;
         }
+        let mut name = event_type.clone();
         if !program.reads_type(event_type) {
-            if self.unread == UNREAD_MAX || event_type.len() > NAME_MAX {
-                self.more = true;
-                return;
+            if name.len() > NAME_MAX {
+                name = name[..name.floor_char_boundary(NAME_MAX)].into();
             }
-            self.unread += 1;
+            if !self.events.contains_key(&name) {
+                if self.unread == UNREAD_MAX {
+                    self.more = true;
+                    return;
+                }
+                self.unread += 1;
+            }
         }
-        self.events.insert(event_type.clone(), 1);
+        *self.events.entry(name).or_default() += 1;
     }
 
     /// Say on stderr which of the types the program reads had no event, if
@@ -89,10 +96,13 @@ impl Came {
     }
 }
 
-/// A type's name on the line: what an input writes stays on it.
+/// A type's name on the line: what an input writes stays on it, and reads as
+/// it is written.
 fn shown(name: &str) -> String {
-    let shown = |c: char| if c.is_control() { '?' } else { c };
-    name.chars().map(shown).collect()
+    if name.is_empty() {
+        return "\"\"".into();
+    }
+    name.escape_debug().to_string()
 }
 
 /// The first [`NAMED`] of `names`, and how many others there are: at least

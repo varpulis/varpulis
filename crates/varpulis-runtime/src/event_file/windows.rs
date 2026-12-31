@@ -2,6 +2,8 @@
 //! `SysmonProcessCreate`), and that of the log its `Channel` names
 //! (`WindowsSecurity`), as a Sigma rule reads it.
 
+use std::sync::Arc;
+
 /// Each log that has a name: its channel, and the name. The names are those
 /// of Sigma's table of Windows services. A channel with two names has a line
 /// for each.
@@ -185,8 +187,73 @@ static LOGS: &[(&str, &str)] = &[
     ("Microsoft-Windows-SENSE/Operational", "WindowsSense"),
 ];
 
+/// How a program reads the events of Windows: what a reader needs to name one
+/// that names no type.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct WindowsTypes {
+    /// The logs that the program reads by their name: the channel, the name.
+    logs: Vec<(&'static str, &'static str)>,
+    /// The types it reads that are an event's own name.
+    own: Vec<Box<str>>,
+    /// See [`WindowsTypes::by_one_name`].
+    by_one_name: u64,
+}
+
+impl WindowsTypes {
+    /// For a program that reads none.
+    pub const fn new() -> Self {
+        Self {
+            logs: Vec::new(),
+            own: Vec::new(),
+            by_one_name: 0,
+        }
+    }
+
+    /// For a program whose streams read `types`, those that streams of its own
+    /// make included.
+    pub fn of<T: AsRef<str>>(types: &[T]) -> Self {
+        let read = || types.iter().map(AsRef::as_ref);
+        let is_own = |ty: &&str| ty.starts_with("WinEvent") || ty.starts_with("Sysmon");
+        Self {
+            logs: (LOGS.iter().copied())
+                .filter(|(_, name)| read().any(|ty| ty == *name))
+                .collect(),
+            own: read().filter(is_own).map(Into::into).collect(),
+            by_one_name: 0,
+        }
+    }
+
+    /// How many events were named that the program reads by another name too:
+    /// the streams on that one do not see them.
+    pub const fn by_one_name(&self) -> u64 {
+        self.by_one_name
+    }
+
+    /// The type of the event `id` of the log `channel`: its own name, or that
+    /// of its log when the program reads that one and not the event's. The
+    /// channel is compared without case.
+    pub(super) fn type_of(&mut self, id: i64, channel: &str) -> Arc<str> {
+        let own = windows_event_type(id, channel);
+        let is_of = |log: &&(&str, &str)| log.0.eq_ignore_ascii_case(channel);
+        let mut logs = self.logs.iter().filter(is_of);
+        let Some(&(_, log)) = logs.next() else {
+            return own.into();
+        };
+        let reads_own = self.own.iter().any(|ty| **ty == *own);
+        if reads_own || logs.next().is_some() {
+            self.by_one_name += 1;
+        }
+        if reads_own {
+            own.into()
+        } else {
+            log.into()
+        }
+    }
+}
+
 /// The type of a Windows event: the event `id` of the log `channel`.
-pub(super) fn windows_event_type(id: i64, channel: &str) -> String {
+fn windows_event_type(id: i64, channel: &str) -> String {
     if !channel.contains("Sysmon") {
         return format!("WinEvent{id}");
     }
@@ -211,15 +278,6 @@ pub(super) fn windows_event_type(id: i64, channel: &str) -> String {
     format!("Sysmon{name}")
 }
 
-/// The name of the log `channel`, compared without case: the first of its
-/// names that `reads` takes.
-pub(super) fn log_event_type(channel: &str, reads: impl Fn(&str) -> bool) -> Option<&'static str> {
-    LOGS.iter()
-        .filter(|(of, _)| of.eq_ignore_ascii_case(channel))
-        .map(|&(_, name)| name)
-        .find(|name| reads(name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,28 +287,71 @@ mod tests {
     #[test]
     fn each_log_has_its_name() {
         for &(channel, name) in LOGS {
+            let mut types = WindowsTypes::of(&[name]);
             for written in [
                 channel.to_string(),
                 channel.to_lowercase(),
                 channel.to_uppercase(),
             ] {
-                let got = log_event_type(&written, |read| read == name);
-                assert_eq!(got, Some(name), "{written}");
+                assert_eq!(&*types.type_of(5145, &written), name, "{written}");
             }
+            assert_eq!(types.by_one_name(), 0);
         }
-        assert_eq!(log_event_type("Security", |_| false), None);
-        assert_eq!(log_event_type("No such log", |_| true), None);
-        assert_eq!(log_event_type("", |_| true), None);
+        let mut types = WindowsTypes::of(&LOGS.iter().map(|(_, name)| *name).collect::<Vec<_>>());
+        assert_eq!(&*types.type_of(7, "No such log"), "WinEvent7");
+        assert_eq!(&*types.type_of(7, ""), "WinEvent7");
+        assert_eq!(types.by_one_name(), 0);
+        let mut none = WindowsTypes::new();
+        assert_eq!(&*none.type_of(5145, "Security"), "WinEvent5145");
     }
 
-    /// A channel with two names gives the one the program reads, the first of
-    /// the table when it reads both.
+    /// An event that the program reads by two names comes under one, which is
+    /// its own when that is one of them, and is counted.
     #[test]
-    fn a_log_with_two_names() {
-        let channel = "Microsoft-Windows-LDAP-Client/Debug";
-        let both = log_event_type(channel, |_| true);
-        assert_eq!(both, Some("WindowsLdap"));
-        let second = log_event_type(channel, |name| name == "WindowsLdapDebug");
-        assert_eq!(second, Some("WindowsLdapDebug"));
+    fn an_event_that_is_read_by_two_names_counts() {
+        let named = |read: &[&str], id, channel| {
+            let mut types = WindowsTypes::of(read);
+            let name = types.type_of(id, channel);
+            (name.to_string(), types.by_one_name())
+        };
+        let ldap = "Microsoft-Windows-LDAP-Client/Debug";
+        let two = ["WindowsLdapDebug", "WindowsLdap"];
+        for (read, id, channel, name, count) in [
+            (
+                &["WindowsSecurity", "WinEvent5145"][..],
+                5145,
+                "security",
+                "WinEvent5145",
+                1,
+            ),
+            (
+                &["WindowsSecurity", "WinEvent5145"],
+                4624,
+                "Security",
+                "WindowsSecurity",
+                0,
+            ),
+            (
+                &["WindowsSystem", "WinEvent5145"],
+                5145,
+                "Security",
+                "WinEvent5145",
+                0,
+            ),
+            (&["WinEvent5145"], 5145, "Security", "WinEvent5145", 0),
+            (&two, 1, ldap, "WindowsLdap", 1),
+            (&two[..1], 1, ldap, "WindowsLdapDebug", 0),
+        ] {
+            let got = named(read, id, channel);
+            assert_eq!(
+                got,
+                (name.to_string(), count),
+                "{read:?}, {id} of {channel}"
+            );
+        }
+        let sysmon = "Microsoft-Windows-Sysmon/Operational";
+        let read = ["WindowsSysmon", "SysmonProcessCreate"];
+        assert_eq!(named(&read, 1, sysmon), ("SysmonProcessCreate".into(), 1));
+        assert_eq!(named(&read, 29, sysmon), ("WindowsSysmon".into(), 0));
     }
 }

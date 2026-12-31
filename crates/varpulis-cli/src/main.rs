@@ -140,7 +140,10 @@ fn meaning(counter: &str) -> &'static str {
             "events past the twenty that a closure lists: they wait for nothing"
         }
         "late_runs_cut" => {
-            "late pattern runs cut short for want of room: a match missing, or not forbidden in time"
+            "late pattern runs cut short for want of room: a match missing, shorter, or not forbidden in time"
+        }
+        "events_by_one_name" => {
+            "Windows events that a stream reads by the name of their log: they came under their own"
         }
         _ => "see the documentation of the engine's loss counters",
     }
@@ -208,7 +211,7 @@ fn command() -> Result<(), String> {
             let in_file = |e: String| format!("{}: {e}", events.display());
             let mut read = StreamingEventReader::from_file(&events)
                 .map_err(in_file)?
-                .for_types(program.event_types());
+                .for_types(program.types_read());
             let mut came = types::Came::default();
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.
@@ -236,6 +239,7 @@ fn command() -> Result<(), String> {
             io::copy(&mut results, &mut io::stdout().lock()).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
             losses.inputs_cut += read.inputs_cut();
+            losses.events_by_one_name += read.events_by_one_name();
             say_losses(&losses);
             say_without_time(read.events_without_time(), fed);
             came.say(&program, "file");

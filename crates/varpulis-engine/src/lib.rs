@@ -90,7 +90,7 @@ use varpulis_runtime::engine::graph::program_to_graph;
 pub use varpulis_runtime::engine::graph::{GraphEdge, GraphNode, PipelineGraph};
 pub use varpulis_runtime::engine::trace::TraceEntry;
 use varpulis_runtime::engine::Output;
-use varpulis_runtime::event_file::{other_event_type, NO_EVENT_TYPE_ERROR};
+use varpulis_runtime::event_file::{other_event_type, WindowsTypes, NO_EVENT_TYPE_ERROR};
 use varpulis_runtime::Engine;
 pub use varpulis_runtime::{
     EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding, Waiting,
@@ -200,6 +200,8 @@ pub struct Program {
     streams: Vec<String>,
     /// See [`Program::event_types`].
     event_types: Vec<String>,
+    /// How its streams read the events of Windows, for a payload with no type.
+    windows: WindowsTypes,
     connectors: Vec<Connector>,
     sources: Vec<SourceBinding>,
     sinks: Vec<SinkBinding>,
@@ -373,6 +375,7 @@ impl Program {
         let streams = program.statements.iter().filter_map(stream_name).collect();
         let connectors = program.statements.iter().filter_map(declared).collect();
         let event_types = engine.types_from_outside();
+        let windows = WindowsTypes::of(engine.types_read());
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
@@ -384,6 +387,7 @@ impl Program {
             engine,
             streams,
             event_types,
+            windows,
             connectors,
             sources,
             sinks,
@@ -433,9 +437,12 @@ impl Program {
         &self.streams
     }
 
-    /// The event types the program reads from outside, in the order its
-    /// streams read them: what a host has to feed it. The types its own
-    /// streams make are not there, nor those of its timers.
+    /// The event types the program reads and does not make, in the order its
+    /// streams read them: what a host has to feed it.
+    ///
+    /// The names of its streams are not there, nor the types that one of them
+    /// makes (`.emit as`) or a timer. An event that a host feeds under such a
+    /// type is read all the same.
     ///
     /// ```
     /// use varpulis_engine::Program;
@@ -449,6 +456,14 @@ impl Program {
     /// ```
     pub fn event_types(&self) -> &[String] {
         &self.event_types
+    }
+
+    /// The types its streams read, those that the program makes too: what the
+    /// reader of an event file is told
+    /// ([`varpulis_runtime::StreamingEventReader::for_types`]).
+    #[doc(hidden)]
+    pub fn types_read(&self) -> &[String] {
+        self.engine.types_read()
     }
 
     /// Whether a stream reads events of this type, one that the program also
@@ -532,7 +547,9 @@ impl Program {
     /// were waiting (`events_read_early`, see
     /// [`Program::set_max_waiting`]), runs of a sequence that came behind
     /// others and went on, or ended, without all that was to come to them,
-    /// for want of room (`late_runs_cut`), and payloads that a limit of an input cut
+    /// for want of room (`late_runs_cut`), Windows events that streams read by
+    /// the name of their log and that took their own (`events_by_one_name`, see
+    /// [`Program::read_json`]), and payloads that a limit of an input cut
     /// (`inputs_cut`, see [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
@@ -553,6 +570,7 @@ impl Program {
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses.times_unreadable_replaced = self.times_unreadable_replaced;
         losses.inputs_cut = self.decoder.inputs_cut();
+        losses.events_by_one_name = self.windows.by_one_name();
         losses
     }
 
@@ -873,11 +891,11 @@ impl Program {
     /// under `type`, or the name of a Windows event, which its `EventID` and
     /// its `Channel` give, as in a line of an event file
     /// ([`varpulis_runtime::event_file`]): the event's own name,
-    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when
-    /// [`Program::event_types`] has that one and not the event's own. These
-    /// stay fields of the event. A
-    /// payload that says none is an error, and so is one that is not a JSON
-    /// object. The rest is read as [`Program::feed_json`] reads it, the
+    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when a stream
+    /// reads that one and none reads the event's own. One that streams read
+    /// by both counts in [`LossCounters::events_by_one_name`] when it is read.
+    /// These stay fields of the event. A payload that says no type is an
+    /// error, and so is one that is not a JSON object. The rest is read as [`Program::feed_json`] reads it, the
     /// event's time and the limits of an event included: one that a limit
     /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
     /// the host then feeds it or not.
@@ -899,11 +917,12 @@ impl Program {
     /// assert!(program.read_json(br#"{"user": "ana"}"#).is_err());
     /// ```
     pub fn read_json(&mut self, json: &[u8]) -> Result<Event, Error> {
-        let types = &self.event_types;
-        let reads = |name: &str| types.iter().any(|read| read == name);
+        let windows = &mut self.windows;
         let read = self
             .decoder
-            .decode_typed_by(json, TimeHint::None, |event| other_event_type(event, reads))
+            .decode_typed_by(json, TimeHint::None, |event| {
+                other_event_type(event, windows)
+            })
             .map_err(|e| Error::Event(e.to_string()))?;
         let (event, taken) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
         Ok(self.stamped(event, taken))
@@ -939,8 +958,7 @@ impl Program {
         arrival: DateTime<Utc>,
     ) -> Result<Event, Error> {
         in_range(arrival, "clocks")?;
-        let types = &self.event_types;
-        let reads = |name: &str| types.iter().any(|read| read == name);
+        let windows = &mut self.windows;
         let read = match default_event_type {
             Some(default) => self
                 .decoder
@@ -949,7 +967,7 @@ impl Program {
             None => self
                 .decoder
                 .decode_typed_at(json, TimeHint::None, arrival, |event| {
-                    other_event_type(event, reads)
+                    other_event_type(event, windows)
                 }),
         };
         let read = read.map_err(|e| Error::Event(e.to_string()))?;

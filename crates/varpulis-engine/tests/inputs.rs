@@ -380,6 +380,8 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
         (&["WindowsSecurity", "WinEvent5145"], "WinEvent5145"),
         (&["Login"], "WinEvent5145"),
     ] {
+        // Two names of one event: it takes one, and is counted.
+        let twice = u64::from(sources.len() == 2);
         let vpl = (sources.iter())
             .map(|source| format!("stream Of{source} = {source}\n    .emit(id: EventID)\n"))
             .collect::<Vec<_>>()
@@ -392,7 +394,24 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
         assert_eq!(&*event.event_type, expected, "{sources:?}");
         let typed = br#"{"type": "Login", "EventID": 5145, "Channel": "Security"}"#;
         assert_eq!(&*program.read_json(typed).unwrap().event_type, "Login");
+        assert_eq!(
+            program.losses().events_by_one_name,
+            2 * twice,
+            "{sources:?}"
+        );
     }
+    // A type that the program makes is read from outside all the same.
+    let mut program = compile(
+        "event Trigger:\n    v: int\n\
+         event WinEvent5145:\n    id: int\n\
+         event WindowsSecurity:\n    EventID: int\n\
+         stream Named = Trigger\n    .emit as WinEvent5145(id: v)\n\
+         stream Share = WinEvent5145\n    .emit(id: id)\n\
+         stream Log = WindowsSecurity\n    .emit(id: EventID)\n",
+    );
+    assert_eq!(program.event_types(), ["Trigger", "WindowsSecurity"]);
+    let event = program.read_json(line).unwrap();
+    assert_eq!(&*event.event_type, "WinEvent5145");
 }
 
 /// The types a program reads from outside, in the order its streams read

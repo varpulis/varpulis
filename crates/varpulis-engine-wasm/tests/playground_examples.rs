@@ -53,6 +53,7 @@ fn losses(entry: &Value) -> Losses {
         inputs_cut: listed("inputs_cut"),
         closure_events_unasked: listed("closure_events_unasked"),
         late_runs_cut: listed("late_runs_cut"),
+        events_by_one_name: listed("events_by_one_name"),
     }
 }
 

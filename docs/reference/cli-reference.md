@@ -62,10 +62,11 @@ What there is to say of the run goes to stderr:
   ([what each one counts](../language/syntax.md#conditions-without-a-value));
 - at the end, when a type that the program reads had no event, a line that
   names those types, and the types of the file that the program does not read,
-  the most frequent first, five of each at most:
+  the most frequent first, five of each at most (past a thousand types, those
+  that came first are counted):
   `event types without an event: WindowsSecurity (the program reads 3). In the file and not read: SysmonProcessAccess (57024), WinEvent4658 (8830) and 41 others`.
-  The types that the program's own streams and timers make are not counted
-  among those it reads;
+  A type that a stream (`.emit as`) or a timer of the program makes is not
+  counted among those it reads, though it can come from the file too;
 - last, the number of events in and of emits out.
 
 A simulation gives what a host gives with the same program and the same
@@ -218,8 +219,13 @@ A Windows event has the name of its log too, the one a Sigma rule reads it
 by. The event is read under that name when the program reads it and does not
 read the event's own: a program on `WindowsSecurity` reads
 `{"EventID": 5145, "Channel": "Security"}`, and one on `WinEvent5145` reads it
-under that name. Of a program that reads both, the event is a `WinEvent5145`.
-The channel is compared without case.
+under that name. The channel is compared without case.
+
+An event takes one name. Of a program that reads both, this one is a
+`WinEvent5145`, the streams on `WindowsSecurity` do not see it, and
+`events_by_one_name` counts it on stderr. To add a rule of yours to rules that
+read a log by its name, read that name too:
+`WindowsSecurity .where(EventID == 5145)`.
 
 | `Channel` | Type |
 |---|---|
