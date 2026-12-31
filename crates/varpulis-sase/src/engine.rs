@@ -166,9 +166,7 @@ pub struct SaseEngine {
     /// Cumulative count of events that a closure took past those it lists, where a later
     /// step, an absence, a `.not()` or a condition on the closure's event asks each: such
     /// an event waits for nothing, and gives no match. One per event, however many runs
-    /// took it so; not kept in a checkpoint. And of those past the list that leave the
-    /// closure for the `and` after it (`open_closure`), while an operand could take one: the
-    /// most that one run has, at each event.
+    /// took it so; not kept in a checkpoint.
     pub total_closure_events_unasked: u64,
     /// See [`Self::late_runs_cut`]: what the pattern holds `ahead` counts there too.
     late_runs_cut: Arc<LateRunsCut>,
@@ -620,20 +618,6 @@ fn release_evicted(nfa: &Nfa, runs: &mut [Run], victim: &Run) {
     }
     let mut released = Vec::new();
     released_alternatives(nfa, victim, &mut released);
-    reopen_alternatives(nfa, runs, &[], &released);
-}
-
-/// Give back the alternatives of the copies that a `.not()` has ended as their `and` only
-/// held events beside its closure ([`State::closure`]): they had taken nothing there. The run
-/// before the `or` takes the events of the closure to come, and the alternative again for them.
-/// Where the first event that waits ends the closure, the alternative is over with its run.
-fn release_those_that_held(nfa: &Nfa, runs: &mut [Run]) {
-    let mut released = Vec::new();
-    let beside = |run: &Run| nfa.states[run.current_state].closure.is_some();
-    let ended = |run: &&Run| run.invalidated && only_holds(run) && beside(run);
-    for run in runs.iter().filter(ended) {
-        released_alternatives(nfa, run, &mut released);
-    }
     reopen_alternatives(nfa, runs, &[], &released);
 }
 
@@ -3135,8 +3119,8 @@ impl SaseEngine {
                         let event = at_hand.as_ref().filter(|_| *state != waited.closure);
                         !holds(&it.condition, event.unwrap_or(taken), captured)
                     });
-                    waited.let_go(nfa, run, &answers.yes);
-                    return !waited.is_over(nfa, run, most);
+                    waited.let_go(run, &answers.yes);
+                    return !waited.is_over(run, most);
                 }
                 let event = match &it.alias {
                     Some(alias) => run.captured.get(alias),
@@ -6901,7 +6885,7 @@ impl SaseEngine {
                     Some(waited) => {
                         let look = waited.before_clause(clause);
                         judge_not_of_each(
-                            nfa, waited, look, run, rest, event, ordered, limits, evaluator,
+                            waited, look, run, rest, event, ordered, limits, evaluator,
                         );
                     }
                 }
@@ -6909,7 +6893,6 @@ impl SaseEngine {
             for run in &mut self.runs {
                 judge(run);
             }
-            release_those_that_held(nfa, &mut self.runs);
 
             // Also check partitioned runs — but only the partition this event
             // belongs to.
@@ -6930,13 +6913,11 @@ impl SaseEngine {
                 Some(Some(key)) => {
                     if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                         partition.runs.iter_mut().for_each(judge);
-                        release_those_that_held(nfa, &mut partition.runs);
                     }
                 }
                 None => {
                     for partition in self.partitioned_runs.values_mut() {
                         partition.runs.iter_mut().for_each(judge);
-                        release_those_that_held(nfa, &mut partition.runs);
                     }
                 }
             }
@@ -7055,7 +7036,6 @@ fn judge_not(
 /// `look`, read first, says of most runs that the clause fits none of their events.
 #[allow(clippy::too_many_arguments)]
 fn judge_not_of_each(
-    nfa: &Nfa,
     waited: &Waited,
     look: Option<&Look>,
     run: &mut Run,
@@ -7068,7 +7048,7 @@ fn judge_not_of_each(
     if run.event_time_excludes(event.timestamp) {
         return;
     }
-    if waited.takes_more(nfa, run)
+    if waited.is_open(run)
         && !look.is_some_and(Look::reads_the_closure)
         && rest.is_none_or(|rest| {
             // Counted as each is asked.
@@ -7086,9 +7066,9 @@ fn judge_not_of_each(
             !(ordered && taken.timestamp > event.timestamp)
                 && rest_holds(Some(rest), event, captured, evaluator)
         });
-        waited.let_go(nfa, run, &answers.yes);
+        waited.let_go(run, &answers.yes);
     }
-    if waited.is_over(nfa, run, limits.max_events) {
+    if waited.is_over(run, limits.max_events) {
         run.invalidated = true;
     }
 }

@@ -366,7 +366,7 @@ The closure ends at the first event that the step takes for one of its events, a
 - A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open. When there is no place for it, those purchases wait no more, and `runs_dropped` counts it.
 - The closure lists its first twenty events ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and it is those that wait. One past them waits for nothing: the match that it would have given does not come, and the program counts it in `closure_events_unasked`.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
-- An `and` or an `or` after the closure reads one of its events, the last that waits, and `check` warns (W039) where another would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure. Each event of the closure has an `and` of its own: an event that waits in the `and`, and that came before all those of the closure that still wait, is not taken.
+- An `and` or an `or` after the closure reads one of its events, the last that waits, and `check` warns (W039) where another would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
 
 What asks each event costs by their number: an event of the step's type is compared with each event of each run that waits for one. Give the pattern a key (`partition by`), or write an equality with an earlier step beside the condition: with `user == l.user and order == p.order`, the runs of the other users are passed over before their events are asked.
 
@@ -909,9 +909,8 @@ result at the first `ok`, with `failures: 2`.
   ends the closure.
 - It is so under every selection and emission mode, and whatever comes next: a
   step, an `and`, an `or`, or a step past an absence (`A -> all B -> NOT C -> D`).
-  An event that an `and` would only keep waiting for a sibling is not taken by it:
-  where the closure's condition fits that event, it is the closure's alone, and does
-  not wait.
+  An event that an `and` would only keep waiting for a sibling is not taken by it,
+  and is the closure's when its condition fits it.
 - For a next step that takes only what the closure refuses, write it in that
   step's condition: `all Reading where value > 10 as high`, then
   `Reading where alarm == true and value <= 10`.
@@ -947,13 +946,16 @@ stream Exports = Covered
 
 - Under `.each()`, each event that the closure holds in the end gives its match: here one,
   then two.
-- An event that leaves the closure, as the last file here, came after the `and` began, and
-  is offered to its operands. One past the twenty that the closure lists is not: it counts
-  in `closure_events_unasked`, where an operand could take it.
+- An operand can be of the closure's type, as `FileRead where ticket == t.number` would
+  be. While nothing waits in the `and`, a file that it could take later is the closure's
+  alone. Beside one that waits, that file waits too, and leaves the closure if the `and`
+  takes it. Under `.stnm()` it opens a run of its own there, as any event that waits.
 - A trend, `all strict B` and any closure under `.strict()` end at the first event that
   waits. So does a closure where a field that can [differ](#each-event-waits-for-its-own)
   from one of its events to the next is read by an operand, as in
-  `Upload where size > read.size`, or by a `.not()` under `.longest()` or `.subsets()`.
+  `Upload where size > read.size`, by an absence before the `and`, or by a `.not()`. Of
+  two closures, the first does where one of these reads any field of its events but the
+  key of `partition by`.
 
 **NFA Structure:**
 ```

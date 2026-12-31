@@ -1487,6 +1487,37 @@ events:
 => Exports { user: "bo", file: "b" }
 end
 
+statement: a closure before an `and` of which an operand is of its type
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number as up
+        and FileRead where ticket == t.number as proof)
+    within 1h
+stream Exports = Covered
+    .longest()
+    .emit(user: l.user, files: count(read), proof: proof.file)
+says: Kleene Plus, Before an `and`: "While nothing waits in the `and`, a file that it could
+  take later is the closure's alone. Beside one that waits, that file waits too, and leaves
+  the closure if the `and` takes it."
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", ticket: 7 }
+@2m FileRead { user: "ann", file: "b", ticket: 7 }
+@3m Upload { ticket: 7 }
+@4m FileRead { user: "ann", file: "c", ticket: 7 }
+@5m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 2, proof: "c" }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", ticket: 7 }
+@12m Upload { ticket: 8 }
+@13m FileRead { user: "bo", file: "b", ticket: 8 }
+@14m Upload { ticket: 7 }
+@15m FileRead { user: "bo", file: "c", ticket: 7 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 2, proof: "c" }
+end
+
 statement: a closure before an `and` of which an operand reads the size of a file
 program:
 pattern Covered = Login as l

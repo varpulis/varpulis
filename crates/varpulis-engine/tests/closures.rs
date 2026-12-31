@@ -351,13 +351,16 @@ fn an_event_that_waits_does_not_end_the_closure() {
     assert_eq!(subsets(taken), ["b=[2] c=5 d=3 @5"]);
 }
 
-/// An operand of the closure's own type: the closure takes what both would, and the `and`
-/// holds what the closure refuses.
+/// An operand of the closure's own type: while nothing waits, the closure takes what both would.
+/// Beside an event that waits, one that the closure takes waits for the operand too, and leaves
+/// the closure where the `and` takes it.
 #[test]
 fn an_operand_of_the_type_of_the_closure_waits_beside_it() {
     let and = "B as a -> all A where v != 0 as b -> (D as d and A where v == d.v as e)";
     let given = |text| of_the_and(and, ".longest()", "de", text);
-    assert_eq!(given("B1 A2:2 A3:0 A4:2 D5:2 A6:2"), ["b=[2,4] d=5 e=6 @6"]);
+    assert_eq!(given("B1 A2:2 A3:2 D4:2 A5:2"), ["b=[2,3] d=4 e=5 @5"]);
+    assert_eq!(given("B1 A2:2 A3:0 A4:3 D5:2 A6:2"), ["b=[2,4] d=5 e=6 @6"]);
+    assert_eq!(given("B1 A2:2 A3:0 A4:2 D5:2"), ["b=[2] d=5 e=4 @5"]);
     assert_eq!(given("B1 A2:2 A3:0 A4:2 D5:0"), ["b=[2] d=5 e=3 @5"]);
 }
 
@@ -398,10 +401,10 @@ fn gives_in_every_mode(steps: &str, also: &str, text: &str, b: &[u32], rest: &st
     assert_eq!(given, subsets, "{text}");
 }
 
-/// An event that the closure had taken after the first that the `and` takes leaves the
-/// closure, and is offered to the `and`, as those that come next are.
+/// What the closure takes beside an event that waits, an operand can take: each that it could
+/// take later waits, those of the closure among them, and the first that came is asked first.
 #[test]
-fn an_event_that_leaves_the_closure_is_offered_to_the_and() {
+fn an_event_can_wait_and_be_the_closures() {
     let and = "A as a -> all B as b
         -> (D as c and E where v == c.v as d and B where v >= d.v as e)";
     for (text, b, rest) in [
@@ -409,8 +412,9 @@ fn an_event_that_leaves_the_closure_is_offered_to_the_and() {
         // The first of them that the operand takes, or the next to come.
         ("A1 B2 E3:1 B4:0 B5:1 B6:1 D7:1", &[2], "c=7 d=3 e=5 @7"),
         ("A1 B2 E3:1 B4:0 D5:1 B6:1", &[2], "c=5 d=3 e=6 @6"),
-        // The `and` begins at the D: the B before it is the closure's.
-        ("A1 B2 E3:0 B4:9 D5:5 E6:5 B7:5", &[2, 4], "c=5 d=6 e=7 @7"),
+        // The B before the D begins the `and` once the E has come, or it is the closure's.
+        ("A1 B2 E3:0 B4:9 D5:5 E6:5", &[2], "c=5 d=6 e=4 @6"),
+        ("A1 B2 E3:0 B4:3 D5:5 E6:5 B7:5", &[2, 4], "c=5 d=6 e=7 @7"),
         // It begins at an event that comes late, at hand and one that waited.
         ("A1 B2 E3:0 B4:9 D3.5:5 E5:5", &[2], "c=3.5 d=5 e=4 @5"),
         ("A1 B2 E3:0 B4:9 E3.5:5 D5:5", &[2], "c=5 d=3.5 e=4 @5"),
@@ -418,8 +422,7 @@ fn an_event_that_leaves_the_closure_is_offered_to_the_and() {
         gives_in_every_mode(and, "cde", text, b, rest);
     }
 
-    // They are asked in the order that they came, among those that waited: of two that an
-    // operand would take, the first.
+    // Of two that an operand would take, the first, whichever the closure refuses.
     let beside = |refused: u32| {
         format!(
             "A as a -> all B where id != {refused} as b
@@ -437,15 +440,43 @@ fn an_event_that_leaves_the_closure_is_offered_to_the_and() {
     gives_in_every_mode(four, "cdef", text, &[2], "c=7 d=5 e=4 f=3 @7");
 }
 
-/// What `vpl` gives for the events of `text` ([`named`]), and the counters of `losses` that it
-/// leaves: of the events past the list of a closure, then of those that a full `and` let go of.
-fn with_losses(vpl: &str, text: &str) -> (Vec<String>, u64, u64) {
+/// An operand reads a sibling that reads another: what it takes had waited for both, though the
+/// closure took it as it came.
+#[test]
+fn an_operand_that_reads_one_that_reads_another_takes_what_the_closure_had() {
+    let and = "(D as c and A where v != c.v as d and B where v <= d.v as e)";
+    for steps in [
+        format!("F as a -> all A as b -> {and}"),
+        format!("F as a -> all A as b -> NOT X -> {and}"),
+    ] {
+        for (text, b, rest) in [
+            ("F1 A2:1 B3:0 A4:0 D5:2", &[2][..], "c=5 d=4 e=3 @5"),
+            // Of two As the first is refused, and stays.
+            ("F1 A2:1 A3:2 B4:0 A5:0 D6:2", &[2, 3], "c=6 d=5 e=4 @6"),
+            // The B that waits first is refused: the `and` begins at the next.
+            (
+                "F1 A2:1 B3:3 A4:2 B5:0 D6:2 A7:0",
+                &[2, 4],
+                "c=6 d=7 e=5 @7",
+            ),
+        ] {
+            gives_in_every_mode(&steps, "cde", text, b, rest);
+        }
+    }
+}
+
+/// What `vpl` gives for the events of `text` ([`named`]), and how many events a full `and` let
+/// go of: no other loss counts.
+fn with_evicted(vpl: &str, text: &str) -> (Vec<String>, u64) {
     let given = given(vpl, &named(text));
     let mut program = compile(vpl);
     program.feed_batch(events(&named(text))).unwrap();
     let losses = program.losses();
-    let counted = (losses.closure_events_unasked, losses.and_events_evicted);
-    (given, counted.0, counted.1)
+    assert_eq!(
+        losses.iter().map(|(_, count)| count).sum::<u64>(),
+        losses.and_events_evicted
+    );
+    (given, losses.and_events_evicted)
 }
 
 /// `n` events of a second each from `from` on, all of the type `ty` with `v`, as [`named`]
@@ -455,52 +486,46 @@ fn in_a_row(ty: &str, from: u32, n: u32, v: u32) -> String {
     words.collect()
 }
 
-/// Past its twenty the closure lists none: such an event is offered to no operand, and counts
-/// while one could take it.
+/// Past the twenty that the closure lists, its events wait beside the `and` as those before
+/// them: one that an operand takes leaves the closure.
 #[test]
-fn an_event_past_the_list_that_leaves_the_closure_counts() {
-    let vpl = |absence: &str, mode: &str| {
-        format!(
-            "pattern P = A as a -> all B as b {absence}
-                -> (D as c and E where v == c.v as d and B where v >= d.v as e) within 5m
-            stream S = P {mode}
-                .emit(b: b.id, n: count(b), c: c.id, d: d.id, e: e.id, more: _kleene_truncated)"
-        )
+fn an_event_past_the_list_of_the_closure_waits_too() {
+    let steps = "A as a -> all B as b
+        -> (D as c and E where v == c.v as d and B where v >= d.v as e)";
+    let vpl = format!(
+        "pattern P = {steps} within 5m
+        stream S = P.longest()
+            .emit(last: b.id, c: c.id, d: d.id, e: e.id, more: _kleene_truncated ?? 0)"
+    );
+    // It lists B2 to B21. The E waits, then B23 to B25.
+    let text = |at_24: u32| {
+        let bs = in_a_row("B", 2, 20, 0);
+        format!("A1 {bs} E22:1 B23:0 B24:{at_24} B25:0 D26:1 B27:1")
     };
-    // Of the 24 Bs, B2 stays, the 19 after the E are asked, and four are past the list.
-    let text = |first: u32, last: u32| {
-        let bs = in_a_row("B", 5, 22, 0);
-        format!("A1 B2:0 E3:1 B4:{first} {bs} D27:1 B28:1 B29:{last}")
-    };
-    let of_the_next = |mode| with_losses(&vpl("", mode), &text(0, 0));
-    let expected = vec!["b=2 c=27 d=3 e=28 n=1 @28".to_string()];
-    for mode in ["", ".longest()", ".subsets()", ".stnm()"] {
-        assert_eq!(of_the_next(mode), (expected.clone(), 4, 0), "{mode}");
-        let of_the_first = with_losses(&vpl("", mode), &text(1, 0));
-        let taken = vec!["b=2 c=27 d=3 e=4 n=1 @27".to_string()];
-        assert_eq!(of_the_first, (taken, 0, 0), "{mode}");
-    }
-    // Each asked of the absence, they have counted as they came.
-    let asked = with_losses(&vpl("-> NOT X where v == b.v", ".each()"), &text(0, 0));
-    assert_eq!(asked, (expected, 4, 0));
+    let given = |text: String| with_evicted(&vpl, &text);
+    let taken = "c=26 d=22 e=24 last=21 more=0 @26".to_string();
+    assert_eq!(given(text(1)), (vec![taken], 0));
+    let refused = "c=26 d=22 e=27 last=21 more=0 @27".to_string();
+    assert_eq!(given(text(0)), (vec![refused], 0));
 }
 
-/// A run holds twenty events that wait in its `and`, those that have left the closure among
-/// them: past it the oldest leaves.
+/// A run holds twenty events that wait in its `and`, those of the closure among them: past it
+/// the oldest waits no more, and is the closure's as before.
 #[test]
-fn the_events_that_leave_the_closure_wait_within_the_cap() {
-    let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d and F as f
-            and B where v == f.v as e and G where v == f.v as g) within 5m
-        stream S = P .emit(b: b.id, c: c.id, d: d.id, e: e.id, f: f.id, g: g.id)";
-    let (gs, bs) = (in_a_row("G", 4, 12, 7), in_a_row("B", 16, 12, 7));
-    let text = format!("A1 B2:0 D3:2 {gs} {bs} E28:2 F29:7");
-    let given = vec!["b=2 c=28 d=3 e=16 f=29 g=8 @29".to_string()];
-    assert_eq!(with_losses(vpl, &text), (given, 0, 1));
+fn an_event_of_the_closure_that_waits_no_more_is_its_own_still() {
+    let vpl = "pattern P = A as a -> all B as b
+            -> (E as c and D where v == c.v as d and B where v == d.v as e) within 5m
+        stream S = P.longest()
+            .emit(n: count(b), last: b.id, c: c.id, d: d.id, e: e.id, more: _kleene_truncated)";
+    // The D and the 25 Bs after it wait: the D and five Bs leave for the others.
+    let text = format!("A1 B2 D3:0 {} E29:2 D30:2 B31:2", in_a_row("B", 4, 25, 7));
+    let given = vec!["c=29 d=30 e=31 last=28 more=6 n=20 @31".to_string()];
+    assert_eq!(with_evicted(vpl, &text), (given, 6));
 }
 
 /// A B that comes late, stamped before the last that the closure has taken, is not the
-/// closure's and counts as a step out of order, also where the run is at the `and`: unless its
-/// condition refuses it, or the `and` holds it for an operand.
+/// closure's and counts as a step out of order, unless its condition refuses it: so it is where
+/// the run is at the `and` too, which can hold it for an operand.
 #[test]
 fn an_event_of_the_closure_that_comes_late_counts_beside_the_and() {
     let late = |steps: &str, text: &str, expected: &[&str]| {
@@ -525,7 +550,7 @@ fn an_event_of_the_closure_that_comes_late_counts_beside_the_and() {
     // An operand of its type takes it at last.
     let of_the_type = "A as a -> all B where v > 0 as b -> (E as c and B where v == c.v as d)";
     let held = "A1 B2:1 B3:0 B5:1 B4:2 E7:2";
-    assert_eq!(late(of_the_type, held, &["b=2 d=4 @7"]), 0);
+    assert_eq!(late(of_the_type, held, &["b=2 d=4 @7"]), 1);
 }
 
 /// Restored in a program whose closure takes the events of one value, an event taken on other
@@ -614,11 +639,11 @@ fn an_absence_before_the_and_ends_the_closure_where_it_is_broken() {
     );
     assert_eq!(given("A1 B2 D3:2 B4 X5 E6:2"), ["b=2 c=6 d=3 @6"]);
 
-    // Asked of each event of the closure, those to come wait for theirs.
+    // Asked of each event of the closure, it has the closure end at the first that waits.
     let and = "A as a -> all B as b -> NOT X where v == b.v -> (E as c and D where v == c.v as d)";
     let given = |text| of_the_and(and, ".each()", "cd", text);
     let to_come = "A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2";
-    assert_eq!(given(to_come), ["b=5 c=7 d=6 @7"]);
+    assert_eq!(given(to_come), [""; 0]);
     let the_other = "A1 B2:7 B3:8 D4:0 X5:7 D6:2 E7:2";
     assert_eq!(given(the_other), ["b=3 c=7 d=6 @7"]);
     let by_then = "A1 B2:7 B3:8 D4:2 X5:7 B6:9 E7:2";
@@ -689,8 +714,8 @@ fn an_operand_takes_the_alias_of_the_closure_again() {
 }
 
 /// What a `.not()` or an absence forbids to the run ends it at the `and` too, closure
-/// included. Asked of each event of the closure, it leaves the closure open for those to come,
-/// also in an alternative of an `or`.
+/// included. One that is asked of each event of the closure has the closure end at the first
+/// event that waits, also in an alternative of an `or`.
 #[test]
 fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
     let and = "(E as c and D where v == c.v as d)";
@@ -712,9 +737,9 @@ fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
     };
     let plain = absent("", "A1 B2 D3:0 X4 B5 D6:2 E7:2");
     assert_eq!(plain, <[&str; 0]>::default());
-    // The D that waited is taken for the B before it, and the B to come has its own.
-    let both = absent("where v == b.v", "A1 B2:7 D3:2 X4:7 B5:8 E6:2 D7:2");
-    assert_eq!(both, ["b=2 c=6 d=3 @6", "b=5 c=6 d=7 @7"]);
+    // The D that waited is taken for the B before it, and the closure had ended there.
+    let before_the_x = absent("where v == b.v", "A1 B2:7 D3:2 X4:7 B5:8 E6:2 D7:2");
+    assert_eq!(before_the_x, ["b=2 c=6 d=3 @6"]);
 
     let of_each = |steps: &str, text: &str| {
         let vpl = format!(
@@ -725,116 +750,8 @@ fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
     };
     let of_an_or = format!("A as a -> all B as b -> ({and} or F as f)");
     for steps in [&steps, &of_an_or] {
-        let to_come = of_each(steps, "A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2");
-        assert_eq!(to_come, ["b=5 c=7 d=6 @7"], "{steps}");
         let others = of_each(steps, "A1 B2:7 B3:8 D4:0 X5:7 B6:8 D7:2 E8:2");
-        assert_eq!(others, ["b=3 c=8 d=7 @8", "b=6 c=8 d=7 @8"], "{steps}");
-    }
-}
-
-/// Under `.each()` each event of the closure waits for an `and` of its own. Once the older ones
-/// wait no more, the `and` takes nothing that came before the first that still does: neither
-/// what waited there nor what comes late. Where none waits, the closure goes on by itself.
-#[test]
-fn the_and_takes_nothing_that_came_before_all_the_events_that_wait() {
-    const NONE: [&str; 0] = [];
-    let and = "(E as c and D where v == c.v as d)";
-    let vpl = |absence: &str, not: &str, and: &str, also: &str| {
-        format!(
-            "pattern P = A as a -> all B as b {absence} -> {and} within 1m
-            stream S = P{not}.emit(b: b.id, c: c.id, d: d.id{also})"
-        )
-    };
-    let of_each = vpl("", ".not(X where v == b.v)", and, "");
-    let not = |text: &str| given(&of_each, &named(text));
-    // The D came before the B that waits.
-    let its_own = ["b=4 c=6 d=7 @7"];
-    assert_eq!(not("A1 B2:7 D3:2 B4:8 X5:7 E6:2 D7:2"), its_own);
-    // Also at its time, when it was read before, and late.
-    assert_eq!(not("A1 B2:7 D4:2 B4:8 X5:7 E6:2 D7:2"), its_own);
-    assert_eq!(not("A1 B2:7 B4:8 D4:2 X5:7 E6:2"), ["b=4 c=6 d=4 @6"]);
-    assert_eq!(not("A1 B2:7 D3:0 B4:8 D3.5:2 X5:7 E6:2 D7:2"), its_own);
-    // An E that comes late, once the B before it waits no more.
-    let late = "A1 B2:7 D3:0 B4:8 X5:7 E3.5:2 D6:3 E7:3";
-    assert_eq!(not(late), ["b=4 c=7 d=6 @7"]);
-    // Nothing waits in the `and` any more: the closure goes on by itself, and hides a D that
-    // comes late.
-    let two = |b: u32| ["4".to_string(), b.to_string()].map(|b| format!("b={b} c=7 d=8 @8"));
-    assert_eq!(not("A1 B2:7 D3:2 B4:8 X5:7 B6:8 E7:2 D8:2"), two(6));
-    assert_eq!(not("A1 B2:7 D3:0 B4:8 B5:8 X6:7 D4.5:2 E7:2 D8:2"), two(5));
-    // The `and` had begun at the D, for the first B: the second has left the closure.
-    let begun = "A1 B2:7 D3:2 B4:8 E5:2 X6:7 D7:2";
-    assert_eq!(not(begun), ["b=2 c=5 d=3 @5"]);
-    // An event can wait while the `and` has another.
-    let three = "(E as c and D where v == c.v as d and F where v == d.v as f)";
-    let three = vpl("", ".not(X where v == b.v)", three, ", f: f.id");
-    let text = "A1 B2:7 F3:2 B4:8 E5:2 X6:7 D7:2 F8:2";
-    assert_eq!(given(&three, &named(text)), ["b=4 c=5 d=7 f=8 @8"]);
-
-    // None waits: the closure hides a B that comes late, as where no D waited.
-    for d in ["D3:0", ""] {
-        let text = format!("A1 B2:7 {d} B4:7 X5:7 B3.5:9 E6:2 D7:2");
-        assert_eq!(not(&text), NONE, "{text}");
-        let mut program = compile(&of_each);
-        program.feed_batch(events(&named(&text))).unwrap();
-        assert_eq!(program.losses().sequence_steps_out_of_order, 1, "{text}");
-    }
-
-    // Before an absence, what waited by then can have ended it for the older ones.
-    let both = ["b=2 c=6 d=3 @6", "b=4 c=6 d=7 @7"];
-    let absent = |forbids: &str, text: &str| {
-        let absence = format!("-> NOT {forbids}");
-        given(&vpl(&absence, "", and, ""), &named(text))
-    };
-    let same = "X where v == b.v";
-    assert_eq!(absent(same, "A1 B2:7 D3:2 B4:8 X5:7 E6:2 D7:2"), both);
-    // One that comes late forbids nothing to the Bs after it.
-    assert_eq!(absent(same, "A1 B2:7 D3:2 B4:7 X3.5:7 E6:2 D7:2"), both);
-    // The event forbidden can be the closure's next, or an operand's.
-    let higher = "A1 B2:7 D3:2 B4:9 E6:2 D7:2";
-    assert_eq!(absent("B where v > b.v", higher), both);
-    let same = "D where v == b.v";
-    assert_eq!(absent(same, "A1 B2:7 D3:7 B4:9 E6:7 D7:7"), both);
-    assert_eq!(absent(same, "A1 B2:7 D3:7 B4:9 E6:2 D7:2"), its_own);
-
-    // In an alternative of an `or`, the closure goes on beside an `and` where nothing waits.
-    let text = "A1 B2:7 D3:0 B4:8 X5:7 B6:8 E7:2 D8:2";
-    let or = format!("({and} or F as f)");
-    let of_a_not = vpl("", ".not(X where v == b.v)", &or, "");
-    let of_an_absence = vpl("-> NOT X where v == b.v", "", &or, "");
-    for of_the_or in [of_a_not, of_an_absence] {
-        assert_eq!(given(&of_the_or, &named(text)), two(6), "{of_the_or}");
-    }
-
-    // Asked once for the run, it had not ended for the B after the D as the X came.
-    let once = vpl("-> NOT X", ".not(Y where v == b.v)", and, "");
-    let once = |text: &str| given(&once, &named(text));
-    assert_eq!(once("A1 B2:7 D3:2 B4:8 X5 Y6:7 E7:2 D8:2"), NONE);
-    assert_eq!(once("A1 B2:7 B3:8 D4:2 X5 Y6:7 E7:2"), ["b=3 c=7 d=4 @7"]);
-}
-
-/// The closure goes on beside an `and` that held a D when an X ends the wait of all its events:
-/// those to come find a D and an E of their own, in an alternative of an `or` as without one.
-/// What is read while none waits is for none of them.
-#[test]
-fn an_and_that_only_held_events_is_open_to_those_of_the_closure_to_come() {
-    let and = "(E as c and D where v == c.v as d)";
-    let beside_a_step = format!("({and} or F as f)");
-    let beside_an_and = format!("((H as h and G where v == h.v as g) or {and})");
-    for steps in [and, &beside_a_step, &beside_an_and] {
-        let absent = format!("-> NOT X where v == b.v -> {steps} within 1m stream S = P");
-        let not = format!("-> {steps} within 1m stream S = P.not(X where v == b.v)");
-        for steps in [absent, not] {
-            let vpl =
-                format!("pattern P = A as a -> all B as b {steps}.emit(b: b.id, c: c.id, d: d.id)");
-            let given = |text: &str| given(&vpl, &named(text));
-            let its_own = given("A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2");
-            assert_eq!(its_own, ["b=5 c=7 d=6 @7"], "{vpl}");
-            let after_a_d = given("A1 B2:7 D3:0 X4:7 D5:2 B6:8 E7:2 D8:2");
-            assert_eq!(after_a_d, ["b=6 c=7 d=8 @8"], "{vpl}");
-            let after_an_e = given("A1 B2:7 D3:0 G4:0 X5:7 E6:2 B7:8 D8:2 E9:2");
-            assert_eq!(after_an_e, ["b=7 c=9 d=8 @9"], "{vpl}");
-        }
+        assert_eq!(others, ["b=3 c=8 d=7 @8"], "{steps}");
     }
 }
 
@@ -913,13 +830,14 @@ fn an_and_after_a_closure_among_other_steps() {
             "A1:0/0 B2:0/0 D3:0/0 X4:0/0 Y5:0/0 B6:0/1 D7:2/0 E8:2/0",
             "",
         ),
-        // Those of the closure after an event that comes late to the `and` are not in the count.
+        // Of the events past the list, the closure knows how many there are and the last: where
+        // one comes late to the `and`, behind it, that one is not in the count.
         (
             &format!("all B as b -> {and}"),
             ".longest()",
             "last: b.id, c: c.id, d: d.id, more: _kleene_truncated",
             &more_than_it_lists,
-            "c=23.5 d=27 last=22 more=1 @27",
+            "c=23.5 d=27 last=22 more=2 @27",
         ),
     ];
     for (steps, mode, emitted, text, expected) in rows {
@@ -951,31 +869,6 @@ fn an_and_that_ended_its_closure_does_not_begin_again() {
             ["b=[2] c=7 d=3 @7"],
             "{vpl}"
         );
-    }
-}
-
-/// What an absence asked of each event forbids to one of them it forbids to that one alone: in
-/// an `or` too, each of the others has a match of its own.
-#[test]
-fn each_event_of_a_closure_has_its_match_of_an_and_in_an_or() {
-    let steps = [
-        "(E as c and D where v == c.v as d)",
-        "((E as c and D where v == c.v as d) or G as g)",
-    ];
-    for log in [
-        "A1 B2:7 D3:1 B4:8 D5:1 X6:7 E7:1",
-        "A1 B2:7 B3:8 D4:1 X5:7 E6:1",
-        "A1 B2:7 D3:1 B4:8 X5:7 D6:1 E7:1",
-    ] {
-        let [alone, beside] = steps.map(|steps| {
-            let vpl = format!(
-                "pattern P = A as a -> all B as b -> NOT X where v == b.v -> {steps} within 1m
-                stream S = P.emit(b: b.id, c: c.id, d: d.id)"
-            );
-            given(&vpl, &named(log))
-        });
-        assert_eq!(alone.len(), 2, "{log}: {alone:?}");
-        assert_eq!(alone, beside, "{log}");
     }
 }
 

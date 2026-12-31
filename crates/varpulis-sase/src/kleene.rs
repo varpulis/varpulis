@@ -220,11 +220,6 @@ impl KleeneCapture {
         Some(last.1)
     }
 
-    /// The first event of the closure `alias` that waits, with its place in the list.
-    pub(crate) fn first_waiting(&self, alias: &str) -> Option<(u32, &SharedEvent)> {
-        self.named(alias)?.waiting().next()
-    }
-
     /// How many events the closure `alias` took past those it lists.
     pub(crate) fn past(&self, alias: &str) -> u32 {
         self.named(alias).map_or(0, |closure| closure.truncated)

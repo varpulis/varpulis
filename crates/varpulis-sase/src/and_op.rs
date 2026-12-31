@@ -391,8 +391,8 @@ pub struct WaitingEvent {
     /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
     pub place: u64,
     /// What the closure right before the `and` had taken when it was read, where that one goes
-    /// on while the `and` only holds events. A run from a snapshot that does not say so had
-    /// taken nothing more: the engine says it as it resumes.
+    /// on while the `and` only holds events. The closure of a run from a snapshot that does not
+    /// say so had taken all that it has: the engine says it as the run resumes.
     pub had_taken: Option<HadTaken>,
 }
 
@@ -415,8 +415,7 @@ pub struct AndState {
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
     /// matched, and is not taken until then. Bounded by the Kleene event cap;
-    /// past it the oldest leaves, but for the anchor. Those that have left the
-    /// closure before the `and` are among them.
+    /// past it the oldest leaves, but for the anchor.
     pub waiting: Vec<WaitingEvent>,
     /// The waiting event that opened this run, when an AND at the start of
     /// the pattern opened it with one (see `offer_to_and`). The oldest of
@@ -429,16 +428,15 @@ pub struct AndState {
     /// forbidden event has come, and once one of these is taken.
     pub before_forbidden: Option<usize>,
     /// The time of the latest event the run took before this `and`: its
-    /// branches come in any order, but after that event (`Run::hides`), or
-    /// after the first that waits of the closure before it, once older ones
-    /// wait no more. For an `and` that starts the pattern, that of the event
-    /// that opened the run, where the pattern holds what it reads ahead: one
-    /// stamped before opens a run of its own. `None` where it holds nothing,
-    /// and where that time was not read.
+    /// branches come in any order, but after that event (`Run::hides`). For
+    /// an `and` that starts the pattern, that of the event that opened the
+    /// run, where the pattern holds what it reads ahead: one stamped before
+    /// opens a run of its own. `None` where it holds nothing, and where that
+    /// time was not read.
     pub after: Option<DateTime<Utc>>,
-    /// Whether the closure right before the `and`, which goes on while the `and` only holds
-    /// events ([`super::open_closure`]), is over for the run all the same: a run that waits
-    /// on for some of the closure's events takes no more of them.
+    /// The closure right before the `and` does not go on beside it: the run came from past
+    /// that closure, as one that a restore sets apart, which it does again at each. Not in a
+    /// snapshot.
     pub(crate) closure_is_over: bool,
 }
 
@@ -514,30 +512,6 @@ impl AndState {
         *self.before_forbidden.get_or_insert(held) > 0
     }
 
-    /// The closure before the `and` had taken `event` after `count` others, and the `and` had
-    /// begun by then: the event waits for `options`, among those that wait at its place in the
-    /// order that they were read.
-    pub(crate) fn wait_since(
-        &mut self,
-        count: u32,
-        event: SharedEvent,
-        options: Vec<(usize, usize)>,
-    ) {
-        let had = |its: &WaitingEvent| its.had_taken.as_ref().map(|had| had.count);
-        let came_before = |its: &WaitingEvent| had(its).is_some_and(|had| had <= count);
-        let at = self.waiting.partition_point(came_before);
-        let before = at.checked_sub(1).map(|before| self.waiting[before].place);
-        let waiting = WaitingEvent {
-            event,
-            options,
-            place: before.unwrap_or_default(),
-            had_taken: Some(HadTaken { count, past: None }),
-        };
-        self.waiting.insert(at, waiting);
-        // The closure takes none past an event that the absence before the `and` forbids.
-        self.before_forbidden = self.before_forbidden.map(|before| before + 1);
-    }
-
     /// The waiting event at `at` leaves, `taken` by an operand or by none.
     pub(crate) fn leaves(&mut self, at: usize, taken: bool) -> SharedEvent {
         if let Some(before) = self.before_forbidden.filter(|&before| at < before) {
@@ -564,12 +538,7 @@ impl AndState {
     pub fn from_completed(completed: Vec<bool>) -> Self {
         Self {
             completed,
-            taken: Vec::new(),
-            waiting: Vec::new(),
-            anchor: None,
-            before_forbidden: None,
-            after: None,
-            closure_is_over: false,
+            ..Self::new()
         }
     }
 

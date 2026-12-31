@@ -34,7 +34,6 @@ use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
-use super::open_closure::{open_closure, wait_from_the_first};
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::Run;
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
@@ -208,23 +207,16 @@ impl Look {
 }
 
 thread_local! {
-    /// How many events that a closure had taken past those that it lists are asked nothing
-    /// for good, as of the event being processed on this thread: that one, where the closure's
-    /// events are each asked, or those that leave the closure for the `and` after it. The
-    /// engine reads and clears it once per event (`SaseEngine::total_closure_events_unasked`).
-    static UNASKED: Cell<u32> = const { Cell::new(0) };
+    /// Set when a closure whose events are each asked takes the event being processed
+    /// on this thread past those that it lists. The engine reads and clears it once per
+    /// event (`SaseEngine::total_closure_events_unasked`).
+    static UNASKED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// How many events past the list of a closure have been noted since the last call, and
+/// Whether a closure took the event past those that it asks since the last call, and
 /// clear it.
-pub(crate) fn take_unasked() -> u32 {
-    UNASKED.with(|noted| noted.replace(0))
-}
-
-/// A run has `events` that were past the list of a closure and are asked nothing. The runs
-/// that one event moves have most of theirs in common: the greatest number counts.
-pub(crate) fn note_unasked(events: u32) {
-    UNASKED.with(|noted| noted.set(noted.get().max(events)));
+pub(crate) fn take_unasked() -> bool {
+    UNASKED.with(|noted| noted.replace(false))
 }
 
 impl Nfa {
@@ -431,7 +423,7 @@ impl State {
         let taken = run.kleene_capture.as_deref();
         let place = taken.and_then(|taken| taken.place_of(self.alias.as_deref(), event));
         if let Some((waited, place)) = nfa.waited_in(run).zip(place) {
-            waited.let_go(nfa, run, &[place]);
+            waited.let_go(run, &[place]);
         }
     }
 }
@@ -440,15 +432,9 @@ impl Waited {
     /// The closure `state` took the event at hand past those that it lists: it waits for
     /// nothing, and its match does not come.
     pub(crate) fn note_past_the_list(&self, state: usize) {
-        if self.counts_past_the_list(state) {
-            note_unasked(1);
+        if self.asks_each && state == self.closure {
+            UNASKED.with(|noted| noted.set(true));
         }
-    }
-
-    /// Whether each event that the closure `state` takes past those that it lists counts as
-    /// it comes.
-    pub(crate) fn counts_past_the_list(&self, state: usize) -> bool {
-        self.asks_each && state == self.closure
     }
 
     /// How many events the closure lists.
@@ -537,19 +523,12 @@ impl Waited {
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
     /// the closure is over, or lists no more than the `most` it has.
-    pub(crate) fn is_over(&self, nfa: &Nfa, run: &Run, most: u32) -> bool {
-        !self.one_waits(run) && (!self.takes_more(nfa, run) || self.listed(run) >= most)
+    pub(crate) fn is_over(&self, run: &Run, most: u32) -> bool {
+        !self.one_waits(run) && (!self.is_open(run) || self.listed(run) >= most)
     }
 
-    /// Whether events to come can wait in `run`: it is in the closure, or at the `and` after
-    /// it, which only holds events, and the closure goes on beside it ([`open_closure`]).
-    pub(crate) fn takes_more(&self, nfa: &Nfa, run: &Run) -> bool {
-        self.is_open(run) || open_closure(nfa, run).is_some()
-    }
-
-    /// The events at `places` wait no more, nor does what came before all the others in the
-    /// `and` after the closure ([`wait_from_the_first`]).
-    pub(crate) fn let_go(&self, nfa: &Nfa, run: &mut Run, places: &[u32]) {
+    /// The events at `places` wait no more.
+    pub(crate) fn let_go(&self, run: &mut Run, places: &[u32]) {
         if places.is_empty() {
             return;
         }
@@ -559,16 +538,14 @@ impl Waited {
         if !self.is_open(run) && self.has_the_alias(run) {
             self.name_the_last(run);
         }
-        wait_from_the_first(nfa, run, &self.alias);
     }
 
-    /// Only the events at `places` wait from now on, as [`Self::let_go`] has it.
-    pub(crate) fn keep(&self, nfa: &Nfa, run: &mut Run, places: &[u32]) {
+    /// Only the events at `places` wait from now on.
+    pub(crate) fn keep(&self, run: &mut Run, places: &[u32]) {
         if let Some(taken) = run.kleene_capture.as_deref_mut() {
             taken.let_the_others_go(&self.alias, places);
         }
         self.name_the_last(run);
-        wait_from_the_first(nfa, run, &self.alias);
     }
 
     /// Have the alias name the last event that waits, for the conditions that are
@@ -606,10 +583,7 @@ impl Waited {
         if self.is_open(&copy) {
             copy.current_state = self.after;
         }
-        if let Some(and) = copy.and_state.as_deref_mut() {
-            and.closure_is_over = true;
-        }
-        self.let_go(nfa, &mut copy, places);
+        self.let_go(&mut copy, places);
         // The run leaves with this event the `or`s that the closure ends.
         let state = copy.current_state;
         (copy.or_families).retain(|m| !nfa.or_groups[m.group].is_left_at(state));
@@ -617,21 +591,21 @@ impl Waited {
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
-    /// leave the others in `run`, when it can still give a match. At an `and` that only holds
-    /// events, `run` ends when no other waits: a snapshot does not tell it from the runs that
-    /// were set apart there, which take no more events of the closure.
+    /// leave the others in `run`, when it can still give a match.
     pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
         let taken = run.kleene_capture.as_deref();
         let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
         let alone = |&place: &u32| {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
-            self.for_the_others(nfa, &run, &others)
+            let mut copy = self.for_the_others(nfa, &run, &others);
+            if let Some(and) = copy.and_state.as_deref_mut() {
+                and.closure_is_over = true;
+            }
+            copy
         };
-        let mut copies: Vec<Run> = places.iter().map(alone).collect();
-        copies.retain(|copy| self.one_waits(copy));
-        let is_open = self.is_open(&run);
-        self.let_go(nfa, &mut run, places);
-        let goes_on = is_open || self.one_waits(&run);
+        let copies: Vec<Run> = places.iter().map(alone).collect();
+        self.let_go(&mut run, places);
+        let goes_on = self.is_open(&run) || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()
     }
 }

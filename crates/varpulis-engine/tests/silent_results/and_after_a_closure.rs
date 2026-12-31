@@ -2,14 +2,15 @@
 //!
 //! In `A -> all B as b -> (E as c and D where v == c.v as d)` a D can come before the E that its
 //! condition reads. It waits, and the E says later whether the `and` takes it. sase-patterns.md,
-//! "Where a closure ends": the closure ends at the first event that the next step takes, and "an
-//! event that an `and` would only keep waiting for a sibling is not taken by it, and is the
-//! closure's when its condition fits it". So an event that waits ends nothing, and
+//! "Where a closure ends": the closure ends at the first event that the next step takes, and an
+//! event that an `and` would only keep waiting for a sibling is not taken by it. So
 //!
 //! **the closure holds the events that came before the first event that the `and` takes**:
 //! first in the log, whenever it was taken. What the closure took after a D that waited leaves
-//! it when the `and` takes that D, and stays when the `and` refuses it. What leaves is offered to
-//! the operands, as any event that comes after the first of the `and` is.
+//! it when the `and` takes that D, and stays when the `and` refuses it.
+//!
+//! **What the `and` takes does not depend on it**: the matches are those of a closure that ends at
+//! the first event that waits, but for the events of the closure.
 //!
 //! What goes with it, from the same page:
 //!
@@ -19,19 +20,22 @@
 //!   a different event. Of the events that wait, the first that came is asked first.
 //! - An event that the equalities rule out of the match, through any number of siblings, is not
 //!   taken and does not wait.
+//! - While nothing waits, an event that an operand could take later and that the closure's
+//!   condition fits is the closure's alone. Beside one that waits, it waits too, and is the
+//!   closure's until an operand takes it or one before it.
 //! - An absence between the closure and the `and` is watched from the closure's first event to
-//!   the first that the `and` takes: after an X, only what waited before it can begin the `and`.
-//!   Once none of that can, the X has cancelled the run, which takes no event more.
+//!   the first that the `and` takes: after an X, only what waited before it can begin the `and`,
+//!   and the closure is over. Once none of that can, the X has cancelled the run, which takes no
+//!   event more.
 //! - After `all strict B`, the first event that the closure does not take ends it, waiting or not.
 //! - Where an operand reads a field of `b` that can differ from one B to the next, the first event
 //!   that waits ends the closure too: `b` is then the B that every operand is compared with.
 //! - "Every alternative is followed at once": each alternative of an `or` has the closure that it
 //!   would have alone. The first to be complete gives the match, the leftmost of two.
-//! - Under `.stnm()` an event that a run takes, in its closure or in its `and`, opens no run, and
-//!   one that waits opens its own.
-//! - A closure lists twenty events. The match counts those past them in `_kleene_truncated`. One
-//!   that leaves the closure is offered to no operand, and counts in `closure_events_unasked`: at
-//!   the least when one would have taken it, at the most when one of its type has no event.
+//! - Under `.stnm()` an event that a run takes, in its closure or in its `and`, opens no run. One
+//!   that waits opens its own, and so does one that the closure takes beside an event that waits,
+//!   as it may leave the closure.
+//! - A closure lists twenty events. The match counts those past them in `_kleene_truncated`.
 //!
 //! The simulator below plays each run by hand, one event after another. Logs are in time order,
 //! no event is stamped at a deadline, and fewer than the twenty events that a run can hold wait at
@@ -39,7 +43,7 @@
 
 mod rows;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::differential::evt_text;
@@ -114,16 +118,6 @@ struct Case {
     ends_at_a_wait: bool,
 }
 
-/// What the program says of the events that leave a closure from past its list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Unasked {
-    Nothing,
-    /// An operand of their type has no event as they leave: it may count them.
-    Perhaps,
-    /// An operand would have taken one, or kept it waiting: it counts it.
-    Said,
-}
-
 /// A run in one alternative. An event is its place in the log.
 #[derive(Clone, Debug)]
 struct Way {
@@ -133,18 +127,14 @@ struct Way {
     open: bool,
     /// The events that wait for a sibling, in the order of the log.
     waits: Vec<usize>,
-    /// Those that the closure had listed, and that left it.
+    /// Those that the closure had taken, and that left it.
     left: Vec<usize>,
-    /// Those that it had taken past its list.
-    past: Vec<usize>,
     /// The event of each operand.
     took: Vec<Option<usize>>,
     /// The first X after the closure's first event.
     forbidden: Option<usize>,
     /// It can give no match.
     over: bool,
-    /// What the program says of these.
-    unasked: Unasked,
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +150,7 @@ struct Match {
     /// The alternative, and the event of each of its operands.
     way: usize,
     took: Vec<usize>,
-    /// One of these had left the closure.
+    /// One of these was the closure's until then.
     from_closure: bool,
 }
 
@@ -253,7 +243,7 @@ impl Case {
         self.ways.iter().any(|operands| self.tells_apart(operands))
     }
 
-    /// Offers an event to a run in one alternative, and says whether the run takes it.
+    /// Offers an event to a run in one alternative, and says whether the run takes it for good.
     fn offer(&self, way: &mut Way, operands: &[Filter], event: usize) -> bool {
         let fits_closure = self.fits(&self.closure, event, way) == Some(true);
         if way.closure.is_empty() {
@@ -269,50 +259,36 @@ impl Case {
             })
         };
         let begun = way.took.iter().any(Option::is_some);
-        let mut takes = true;
+        let takes;
         let mut next = operand(way, event, Some(true)).map(|i| (event, i));
         if next.is_some() {
+            takes = true;
             way.open = false;
-            let mut unasked = way.unasked;
             while let Some((event, i)) = next {
                 way.took[i] = Some(event);
                 way.waits.retain(|other| *other != event);
                 way.begin();
-                let mut free = operands.iter().zip(&way.took);
-                if !way.past.is_empty()
-                    && free.any(|(of, took)| took.is_none() && of.ty == self.closure.ty)
-                {
-                    unasked = unasked.max(Unasked::Perhaps);
-                }
                 // What waits is asked again, from the first that came, after each that is taken.
                 let takes = |event: &usize| Some((*event, operand(way, *event, Some(true))?));
-                next = way.waits.iter().filter_map(takes).find(|(event, _)| {
-                    let past = way.past.contains(event);
-                    if past {
-                        unasked = Unasked::Said;
-                    }
-                    !past
-                });
+                next = way.waits.iter().find_map(takes);
             }
             let mut waits = std::mem::take(&mut way.waits);
             waits.retain(|event| operand(way, *event, None).is_some());
-            if waits.iter().any(|event| way.past.contains(event)) {
-                unasked = Unasked::Said;
-            }
-            way.unasked = unasked;
-            waits.retain(|event| !way.past.contains(event));
             way.waits = waits;
-        } else if way.open && fits_closure {
-            way.closure.push(event);
         } else {
-            takes = false;
-            let waits = operand(way, event, None).is_some();
+            let of_the_closure = way.open && fits_closure;
+            way.closure.extend(of_the_closure.then_some(event));
+            // Nothing waits, and nothing of the `and` has come.
+            let alone = of_the_closure && way.waits.is_empty();
+            let waits = !alone && operand(way, event, None).is_some();
             way.waits.extend(waits.then_some(event));
+            takes = alone;
             let absence = self.absence.as_ref().filter(|_| !begun);
             let forbidden = absence.is_some_and(|x| self.fits(x, event, way) == Some(true));
             way.forbidden = way.forbidden.or(forbidden.then_some(event));
             let ends = waits && (self.ends_at_a_wait || self.tells_apart(operands));
-            way.open &= !(self.strict || forbidden || ends);
+            let broken = self.strict && !of_the_closure;
+            way.open &= !(broken || forbidden || ends);
         }
         if let Some(x) = way.forbidden {
             let mut first = way.took.iter().flatten().chain(&way.waits);
@@ -322,9 +298,9 @@ impl Case {
     }
 
     /// The matches, in the order of the events that complete them, then of the runs.
-    fn play(&self) -> (Vec<Match>, Unasked) {
+    fn play(&self) -> Vec<Match> {
         let mut runs: Vec<Vec<Way>> = Vec::new();
-        let (mut matches, mut unasked) = (Vec::new(), Unasked::Nothing);
+        let mut matches = Vec::new();
         let named = |ty: &str| self.filters().any(|filter| filter.ty == ty) || ty == "A";
         for (event, seen) in self.log.iter().enumerate().filter(|(_, e)| named(e.ty)) {
             let mut taken = false;
@@ -335,7 +311,6 @@ impl Case {
                 }
                 for (way, operands) in ways.iter_mut().zip(&self.ways) {
                     taken |= !way.over && self.offer(way, operands, event);
-                    unasked = unasked.max(way.unasked);
                 }
                 let first = ways.iter().enumerate().find_map(|(i, way)| {
                     let took = way.complete().filter(|_| !way.over)?;
@@ -349,7 +324,7 @@ impl Case {
                 runs.push(self.ways.iter().map(|of| Way::new(event, of)).collect());
             }
         }
-        (matches, unasked)
+        matches
     }
 
     /// The matches of a run that is complete, one by its emission mode or several.
@@ -492,8 +467,7 @@ impl Case {
         let (vpl, events) = (self.vpl(), self.events());
         // One list for each event, and one for the end of the input.
         let mut rule: Vec<Vec<String>> = vec![Vec::new(); events.len() + 1];
-        let (matches, unasked) = self.play();
-        for found in matches {
+        for found in self.play() {
             rule[found.by].push(format!("{} @{}", self.shown(&found), self.log[found.by].at));
         }
         let mut out = String::new();
@@ -502,9 +476,8 @@ impl Case {
                 Ok(given) => given,
                 Err(e) => return Some(format!("the run failed: {e}")),
             };
-            let says = given.losses > 0;
-            if says && unasked == Unasked::Nothing || !says && unasked == Unasked::Said {
-                let _ = writeln!(out, "{feeding:?}: {} losses, not {unasked:?}", given.losses);
+            if given.losses > 0 {
+                let _ = writeln!(out, "{feeding:?}: {} losses", given.losses);
             }
             for (i, (found, times)) in given.trace.iter().zip(&given.times).enumerate() {
                 let shown = |(found, at): (&crate::model::Rec, &i64)| {
@@ -593,26 +566,18 @@ impl Way {
             open: true,
             waits: Vec::new(),
             left: Vec::new(),
-            past: Vec::new(),
             took: vec![None; operands.len()],
             forbidden: None,
             over: false,
-            unasked: Unasked::Nothing,
         }
     }
 
-    /// The closure ends before the first event that the `and` has. What it took since waits with
-    /// the others.
+    /// The closure ends before the first event that the `and` has.
     fn begin(&mut self) {
         let first = self.took.iter().flatten().min();
         let has = |event: &&usize| first.is_none_or(|first| *event < first);
         let kept = self.closure.iter().take_while(has).count();
-        let left = self.closure.split_off(kept);
-        let listed = left.len().min(LISTED.saturating_sub(kept));
-        self.past.extend(&left[listed..]);
-        self.left.extend(&left[..listed]);
-        self.waits.extend(left);
-        self.waits.sort_unstable();
+        self.left.extend(self.closure.split_off(kept));
     }
 
     /// The events of the operands, once each has its own.
@@ -638,7 +603,7 @@ fn gen(rng: &mut Rng) -> Case {
     let of_closure = if rng.chance(25) { "A" } else { "B" };
     let both = |rng: &mut Rng, count: usize| {
         let mut operands: Vec<Filter> = Vec::new();
-        // The third takes what leaves the closure once the second, which waited, is taken.
+        // The third, of the closure's type, takes what came to it beside the second, which waited.
         let leaves = count == 3 && reads && rng.chance(40);
         for i in 0..count {
             let ty = match rng.below(12) {
@@ -821,7 +786,7 @@ impl Case {
                 "an operand of the closure's type",
                 operands().any(|of| of.ty == self.closure.ty),
             ),
-            ("what left the closure is an operand's", took_what_left),
+            ("an operand takes what the closure had", took_what_left),
             ("past the list", matches.iter().any(|found| found.more > 0)),
             (
                 "an operand reads what all the Bs share",
@@ -848,16 +813,21 @@ fn an_event_that_waits_ends_no_closure() {
     for seed in seed..seed + total {
         let case = gen(&mut Rng::new(seed));
         let restarts = |case: &Case| case.differs(Feeding::RestoreAfter([case.restart; 2]));
-        let (matches, unasked) = case.play();
+        let matches = case.play();
         let shown = |matches: &[Match]| matches.iter().map(|m| case.shown(m)).collect::<Vec<_>>();
         let without = Case {
             ends_at_a_wait: true,
             ..case.clone()
         };
-        let decides = shown(&matches) != shown(&without.play().0);
+        let ended = without.play();
+        let of_the_and = |matches: &[Match]| {
+            let of = matches.iter().map(|m| (m.by, m.a, m.way, m.took.clone()));
+            of.collect::<BTreeSet<_>>()
+        };
+        assert_eq!(of_the_and(&matches), of_the_and(&ended), "{case:?}");
+        let decides = shown(&matches) != shown(&ended);
         let why = restarts(&case);
-        let past = (unasked == Unasked::Said).then_some("what left the closure is past its list");
-        for form in case.forms(&matches).into_iter().chain(past).chain(["all"]) {
+        for form in case.forms(&matches).into_iter().chain(["all"]) {
             let of = by.entry(form).or_default();
             for (n, counts) in [true, !matches.is_empty(), decides, why.is_some()]
                 .into_iter()

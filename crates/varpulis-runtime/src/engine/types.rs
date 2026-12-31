@@ -417,11 +417,6 @@ pub struct LossCounters {
     /// its runs did. A closure whose events all have the same answer counts none, nor
     /// does one under `.longest()` or `.subsets()`: its matches say in
     /// `_kleene_truncated` how many came past the list.
-    ///
-    /// Under every emission mode, an event past the list that came after the first that
-    /// the `and` after the closure takes leaves the closure, and is asked nothing. It is
-    /// counted then, where an operand that has no event could have taken it: of several
-    /// runs, those of the one that has the most.
     pub closure_events_unasked: u64,
     /// Runs of a sequence that went on, or ended, without all that was to come to them,
     /// for want of room: their match can be missing, or be one that an event forbids.

@@ -381,14 +381,14 @@ A count that stops rising is not left unsaid:
 - Under `.each()`, an event past the list waits for nothing. Where a later step, an
   absence, a `.not()` or the `.where()` asks each event of the closure, the program
   counts it once in `closure_events_unasked`.
-- Under every mode, an event past the list that leaves the closure for the `and` after it
-  ([Before an `and`](../guides/sase-patterns.md#kleene-plus-all)) is not offered to it, and
-  counts there too, where an operand could take it.
 - The match carries **`_kleene_truncated`**: how many events its closures took
   past their lists, added up. It is absent when there are none, so you can emit
   it directly. A closure that ends the pattern under `.each()` (the default)
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
+- Of the events past its list, a closure knows the last alone. An operand of the
+  `and` after it that comes late, stamped before some of them, leaves that one out:
+  `_kleene_truncated` is then the most that it can be.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first

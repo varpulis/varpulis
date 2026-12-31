@@ -137,12 +137,23 @@ fn rows() -> Vec<(Case, String)> {
             },
             "b{2} c6 d5; b{4} c6 d5; b{2,4} c6 d5",
         ),
-        // What the closure fits waits for an operand of its type.
+        // Beside the B3 that the closure refuses, one that it fits waits too: it is the closure's
+        // until the `and` takes it.
         (
             Case {
                 closure: step("B", &[("w", "!=", Number(0))]),
                 ..longest(
                     "A1 B2(w2) B3 B4(w2) D5(w2) B6(w2)",
+                    vec![step("D", &[]), step("B", &[("w", "==", Sibling(0))])],
+                )
+            },
+            "b{2} c5 d4",
+        ),
+        (
+            Case {
+                closure: step("B", &[("w", "!=", Number(0))]),
+                ..longest(
+                    "A1 B2(w2) B3 B4(w1) D5(w2) B6(w2)",
                     vec![step("D", &[]), step("B", &[("w", "==", Sibling(0))])],
                 )
             },
@@ -212,7 +223,7 @@ fn rows() -> Vec<(Case, String)> {
             "b{2} f5 g3",
         ),
     ];
-    // What leaves the closure is offered to the operands.
+    // Beside an event that waits, one that an operand could take waits, the closure's or not.
     let b_after = |is| {
         let d = step("E", &[("w", "==", Sibling(0))]);
         vec![step("D", &[]), d, step("B", &[("w", is, Sibling(1))])]
@@ -281,6 +292,14 @@ fn rows() -> Vec<(Case, String)> {
             ),
             "b{2} c5 d3; b{4} c5 d6",
         ),
+        // So does one that the closure takes beside one that waits, which can leave it.
+        (
+            stnm(
+                step("A", &[]),
+                longest("A1 A2 D3 A4 A5 E6(v2) D7(v2)", two()),
+            ),
+            "b{2,4,5} c6 d7; b{5} c6 d7",
+        ),
         // A5 is no `c` of a match in the run that X4 cancels, and opens its own.
         (
             stnm(
@@ -308,7 +327,7 @@ fn rows() -> Vec<(Case, String)> {
     let long = format!("A1 {} D24(v2) B25 B26 E27(v2)", places("B", 2, 23));
     let listed = places("", 2, 21);
     rows.push((longest(&long, two()), format!("b{{{listed}}}+2 c27 d24")));
-    // B21 is listed, and is offered when it leaves; B22 is not.
+    // One that waits is an operand's, listed by the closure or past its list.
     let log = |w: i64| {
         let first = places("B", 2, 19);
         format!("A1 {first} E20(w1) B21(w{w}) B22(w1) D23(w1) B24(w1)")
@@ -318,7 +337,7 @@ fn rows() -> Vec<(Case, String)> {
     rows.push((longest(&log(1), b_after("==")), gives));
     let first = places("B", 2, 21);
     let log = format!("A1 {first} E22(w1) B23(w1) D24(w1) B25(w1)");
-    let gives = format!("b{{{}}} c24 d22 e25", places("", 2, 21));
+    let gives = format!("b{{{}}} c24 d22 e23", places("", 2, 21));
     rows.push((longest(&log, b_after("==")), gives));
     rows
 }
@@ -326,7 +345,7 @@ fn rows() -> Vec<(Case, String)> {
 #[test]
 fn the_simulator_gives_what_the_rule_gives_by_hand() {
     for (case, gives) in rows() {
-        let (matches, _) = case.play();
+        let matches = case.play();
         let given: Vec<String> = matches.iter().map(|found| case.written(found)).collect();
         assert_eq!(given.join("; "), gives, "{}{:?}", case.vpl(), case.log);
     }
