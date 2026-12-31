@@ -1221,6 +1221,7 @@ fn forbid_each(
 /// the event at hand to the events of the closure at `places`. They wait on when
 /// the absence can have ended with an event held by then
 /// ([`AndState::note_forbidden`]), in a copy of the run when others wait too, or can come.
+/// One to come may find events of its own, and one of these those held: both matches come.
 fn hold_apart(nfa: &Nfa, waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effects) {
     if places.is_empty() {
         return;

@@ -634,6 +634,124 @@ fn an_and_in_an_or_leaves_the_closure_open() {
     assert_eq!(given("A1 B2 D3:2 B4 E5:2"), ["b=[2] c=5 d=3 @5"]);
 }
 
+/// The closure ends at the first event that the `and` takes by its time, at one time in the
+/// order read: also at one that comes late, as it is read or once it has waited.
+#[test]
+fn the_time_of_the_first_event_of_the_and_ends_the_closure() {
+    let and = "A as a -> all B as b -> (E as c and D where v == c.v as d)";
+    for (text, b, rest) in [
+        ("A1 B2 D3:0 B4 E3.5:2 D5:2", &[2][..], "c=3.5 d=5 @5"),
+        ("A1 B2 D3:0 B4 D3.5:2 E5:2", &[2], "c=5 d=3.5 @5"),
+        ("A1 B2 D3:0 B5 B6 E5.5:2 D7:2", &[2, 5], "c=5.5 d=7 @7"),
+        // The D and the second B are of one time.
+        ("A1 B2 D4:2 B4 E5:2", &[2], "c=5 d=4 @5"),
+        ("A1 B2 D3:0 B4 D4:2 E5:2", &[2, 4], "c=5 d=4 @5"),
+        ("A1 B2 D3:0 B4 E4:2 D5:2", &[2, 4], "c=4 d=5 @5"),
+    ] {
+        gives_in_every_mode(and, "cd", text, b, rest);
+    }
+    let of_two = of_the_and(and, ".longest()", "cd", "A1 B2 D2:2 B2 E3:2");
+    assert_eq!(of_two, ["b=[2] c=3 d=2 @3"]);
+}
+
+/// Where an operand, or a `.not()` that is asked once for the run, reads a field of the
+/// closure that can differ from one of its events to the next, the closure ends at the first
+/// event that waits. One that its own condition holds to one value leaves it open.
+#[test]
+fn a_closure_whose_events_are_told_apart_ends_at_an_event_that_waits() {
+    let text = "A1 B2:7 D3:0 B4:8 D5:2 E6:2";
+    let read = "A as a -> all B as b -> (E as c and D where v == c.v and id > b.id as d)";
+    let not = "A as a -> all B as b -> (E as c and D where v == c.v as d)";
+    for (steps, mode) in [
+        (read, ".longest()"),
+        (not, ".longest().not(X where v == b.v)"),
+    ] {
+        assert_eq!(of_the_and(steps, mode, "cd", text), ["b=[2] c=6 d=5 @6"]);
+    }
+    let of_one_value = "A as a -> all B where v == a.v as b
+        -> (E as c and D where id > c.id - 2 and v == b.v as d)";
+    let text = "A1:7 B2:7 D3:7 B4:7 E6 D7:7";
+    gives_in_every_mode(of_one_value, "cd", text, &[2, 4], "c=6 d=7 @7");
+}
+
+/// An operand can take the alias of the closure again: the name is then its event's, and the
+/// closure still holds what came before the `and`.
+#[test]
+fn an_operand_takes_the_alias_of_the_closure_again() {
+    let given = |text: &str| {
+        let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as b) within 1m
+            stream S = P.longest().emit(b: b.id, all: collect(b.id), c: c.id)";
+        given(vpl, &named(text))
+    };
+    assert_eq!(given("A1 B2 D3:2 B4 E5:2"), ["all=[2,3] b=3 c=5 @5"]);
+    assert_eq!(given("A1 B2 D3:0 B4 D5:2 E6:2"), ["all=[2,4,5] b=5 c=6 @6"]);
+}
+
+/// What a `.not()` or an absence forbids to the run ends it at the `and` too, closure
+/// included. Asked of each event of the closure, it leaves the closure open for those to come,
+/// also in an alternative of an `or`.
+#[test]
+fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
+    let and = "(E as c and D where v == c.v as d)";
+    let steps = format!("A as a -> all B as b -> {and}");
+    let once = |mode| {
+        let mode = format!("{mode}.not(X where v == 9)");
+        let given = |text| of_the_and(&steps, &mode, "cd", text);
+        let ended = given("A1 B2 D3:0 X4:9 B5 D6:2 E7:2");
+        assert_eq!(ended, <[&str; 0]>::default(), "{mode}");
+        given("A1 B2 D3:0 X4:8 B5 D6:2 E7:2")
+    };
+    assert_eq!(once(".longest()"), ["b=[2,5] c=7 d=6 @7"]);
+    assert_eq!(once(".subsets()").len(), 3);
+    assert_eq!(once("").len(), 2);
+
+    let absent = |absence: &str, text| {
+        let steps = format!("A as a -> all B as b -> NOT X {absence} -> {and}");
+        of_the_and(&steps, ".each()", "cd", text)
+    };
+    let plain = absent("", "A1 B2 D3:0 X4 B5 D6:2 E7:2");
+    assert_eq!(plain, <[&str; 0]>::default());
+    // The D that waited is taken for the B before it, and the B to come has its own.
+    let both = absent("where v == b.v", "A1 B2:7 D3:2 X4:7 B5:8 E6:2 D7:2");
+    assert_eq!(both, ["b=2 c=6 d=3 @6", "b=5 c=6 d=7 @7"]);
+
+    let of_each = |steps: &str, text: &str| {
+        let vpl = format!(
+            "pattern P = {steps} within 1m
+            stream S = P.not(X where v == b.v).emit(b: b.id, c: c.id, d: d.id)"
+        );
+        given(&vpl, &named(text))
+    };
+    let of_an_or = format!("A as a -> all B as b -> ({and} or F as f)");
+    for steps in [&steps, &of_an_or] {
+        let to_come = of_each(steps, "A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2");
+        assert_eq!(to_come, ["b=5 c=7 d=6 @7"], "{steps}");
+        let others = of_each(steps, "A1 B2:7 B3:8 D4:0 X5:7 B6:8 D7:2 E8:2");
+        assert_eq!(others, ["b=3 c=8 d=7 @8", "b=6 c=8 d=7 @8"], "{steps}");
+    }
+}
+
+/// A snapshot taken as an event waits, nothing having come to the closure since, says nothing
+/// of the closure, as one of 0.12.0: the closure goes on from there.
+#[test]
+fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
+    let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 1m
+        stream S = P.longest().emit(b: collect(b.id), c: c.id, d: d.id)";
+    let mut before = compile(vpl);
+    before.feed_batch(events(&named("A1 B2 D3:0"))).unwrap();
+    let snapshot = before.snapshot().unwrap();
+    let format = codec::CheckpointFormat::active();
+    let written: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
+    let runs = written.sase_states.values();
+    let mut runs = runs.flat_map(|sase| &sase.active_runs);
+    assert!(runs.all(|run| run.and_had_taken.is_empty() && run.and_waiting.len() == 1));
+    let written = codec::serialize(&written, format).unwrap();
+    let mut program = compile(vpl);
+    program.restore(&written).unwrap();
+    let rest = program.feed_batch(events(&named("B4 D5:2 E6:2"))).unwrap();
+    assert_eq!(shown(&rest), ["b=[2,4] c=6 d=5 @6"]);
+}
+
 /// Unchanged by an event that waits: `.strict()`, `all strict` and a trend end at it.
 #[test]
 fn an_event_that_waits_ends_a_closure_in_a_row_and_a_trend() {
