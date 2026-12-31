@@ -858,6 +858,15 @@ fn an_and_after_a_closure_among_other_steps() {
             &more_than_it_lists,
             "c=23.5 d=27 last=22 more=2 @27",
         ),
+        // An event that the condition of the match refuses waits for nothing: one that leaves the
+        // closure leaves nothing of it behind.
+        (
+            &format!("all B as b -> {and}"),
+            ".where(b.w > 5)",
+            "b: b.id, c: c.id, d: d.id",
+            "A1:0/0 B2:0/9 D3:0/0 B4:0/1 E3.5:2/0 D6:2/0",
+            "b=2 c=3.5 d=6 @6",
+        ),
         // The last known is one that it comes after, whatever has waited since.
         (
             &format!("all B as b -> {and}"),
