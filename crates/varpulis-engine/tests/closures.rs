@@ -497,6 +497,80 @@ fn the_events_that_leave_the_closure_wait_within_the_cap() {
     assert_eq!(with_losses(vpl, &text), (given, 0, 1));
 }
 
+/// A B that comes late, stamped before the last that the closure has taken, is not the
+/// closure's and counts as a step out of order, also where the run is at the `and`: unless its
+/// condition refuses it, or the `and` holds it for an operand.
+#[test]
+fn an_event_of_the_closure_that_comes_late_counts_beside_the_and() {
+    let late = |steps: &str, text: &str, expected: &[&str]| {
+        let vpl = format!("pattern P = {steps} within 1m\nstream S = P.emit(b: b.id, d: d.id)");
+        assert_eq!(given(&vpl, &named(text)), expected, "{text}");
+        let mut program = compile(&vpl);
+        program.feed_batch(events(&named(text))).unwrap();
+        program.losses().sequence_steps_out_of_order
+    };
+    let and = "(E as c and D where v == c.v as d)";
+    let steps = format!("A as a -> all B where v > 0 as b -> {and}");
+    let both = ["b=2 d=6 @7", "b=5 d=6 @7"];
+    let at_the_and = |b: &str| format!("A1 B2:1 D3:0 B5:1 {b} D6:2 E7:2");
+    assert_eq!(late(&steps, &at_the_and("B4:1"), &both), 1);
+    // Before the D that waits too, as it was read after the closure's first.
+    assert_eq!(late(&steps, &at_the_and("B2.5:1"), &both), 1);
+    assert_eq!(late(&steps, &at_the_and("B4:0"), &both), 0);
+    // As in the closure.
+    let in_it = |b: &str| format!("A1 B2:1 B5:1 {b} D6:2 E7:2");
+    assert_eq!(late(&steps, &in_it("B4:1"), &both), 1);
+    assert_eq!(late(&steps, &in_it("B4:0"), &both), 0);
+    // An operand of its type takes it at last.
+    let of_the_type = "A as a -> all B where v > 0 as b -> (E as c and B where v == c.v as d)";
+    let held = "A1 B2:1 B3:0 B5:1 B4:2 E7:2";
+    assert_eq!(late(of_the_type, held, &["b=2 d=4 @7"]), 0);
+}
+
+/// Restored in a program whose closure takes the events of one value, an event taken on other
+/// terms waits by itself, and takes no more beside it: each B to come gives one match, in the
+/// run that it leaves. At an `and` that holds a D, that run ends when no other waits.
+#[test]
+fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
+    let vpl = |own: &str| {
+        let steps = format!("A as a -> all B {own} as b -> (E as c and D where v == c.v as d)");
+        format!("pattern P = {steps} within 1m\nstream S = P.emit(b: b.id, c: c.id, d: d.id)")
+    };
+    let rest = "B5:7 D6:1 B7:7 D8:2 E9:2";
+    let of = |bs: &[u32]| -> Vec<String> {
+        let line = |b: &u32| format!("b={b} c=9 d=8 @9");
+        bs.iter().map(line).collect()
+    };
+    for (taken, expected) in [
+        // In the closure, then at the `and`, which holds a D.
+        ("A1:7 B2:0 B3:7", of(&[2, 3, 5, 7])),
+        ("A1:7 B2:0 B3:7 D4:1", of(&[2, 3, 5, 7])),
+        ("A1:7 B2:0", of(&[2, 5, 7])),
+        ("A1:7 B2:0 D4:1", of(&[2])),
+    ] {
+        let mut before = compile(&vpl(""));
+        before.feed_batch(events(&named(taken))).unwrap();
+        let after = vpl("where v == a.v");
+        let restarted = |program: &Program| {
+            let mut again = compile(&after);
+            again.restore(&program.snapshot().unwrap()).unwrap();
+            again
+        };
+        // Then in one go, and with a restart after each event.
+        let (mut whole, mut again) = (restarted(&before), restarted(&before));
+        let (mut given, mut after_restarts) = (Vec::new(), Vec::new());
+        for event in events(&named(rest)) {
+            given.extend(shown(&whole.feed(event.clone()).unwrap()));
+            after_restarts.extend(shown(&again.feed(event).unwrap()));
+            again = restarted(&again);
+        }
+        for mut given in [given, after_restarts] {
+            given.sort();
+            assert_eq!(given, expected, "{taken}");
+        }
+    }
+}
+
 /// Past the twenty events of its list, the closure counts those that came before the `and`,
 /// and its alias reads the last of them.
 #[test]

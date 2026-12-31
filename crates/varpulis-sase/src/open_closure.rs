@@ -85,11 +85,27 @@ impl Nfa {
 /// event has come that an absence between the two forbids: what can still begin the `and` came
 /// before it ([`AndState::before_forbidden`]).
 pub(crate) fn open_closure<'n>(nfa: &'n Nfa, run: &Run) -> Option<&'n State> {
-    let at = &nfa.states[run.current_state];
-    let closure = &nfa.states[at.closure?];
-    let begun = |and: &AndState| !and.only_holds() || and.before_forbidden.is_some();
-    let goes_on = !run.and_state.as_deref().is_some_and(begun);
-    (goes_on && is_right_before(closure, run, 0)).then_some(closure)
+    let closure = nfa.states[run.current_state].closure?;
+    let and = run.and_state.as_deref()?;
+    let over = and.closure_is_over || !and.only_holds() || and.before_forbidden.is_some();
+    (!over).then(|| &nfa.states[closure])
+}
+
+/// Say of `run`, back from a snapshot, what the closure that goes on beside its `and` had taken
+/// as each event that waits was read, where the snapshot does not: all that it has.
+pub(crate) fn resume_beside_the_closure(nfa: &Nfa, run: &mut Run) {
+    let Some(closure) = open_closure(nfa, run) else {
+        return;
+    };
+    let had = had_taken(closure, run).filter(|_| is_right_before(closure, run, 0));
+    let Some(and) = run.and_state.as_deref_mut() else {
+        return;
+    };
+    // A run that has taken no event in the closure came by another way.
+    and.closure_is_over = had.is_none();
+    for waiting in &mut and.waiting {
+        waiting.had_taken = waiting.had_taken.take().or_else(|| had.clone());
+    }
 }
 
 /// Whether `run` took its last event in `closure`, but for those that `in_and` operands have.

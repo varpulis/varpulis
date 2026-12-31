@@ -668,6 +668,51 @@ stream Rises = Rise
     matches_come_back(SOURCE, &events);
 }
 
+/// A closure goes on while the `and` after it only holds events. The run says, past a field
+/// that has nothing to say, how many it had taken as each of these was read: of two at one
+/// time, the one read first came first, and past its list the closure still has its last.
+#[test]
+fn what_a_closure_had_taken_as_an_event_waited_comes_back() {
+    const SOURCE: &str = "
+pattern P =
+    A as a
+    -> all B as b
+    -> (E as c and D where v == c.v as d)
+    within 1h
+
+stream S = P
+    .longest()
+    .emit(n: count(b), last: b.seq, d: d.seq, more: _kleene_truncated ?? 0)
+";
+    let at = |minute: u32| Utc.with_ymd_and_hms(2026, 12, 31, 7, minute, 0).unwrap();
+    let event = |of: &str, minute: u32, seq: i64, v: i64| {
+        let event = Event::new_at(of, at(minute));
+        event.with_field("seq", seq).with_field("v", v)
+    };
+    let one_time = [
+        event("A", 1, 1, 0),
+        event("B", 2, 2, 0),
+        event("D", 2, 3, 7),
+        event("B", 2, 4, 0),
+        event("E", 3, 5, 7),
+    ];
+    let mut past_the_list = vec![event("A", 1, 1, 0)];
+    past_the_list.extend((2..24).map(|seq| event("B", 2, seq, 0)));
+    past_the_list.extend([event("D", 2, 24, 7), event("B", 2, 25, 0)]);
+    past_the_list.push(event("E", 3, 26, 7));
+    for (events, expected) in [
+        (&one_time[..], [1, 2, 3, 0]),
+        (&past_the_list, [20, 23, 24, 2]),
+    ] {
+        let given = outputs(&mut compile(SOURCE), events).concat();
+        assert_eq!(given.len(), 1, "{given:?}");
+        let given: serde_json::Value = serde_json::from_str(&given[0].1).unwrap();
+        let given = ["n", "last", "d", "more"].map(|field| given[field].as_i64().unwrap());
+        assert_eq!(given, expected);
+        matches_come_back(SOURCE, events);
+    }
+}
+
 /// The second login comes past the hour of the first, which waits on for a
 /// reading: none has been read. The one read next is stamped past that hour and
 /// ends it. So the reading that comes after, stamped inside the hour, finds no

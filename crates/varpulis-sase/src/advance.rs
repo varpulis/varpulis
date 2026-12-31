@@ -705,6 +705,9 @@ pub(crate) struct Effects {
     pub completed: Vec<Completed>,
     pub forks: Vec<Fork>,
     pub left: Vec<OrLeft>,
+    /// A run could have taken the event had it come in time, as one that [`could_take`] an
+    /// event that it hides.
+    pub hidden: bool,
 }
 
 /// A copy of a run, made as the run was offered an event.
@@ -1379,8 +1382,12 @@ fn take_beside_the_and(
     effects: &mut Effects,
 ) -> Option<RunAdvanceResult> {
     let closure = open_closure(ctx.nfa, run)?;
-    let takes = !comes_too_late(run, ctx.event) && fits_closure(ctx, run, closure);
-    takes.then(|| grow(ctx, run, closure, effects))
+    if comes_too_late(run, ctx.event) {
+        // As one in its closure, which hides the event.
+        effects.hidden |= could_grow(run, ctx.event, closure, ctx.evaluator, ctx.parts);
+        return None;
+    }
+    fits_closure(ctx, run, closure).then(|| grow(ctx, run, closure, effects))
 }
 
 /// End `closure`, where the run is, at an event that it does not take: the run goes on without
@@ -1994,14 +2001,14 @@ pub(crate) fn could_take(
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
 ) -> bool {
+    let of_its_closure = |closure: &State| could_grow(run, event, closure, evaluator, parts);
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
     quietly(|| {
         let state = &nfa.states[run.current_state];
         match state.state_type {
             StateType::Normal | StateType::Kleene => {
-                (state.self_loop
-                    && step_matches(event, state, &run.captured, evaluator, parts, false))
+                (state.self_loop && of_its_closure(state))
                     || steps_from(nfa, run, event, run.current_state, evaluator, parts)
                     || state
                         .epsilon_transitions
@@ -2009,15 +2016,26 @@ pub(crate) fn could_take(
                         .any(|&e| steps_from(nfa, run, event, e, evaluator, parts))
             }
             StateType::And | StateType::Negation => {
-                let of_the_closure = |closure: &State| {
-                    step_matches(event, closure, &run.captured, evaluator, parts, false)
-                };
                 could_enter(nfa, run, event, state, evaluator, parts)
-                    || open_closure(nfa, run).is_some_and(of_the_closure)
+                    || open_closure(nfa, run).is_some_and(of_its_closure)
             }
             StateType::Start | StateType::Accept => false,
         }
     })
+}
+
+/// Whether the condition of `closure`, where `run` is or that goes on beside its `and`, fits
+/// `event`, which the run hides. The check counts only its answer ([`could_take`]).
+fn could_grow(
+    run: &Run,
+    event: &SharedEvent,
+    closure: &State,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+) -> bool {
+    let uncounted = evaluator.map(Uncounted);
+    let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+    quietly(|| step_matches(event, closure, &run.captured, evaluator, parts, false))
 }
 
 /// An evaluator that reads every expression as the one it wraps reads an
@@ -2657,6 +2675,7 @@ pub(crate) fn offer_to_and(
             && !closure.is_some_and(|c| !comes_too_late(run, event) && fits_closure(ctx, run, c));
         let offer = if holds {
             let goes_on = closure.filter(|c| nfa.states[and_id].closure == Some(c.id));
+            and_state.closure_is_over |= goes_on.is_none();
             let waiting = WaitingEvent {
                 event: Arc::clone(event),
                 options: waits,

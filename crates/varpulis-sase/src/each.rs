@@ -604,6 +604,9 @@ impl Waited {
         if self.is_open(&copy) {
             copy.current_state = self.after;
         }
+        if let Some(and) = copy.and_state.as_deref_mut() {
+            and.closure_is_over = true;
+        }
         self.let_go(&mut copy, places);
         // The run leaves with this event the `or`s that the closure ends.
         let state = copy.current_state;
@@ -612,7 +615,9 @@ impl Waited {
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
-    /// leave the others in `run`, when it can still give a match.
+    /// leave the others in `run`, when it can still give a match. At an `and` that only holds
+    /// events, `run` ends when no other waits: a snapshot does not tell it from the runs that
+    /// were set apart there, which take no more events of the closure.
     pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
         let taken = run.kleene_capture.as_deref();
         let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));

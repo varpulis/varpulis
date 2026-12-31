@@ -34,7 +34,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
-use super::open_closure::{had_taken, open_closure};
+use super::open_closure::resume_beside_the_closure;
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
@@ -3460,13 +3460,7 @@ impl SaseEngine {
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
             }
-            let Some(had) = open_closure(&self.nfa, run).and_then(|own| had_taken(own, run)) else {
-                continue;
-            };
-            let waiting = run.and_state.iter_mut().flat_map(|and| &mut and.waiting);
-            for waiting in waiting.filter(|its| its.had_taken.is_none()) {
-                waiting.had_taken = Some(had.clone());
-            }
+            resume_beside_the_closure(&self.nfa, run);
         }
     }
 
@@ -5494,7 +5488,7 @@ impl SaseEngine {
         // Emit in run creation order, as `process_runs_shared` does.
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 
@@ -6295,7 +6289,7 @@ impl SaseEngine {
         // matches keep their order (stable sort).
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 

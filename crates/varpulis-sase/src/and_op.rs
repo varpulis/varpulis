@@ -435,6 +435,10 @@ pub struct AndState {
     /// opens a run of its own. `None` where it holds nothing, and where that
     /// time was not read.
     pub after: Option<DateTime<Utc>>,
+    /// Whether the closure right before the `and`, which goes on while the `and` only holds
+    /// events ([`super::open_closure`]), is over for the run all the same: a run that waits
+    /// on for some of the closure's events takes no more of them.
+    pub(crate) closure_is_over: bool,
 }
 
 impl AndState {
@@ -447,6 +451,7 @@ impl AndState {
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 
@@ -563,6 +568,7 @@ impl AndState {
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 
