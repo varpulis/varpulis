@@ -391,7 +391,7 @@ pub struct WaitingEvent {
     /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
     pub place: u64,
     /// What the closure right before the `and` had taken when it was read, where that one goes
-    /// on ([`super::nfa::State::closure`]). A run from a snapshot that does not say so had
+    /// on while the `and` only holds events. A run from a snapshot that does not say so had
     /// taken nothing more: the engine says it as it resumes.
     pub had_taken: Option<HadTaken>,
 }

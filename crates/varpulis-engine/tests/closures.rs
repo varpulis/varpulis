@@ -302,10 +302,9 @@ fn of_the_and(steps: &str, mode: &str, also: &str, text: &str) -> Vec<String> {
     } else {
         "collect(b.id)"
     };
-    let also: String = also
-        .chars()
-        .map(|alias| format!(", {alias}: {alias}.id"))
-        .collect();
+    let also = also.chars().map(|alias| format!(", {alias}: {alias}.id"));
+    let also: Vec<String> = also.collect();
+    let also = also.concat();
     let vpl =
         format!("pattern P = {steps} within 1m\nstream S = P {mode} .emit(b: {of_b}{also})\n");
     given(&vpl, &named(text))
@@ -383,10 +382,11 @@ fn the_closure_counts_the_events_before_the_and_past_its_list() {
         let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 5m
             stream S = P .longest()
             .emit(n: count(b), last: b.id, d: d.id, more: _kleene_truncated)";
-        let bs = |seconds: std::ops::Range<u32>| -> String {
-            seconds.map(|second| format!("B{second} ")).collect()
+        let bs = |seconds: std::ops::Range<u32>| {
+            let bs = seconds.map(|second| format!("B{second}"));
+            bs.collect::<Vec<_>>().join(" ")
         };
-        let text = format!("A1 {}D24:{waits} {}E27:2 D28:2", bs(2..24), bs(25..27));
+        let text = format!("A1 {} D24:{waits} {} E27:2 D28:2", bs(2..24), bs(25..27));
         given(vpl, &named(&text))
     };
     assert_eq!(given("2"), ["d=24 last=23 more=2 n=20 @27"]);
