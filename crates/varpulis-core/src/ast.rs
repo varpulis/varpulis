@@ -705,6 +705,10 @@ pub struct SasePatternItem {
     /// a step takes the first alone
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each: bool,
+    /// `strict` before the step: it takes the event right after the last one of the
+    /// match, or the match is over
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 /// Kleene operators for SASE+ patterns
@@ -1089,6 +1093,10 @@ pub struct FollowedByClause {
     /// the match, where a step takes the first alone
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each: bool,
+    /// `strict` before the step (`A -> strict B`): it takes the event right after the
+    /// last one of the match, or the match is over
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 /// Select item in projection

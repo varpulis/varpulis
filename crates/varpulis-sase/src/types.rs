@@ -63,6 +63,12 @@ pub enum SasePattern {
     /// that follows another step; anywhere else, and under a strategy that gives an event
     /// to one run or to the next step alone, it says nothing.
     Each(Box<SasePattern>),
+    /// The step takes the event right after the one before it, or the run ends there
+    /// (`A -> strict B`): the next one that the pattern receives in the run's partition. It
+    /// holds an [`Event`](Self::Event) that follows another step; anywhere else it says
+    /// nothing. [`SelectionStrategy::StrictContiguous`] says it of every step, of the
+    /// operands of an `and` and of the events of a closure.
+    Strict(Box<SasePattern>),
     /// Temporal constraint: pattern within duration
     Within(Box<SasePattern>, Duration),
 }
@@ -176,7 +182,8 @@ pub enum SelectionStrategy {
     /// `.stnm()`: as the default, and an event that a run takes, to extend or
     /// to complete it, opens no other run.
     SkipTillNextMatch,
-    /// `.strict()`: each step takes the very next event the pattern receives.
+    /// `.strict()`: each step takes the very next event the pattern receives, as after
+    /// [`SasePattern::Strict`].
     StrictContiguous,
 }
 

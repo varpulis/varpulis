@@ -370,7 +370,7 @@ module.exports = grammar({
 
         followed_by_operation: $ => prec.right(seq(
             '->',
-            optional(choice('all', 'each')),
+            optional(choice('all', 'each', 'strict')),
             field('event_type', $.identifier),
             optional(seq('where', field('filter', $._expression))),
             optional(seq('as', field('alias', $.identifier))),

@@ -453,6 +453,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             // Which events the step takes, as its condition says: a run waits for it at
             // the same state.
             each: _,
+            strict: _,
             // A condition, and what the conditions make of it.
             asks: _,
             gives: _,

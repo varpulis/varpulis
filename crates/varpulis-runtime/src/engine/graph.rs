@@ -409,7 +409,11 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
             )
         }
         StreamOp::FollowedBy(clause) => {
-            let word = if clause.each { "each " } else { "" };
+            let word = match (clause.each, clause.strict) {
+                (true, _) => "each ",
+                (_, true) => "strict ",
+                _ => "",
+            };
             let label = match &clause.alias {
                 Some(a) => format!("-> {word}{} as {a}", clause.event_type),
                 None => format!("-> {word}{}", clause.event_type),
@@ -423,6 +427,7 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
                     "has_filter": clause.filter.is_some(),
                     "match_all": clause.match_all,
                     "each": clause.each,
+                    "strict": clause.strict,
                 }),
             )
         }
@@ -922,19 +927,30 @@ mod tests {
         assert!(has_seq_step, "Should have a sequence_step node");
     }
 
-    /// A step says whether every event that it takes continues the match.
+    /// A step says the word that stands before it.
     #[test]
-    fn a_step_after_each_is_drawn_with_the_word() {
-        let program =
-            parse_vpl("stream S = Login as l -> each Download as d -> Upload\n    .within(5m)\n");
+    fn a_step_after_a_word_is_drawn_with_it() {
+        let program = parse_vpl(
+            "stream S = Login as l -> each Download as d -> strict Upload -> Logout\n    \
+             .within(5m)\n",
+        );
         let graph = program_to_graph(&program);
         let steps = graph
             .nodes
             .iter()
             .filter(|n| n.node_type == "sequence_step");
-        let drawn: Vec<_> = steps.map(|n| (&*n.label, &n.config["each"])).collect();
-        let (yes, no) = (serde_json::json!(true), serde_json::json!(false));
-        assert_eq!(drawn, [("-> each Download as d", &yes), ("-> Upload", &no)]);
+        let drawn: Vec<_> = steps
+            .map(|n| (&*n.label, &n.config["each"], &n.config["strict"]))
+            .collect();
+        let (yes, no) = (&serde_json::json!(true), &serde_json::json!(false));
+        assert_eq!(
+            drawn,
+            [
+                ("-> each Download as d", yes, no),
+                ("-> strict Upload", no, yes),
+                ("-> Logout", no, no),
+            ]
+        );
     }
 
     #[test]

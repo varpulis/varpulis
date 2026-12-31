@@ -6,129 +6,24 @@
 //! the start, an absence that the run watches ends the run and not the copies that went on,
 //! and the matches of one event come in the order of the runs, those of the first B first.
 //!
-//! Each case here runs with the index of the open runs always on, never on and in its
-//! default, partitioned by a field and not: the matches are the same, in the same order.
+//! Each case here runs on the engines of [`common::engines`].
+
+mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use varpulis_core::{Event, Value};
+use common::{check, compared, engines, events, given, gives, of, on, shown};
+use varpulis_core::Event;
 use varpulis_sase::{
-    BackpressureStrategy, CompareOp, EmissionMode, HeldAhead, MatchResult, PatternBuilder as P,
-    Predicate, SaseEngine, SasePattern, SelectionStrategy, StepClocks,
+    BackpressureStrategy, CompareOp, EmissionMode, HeldAhead, PatternBuilder as P, SaseEngine,
+    SasePattern, SelectionStrategy, StepClocks,
 };
-
-/// The events of `text`, a second apart from 1 s on: `B2:3@5` is of type `B` and called
-/// `b2`, has 3 as its `k` (0 where none is written) and is stamped at 5 s.
-fn events(text: &str) -> Vec<Event> {
-    let one = |(at, word): (usize, &str)| {
-        let (word, at) = match word.split_once('@') {
-            Some((word, at)) => (word, at.parse().expect("a second")),
-            None => (word, at as i64 + 1),
-        };
-        let (name, k) = word.split_once(':').unwrap_or((word, "0"));
-        let time = DateTime::from_timestamp(at, 0).expect("a time");
-        Event::new(&name[..1])
-            .with_timestamp(time)
-            .with_field("name", Value::str(name.to_lowercase()))
-            .with_field("k", Value::Int(k.parse().expect("a number")))
-            .with_field("p", Value::Int(0))
-    };
-    text.split_whitespace().enumerate().map(one).collect()
-}
-
-/// The step that takes events of type `ty`, under the alias `ty` in lower case.
-fn on(ty: &str) -> SasePattern {
-    P::event_as(ty, &ty.to_lowercase())
-}
-
-/// [`on`], for those whose `k` is that of `alias`.
-fn of(ty: &str, alias: &str) -> SasePattern {
-    compared(ty, &ty.to_lowercase(), CompareOp::Eq, alias)
-}
-
-/// The step `ty as own`, whose `k` compares by `op` with that of `alias`.
-fn compared(ty: &str, own: &str, op: CompareOp, alias: &str) -> SasePattern {
-    SasePattern::Event {
-        event_type: ty.into(),
-        predicate: Some(Predicate::CompareRef {
-            field: "k".into(),
-            op,
-            ref_alias: alias.into(),
-            ref_field: "k".into(),
-        }),
-        alias: Some(own.into()),
-    }
-}
 
 fn each(step: SasePattern) -> SasePattern {
     P::each(step)
-}
-
-fn name(event: &Event) -> &str {
-    event.get("name").and_then(Value::as_str).unwrap_or("?")
-}
-
-/// A match as the names of the events that its aliases read, in the aliases' order.
-fn shown(found: &MatchResult) -> String {
-    let mut read: Vec<_> = found.captured.iter().collect();
-    read.sort_by_key(|(alias, _)| *alias);
-    read.iter().map(|(_, event)| name(event)).collect()
-}
-
-/// What `engine` gives for each event of `text` that completes something: `c1: a1b1c1 a1b2c1`.
-fn given(engine: &mut SaseEngine, text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    for event in events(text) {
-        let found = engine.process_shared(Arc::new(event.clone()));
-        if !found.is_empty() {
-            let found: Vec<String> = found.iter().map(shown).collect();
-            lines.push(format!("{}: {}", name(&event), found.join(" ")));
-        }
-    }
-    lines
-}
-
-/// The engines that `pattern` runs on: its index always on, never on, in its default, each
-/// without a key and with one that all events share.
-fn engines(pattern: &SasePattern) -> Vec<(String, SaseEngine)> {
-    let mut engines = Vec::new();
-    for index in [Some(true), Some(false), None] {
-        for key in [None, Some("p")] {
-            let mut engine = SaseEngine::new(pattern.clone()).with_event_time();
-            if let Some(index) = index {
-                engine = engine.with_predicate_index(index);
-            }
-            if let Some(key) = key {
-                engine = engine.with_partition_by(key.to_string());
-            }
-            engines.push((format!("index {index:?}, by {key:?}"), engine));
-        }
-    }
-    engines
-}
-
-/// `pattern`, set up by `set`, gives `expected` for `text` on each of [`engines`].
-fn check(
-    pattern: SasePattern,
-    set: impl Fn(SaseEngine) -> SaseEngine,
-    text: &str,
-    expected: &[&str],
-) {
-    for (which, engine) in engines(&pattern) {
-        let mut engine = set(engine);
-        assert_eq!(
-            given(&mut engine, text),
-            expected,
-            "{which}\n{pattern:?}\n{text}"
-        );
-    }
-}
-
-fn gives(steps: Vec<SasePattern>, text: &str, expected: &[&str]) {
-    check(P::seq(steps), |engine| engine, text, expected);
 }
 
 /// The step is the last: a match for each, and none holds a list.

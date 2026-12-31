@@ -122,7 +122,7 @@ pattern_or      ::= pattern_and ('or' pattern_and)*        (* either *)
 pattern_and     ::= pattern_atom ('and' pattern_atom)*     (* both, any order: tightest *)
 pattern_atom    ::= '(' pattern_expr ')' | pattern_item
 
-pattern_item    ::= ('each' | 'all')? 'NOT'? IDENTIFIER monotonic_op?
+pattern_item    ::= ('each' | 'strict' | 'all')? 'NOT'? IDENTIFIER monotonic_op?
                     ('where' expr)? ('as' IDENTIFIER)?
 monotonic_op    ::= '.' ('increasing' | 'decreasing') '(' IDENTIFIER ')'
 ```
@@ -136,6 +136,9 @@ an `and` are single events; `NOT` and `all` are steps of their own, outside
 `each` stands before the event of a step that follows another: `A -> each B` goes on with
 [every B that follows](../guides/sase-patterns.md#every-event-that-follows-each). It is refused
 before another step (E095), and before a group in parentheses.
+`strict` stands there too: `A -> strict B` takes a B that is
+[the very next event](../guides/sase-patterns.md#the-very-next-event-strict), or the match is
+over.
 
 ### Types
 
@@ -185,7 +188,7 @@ join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
 
 sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' expr)?
 
-stream_op       ::= '->' ('each' | 'all')? IDENTIFIER monotonic_op?
+stream_op       ::= '->' ('each' | 'strict' | 'all')? IDENTIFIER monotonic_op?
                     ('where' step_expr)? ('as' IDENTIFIER)?
                   | '.where' '(' expr ')'
                   | '.select' '(' select_list ')'

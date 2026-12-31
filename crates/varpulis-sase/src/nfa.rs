@@ -123,6 +123,10 @@ pub struct State {
     /// `each` stands before this step ([`SasePattern::Each`]): a run that waits for it
     /// stays there, and a copy of it takes each event.
     pub(crate) each: bool,
+    /// A run that waits here takes the next event that it is offered, or ends there: the step
+    /// that it waits for comes after `strict` ([`SasePattern::Strict`]), or every step does
+    /// ([`super::types::SelectionStrategy::StrictContiguous`]).
+    pub(crate) strict: bool,
     /// What it asks of the events of the last closure, each of which waits for
     /// its own ([`Nfa::let_each_wait`]).
     pub(crate) asks: Asks,
@@ -443,6 +447,7 @@ impl State {
             trend_group: None,
             excludes_next: false,
             each: false,
+            strict: false,
             asks: Asks::Nothing,
             gives: None,
         }
@@ -505,6 +510,8 @@ pub struct Nfa {
     /// The closure whose events each wait for their own
     /// ([`Self::let_each_wait`]). `None` for a pattern that asks nothing of each.
     pub(crate) waited: Option<Box<Waited>>,
+    /// Whether a run waits for the next event at one state or more ([`State::strict`]).
+    pub(crate) strict: bool,
 }
 
 /// An `or` of the pattern, with what a run needs to follow every
@@ -544,6 +551,7 @@ impl Nfa {
             accept_states: Vec::new(),
             or_groups: Vec::new(),
             waited: None,
+            strict: false,
         }
     }
 
@@ -775,6 +783,23 @@ impl Nfa {
         steps
     }
 
+    /// A run that waits at a state that `is_strict` takes the next event, or ends there
+    /// ([`State::strict`]).
+    pub(crate) fn wait_for_the_next(&mut self, is_strict: impl Fn(&Self, usize) -> bool) {
+        for at in 0..self.states.len() {
+            let strict = is_strict(self, at);
+            self.states[at].strict |= strict;
+            self.strict |= strict;
+        }
+    }
+
+    /// Whether `step` takes the event right after the one before it, or none
+    /// ([`State::strict`]).
+    pub(crate) fn is_the_next_at(&self, step: usize) -> bool {
+        let mut before = self.states.iter().filter(|s| s.transitions.contains(&step));
+        before.any(|state| state.strict)
+    }
+
     /// Whether the state `at` is a closure, and no event it takes fits a step
     /// after it: the two are for different types, or their conditions exclude
     /// each other by what they compare with an earlier event (`before`). The
@@ -830,12 +855,17 @@ impl Default for Nfa {
 #[derive(Debug)]
 pub struct NfaCompiler {
     nfa: Nfa,
+    /// The states of the steps after `strict` ([`SasePattern::Strict`]).
+    strict: Vec<usize>,
 }
 
 impl NfaCompiler {
     /// Create a new NFA compiler with a fresh empty NFA.
     pub fn new() -> Self {
-        Self { nfa: Nfa::new() }
+        Self {
+            nfa: Nfa::new(),
+            strict: Vec::new(),
+        }
     }
 
     /// Compile a [`SasePattern`] into a ready-to-use NFA.
@@ -869,6 +899,11 @@ impl NfaCompiler {
                 info.ends_pattern = ends_pattern;
             }
         }
+        // The start waits for no event after another.
+        let strict = std::mem::take(&mut self.strict);
+        self.nfa.wait_for_the_next(|nfa, at| {
+            at != start && (nfa.steps_after(at).iter()).any(|step| strict.contains(step))
+        });
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
         // states use greedy emission semantics — accumulate then emit on break.
@@ -1006,10 +1041,12 @@ impl NfaCompiler {
                 let mut ends = Vec::new();
                 for alternative in alternatives {
                     let frag = self.compile_pattern(alternative, prevs);
-                    // The first event of an alternative leaves no run before the `or`.
+                    // The first event of an alternative leaves no run before the `or`,
+                    // which waits for any of them.
                     for &entry in &frag.entries {
                         self.nfa.states[entry].each = false;
                     }
+                    self.strict.retain(|step| !frag.entries.contains(step));
                     entries.extend(frag.entries);
                     ends.extend(frag.ends);
                 }
@@ -1110,6 +1147,14 @@ impl NfaCompiler {
                 frag
             }
 
+            SasePattern::Strict(inner) => {
+                let frag = self.compile_pattern(inner, prevs);
+                if let (SasePattern::Event { .. }, [step]) = (&**inner, &frag.entries[..]) {
+                    self.strict.push(*step);
+                }
+                frag
+            }
+
             SasePattern::Within(inner, duration) => {
                 // Compile inner with timeout tracking. The timeout is tracked
                 // at runtime, on the state a run starts in: every entry, so an
@@ -1136,6 +1181,7 @@ impl NfaCompiler {
     /// combinations instead, and `v > x.v * 1.0` would match otherwise than
     /// `v > x.v`.
     fn mark_kleene(&mut self, state_id: usize) {
+        self.strict.retain(|&step| step != state_id);
         if let Some(state) = self.nfa.states.get_mut(state_id) {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
@@ -1295,7 +1341,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
             alias: _,
         } => (Some(event_type.clone()), predicate.clone()),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_event_info(&patterns[0]),
-        SasePattern::Each(inner) => extract_event_info(inner),
+        SasePattern::Each(inner) | SasePattern::Strict(inner) => extract_event_info(inner),
         _ => (None, None),
     }
 }
@@ -1432,7 +1478,7 @@ fn extract_alias(pattern: &SasePattern) -> Option<String> {
     match pattern {
         SasePattern::Event { alias, .. } => alias.clone(),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_alias(&patterns[0]),
-        SasePattern::Each(inner) => extract_alias(inner),
+        SasePattern::Each(inner) | SasePattern::Strict(inner) => extract_alias(inner),
         _ => None,
     }
 }

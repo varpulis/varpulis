@@ -16,8 +16,6 @@ mod checks;
 mod clashes;
 mod constants;
 mod declared;
-#[doc(hidden)]
-pub mod each;
 pub mod filters;
 mod given;
 pub mod join;
@@ -33,6 +31,8 @@ pub mod results;
 pub mod scope;
 pub mod session_reads;
 mod shapes;
+#[doc(hidden)]
+pub mod step_words;
 mod suggest;
 pub mod support;
 mod values;
@@ -629,6 +629,7 @@ mod tests {
                         match_all: false,
                         monotonic: None,
                         each: false,
+                        strict: false,
                     }),
                     StreamOp::Within(Expr::Str("bad".into())),
                 ],

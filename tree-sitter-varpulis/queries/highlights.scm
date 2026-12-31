@@ -45,6 +45,7 @@
   "on"
   "all"
   "each"
+  "strict"
   "within"
   "sequence"
 ] @keyword

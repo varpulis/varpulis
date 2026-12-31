@@ -39,6 +39,7 @@ mod regressions;
 mod rng;
 mod selection;
 mod shipped;
+mod strict_step;
 mod time_order;
 mod timers_and_idle;
 mod writings;
