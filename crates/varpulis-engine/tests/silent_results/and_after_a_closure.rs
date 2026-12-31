@@ -36,6 +36,8 @@
 //! no event is stamped at a deadline, and none of the logs holds the twenty events that can wait
 //! in a run.
 
+mod rows;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
