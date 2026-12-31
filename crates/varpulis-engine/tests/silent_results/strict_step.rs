@@ -1314,9 +1314,12 @@ fn differs(case: &Case) -> Option<String> {
             );
         }
         let shown = |(recs, times): (&Vec<Rec>, &Vec<i64>)| -> Vec<String> {
-            let shown = |(rec, at): (&Rec, &i64)| match case.has_times() {
-                true => format!("{} @{}", rec.canon(), at - T0),
-                false => rec.canon(),
+            let shown = |(rec, at): (&Rec, &i64)| {
+                if case.has_times() {
+                    format!("{} @{}", rec.canon(), at - T0)
+                } else {
+                    rec.canon()
+                }
             };
             recs.iter().zip(times).map(shown).collect()
         };
@@ -1382,7 +1385,8 @@ fn written(text: &str) -> Vec<Part> {
         if let Some(ty) = text.strip_prefix('*') {
             Part::All(of(ty), step(ty).alias)
         } else if let Some((one, two)) = inner.split_once('&') {
-            Part::Both(None, [one, two].map(|ty| (of(ty), step(ty).alias)))
+            let mut operand = |ty: &str| (of(ty), step(ty).alias);
+            Part::Both(None, [operand(one), operand(two)])
         } else if text.starts_with('(') {
             let mut steps = |text: &str| text.split('>').map(&mut step).collect();
             Part::Either(None, inner.split('|').map(&mut steps).collect())
