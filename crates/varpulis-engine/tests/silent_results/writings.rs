@@ -764,18 +764,24 @@ fn a_late_event_costs_what_the_rules_that_read_it_cost() {
         let mut program = Program::compile(&vpl).unwrap();
         let first = json!({"ts": T0 + 100_000, "i": 0, "v": 5}).to_string();
         program.feed_json("B", first.as_bytes()).unwrap();
-        (rules, RefCell::new(program))
+        RefCell::new(program)
     };
-    let programs = [program(250), program(1000)];
+    // as many rules in both, so that they take as much of a processor's cache
+    let (apart, together) = ([(); 4].map(|()| program(250)), [program(1000)]);
     let late = json!({"ts": T0, "i": 1, "v": 5}).to_string();
-    crate::common::assert_linear("rules on one stream, late events", 250, 5, |rules| {
-        let mut of = programs.iter().filter(|(n, _)| *n == rules);
-        let mut program = of.next().unwrap().1.borrow_mut();
-        for _ in 0..20 {
+    let feed = |programs: &[RefCell<Program>]| {
+        for program in (0..20).flat_map(|_| programs) {
+            let mut program = program.borrow_mut();
             assert!(program.feed_json("B", late.as_bytes()).unwrap().is_empty());
         }
-    });
-    for (_, program) in programs {
+    };
+    let took = crate::common::fastest(5, [&|| feed(&apart), &|| feed(&together)]);
+    let ratio = took[1].as_secs_f64() / took[0].as_secs_f64();
+    let said = format!("250 rules four times and 1000 at once: {took:?}, ratio {ratio:.2}");
+    eprintln!("{said}");
+    // what each rule adds to the cost of the others would make it 4
+    assert!(ratio < 2.0, "{said}");
+    for program in apart.into_iter().chain(together) {
         assert_eq!(program.into_inner().losses().late_events, 100);
     }
 }
