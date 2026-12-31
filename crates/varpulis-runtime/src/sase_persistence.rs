@@ -381,9 +381,10 @@ impl SaseCheckpointExt for SaseEngine {
         // count those that left before if their events come.
         //
         // Runs parked in the predicate index are active runs too, and so
-        // are those kept past their end. They are written in creation order,
-        // which a restore keeps (`Run::seq`): it numbers the runs in the
-        // order written, and the clock sorts out those past their end again.
+        // are those kept past their end, but for the ones that are over. They
+        // are written in creation order, which a restore keeps (`Run::seq`): it
+        // numbers the runs in the order written, and the clock sorts out those
+        // past their end again.
         let mut in_creation_order = |mut runs: Vec<&'a Run>| {
             runs.sort_by_key(|r| r.seq);
             runs.into_iter().map(|r| r.checkpoint(list)).collect()
@@ -394,7 +395,8 @@ impl SaseCheckpointExt for SaseEngine {
             .iter()
             .map(|(k, partition)| (k.snapshot_text(), partition.all_runs().collect()))
             .collect();
-        for (key, run) in self.kept_runs() {
+        let still_open = |(_, run): &(_, &Run)| !self.is_over(run, clocks);
+        for (key, run) in self.kept_runs().filter(still_open) {
             match key {
                 Some(key) => partitions.entry(key.snapshot_text()).or_default().push(run),
                 None => runs.push(run),

@@ -1704,9 +1704,19 @@ impl SaseEngine {
     /// The runs past their end that wait for a step whose events can still
     /// come ([`SaseEngine::follow_step_clocks`]), each with the key of its
     /// partition, in no particular order. A checkpoint must include them:
-    /// they are neither in `runs` nor in `partitioned_runs`, nor parked.
+    /// they are neither in `runs` nor in `partitioned_runs`, nor parked. But
+    /// for those that are over ([`Self::is_over`]).
     pub fn kept_runs(&self) -> impl Iterator<Item = (Option<&PartitionKey>, &Run)> {
         self.kept.runs()
+    }
+
+    /// Whether `run`, one of [`Self::kept_runs`], is over by `clocks`: it is
+    /// there until the engine next sorts them out, and finds nothing. A restore
+    /// would put it back among the open runs, where that of a trend is of its
+    /// group again and takes what comes too late for it.
+    pub fn is_over(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
+        let steps = self.steps.as_ref();
+        steps.is_some_and(|steps| steps.is_over(run, clocks))
     }
 
     /// IDX-02: drop the runs held by the run indexes, and those kept past

@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use chrono::{TimeZone, Utc};
+use chrono::{TimeDelta, TimeZone, Utc};
 use varpulis_engine::{Event, Program, Value};
 use varpulis_runtime::codec::{self, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
@@ -665,6 +665,40 @@ stream Rises = Rise
         1,
         "the rise from the first B: {given:?}"
     );
+    matches_come_back(SOURCE, &events);
+}
+
+/// The second login comes past the hour of the first, which waits on for a
+/// reading: none has been read. The one read next is stamped past that hour and
+/// ends it. So the reading that comes after, stamped inside the hour, finds no
+/// login, in the program put back from a snapshot in between too.
+#[test]
+fn a_run_that_is_over_does_not_come_back() {
+    const SOURCE: &str = "
+pattern Rise =
+    Login as l
+    -> all Reading.increasing(v) as r
+    -> NOT Logout
+    within 1h
+
+stream Rises = Rise
+    .emit(login: l.v, v: r.v)
+";
+    let events: Vec<Event> = [
+        ("Login", 0, 1),
+        ("Login", 90, 2),
+        ("Reading", 95, 3),
+        ("Reading", 30, 5),
+        ("Logout", 200, 0),
+    ]
+    .into_iter()
+    .map(|(of, minute, v)| {
+        let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+        Event::new_at(of, start + TimeDelta::minutes(minute)).with_field("v", v)
+    })
+    .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(given.concat().len(), 1, "the second login's: {given:?}");
     matches_come_back(SOURCE, &events);
 }
 
