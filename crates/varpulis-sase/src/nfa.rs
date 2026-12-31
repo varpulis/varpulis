@@ -754,6 +754,28 @@ impl Nfa {
         found
     }
 
+    /// Where a run waits for `step`, each place with the states that it comes from: a state
+    /// that leads to the step, which it is at, or, where negated steps come before the step,
+    /// the first of them, from which it watches them all.
+    pub(crate) fn waits_for(&self, step: usize) -> Vec<(usize, Vec<usize>)> {
+        let absences = self.absences_before(step);
+        let after_an_absence = |at: usize| {
+            let mut infos = absences
+                .iter()
+                .filter_map(|&n| self.states[n].negation_info.as_ref());
+            infos.any(|info| info.continue_state == at)
+        };
+        let from = |to: usize| -> Vec<usize> {
+            let leads = |at: &usize| *at != step && self.states[*at].transitions.contains(&to);
+            let leading = (0..self.states.len()).filter(leads);
+            leading.filter(|&at| !after_an_absence(at)).collect()
+        };
+        let mut waits: Vec<_> = from(step).into_iter().map(|at| (at, vec![at])).collect();
+        waits.extend(absences.iter().map(|&absence| (absence, from(absence))));
+        waits.retain(|(_, from)| !from.is_empty());
+        waits
+    }
+
     /// The states an event can take a run at `state` into, as the run
     /// follows them on an event: the transitions of the state and of those
     /// its epsilon transitions lead to, and past a negated step in the

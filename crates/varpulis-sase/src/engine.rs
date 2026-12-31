@@ -1003,66 +1003,40 @@ impl Trends {
             });
             let (mut anchored, mut anchored_first) = (false, false);
             // The anchor steps the trend's first point follows, by where a
-            // run that completed one waits: where it arrived, or at an
-            // absence between the anchor and the trend.
-            for (before, step) in nfa.states.iter().enumerate() {
-                if before == trend || !step.transitions.contains(&trend) {
+            // run that completed one waits: where it arrived, or at the first
+            // of the absences between the anchor and the trend.
+            for (at, ends) in nfa.waits_for(trend) {
+                let Some(anchor) = AnchorStep::of(nfa, &ends) else {
                     continue;
-                }
-                let absences: Vec<usize> = (0..nfa.states.len())
-                    .filter(|&n| {
-                        nfa.states[n]
-                            .negation_info
-                            .as_ref()
-                            .is_some_and(|info| info.continue_state == before)
-                    })
-                    .collect();
-                let waits: Vec<(usize, Vec<usize>)> = if absences.is_empty() {
-                    vec![(before, vec![before])]
-                } else {
-                    absences
-                        .iter()
-                        .map(|&absence| {
-                            let ends = (0..nfa.states.len())
-                                .filter(|&a| nfa.states[a].transitions.contains(&absence))
-                                .collect();
-                            (absence, ends)
-                        })
-                        .collect()
                 };
-                for (at, ends) in waits {
-                    let Some(anchor) = AnchorStep::of(nfa, &ends) else {
-                        continue;
-                    };
-                    let at_first = match &anchor {
-                        AnchorStep::Single(state) => first(*state),
-                        AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
-                        AnchorStep::And(and) => first(*and),
-                    };
-                    // After `each`, the run before the anchor opens one with the event; after
-                    // `strict`, the event is not the next one.
-                    let has_a_word = matches!(anchor, AnchorStep::Single(at)
-                        if nfa.states[at].each || nfa.is_the_next_at(at));
-                    let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
-                        let from = rebinds.len() as u32;
-                        rebinds.extend(anchor.singles(nfa));
-                        (from, rebinds.len() as u32)
-                    });
-                    if at_first {
-                        let singles = anchor.singles(nfa);
-                        keyed(&singles);
-                        at_sites.extend(singles);
-                    }
-                    sites[at] = Some(TrendSite {
-                        trend,
-                        waiting: true,
-                        first_is_base: false,
-                        first: at_first,
-                        rebind,
-                    });
-                    anchored |= true;
-                    anchored_first |= at_first;
+                let at_first = match &anchor {
+                    AnchorStep::Single(state) => first(*state),
+                    AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
+                    AnchorStep::And(and) => first(*and),
+                };
+                // After `each`, the run before the anchor opens one with the event; after
+                // `strict`, the event is not the next one.
+                let has_a_word = matches!(anchor, AnchorStep::Single(at)
+                    if nfa.states[at].each || nfa.is_the_next_at(at));
+                let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
+                    let from = rebinds.len() as u32;
+                    rebinds.extend(anchor.singles(nfa));
+                    (from, rebinds.len() as u32)
+                });
+                if at_first {
+                    let singles = anchor.singles(nfa);
+                    keyed(&singles);
+                    at_sites.extend(singles);
                 }
+                sites[at] = Some(TrendSite {
+                    trend,
+                    waiting: true,
+                    first_is_base: false,
+                    first: at_first,
+                    rebind,
+                });
+                anchored |= true;
+                anchored_first |= at_first;
             }
             // A run at the trend is past an anchor step that is the
             // pattern's first, or the trend is.

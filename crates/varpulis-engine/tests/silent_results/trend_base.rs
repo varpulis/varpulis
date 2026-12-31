@@ -9,6 +9,9 @@
 //! - the run is not cancelled by what comes once its gap is closed;
 //! - what the trend does not take as its first point can be what the absence forbids.
 //!
+//! Between the anchor and the trend a match waits with its base in front of any number of absences,
+//! and what one of them forbids ends it.
+//!
 //! The model plays each run by hand, from the event that opens it, and looks at every event of the
 //! gap each time an event could be the base. An event stamped before the latest that the run took is
 //! hidden from the run, and lies in the gap when it is stamped after the step before the absence. No
@@ -56,7 +59,8 @@ fn num(event: &Ev, field: &str) -> Option<i64> {
     }
 }
 
-/// `a -> all B as x -> NOT .. -> NOT .. -> anchor -> NOT .. -> all C.increasing(v) as c -> d`.
+/// `a -> all B as x -> NOT .. -> NOT .. -> anchor -> NOT .. -> NOT .. -> all C.increasing(v) as c
+/// -> d`.
 #[derive(Clone, Debug)]
 struct Case {
     first: &'static str,
@@ -68,8 +72,8 @@ struct Case {
     each: bool,
     /// One step, `b`, or the two of an `or`, `b` and `e`.
     anchor: Vec<Filter>,
-    /// The absence between the anchor and the trend.
-    between: Option<Filter>,
+    /// Those between the anchor and the trend.
+    between: Vec<Filter>,
     /// The step through which the trend's condition reads its key, `g`.
     key: Option<&'static str>,
     /// The step after the trend, `d`.
@@ -264,7 +268,7 @@ impl Case {
             if points.is_empty() {
                 if rises(i, last) {
                     points.push(i);
-                } else if self.between.is_some_and(|not| not.fits(&events[i], first)) {
+                } else if (self.between.iter()).any(|not| not.fits(&events[i], first)) {
                     return;
                 } else if let Some(which) = base(i).filter(|_| {
                     let says_something = events[i].ty != "C" || num(&events[i], "v").is_some();
@@ -340,7 +344,8 @@ impl Case {
             ),
             ("`or` for the anchor", self.anchor.len() > 1),
             ("`each` before the anchor", self.each),
-            ("an absence before the trend", self.between.is_some()),
+            ("an absence before the trend", self.between.len() == 1),
+            ("two absences before the trend", self.between.len() == 2),
             (
                 "one type for the anchor and the trend",
                 self.anchor.iter().any(|step| step.ty == "C"),
@@ -413,10 +418,12 @@ fn gen(rng: &mut Rng) -> Case {
         filter(rng, ty, 35)
     };
     let absences: Vec<Filter> = (0..count).map(|_| forbidden(rng)).collect();
-    let between = rng.chance(12).then(|| {
+    let count = *rng.pick(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 2]);
+    let before_the_trend = |_| {
         let ty = *rng.pick(&["Y", "C", "D"]);
         filter(rng, ty, 40)
-    });
+    };
+    let between: Vec<Filter> = (0..count).map(before_the_trend).collect();
     let key = *rng.pick(&[None, None, Some("a"), Some("c"), Some("b")]);
     let mut case = Case {
         first,
@@ -619,7 +626,8 @@ fn the_base_of_a_trend_moves_where_nothing_forbidden_has_come() {
 
 /// The events that `text` names, each numbered in `n` by its place, from 1: `B=0g1k2@4.5` is of
 /// type `B`, with 0 in `v`, 1 in `g` and 2 in `k`, stamped 4.5 s after the start. Without a time
-/// it comes a second after the one before; without a value it has 0 in `g` and `k`, and no `v`.
+/// it comes a second after the one before; without a value it has 0 in `g` and `k`, and no `v`. The
+/// time of `B?` cannot be read.
 fn events(text: &str) -> Vec<Ev> {
     let mut ts = T0;
     let mut events = Vec::new();
@@ -631,7 +639,11 @@ fn events(text: &str) -> Vec<Ev> {
         };
         let int = |n: &str| Val::Int(n.parse().unwrap_or_else(|_| panic!("{word}")));
         let mut fields = BTreeMap::from([("n".to_string(), Val::Int(place as i64 + 1))]);
-        let (ty, mut rest) = what.split_at(1);
+        let (ty, rest) = what.split_at(1);
+        let mut rest = rest.trim_end_matches('?');
+        if what.ends_with('?') {
+            fields.insert("@time_unreadable".to_string(), Val::Bool(true));
+        }
         for (name, mark) in [("k", 'k'), ("g", 'g'), ("v", '=')] {
             let (before, value) = rest.split_once(mark).unwrap_or((rest, ""));
             if !(value.is_empty() && name == "v") {
@@ -697,6 +709,15 @@ const RULE: &[Row] = &[
             ("A B=0 B=1 X B=2 C=3 C=4", &["a1 b3 c6", "a1 b3 c7"]),
             // Each match has its own.
             ("A B=0 X C=3 A B=0 B=0 C=3", &["a1 b2 c4", "a5 b7 c8"]),
+        ],
+    ),
+    (
+        "A as a -> NOT X -> NOT Y -> B as b -> all C.increasing(v) as c",
+        "abc",
+        "",
+        &[
+            ("A B=0 X B=0 C=3", &["a1 b2 c5"]),
+            ("A B=0 Y B=0 C=3", &["a1 b2 c5"]),
         ],
     ),
     // An event that takes the step is not inside the gap that it closes, the first one too.
@@ -885,6 +906,9 @@ const FORMS: &[Row] = &[
             ("A@2 B=0@5 X@3 B=0@6 C=3@7", &["a1 b2 c5"]),
             ("A@2 B=0@5 X@2 B=0@6 C=3@7", &["a1 b2 c5"]),
             ("A@2 B=0@5 X@1 B=0@6 C=3@7", &["a1 b4 c5"]),
+            ("A@2 B=0@5 X@3 X@1 B=0@6 C=3@7", &["a1 b2 c6"]),
+            // It is judged as it is read, before a base of an earlier time too.
+            ("A@2 B=0@5 X@7 B=0@6 C=3@8", &["a1 b2 c5"]),
         ],
     ),
     (
@@ -927,25 +951,193 @@ const FORMS: &[Row] = &[
     ),
 ];
 
+/// Patterns that give the same whatever the number of absences between the anchor and the trend,
+/// written `..`: a run waits there with its base, which moves. `!` is an event that one of them
+/// forbids, whichever it is.
+const WAITS: &[Row] = &[
+    // The anchor is the first step: the match that opens takes the place of the one that waits.
+    (
+        "B as b -> .. all C.increasing(v) as c",
+        "bc",
+        "",
+        &[
+            ("B=0 B=0 C=3 C=4", &["b2 c3", "b2 c4"]),
+            ("B=0 ! B=0 C=3", &["b3 c4"]),
+            ("B=0 B=0 ! C=3", &[]),
+            // Once the trend has its first point, nothing is forbidden.
+            ("B=0 B=0 C=3 ! C=4", &["b2 c3", "b2 c5"]),
+        ],
+    ),
+    (
+        "(B as b or D as d) -> .. all C.increasing(v) as c",
+        "bdc",
+        "",
+        &[("B=0 D=0 C=3", &["c3 d2"]), ("D=0 ! B=0 C=3", &["b3 c4"])],
+    ),
+    (
+        "(B as b and D as d) -> .. all C.increasing(v) as c",
+        "bdc",
+        "",
+        &[
+            ("B=0 D=0 B=1 D=1 C=3", &["b3 c5 d4"]),
+            ("B=0 D=0 ! C=3", &[]),
+        ],
+    ),
+    // One base in each group.
+    (
+        "B as b -> .. all C where v > c.v and g == b.g as c",
+        "bc",
+        "",
+        &[("B=0 B=0g1 B=1 C=3 C=3g1", &["b3 c4", "b2 c5"])],
+    ),
+    // The anchor comes after a step: it moves in place, and the match ends with its wait.
+    (
+        "A as a -> B as b -> .. all C.increasing(v) as c -> D as d",
+        "abcd",
+        "",
+        &[
+            ("A B=0 B=0 C=3 D", &["a1 b3 c4 d5"]),
+            ("A B=0 ! B=0 C=3 D", &[]),
+            ("A B=0 B=0 ! C=3 D", &[]),
+            ("A B=0 B=0 C=3 ! D", &["a1 b3 c4 d6"]),
+        ],
+    ),
+    (
+        "A as a -> (B as b or D as d) -> .. all C.increasing(v) as c",
+        "abdc",
+        "",
+        &[("A B=0 D=0 C=3", &["a1 c4 d3"]), ("A D=0 B=0 ! C=3", &[])],
+    ),
+    // It stays where it is with several events in the anchor, after `each` and after `strict`.
+    (
+        "A as a -> (B as b and D as d) -> .. all C.increasing(v) as c",
+        "abdc",
+        "",
+        &[("A B=0 D=0 B=1 D=1 C=3", &["a1 b2 c6 d3"])],
+    ),
+    (
+        "A as a -> each B as b -> .. all C.increasing(v) as c",
+        "abc",
+        "",
+        &[
+            ("A B=0 B=0 C=3", &["a1 b2 c4", "a1 b3 c4"]),
+            ("A B=0 ! B=0 C=3", &["a1 b4 c5"]),
+        ],
+    ),
+    (
+        "A as a -> strict B as b -> .. all C.increasing(v) as c",
+        "abc",
+        "",
+        &[("A B=0 B=0 C=3", &["a1 b2 c4"])],
+    ),
+    // After an absence too, which can hold the base.
+    (
+        "A as a -> NOT E -> B as b -> .. all C.increasing(v) as c",
+        "abc",
+        "",
+        &[
+            ("A B=0 B=0 C=3", &["a1 b3 c4"]),
+            ("A B=0 E B=0 C=3", &["a1 b2 c5"]),
+            ("A B=0 E B=0 ! C=3", &[]),
+        ],
+    ),
+    // Each is watched from the base on.
+    (
+        "A as a -> B as b -> .. all C.increasing(v) as c",
+        "abc",
+        ".watermark(out_of_order: 5s)",
+        &[
+            ("A@2 B=0@5 !@4 B=0@6 C=3@7", &["a1 b4 c5"]),
+            ("A@2 B=0@5 !@5 B=0@6 C=3@7", &[]),
+        ],
+    ),
+];
+
+/// What is wrong in what `steps` gives for the events of `text`: other matches than those
+/// `expected`, or something that the program let go of.
+fn not_as_expected(
+    steps: &str,
+    aliases: &str,
+    operations: &str,
+    text: &str,
+    expected: &[&str],
+) -> String {
+    let (matches, losses) = given(steps, aliases, operations, text);
+    if matches == *expected && losses == 0 {
+        return String::new();
+    }
+    format!("{steps} {operations}\n  {text}\n  {matches:?}, {losses} lost: not {expected:?}\n")
+}
+
 /// What the rule says, and the forms that are not drawn, by hand.
 #[test]
 fn the_base_of_a_trend_past_an_absence_by_hand() {
     let mut wrong = String::new();
     for (steps, aliases, operations, played) in RULE.iter().chain(FORMS) {
         for (text, expected) in *played {
-            let (matches, losses) = given(steps, aliases, operations, text);
-            if matches != *expected || losses != 0 {
-                let _ = writeln!(wrong, "{steps} {operations}\n  {text}\n  {matches:?}, {losses} lost: not {expected:?}");
-            }
+            wrong += &not_as_expected(steps, aliases, operations, text, expected);
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The base moves in front of any number of absences, and each of them, wherever it is, reads the
+/// base that the match holds.
+#[test]
+fn the_base_moves_before_any_number_of_absences() {
+    let mut wrong = String::new();
+    for forbidden in ["", "Y", "YZ", "ZY", "XYZ"] {
+        let absences: Vec<String> = (forbidden.chars())
+            .map(|ty| format!("NOT {ty} -> "))
+            .collect();
+        for (steps, aliases, operations, played) in WAITS {
+            let steps = steps.replace(".. ", &absences.concat());
+            for (text, expected) in *played {
+                let types = if text.contains('!') { forbidden } else { "-" };
+                for ty in types.chars() {
+                    let text = text.replace('!', &ty.to_string());
+                    wrong += &not_as_expected(&steps, aliases, operations, &text, expected);
+                }
+            }
+        }
+    }
+    let above = "NOT Y where v > b.v";
+    for absences in [
+        above.to_string(),
+        format!("{above} -> NOT Z"),
+        format!("NOT Z -> {above}"),
+    ] {
+        let steps = format!("A as a -> B as b -> {absences} -> all C.increasing(v) as c");
+        wrong += &not_as_expected(&steps, "abc", "", "A B=5 B=1 Y=3 C=9", &[]);
+        wrong += &not_as_expected(&steps, "abc", "", "A B=1 B=5 Y=3 C=9", &["a1 b3 c5"]);
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The gap has no first time after a step whose event has none: what is read from there on is
+/// inside.
+#[test]
+fn a_gap_after_an_event_without_a_time_has_what_is_read() {
+    let steps = "A as a -> NOT X -> B as b -> all C.increasing(v) as c";
+    for (text, expected) in [
+        ("A? B=0@5 X@3 B=0@6 C=3@7", "a1 b2 c5"),
+        ("A? B=0@5 B=0@6 C=3@7", "a1 b3 c4"),
+    ] {
+        let (matches, _) = given(steps, "abc", ".watermark(out_of_order: 5s)", text);
+        assert_eq!(matches, [expected], "{text}");
+    }
 }
 
 /// An event without the value that a filter reads counts once, before the base and after it,
 /// whatever the number of matches that wait.
 #[test]
 fn a_value_that_a_filter_lacks_counts_once_an_event() {
+    // One that says nothing of the trend, as it lacks its value, is one that the absence forbids.
+    let steps = "A as a -> NOT C -> B as b -> all C.increasing(v) as c";
+    assert_eq!(
+        given(steps, "abc", "", "A B=5 C B=0 C=6"),
+        (vec!["a1 b2 c5".to_string()], 1)
+    );
     for filter in ["v < 3", "v < a.v", "v < a.v and v < 3"] {
         let steps = format!("A as a -> NOT X where {filter} -> B as b -> all C.increasing(v) as c");
         for (text, matches) in [

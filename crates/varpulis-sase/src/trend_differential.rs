@@ -249,6 +249,12 @@ impl Pattern {
         }))
     }
 
+    /// One absence, or two.
+    fn absences(&self, rng: &mut Rng) -> Vec<SasePattern> {
+        let count = 1 + usize::from(rng.chance(30));
+        (0..count).map(|_| self.not(rng)).collect()
+    }
+
     fn trend(&mut self, rng: &mut Rng, alias: &'static str) -> SasePattern {
         let trend = SasePattern::KleenePlus(Box::new(SasePattern::Event {
             event_type: self.trend.into(),
@@ -272,8 +278,8 @@ impl Pattern {
         match rng.below(18) {
             // One anchor.
             0..=5 => vec![self.step(rng, "s")],
-            // An absence between the anchor and the trend.
-            6 | 7 => vec![self.step(rng, "s"), self.not(rng)],
+            // Absences between the anchor and the trend.
+            6 | 7 => [vec![self.step(rng, "s")], self.absences(rng)].concat(),
             // An `or` of single steps.
             8 | 9 => {
                 let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
@@ -281,14 +287,20 @@ impl Pattern {
             }
             10 => {
                 let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
-                vec![Self::or(s, r), self.not(rng)]
+                [vec![Self::or(s, r)], self.absences(rng)].concat()
             }
-            // A step before the anchor, one step or an `or`.
-            11 => vec![self.step(rng, "a"), self.step(rng, "s")],
-            12 => {
-                let a = self.step(rng, "a");
-                let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
-                vec![a, Self::or(s, r)]
+            // A step before the anchor, one step or an `or`, and absences between them.
+            at @ (11 | 12) => {
+                let mut steps = vec![self.step(rng, "a")];
+                if rng.chance(50) {
+                    steps.extend(self.absences(rng));
+                }
+                let s = self.step(rng, "s");
+                steps.push(match at {
+                    11 => s,
+                    _ => Self::or(s, self.step(rng, "r")),
+                });
+                steps
             }
             // Anchors of several events.
             13 => {
