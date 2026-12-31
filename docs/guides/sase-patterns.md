@@ -833,7 +833,9 @@ before `Reading` gives these `readings`:
 - **After `all strict`, an event can end the closure without ending the match.** Once a B is
   taken, the first event that the closure does not take ends it: the run keeps its Bs, takes no
   more, and waits for what the pattern asks next. That event is offered to the next step first:
-  `A -> all strict B -> C` gives its match at the next C, right after the Bs or later.
+  `A -> all strict B -> C` gives its match at the next C, right after the Bs or later. An event
+  that an `and` only keeps waiting ends the closure too. In `A -> all strict B -> each C`, the
+  first C ends it: the run goes on past each C with the Bs that it has.
 - **At the end of a pattern**, `all strict B` gives a match at each B under `.each()`, the
   default, as without the word. Under `.longest()` and `.subsets()` the closure gives its match
   as soon as an event ends it, and otherwise when the `within` passes.
