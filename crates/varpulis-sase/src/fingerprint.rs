@@ -23,8 +23,9 @@
 //! - each of them has a value on both sides: a key without one is counted
 //!   (`SaseEngine::total_events_without_value`);
 //! - no other step the run can take reads events of the event's type, nor
-//!   does an absence before the anchor of the trend that it waits for
-//!   ([`Site::read_beside`]), and no absence the run watches forbids it;
+//!   does an absence before the anchor of the trend that it waits for, nor the
+//!   end of the trend that it is in ([`Site::read_beside`]), and no absence the
+//!   run watches forbids it;
 //! - the run does not wait for the very next event ([`State::strict`]), where
 //!   an event it does not take ends it.
 //!
@@ -113,8 +114,8 @@ struct Keyed {
 struct Site {
     state: usize,
     /// The event types that the other steps a run here can take read, and
-    /// those that can hold its base where it is: it reads events of these
-    /// types.
+    /// those that can hold its base where it is or end its trend: it reads
+    /// events of these types.
     read_beside: Box<[String]>,
 }
 
@@ -319,14 +320,16 @@ fn keys_read_first(state: &State) -> Vec<GroupKey> {
 }
 
 /// The event types read by the steps a run at `state` can take besides
-/// `trend`, and those that the absences before its anchor forbid
-/// ([`State::hold_the_base`]), or `None` when one of these steps reads every
-/// type.
+/// `trend`, those that the absences before its anchor forbid
+/// ([`State::hold_the_base`]) and that of the event that ends the closure it is
+/// in ([`State::until`]), or `None` when one of these steps reads every type.
 fn types_read_beside(nfa: &Nfa, state: usize, trend: usize) -> Option<Vec<String>> {
     let mut types = Vec::new();
     let hold_the_base = nfa.states[state].hold_the_base.iter();
     let absences = hold_the_base.filter_map(|&at| nfa.states[at].negation_info.as_ref());
     types.extend(absences.map(|absence| absence.forbidden_type.clone()));
+    let its_end = nfa.states[state].until.iter();
+    types.extend(its_end.map(|until| until.event_type.clone()));
     for step in nfa.steps_after(state) {
         if step == trend {
             continue;

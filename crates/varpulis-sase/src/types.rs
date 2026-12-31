@@ -73,6 +73,15 @@ pub enum SasePattern {
     /// [`SelectionStrategy::StrictContiguous`] says it of every step, of the operands of an
     /// `and` and of the events of a closure.
     Strict(Box<SasePattern>),
+    /// A closure ([`KleenePlus`](Self::KleenePlus), or one after [`Strict`](Self::Strict)), and
+    /// the [`Event`](Self::Event) that ends it (`A -> all B until C`): past the step before the
+    /// closure, or its first event where it comes first, the closure takes none from the first C
+    /// on. The run keeps what it took and waits for the step after the closure, which is offered
+    /// that C first; a run whose closure has taken nothing is over. The condition of C reads the
+    /// steps before and the last event of the closure; one that reads an event of the closure
+    /// fits none before there is one. The C is in no match: its alias says nothing. Around
+    /// anything but a closure it says nothing.
+    Until(Box<SasePattern>, Box<SasePattern>),
     /// Temporal constraint: pattern within duration
     Within(Box<SasePattern>, Duration),
 }

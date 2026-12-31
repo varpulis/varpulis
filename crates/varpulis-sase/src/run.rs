@@ -863,6 +863,7 @@ mod tests {
                 next_state: 8,
                 until_next: true,
                 asks_each: false,
+                ends_the_closure: false,
             }],
             and_state: Some(Box::new(AndState::new())),
             kleene_capture: Some(Box::new(KleeneCapture::new())),

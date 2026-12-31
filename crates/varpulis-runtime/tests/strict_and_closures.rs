@@ -26,8 +26,20 @@ use varpulis_runtime::sase::{SaseEngine, SasePattern, StepClocks};
 use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 use varpulis_runtime::Engine;
 
-/// The pattern of `case`, as a program that writes it compiles it.
+/// Whether a program can write `case`: `until` is a word of the engine alone.
+fn is_written(case: &&Case) -> bool {
+    !case.pattern.contains(" until ")
+}
+
+/// The pattern of `case`, as a program that writes it compiles it, or as the engine has it.
 fn compiled(case: &Case) -> SasePattern {
+    if !is_written(&case) {
+        let pattern = closures::pattern(case.pattern);
+        let Some(within) = within(case.how) else {
+            return pattern;
+        };
+        return SasePattern::Within(Box::new(pattern), Duration::from_secs(within));
+    }
     let text = vpl(case.pattern);
     let program = parse(&format!("pattern P = {text}\n")).expect(&text);
     let mut statements = program.statements.into_iter();
@@ -191,7 +203,8 @@ fn asked(case: &Case) -> Vec<BTreeSet<String>> {
 #[test]
 fn each_case_is_a_program_that_goes_on_from_its_snapshots() {
     let mut wrong = Vec::new();
-    for case in CASES.iter().flat_map(|(_, cases)| *cases) {
+    let cases = CASES.iter().flat_map(|(_, cases)| *cases);
+    for case in cases.filter(is_written) {
         let program = program_of(case);
         let asked = asked(case);
         for cut in [false, true] {

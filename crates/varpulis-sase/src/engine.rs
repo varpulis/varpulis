@@ -1991,7 +1991,8 @@ impl SaseEngine {
     /// the type an absence waits not to see, the type of a closure that ends
     /// the pattern under `.longest()` or `.subsets()`, or that an absence
     /// follows (the run takes its events while it waits), and the types of
-    /// the `.not()` clauses. Under `.strict()`, a closure that ends the pattern
+    /// the `.not()` clauses. With the type of either closure comes that of the event that
+    /// ends it (`all B until C`). Under `.strict()`, a closure that ends the pattern
     /// ends at the first event it refuses, so every type the pattern reads is
     /// among them. An event of one of them that comes late, but inside a run's
     /// `within`, cancels, extends or ends the run; so a run that time
@@ -2012,9 +2013,13 @@ impl SaseEngine {
             .states
             .iter()
             .filter(|state| is_wait(&self.nfa, state, closure_extends))
-            .filter_map(|state| match &state.negation_info {
-                Some(info) => Some(info.forbidden_type.as_str()),
-                None => state.event_type.as_deref(),
+            .flat_map(|state| {
+                let waited = match &state.negation_info {
+                    Some(info) => Some(info.forbidden_type.as_str()),
+                    None => state.event_type.as_deref(),
+                };
+                let until = state.until.iter().map(|until| until.event_type.as_str());
+                waited.into_iter().chain(until)
             })
             .collect();
         if ending.is_empty() {
@@ -2279,8 +2284,8 @@ impl SaseEngine {
         matches!(self.clock, Clock::Host)
     }
 
-    /// Whether a closure ends this pattern that nothing ends: no `within`,
-    /// not a trend, and not under `.strict()` with an event it refuses.
+    /// Whether a closure ends this pattern that nothing ends: no `within`, not a trend, no
+    /// event that ends it (`all B until C`), and not under `.strict()` with an event it refuses.
     /// Under `.longest()` or `.subsets()` its match would never come out;
     /// under `.each()` its runs would never close, and once the engine held
     /// as many as it may, it would drop each new start.
@@ -2306,6 +2311,7 @@ impl SaseEngine {
                 && s.self_loop
                 && s.has_epsilon_to_accept
                 && !s.is_greedy
+                && s.until.is_none()
                 && (!s.strict
                     || (s.predicate.is_none()
                         && read().all(|t| Some(t) == s.event_type.as_deref())))
@@ -3470,7 +3476,8 @@ impl SaseEngine {
     /// takes next where the condition holds a field equal in them all
     /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
     /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event with the one before.
+    /// goes on in a closure that compares each event, or the one that ends it, with the one
+    /// before.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3478,9 +3485,11 @@ impl SaseEngine {
             return;
         };
         let nfa = &self.nfa;
-        let own = nfa.states[waited.closure].predicate.as_ref();
-        let compares_its_own =
-            own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
+        let closure = &nfa.states[waited.closure];
+        let own = closure.predicate.as_ref();
+        let compares_its_own = own
+            .is_some_and(|own| predicate_references_alias(own, &waited.alias))
+            || (closure.until.as_ref()).is_some_and(|until| until.reads_the_closure);
         let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
@@ -3585,7 +3594,7 @@ impl SaseEngine {
                 let negated = run.current_state;
                 super::advance::watch_negations(nfa, run, negated);
                 let left = |state: &State| {
-                    let closed = state.unbroken && nfa.after_closure(state) == Some(negated);
+                    let closed = state.can_close() && nfa.after_closure(state) == Some(negated);
                     closed || super::advance::absence_after_closure(nfa, state) == Some(negated)
                 };
                 let waited = nfa.waited.as_deref();
@@ -6459,7 +6468,12 @@ impl SaseEngine {
                 true,
             )
         };
-        if !matches {
+        // The event that ends the closure is not its first.
+        let until = next_state.until.as_ref();
+        let can_end = until.is_some_and(|until| !until.reads_the_closure);
+        let is_its_end =
+            || next_state.ends_at(event, &EMPTY_CAPTURED, evaluator, &self.parts, true);
+        if !matches || (can_end && is_its_end()) {
             return None;
         }
         let mut run = self.new_run_at(next_id, event);

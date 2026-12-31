@@ -635,6 +635,7 @@ fn constraint_for(nfa: &Nfa, info: &NegationInfo, run: &Run) -> NegationConstrai
         next_state: info.continue_state,
         until_next,
         asks_each: info.asks_each,
+        ends_the_closure: info.ends_the_closure,
     }
 }
 
@@ -923,7 +924,7 @@ pub(crate) fn advance_run_shared(
     }
     // Out of the closure that the event ended ([`close`]), it is before the same `or`.
     let at = &nfa.states[before];
-    let closed = || at.unbroken && nfa.after_closure(at) == Some(run.current_state);
+    let closed = || at.can_close() && nfa.after_closure(at) == Some(run.current_state);
     if run.current_state != before && !closed() {
         move_past_or(nfa, run, &mut effects.left);
     }
@@ -997,7 +998,8 @@ fn advance_inner(
         if neg.asks_each && of_its_type() && nfa.waited_in(run).is_some() {
             of_each = true;
         } else if neg.violated_in(&event, &run.captured, evaluator, parts) {
-            if !neg.until_next {
+            // The event that ends the closure right after is none of its own.
+            if !neg.until_next || neg.ends_the_closure {
                 return RunAdvanceResult::Invalidate;
             }
             inside_gap = true;
@@ -1270,7 +1272,9 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
 ///   trend as it is.
 ///
 /// An event that the closure does not take, where the run goes on, ends the closure alone
-/// when each of its events comes right after the one before ([`State::unbroken`]).
+/// when each of its events comes right after the one before ([`State::unbroken`]). So does the
+/// one that the closure has for its end ([`State::until`]): the closure is not asked whether it
+/// takes it, and it is offered to the steps after first.
 ///
 /// Where `each` stands before the step after the closure, a copy of the run takes the
 /// event for it, and the run stays in the closure, which reads the event as if the step
@@ -1287,6 +1291,7 @@ fn advance_in_closure(
     } = ctx;
     let closure = &nfa.states[run.current_state];
     let ends_pattern = closure.has_epsilon_to_accept;
+    let is_its_end = closure.ends_at(event, &run.captured, ctx.evaluator, ctx.parts, true);
     let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
     let mut forked = false;
@@ -1308,12 +1313,13 @@ fn advance_in_closure(
             .is_none_or(|a| run.captured.contains_key(a)),
         "a run at a closure's self-loop has captured the closure's alias"
     );
-    if fits_closure(ctx, run, closure) {
+    if !is_its_end && fits_closure(ctx, run, closure) {
         return grow(ctx, run, closure, effects);
     }
 
     if ends_pattern {
         let ends = strict
+            || is_its_end
             || (closure.is_greedy
                 && !other_type(closure, event)
                 && of_the_group(closure, run, event, ctx.evaluator)
@@ -1333,7 +1339,7 @@ fn advance_in_closure(
             Followed::Nothing => {}
         }
     }
-    if closure.unbroken && !strict && !close(nfa, run, closure) {
+    if (closure.unbroken || is_its_end) && !strict && !close(nfa, run, closure) {
         return RunAdvanceResult::Invalidate;
     }
     if forked {
@@ -1775,6 +1781,8 @@ pub(crate) enum Waiting {
     /// The condition of the negated step whose absence confirms the run to
     /// this state (`NegationConstraint::next_state`).
     Absence(usize),
+    /// The condition of the event that ends the closure at this state.
+    Until(usize),
 }
 
 /// Each condition that advancing `run` may read for an event of type
@@ -1823,6 +1831,9 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
             let closure = state.state_type == StateType::Kleene && state.self_loop;
             if closure && !other_type_named(state, event_type) {
                 wait(Waiting::Step(run.current_state));
+            }
+            if (state.until.as_ref()).is_some_and(|until| until.event_type == event_type) {
+                wait(Waiting::Until(run.current_state));
             }
             // A closure that ends the pattern reads nothing else.
             if closure && state.has_epsilon_to_accept {

@@ -571,4 +571,7 @@ pub struct NegationInfo {
     /// ([`super::nfa::Nfa::let_each_wait`]): it ends the wait of those that it
     /// fits, and the run once none waits.
     pub(crate) asks_each: bool,
+    /// The step after it is a closure that such an event ends ([`super::nfa::Until`]): one that
+    /// it forbids is for no step.
+    pub(crate) ends_the_closure: bool,
 }

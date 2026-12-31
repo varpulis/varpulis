@@ -286,6 +286,34 @@ fn a_run_needs_every_step_that_is_left() {
     assert_eq!(given(-1, 11), [""; 0]);
 }
 
+/// The event that ends a closure finds the runs that a step behind the pattern's clock keeps
+/// open: they take no more after it.
+#[test]
+fn a_run_past_the_clock_is_offered_the_end_of_its_closure() {
+    let closure = SasePattern::Until(Box::new(all(step("B"))), Box::new(step("C")));
+    let steps = [step("A"), closure, step("D")];
+    for (first, expected) in [
+        (0, &["1,2,7", "1,2,3,7"][..]),
+        (1, &["2,7", "2,3,7", "3,7", "6,7"]),
+    ] {
+        for keeps in [false, true] {
+            let pattern = engine(steps[first..].to_vec(), Duration::from_secs(10));
+            let mut host = Host::new(pattern, true);
+            for (event_type, id, s) in [("A", 1, 0), ("B", 2, 1), ("B", 3, 5), ("B", 4, 100)] {
+                assert!(host.feed(&ev(event_type, id, 0, secs(s))).is_empty());
+            }
+            if keeps {
+                host.keep();
+            }
+            for (event_type, id, s) in [("C", 5, 7), ("B", 6, 8)] {
+                assert!(host.feed(&ev(event_type, id, 0, secs(s))).is_empty());
+            }
+            let given = all_shown(&host.feed(&ev("D", 7, 0, secs(9))));
+            assert_eq!(given, expected, "from step {first}, kept: {keeps}");
+        }
+    }
+}
+
 /// The clock of a final absence only decides when a run that waits for it
 /// completes: a run before it waits for its step.
 #[test]
