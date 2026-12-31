@@ -3632,6 +3632,39 @@ stream Out = P
     assert_eq!(losses.runs_dropped, 0);
 }
 
+/// At the cap, an alternative that takes the place of its run can be past its
+/// end there: its run waits for a `C`, which comes behind, and itself for a
+/// `D`, whose clock is ahead. The next one of the same event has its place,
+/// and the run of that one stays, for the `C`.
+#[test]
+fn an_alternative_past_its_end_gives_its_place_to_the_next() {
+    // By key, the runs past their end are counted apart, and all keep theirs.
+    for (by_key, first, dropped) in [("", 2, 2), ("\n    .partition_by(v)", 1, 1)] {
+        let vpl = format!(
+            "pattern P =
+    A where v == 1 as a
+    -> ((B where v == 1 as b -> D where v == 1 as d) or C where v == 1 as c)
+    within 100s
+
+stream Out = P{by_key}
+    .emit(a: a.id)
+"
+        );
+        for most in [3, 5] {
+            // One `A` more than there are places.
+            let a = |id: usize| format!("@{id}s A {{ id: {id}, v: 1 }}\n");
+            let mut lines: String = (1..=most + 1).map(a).collect();
+            lines += "@1000s D { v: 0 }\n@8s C { v: 0 }\n@9s C { v: 0 }\n";
+            lines += "@10s B { v: 1 }\n@30s C { v: 1 }\n";
+            let (given, losses) = given_at_most(Some(most), &vpl, &lines, "Out");
+            let of = |id| format!("30: Out a={id} @30");
+            let expected: Vec<String> = (first..=most).map(of).collect();
+            assert_eq!(given, expected, "at most {most}\n{vpl}");
+            assert_eq!(losses.runs_dropped, dropped, "at most {most}\n{vpl}");
+        }
+    }
+}
+
 /// At the cap, the runs that make room are past their end and wait for a step:
 /// not one that waits for time alone, which leaves with its match, nor one the
 /// pattern's `.watermark()` still leaves time to. Those that end last stay.
