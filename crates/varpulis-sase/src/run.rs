@@ -1,5 +1,6 @@
 //! Active pattern run (partial match in progress)
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +54,10 @@ pub struct Run {
     pub partition_key: Option<Value>,
     /// Is this run invalidated by negation?
     pub invalidated: bool,
+    /// Waiting for the first point of a trend whose anchor step follows an absence: an event
+    /// that the absence forbids has come since the step before it. No later event completes
+    /// the anchor step for the run, which keeps the anchor that it has.
+    pub base_stays: bool,
     /// NEG-01: Pending negation constraints that must be confirmed
     pub pending_negations: Vec<NegationConstraint>,
     /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
@@ -254,6 +259,7 @@ impl Default for Run {
             event_time_within: None,
             partition_key: None,
             invalidated: false,
+            base_stays: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
@@ -297,6 +303,7 @@ impl Run {
             event_time_within: None,
             partition_key: None,
             invalidated: false,
+            base_stays: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
@@ -566,6 +573,44 @@ impl Run {
         if !self.pending_negations.is_empty() {
             self.absences_from = self.latest_event_time;
         }
+    }
+
+    /// The time from which the run watched the absences before its trend's anchor, the last
+    /// event on its stack: that of the event before it, or of the first of a closure. It is
+    /// what [`Run::absences_from`] says until the run watches others.
+    pub(crate) fn began_before_the_anchor(&self) -> Option<DateTime<Utc>> {
+        let (_, before) = self.stack.split_last()?;
+        let last = &before.last()?.event;
+        let closures = self.kleene_capture.iter().flat_map(|of| of.by_closure());
+        let mut firsts = closures.filter_map(|(_, events, _)| {
+            let ends_there = events.last().is_some_and(|event| Arc::ptr_eq(event, last));
+            events.first().filter(|_| ends_there)
+        });
+        let first = firsts.next().unwrap_or(last);
+        let up_to = before
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.event, first))?;
+        let events = before[..=up_to].iter().map(|entry| &entry.event);
+        let read = events.filter(|event| !event.time_unreadable());
+        read.map(|event| event.timestamp).max()
+    }
+
+    /// What the run held by alias before it took its trend's anchor, the last event on its
+    /// stack, for a step that can give it one of the aliases `anchors`: what it holds, but
+    /// where a step before has that alias too.
+    pub(crate) fn captured_before_the_anchor<'a>(
+        &self,
+        anchors: impl Iterator<Item = &'a str>,
+    ) -> Cow<'_, FxHashMap<String, SharedEvent>> {
+        let mut captured = Cow::Borrowed(&self.captured);
+        let before = &self.stack[..self.stack.len().saturating_sub(1)];
+        for alias in anchors {
+            let mut under = before.iter().rev();
+            if let Some(held) = under.find(|entry| entry.alias.as_deref() == Some(alias)) {
+                (captured.to_mut()).insert(alias.to_string(), Arc::clone(&held.event));
+            }
+        }
+        captured
     }
 
     /// Become the run `event` opens at `state`, a step that takes it under

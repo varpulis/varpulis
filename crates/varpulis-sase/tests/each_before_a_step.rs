@@ -669,11 +669,17 @@ fn under_the_other_strategies_the_word_says_nothing() {
                 vec![on("A"), each(on("B")), rise(), on("D")],
                 vec![on("A"), on("B"), rise(), on("D")],
             ),
+            // The base of a trend moves again, until an absence before it is answered.
+            (
+                vec![on("A"), P::not(on("C")), each(on("B")), rise(), on("D")],
+                vec![on("A"), P::not(on("C")), on("B"), rise(), on("D")],
+            ),
         ] {
             for text in [
                 "A1 B1 B2 C1 C2",
                 "A1 B1 C1 A2 A3 B2 C2",
                 "A1 B1:3 B2:1 B3:4 D1 A2 B4:5 B5:2 B6:3 D2",
+                "A1 B1:3 C1 B2:1 B3:2 D1 B4:4 D2",
             ] {
                 let engine = SaseEngine::new(P::seq(without.clone())).with_event_time();
                 let expected = given(&mut engine.with_strategy(strategy), text);

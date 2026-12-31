@@ -90,6 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the end of the file and, as before, none of a file that has a line it
   cannot read.
 
+### Fixed
+
+- A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
+  keeps the base that it has once a forbidden event has come. A snapshot of an earlier
+  version does not hold that one has: its open runs go on as though none had.
+- A trend after two absences or more in a row, `B -> NOT Y -> NOT Z -> all C.increasing(v)`,
+  starts from the last B before its first point, as it does after one.
+
 ## [0.12.0] - 2026-12-27
 
 Varpulis 0.12 is an engine: a library (`varpulis-engine`), a command

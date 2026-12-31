@@ -194,6 +194,7 @@ impl RunCheckpointExt for Run {
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
+            base_stays: self.base_stays,
         }
     }
 
@@ -287,6 +288,7 @@ impl RunCheckpointExt for Run {
                 .as_ref()
                 .map(|sv| persistence::ser_to_value(sv.clone())),
             invalidated: rc.invalidated,
+            base_stays: rc.base_stays,
             pending_negations: Vec::new(),
             and_state: restore_and_state(rc, events),
             kleene_capture: (!taken.is_empty()).then(|| Box::new(taken)),

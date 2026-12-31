@@ -133,6 +133,10 @@ pub struct State {
     /// For the last closure under `.each()`: what an event it lists has to meet
     /// to give a match ([`crate::SaseEngine::with_matches_where`]).
     pub(crate) gives: Option<Box<Predicate>>,
+    /// Where a run waits for the first point of a trend, and moves its base: the negated
+    /// steps right before the anchor step. The base stays from the first event that one of
+    /// them forbids ([`crate::Run::base_stays`]). Empty at any other state.
+    pub(crate) hold_the_base: Box<[usize]>,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -450,6 +454,7 @@ impl State {
             strict: false,
             asks: Asks::Nothing,
             gives: None,
+            hold_the_base: Box::default(),
         }
     }
 
@@ -747,6 +752,28 @@ impl Nfa {
             }
         }
         found
+    }
+
+    /// Where a run waits for `step`, each place with the states that it comes from: a state
+    /// that leads to the step, which it is at, or, where negated steps come before the step,
+    /// the first of them, from which it watches them all.
+    pub(crate) fn waits_for(&self, step: usize) -> Vec<(usize, Vec<usize>)> {
+        let absences = self.absences_before(step);
+        let after_an_absence = |at: usize| {
+            let mut infos = absences
+                .iter()
+                .filter_map(|&n| self.states[n].negation_info.as_ref());
+            infos.any(|info| info.continue_state == at)
+        };
+        let from = |to: usize| -> Vec<usize> {
+            let leads = |at: &usize| self.states[*at].transitions.contains(&to);
+            let leading = (0..self.states.len()).filter(leads);
+            leading.filter(|&at| !after_an_absence(at)).collect()
+        };
+        let mut waits: Vec<_> = from(step).into_iter().map(|at| (at, vec![at])).collect();
+        waits.extend(absences.iter().map(|&absence| (absence, from(absence))));
+        waits.retain(|(_, from)| !from.is_empty());
+        waits
     }
 
     /// The states an event can take a run at `state` into, as the run
