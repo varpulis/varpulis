@@ -85,13 +85,11 @@ impl Nfa {
     }
 }
 
-/// The closure that goes on in `run`, at an `and` that only holds events. `None` too once an
-/// event has come that an absence between the two forbids: what can still begin the `and` came
-/// before it ([`AndState::before_forbidden`]).
+/// The closure that goes on in `run`, at an `and` that only holds events.
 pub(crate) fn open_closure<'n>(nfa: &'n Nfa, run: &Run) -> Option<&'n State> {
     let closure = &nfa.states[nfa.states[run.current_state].closure?];
     let and = run.and_state.as_deref()?;
-    if !and.only_holds() || and.closure_is_over || and.before_forbidden.is_some() {
+    if !and.only_holds() || and.closure_is_over {
         return None;
     }
     // A run back from a snapshot of another program may not have gone through it.

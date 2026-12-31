@@ -1970,7 +1970,8 @@ pub(crate) fn passes_over(nfa: &Nfa, run: &Run, event: &SharedEvent) -> bool {
         }
         StateType::And => {
             !lacks_an_operand_for(state, run, event)
-                && open_closure(nfa, run).is_none_or(|closure| other_type(closure, event))
+                && (state.closure.is_none()
+                    || open_closure(nfa, run).is_none_or(|closure| other_type(closure, event)))
         }
         _ => false,
     }

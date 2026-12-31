@@ -24,9 +24,8 @@
 //!   condition fits is the closure's alone. Beside one that waits, it waits too, and is the
 //!   closure's until an operand takes it or one before it.
 //! - An absence between the closure and the `and` is watched from the closure's first event to
-//!   the first that the `and` takes: after an X, only what waited before it can begin the `and`,
-//!   and the closure is over. Once none of that can, the X has cancelled the run, which takes no
-//!   event more.
+//!   the first that the `and` takes: after an X, only what waited before it can begin the `and`.
+//!   Once none of that can, the X has cancelled the run, which takes no event more.
 //! - After `all strict B`, the first event that the closure does not take ends it, waiting or not.
 //! - Where an operand reads a field of `b` that can differ from one B to the next, the first event
 //!   that waits ends the closure too: `b` is then the B that every operand is compared with.
@@ -288,7 +287,7 @@ impl Case {
             way.forbidden = way.forbidden.or(forbidden.then_some(event));
             let ends = waits && (self.ends_at_a_wait || self.tells_apart(operands));
             let broken = self.strict && !of_the_closure;
-            way.open &= !(broken || forbidden || ends);
+            way.open &= !(broken || ends);
         }
         if let Some(x) = way.forbidden {
             let mut first = way.took.iter().flatten().chain(&way.waits);

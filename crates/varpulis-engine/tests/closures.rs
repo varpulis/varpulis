@@ -737,9 +737,14 @@ fn what_is_forbidden_beside_the_and_is_asked_as_in_the_closure() {
     };
     let plain = absent("", "A1 B2 D3:0 X4 B5 D6:2 E7:2");
     assert_eq!(plain, <[&str; 0]>::default());
+    // The `and` begins at the D that waited as the X came, and one of the Bs came before it.
+    let read_late = absent("", "A1 B2 D3:2 X4 B2.5 B5 E6:2");
+    assert_eq!(read_late, ["b=2 c=6 d=3 @6", "b=2.5 c=6 d=3 @6"]);
     // The D that waited is taken for the B before it, and the closure had ended there.
     let before_the_x = absent("where v == b.v", "A1 B2:7 D3:2 X4:7 B5:8 E6:2 D7:2");
     assert_eq!(before_the_x, ["b=2 c=6 d=3 @6"]);
+    let without_an_x = absent("where v == b.v", "A1 B2:7 D3:0 B4:8 D5:2 E6:2");
+    assert_eq!(without_an_x, ["b=2 c=6 d=5 @6"]);
 
     let of_each = |steps: &str, text: &str| {
         let vpl = format!(
