@@ -1250,10 +1250,11 @@ pub enum StoreError {
 
 /// Current checkpoint schema version.
 ///
-/// A checkpoint is written in it when it holds what version 2 has no place for:
-/// an event, in [`EngineCheckpoint::events`], or an
-/// [`EngineCheckpoint::waiting`]. Any other is written in version 2.
-pub const CHECKPOINT_VERSION: u32 = 3;
+/// A checkpoint is written in the first version, from 2 on, that has a place for
+/// all it holds: 3 for an event, in [`EngineCheckpoint::events`], or an
+/// [`EngineCheckpoint::waiting`], and 4 for a run that says what its closure had
+/// taken as an event was read ([`RunCheckpoint::and_had_taken`]).
+pub const CHECKPOINT_VERSION: u32 = 4;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
 const fn default_checkpoint_version() -> u32 {
@@ -1472,11 +1473,21 @@ impl EngineCheckpoint {
     pub(crate) fn version_needed(&self) -> u32 {
         let waiting = self.waiting.as_ref();
         let of_version_3 = waiting.is_some_and(WaitingCheckpoint::is_of_version_3);
-        if self.events.is_empty() && !of_version_3 {
+        if self.runs().any(|run| !run.and_had_taken.is_empty()) {
+            4
+        } else if self.events.is_empty() && !of_version_3 {
             2
         } else {
             3
         }
+    }
+
+    /// The runs of its patterns.
+    fn runs(&self) -> impl Iterator<Item = &RunCheckpoint> {
+        self.sase_states.values().flat_map(|sase| {
+            let of_the_keys = sase.partitioned_runs.values().flatten();
+            sase.active_runs.iter().chain(of_the_keys)
+        })
     }
 
     /// Validate and migrate a checkpoint to the current schema version.
@@ -1505,6 +1516,8 @@ impl EngineCheckpoint {
         // migration step is bumping the stored version.
         // v2 → v3: each event has a place in one list, and what holds it names
         // the place.
+        // v3 → v4: a run at an `and` says what the closure before it had taken as
+        // each event that waits was read. One that does not had taken nothing since.
         self.list_whole_events();
         self.version = CHECKPOINT_VERSION;
         Ok(())

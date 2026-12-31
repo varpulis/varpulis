@@ -813,7 +813,9 @@ fn the_and_takes_nothing_that_came_before_all_the_events_that_wait() {
 }
 
 /// A snapshot taken as an event waits, nothing having come to the closure since, says nothing
-/// of the closure, as one of 0.12.0: the closure goes on from there.
+/// of the closure, as one of 0.12.0: the closure goes on from there. Once an event has come to
+/// the closure it does, and is of version 4: an engine that knows no closure beside an `and`
+/// refuses it.
 #[test]
 fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
     let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 1m
@@ -826,11 +828,15 @@ fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
     let runs = written.sase_states.values();
     let mut runs = runs.flat_map(|sase| &sase.active_runs);
     assert!(runs.all(|run| run.and_had_taken.is_empty() && run.and_waiting.len() == 1));
-    let written = codec::serialize(&written, format).unwrap();
     let mut program = compile(vpl);
-    program.restore(&written).unwrap();
+    let again = codec::serialize(&written, format).unwrap();
+    program.restore(&again).unwrap();
     let rest = program.feed_batch(events(&named("B4 D5:2 E6:2"))).unwrap();
     assert_eq!(shown(&rest), ["b=[2,4] c=6 d=5 @6"]);
+
+    before.feed_batch(events(&named("B4"))).unwrap();
+    let since: EngineCheckpoint = codec::deserialize(&before.snapshot().unwrap()).unwrap();
+    assert_eq!((written.version, since.version), (3, 4));
 }
 
 /// Unchanged by an event that waits: `.strict()`, `all strict` and a trend end at it.

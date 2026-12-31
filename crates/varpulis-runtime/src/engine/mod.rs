@@ -1586,8 +1586,9 @@ impl Engine {
             events: list.into_events(),
             waiting,
         };
-        // An engine that knows no list of events, or nothing of what waits,
-        // refuses to go on without them, and reads the rest.
+        // An engine that knows no list of events, nothing of what waits, or
+        // nothing of a closure that goes on beside an `and`, refuses to go on
+        // without them, and reads the rest.
         cp.version = cp.version_needed();
         cp
     }
