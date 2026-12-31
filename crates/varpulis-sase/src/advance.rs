@@ -1343,7 +1343,8 @@ fn advance_in_closure(
     } = ctx;
     let closure = &nfa.states[run.current_state];
     let ends_pattern = closure.has_epsilon_to_accept;
-    let is_its_end = closure.ends_at(event, &run.captured, ctx.evaluator, ctx.parts, true);
+    let is_its_end = closure.until.is_some()
+        && closure.ends_at(event, &run.captured, ctx.evaluator, ctx.parts, true);
     let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
     let mut forked = false;

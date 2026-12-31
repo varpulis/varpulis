@@ -493,8 +493,9 @@ impl State {
 
     /// Whether `event` ends this closure ([`Until`]) in a run that captured `captured`, the
     /// parts of the condition that read the event alone being those that the engine read once
-    /// for the event ([`EventParts`]). `checked`: it read them before the runs.
-    #[inline]
+    /// for the event ([`EventParts`]). `checked`: it read them before the runs. Out of line: a
+    /// closure without an end of its own pays for the question whether it has one, no more.
+    #[inline(never)]
     pub(crate) fn ends_at(
         &self,
         event: &varpulis_core::Event,
