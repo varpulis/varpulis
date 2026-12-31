@@ -267,10 +267,10 @@ impl<'n> Paths<'n> {
     }
 
     /// A run arrives at `state`: it is there, or at the negated step right
-    /// after it, which it enters at once, or past the closure it is at, which an event
-    /// ended ([`State::unbroken`]) or some of
-    /// whose events wait there ([`super::each`]): whatever the pattern asks of them,
-    /// and in every mode, for it may have asked another thing when the run was taken.
+    /// after it, which it enters at once, or past the closure it is at, which
+    /// an event ended ([`State::unbroken`]) or some of whose events wait there
+    /// ([`super::each`]): whatever the pattern asks of them, and in every mode,
+    /// for it may have asked another thing when the run was taken.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
         let closed = Some(&self.nfa.states[state]).filter(|closure| closure.unbroken);

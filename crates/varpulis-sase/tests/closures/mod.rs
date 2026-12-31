@@ -152,6 +152,10 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all strict B -> NOT D=b -> C", "", "A1 B1:1 D1:1 B2:2 C1", &[]),
             case("A -> all B -> NOT D=b -> C", "", "A1 B1:1 D1:1 B2:2 C1", &["c1: a1b1b2c1"]),
             case("A -> all strict B -> C>b", "not=D=b", "A1 B1:1 B2:2 D1:2 B3:3 C1:9", &["c1: a1b1c1"]),
+            // A later step has the alias too, so what is forbidden is asked once for the run:
+            // of the last event that waits.
+            case("A -> all strict B -> NOT D=b -> C -> E:b", "not=F=b", "A1 B1:1 B2:2 D1:2 F1:2 C1 E1", &["e1: a1b1c1e1"]),
+            case("A -> all strict B -> NOT D=b -> C -> E:b", "not=F=b", "A1 B1:1 B2:2 D1:2 F1:1 C1 E1", &[]),
         ],
     ),
     (

@@ -116,6 +116,24 @@ fn a_closed_closure_reads_the_events_without_the_b_s_that_come_later() {
     assert!(matches > 1_000 && changed > 2_500, "{matches} {changed}");
 }
 
+/// Where each event of the closure waits for its own, the run ends with its closure once none
+/// of them waits any more: it is no longer among the open runs.
+#[test]
+fn a_run_that_waits_for_nothing_ends_with_its_closure() {
+    for (which, mut engine) in engines(&pattern("A -> all strict B -> NOT D=b -> C")) {
+        let mut open_after = |text: &str| {
+            assert!(given(&mut engine, text).is_empty(), "{which}, {text}");
+            engine.stats().active_runs
+        };
+        assert_eq!(open_after("A1@1 B1:1@2 D1:1@3"), 0, "{which}");
+        assert_eq!(
+            open_after("A2@4 B2:2@5 B3:3@6 D2:2@7"),
+            1,
+            "{which}: B3 waits"
+        );
+    }
+}
+
 /// Each case of the table, on the engines of [`common::engines`].
 #[test]
 fn each_case_of_the_table() {
