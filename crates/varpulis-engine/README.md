@@ -139,7 +139,8 @@ also tries a rule from a script, in any language.
   run's latest event (`sequence_steps_out_of_order`), events a stream read
   before what was due before them, once as many as may were waiting
   (`events_read_early`), events that a closure took past the twenty that it
-  lists, where what comes after it asks each of its events
+  lists, where what comes after it asks each of its events, or where they came after the
+  `and` that follows it began and one of its operands could take them
   (`closure_events_unasked`), runs of a sequence that came behind others and went
   on, or ended, without all that was to come to them, for want of room
   (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
