@@ -13,7 +13,7 @@
 use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::Event;
 
-use super::and_op::{AndState, WaitingEvent};
+use super::and_op::AndState;
 use super::nfa::{Nfa, State, StateType};
 use super::run::Run;
 use super::run_index::reads_only;
@@ -258,19 +258,20 @@ impl End<'_> {
         if past == 0 || last.is_none_or(|last| self.comes_after(count + past - 1, last)) {
             return None;
         }
-        let before = |known: &SharedEvent| self.comes_after(0, known);
-        let had = |its: &WaitingEvent| its.had_taken.as_ref()?.past.clone();
-        let known = match self.had {
-            Some(had) => had.past.clone().filter(before),
-            None => and_state.waiting.iter().filter_map(had).rfind(before),
-        };
+        let waiting = and_state.waiting.iter();
+        let known = waiting.filter_map(|its| its.had_taken.as_ref());
+        let known = known.chain(self.had).filter(|had| {
+            let last = had.past.as_ref();
+            last.is_some_and(|last| self.comes_after(had.count - 1, last))
+        });
+        let known = known.max_by_key(|had| had.count);
         let most = past - 1;
         Some(Leaves {
             listed: 0,
             still_past: self
                 .had
                 .map_or(most, |had| most.min(had.count.saturating_sub(count))),
-            last: known,
+            last: known.and_then(|had| had.past.clone()),
         })
     }
 }

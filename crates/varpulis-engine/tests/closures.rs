@@ -559,10 +559,12 @@ fn an_event_of_the_closure_that_comes_late_counts_beside_the_and() {
 /// before an operand read after it, whatever the time of that one.
 #[test]
 fn an_event_without_a_usable_time_stays_before_a_late_operand() {
-    let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 1m
+    let vpl = "pattern P = A as a -> all B where v > 0 as b -> (E as c and D where v == c.v as d)
+            within 1m
         stream S = P.longest().emit(b: collect(b.id), c: c.id, d: d.id)";
-    let no_time = r#"{"event_type": "B", "id": 99, "timestamp": "no time"}"#;
-    let (before, after) = (named("A1 B2 D3:0 D9:0"), named("E8:2 D10:2"));
+    // It is placed at the latest time of its type, that of the B that the closure refuses.
+    let no_time = r#"{"event_type": "B", "id": 99, "v": 1, "timestamp": "no time"}"#;
+    let (before, after) = (named("A1 B2:1 D3:0 B9:0"), named("E8:2 D10:2"));
     let given = given(vpl, &format!("{before}{no_time}\n{after}"));
     assert_eq!(given, ["@time_unreadable=true b=[2,99] c=8 d=10 @10"]);
 }
@@ -867,13 +869,24 @@ fn an_and_after_a_closure_among_other_steps() {
             "A1:0/0 B2:0/9 D3:0/0 B4:0/1 E3.5:2/0 D6:2/0",
             "b=2 c=3.5 d=6 @6",
         ),
-        // The last known is one that it comes after, whatever has waited since.
+        // The last known is one that it comes after, whatever has waited since,
         (
             &format!("all B as b -> {and}"),
             ".longest()",
             "last: b.id, c: c.id, d: d.id, more: _kleene_truncated",
             &more_than_it_lists.replace("B25", "B25 D26:0"),
             "c=23.5 d=27 last=22 more=2 @27",
+        ),
+        // and the nearest to it, where it waited itself beside others.
+        (
+            "all B as b -> (E as c and F as f and D where v == c.v as d and D where v == f.v as g)",
+            ".longest()",
+            "last: b.id, d: d.id, g: g.id, more: _kleene_truncated",
+            &format!(
+                "A1 {} D22.2:0 B23 D23.2:0 B24 D23.5:2 B25 E27:2 F28:9 D29:9",
+                in_a_row.join(" ")
+            ),
+            "d=23.5 g=29 last=23 more=3 @29",
         ),
     ];
     for (steps, mode, emitted, text, expected) in rows {
