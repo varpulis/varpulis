@@ -7,28 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+Rules that read several logs hold when one of them comes late, and the command
+runs a program over a live log. For a set of Sigma rules, take this version with
+version 0.5.0 of the [Sigma converter](https://pypi.org/project/pysigma-backend-varpulis/).
+
+Programs written for 0.12 load as they are, and this version reads the snapshots that
+0.12 wrote. To go back to 0.12.0 from here, start a program that has an `and` between
+steps without its snapshot: that version may refuse it.
+
 ### Added
 
 - **`varpulis run`**: a program over the events that come on the standard
   input, one JSON object per line, each alert printed as it comes. `tail -F
   app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
   install. `--state <file>` keeps what is open from one run to the next
-  ([reference](docs/reference/cli-reference.md)).
-- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
-  have none of the fields a time is read from, and what time they took.
-- A Windows event that names no type is read by the name of its log too,
-  `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
-  outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
-  the browser build and `Program::read_json`. Where the program reads both, the
-  event takes its own, and `LossCounters::events_by_one_name` counts it
-  ([reference](docs/reference/cli-reference.md#json-lines)).
-- `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
-  the types the program reads had no event, and which types of their input it
-  does not read. `Program::event_types` in `varpulis-engine` gives the types a
-  program reads and does not make.
-- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
-  that names its own type, or takes the one the host gives, with the time it
-  came.
+  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md)).
 - `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
   that began last of those that it completes. Three logons on a host and a service
   installed there give one alert, with the last logon. In a sequence whose steps each
@@ -37,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It goes with every selection and emission mode, and is refused (E094) where it cannot
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
-  [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
+  [One Match per Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#latest-one-match-per-event).
 - `each` before a step of a pattern, `A -> each B`: every B that follows continues the
   match, by itself, where `A -> B` goes on with the first. A login and three transfers of
   its user give three alerts, and `Login as l -> each Download as d -> Upload where file ==
@@ -45,22 +40,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absence or a closure, and past the first step of an alternative of an `or`. Elsewhere it is
   refused, and before a group in parentheses, with what to write. An event type called `each`
   is still one.
-  [Every Event That Follows](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#every-event-that-follows-each).
+  [Every Event That Follows](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#every-event-that-follows-each).
 - `strict` before a step of a pattern, `A -> strict B`: the event that comes right after the
   one just taken, among those that the pattern reads in the match's key, fits the step, or the
   match is over. The other steps take the next event that fits them. An event type called
   `strict` is still one.
-  [The Very Next Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#the-very-next-event-strict).
-- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
-  a condition compares with it or looks for it (W064): a string has no escapes,
-  so it holds each backslash twice and no path does. The warning has the text to
-  write.
+  [The Very Next Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#the-very-next-event-strict).
 - The engine as a Python package, in `crates/varpulis-python`: a program takes
   events as `dict`s or JSON and gives its results as `dict`s, on the time of
   the events or, with `live=True`, on the clock of the machine; its state goes
   out and back in as bytes. A time without a time zone is refused, and what a
   program logs goes to the `logging` logger `varpulis`. One package for each
   system serves every CPython from 3.10 on. It is built from the sources for now.
+- A Windows event that names no type is read by the name of its log too,
+  `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
+  outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
+  the browser build and `Program::read_json`. Where the program reads both, the
+  event takes its own, and `LossCounters::events_by_one_name` counts it
+  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md#json-lines)).
+- `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
+  the types the program reads had no event, and which types of their input it
+  does not read. `Program::event_types` in `varpulis-engine` gives the types a
+  program reads and does not make.
+- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
+  have none of the fields a time is read from, and what time they took.
+- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
+  a condition compares with it or looks for it (W064): a string has no escapes,
+  so it holds each backslash twice and no path does. The warning has the text to
+  write.
+- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
+  that names its own type, or takes the one the host gives, with the time it
+  came.
 
 ### Changed
 
@@ -73,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing where the type that comes first decides what an operand takes: one that takes
   either of two types, or two operands for one type, the first of which reads a sibling
   that the second does not.
-  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - Once 64 open runs wait for a type alone, an event visits only those that wait for its
   type: runs that wait for a step that compares nothing with an earlier event, and for
   operands of an `and` that holds no event for later.
@@ -81,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs: one that waits past its deadline for an absence, or in a closure that ends the
   pattern, because its events came behind others of their type. An event read later could
   have forbidden that match.
-  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - At the maximum of open runs, an event that many open runs take into an alternative of
   an `or` is read in less time. The matches, their order and the counters are the same.
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
@@ -93,13 +103,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
-  keeps the base that it has once a forbidden event has come. A snapshot of an earlier
-  version does not hold that one has: its open runs go on as though none had.
+  keeps the base that it has once a forbidden event has come. A snapshot written by an
+  earlier version does not say whether one has come: its open runs go on as though none had.
 - A trend after two absences or more in a row, `B -> NOT Y -> NOT Z -> all C.increasing(v)`,
   starts from the last B before its first point, as it does after one.
-- A program put back from a snapshot gives no match of a trend that the program that
-  never stopped does not give, where an event comes too late for the login, say, that
-  waits for it.
+- A program put back from a snapshot gives the trends that the program that never stopped
+  gives, where an event of a trend had come too late for one of its open runs.
 
 ## [0.12.0] - 2026-12-27
 

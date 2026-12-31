@@ -8,20 +8,6 @@ homepage.workspace = true
 documentation.workspace = true
 description = "Core types and AST for VPL"
 
-# `FollowedByClause` and `SasePatternItem`, the steps of a sequence, gain `strict`
-# (`A -> strict B`), after `each`. A field added to a public struct that another crate
-# can build is reported as a breaking change. It is one, for the next minor version,
-# and it is taken without `#[non_exhaustive]`, which would keep other crates from
-# building a step.
-#
-# CI compares a pull request with its base: once `strict` is in it, this block
-# serves nothing and would hide the next field. The next change to a struct of
-# this crate removes it or says what it is for; the test
-# `semver_exceptions_expire_with_their_baseline` in src/lib.rs turns red if it
-# is still here when the version moves past 0.12.x.
-[package.metadata.cargo-semver-checks.lints]
-constructible_struct_adds_field = "allow"
-
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }
