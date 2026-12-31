@@ -1,5 +1,5 @@
 //! Logs whose matches the rule gives by hand. The simulator is held to them, then the engine, whole
-//! and restored from a snapshot after each event.
+//! and restored from a snapshot after each event, or after two of a long log.
 //!
 //! In a log, `D3(v2,w1)` is the third event, a D, stamped at three seconds; a field that is not
 //! written is 0. `b{2,4} c6 d5` is a match whose closure has the events 2 and 4, and the operands
@@ -335,7 +335,13 @@ fn the_simulator_gives_what_the_rule_gives_by_hand() {
 #[test]
 fn the_engine_gives_what_the_rule_gives_by_hand() {
     let wrong = rows().into_iter().filter_map(|(case, _)| {
-        let why = case.differs(Feeding::RestoreEachEvent)?;
+        // The last events of a long log are those that its row is about.
+        let events = case.log.len();
+        let restarts = match events {
+            0..=10 => Feeding::RestoreEachEvent,
+            _ => Feeding::RestoreAfter([events - 4, events - 2]),
+        };
+        let why = case.differs(restarts)?;
         Some(format!("{}{why}", case.vpl()))
     });
     let wrong: Vec<String> = wrong.collect();

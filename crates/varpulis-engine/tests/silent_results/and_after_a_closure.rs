@@ -30,8 +30,8 @@
 //! - Under `.stnm()` an event that a run takes, in its closure or in its `and`, opens no run, and
 //!   one that waits opens its own.
 //! - A closure lists twenty events. The match counts those past them in `_kleene_truncated`. One
-//!   that leaves the closure is offered to no operand, and the program says so when one could have
-//!   taken it: it counts in `closure_events_unasked`.
+//!   that leaves the closure is offered to no operand, and counts in `closure_events_unasked`: at
+//!   the least when one would have taken it, at the most when one of its type has no event.
 //!
 //! The simulator below plays each run by hand, one event after another. Logs are in time order,
 //! no event is stamped at a deadline, and fewer than the twenty events that a run can hold wait at
@@ -114,6 +114,16 @@ struct Case {
     ends_at_a_wait: bool,
 }
 
+/// What the program says of the events that leave a closure from past its list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Unasked {
+    Nothing,
+    /// An operand of their type has no event as they leave: it may count them.
+    Perhaps,
+    /// An operand would have taken one, or kept it waiting: it counts it.
+    Said,
+}
+
 /// A run in one alternative. An event is its place in the log.
 #[derive(Clone, Debug)]
 struct Way {
@@ -133,8 +143,8 @@ struct Way {
     forbidden: Option<usize>,
     /// It can give no match.
     over: bool,
-    /// An operand could have taken one of these.
-    unasked: bool,
+    /// What the program says of these.
+    unasked: Unasked,
 }
 
 #[derive(Clone, Debug)]
@@ -268,17 +278,28 @@ impl Case {
                 way.took[i] = Some(event);
                 way.waits.retain(|other| *other != event);
                 way.begin();
+                let mut free = operands.iter().zip(&way.took);
+                if !way.past.is_empty()
+                    && free.any(|(of, took)| took.is_none() && of.ty == self.closure.ty)
+                {
+                    unasked = unasked.max(Unasked::Perhaps);
+                }
                 // What waits is asked again, from the first that came, after each that is taken.
                 let takes = |event: &usize| Some((*event, operand(way, *event, Some(true))?));
                 next = way.waits.iter().filter_map(takes).find(|(event, _)| {
                     let past = way.past.contains(event);
-                    unasked |= past;
+                    if past {
+                        unasked = Unasked::Said;
+                    }
                     !past
                 });
             }
             let mut waits = std::mem::take(&mut way.waits);
             waits.retain(|event| operand(way, *event, None).is_some());
-            way.unasked = unasked || waits.iter().any(|event| way.past.contains(event));
+            if waits.iter().any(|event| way.past.contains(event)) {
+                unasked = Unasked::Said;
+            }
+            way.unasked = unasked;
             waits.retain(|event| !way.past.contains(event));
             way.waits = waits;
         } else if way.open && fits_closure {
@@ -300,11 +321,10 @@ impl Case {
         takes && !way.over
     }
 
-    /// The matches, in the order of the events that complete them, then of the runs, and whether
-    /// an event past a list is said to be offered to nobody.
-    fn play(&self) -> (Vec<Match>, bool) {
+    /// The matches, in the order of the events that complete them, then of the runs.
+    fn play(&self) -> (Vec<Match>, Unasked) {
         let mut runs: Vec<Vec<Way>> = Vec::new();
-        let (mut matches, mut unasked) = (Vec::new(), false);
+        let (mut matches, mut unasked) = (Vec::new(), Unasked::Nothing);
         let named = |ty: &str| self.filters().any(|filter| filter.ty == ty) || ty == "A";
         for (event, seen) in self.log.iter().enumerate().filter(|(_, e)| named(e.ty)) {
             let mut taken = false;
@@ -315,7 +335,7 @@ impl Case {
                 }
                 for (way, operands) in ways.iter_mut().zip(&self.ways) {
                     taken |= !way.over && self.offer(way, operands, event);
-                    unasked |= way.unasked;
+                    unasked = unasked.max(way.unasked);
                 }
                 let first = ways.iter().enumerate().find_map(|(i, way)| {
                     let took = way.complete().filter(|_| !way.over)?;
@@ -482,12 +502,9 @@ impl Case {
                 Ok(given) => given,
                 Err(e) => return Some(format!("the run failed: {e}")),
             };
-            if (given.losses > 0) != unasked {
-                let _ = writeln!(
-                    out,
-                    "{feeding:?}: {} losses, {unasked} by the rule",
-                    given.losses
-                );
+            let says = given.losses > 0;
+            if says && unasked == Unasked::Nothing || !says && unasked == Unasked::Said {
+                let _ = writeln!(out, "{feeding:?}: {} losses, not {unasked:?}", given.losses);
             }
             for (i, (found, times)) in given.trace.iter().zip(&given.times).enumerate() {
                 let shown = |(found, at): (&crate::model::Rec, &i64)| {
@@ -580,7 +597,7 @@ impl Way {
             took: vec![None; operands.len()],
             forbidden: None,
             over: false,
-            unasked: false,
+            unasked: Unasked::Nothing,
         }
     }
 
@@ -612,7 +629,7 @@ fn gen(rng: &mut Rng) -> Case {
         _ => Emission::Subsets,
     };
     // One case in fifteen begins with enough events of the closure to fill its list, or nearly.
-    let long = emission != Emission::Subsets && rng.chance(8);
+    let long = emission != Emission::Subsets && rng.chance(9);
     let opening = if long { rng.range(17, 26) } else { 1 } as usize;
     // Of the others, one in five is a control: no operand reads a sibling, or the closure is held
     // to `strict`. Another tenth has an operand that reads `b`.
@@ -839,7 +856,7 @@ fn an_event_that_waits_ends_no_closure() {
         };
         let decides = shown(&matches) != shown(&without.play().0);
         let why = restarts(&case);
-        let past = unasked.then_some("what left the closure is past its list");
+        let past = (unasked == Unasked::Said).then_some("what left the closure is past its list");
         for form in case.forms(&matches).into_iter().chain(past).chain(["all"]) {
             let of = by.entry(form).or_default();
             for (n, counts) in [true, !matches.is_empty(), decides, why.is_some()]
