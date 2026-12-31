@@ -178,7 +178,7 @@ impl Drawing<'_> {
             if part > 0 && self.rng.once_in(8) {
                 steps.push(self.absence());
             }
-            steps.push(match self.rng.below(12) {
+            steps.push(match self.rng.below(14) {
                 0..=5 => self.and(),
                 6 => self.or(),
                 7 if part > 0 && !closure => {
@@ -187,6 +187,8 @@ impl Drawing<'_> {
                 }
                 // Every event that the step takes continues the match.
                 8 | 9 if part > 0 => SasePattern::Each(Box::new(self.step())),
+                // The run takes the very next event, or is over: it is never filed.
+                10 | 11 if part > 0 => SasePattern::Strict(Box::new(self.step())),
                 _ => self.step(),
             });
         }
