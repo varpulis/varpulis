@@ -618,8 +618,8 @@ fn get_pattern_completions() -> Vec<CompletionItem> {
         completion_item(
             "until",
             CompletionItemKind::KEYWORD,
-            "The event that ends a closure",
-            "until ${1:EventType}",
+            "A closure that an event ends",
+            "all ${1:EventType} until ${2:EventType}",
             Some("-> all EventType until EventType"),
         ),
         completion_item(
