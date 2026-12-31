@@ -788,6 +788,7 @@ struct Held<'r> {
     times: [Option<DateTime<Utc>>; 6],
     partition_key: Option<&'r Value>,
     invalidated: bool,
+    base_stays: bool,
     absences: Vec<Absence<'r>>,
     and: Option<Branches<'r>>,
     and_from: Option<(Option<i64>, Option<DateTime<Utc>>)>,
@@ -808,6 +809,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         event_time_within,
         partition_key,
         invalidated,
+        base_stays,
         pending_negations,
         and_state,
         kleene_capture,
@@ -839,6 +841,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         ],
         partition_key: partition_key.as_ref(),
         invalidated: *invalidated,
+        base_stays: *base_stays,
         absences: pending_negations
             .iter()
             .map(|n| {

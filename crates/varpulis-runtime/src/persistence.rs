@@ -1860,6 +1860,7 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         and_waits_for: _,
         and_before_forbidden: _,
         late_ns: _,
+        base_stays: _,
     } = run;
     let stacked = stack
         .iter()
@@ -2163,10 +2164,19 @@ pub struct RunCheckpoint {
     pub and_before_forbidden: Option<usize>,
     /// How far behind the clock of its type the latest of the run's events
     /// came, in nanoseconds, held at `u64::MAX`: the run is over that much
-    /// later than its deadline. Absent for a run whose events all came in
-    /// time, and from older checkpoints, whose runs are over at their deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// later than its deadline. `None` for a run whose events all came in
+    /// time, and absent from older checkpoints, whose runs are over at their
+    /// deadline.
+    #[serde(default)]
     pub late_ns: Option<u64>,
+    /// For a run that waits for the first point of a trend: whether an event
+    /// that an absence before the trend's anchor step forbids has come, so that
+    /// the run keeps the anchor that it has. Left out when none has, and absent
+    /// from older checkpoints, whose runs go on as though none had.
+    // A field that comes after this one has it written always: a positional
+    // array leaves out no place but the last.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_stays: bool,
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

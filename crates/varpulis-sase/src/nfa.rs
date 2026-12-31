@@ -133,6 +133,10 @@ pub struct State {
     /// For the last closure under `.each()`: what an event it lists has to meet
     /// to give a match ([`crate::SaseEngine::with_matches_where`]).
     pub(crate) gives: Option<Box<Predicate>>,
+    /// Where a run waits for the first point of a trend, and moves its base: the negated
+    /// steps right before the anchor step. The base stays from the first event that one of
+    /// them forbids ([`crate::Run::base_stays`]). Empty at any other state.
+    pub(crate) hold_the_base: Box<[usize]>,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -450,6 +454,7 @@ impl State {
             strict: false,
             asks: Asks::Nothing,
             gives: None,
+            hold_the_base: Box::default(),
         }
     }
 
