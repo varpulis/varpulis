@@ -369,8 +369,7 @@ impl Run {
         for waiting in &mut and.waiting {
             waiting.place = place_of(&waiting.event);
         }
-        let taken = and.completed.iter().filter(|taken| **taken).count();
-        let first = self.stack.len().saturating_sub(taken);
+        let first = self.stack.len().saturating_sub(and.how_many_matched());
         and.taken.clear();
         self.latest_event_place = 0;
         for StackEntry { event, .. } in &self.stack[first..] {
@@ -430,7 +429,7 @@ impl Run {
         });
         self.pending_negations = watched;
         waited.let_go(self, &answers.yes);
-        waited.is_over(self, limits.max_events)
+        waited.is_over(nfa, self, limits.max_events)
     }
 
     /// Whether the earliest event the run has taken whose time was read is
@@ -484,6 +483,13 @@ impl Run {
                 }
             }
         }
+    }
+
+    /// Some of the events that it had taken have left it: read again the time of the latest.
+    pub(crate) fn read_its_latest_time(&mut self) {
+        let events = self.stack.iter().map(|entry| &entry.event);
+        let read = events.filter(|event| !event.time_unreadable());
+        self.latest_event_time = read.map(|event| event.timestamp).max();
     }
 
     /// Set event-time deadline based on timeout duration. A deadline past

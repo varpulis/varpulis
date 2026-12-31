@@ -278,6 +278,179 @@ fn an_event_an_and_would_hold_stays_in_the_closure() {
     assert_eq!(given(vpl, lines), ["c=3 d=3 last=3 n=2 @5"]);
 }
 
+/// The events that `text` names, as the lines of an event file: `D3.5:2` is of type `D`, comes
+/// at 3.5 s and has 2 in `v` (nothing where none is written); `id` is its second.
+fn named(text: &str) -> String {
+    let line = |word: &str| {
+        let (at, v) = word[1..].split_once(':').unwrap_or((&word[1..], ""));
+        let ms = (at.parse::<f64>().unwrap() * 1e3) as i64;
+        let v = if v.is_empty() {
+            String::new()
+        } else {
+            format!(", v: {v}")
+        };
+        format!("@{ms}ms {} {{ id: {at}{v} }}\n", &word[..1])
+    };
+    text.split_whitespace().map(line).collect()
+}
+
+/// What `steps` gives for the events of `text` ([`named`]) under `mode`: the events of the
+/// closure `b`, and the one under each alias of `also`.
+fn of_the_and(steps: &str, mode: &str, also: &str, text: &str) -> Vec<String> {
+    let of_b = if mode == ".each()" {
+        "b.id"
+    } else {
+        "collect(b.id)"
+    };
+    let also: String = also
+        .chars()
+        .map(|alias| format!(", {alias}: {alias}.id"))
+        .collect();
+    let vpl =
+        format!("pattern P = {steps} within 1m\nstream S = P {mode} .emit(b: {of_b}{also})\n");
+    given(&vpl, &named(text))
+}
+
+/// An event that only waits in the `and` after a closure ends nothing: the closure holds the
+/// events that came before the first event that the `and` takes, under every emission mode.
+#[test]
+fn an_event_that_waits_does_not_end_the_closure() {
+    let and = "A as a -> all B as b -> (E as c and D where v == c.v as d)";
+    let rows = [
+        // The first to wait is refused.
+        ("A1 B2 D3:0 B4 D5:2 E6:2", "b=[2,4] c=6 d=5 @6"),
+        ("A1 B2 D3:0 B4 E5:2 D6:2", "b=[2,4] c=5 d=6 @6"),
+        // It is taken: the `and` began there.
+        ("A1 B2 D3:2 B4 E5:2", "b=[2] c=5 d=3 @5"),
+        // The `and` has begun at the E.
+        ("A1 B2 D3:0 B4 E5:2 B6 D7:2", "b=[2,4] c=5 d=7 @7"),
+        // The second to wait is taken, and the third.
+        ("A1 B2 D3:0 B4 D5:2 B6 D7:2 E8:2", "b=[2,4] c=8 d=5 @8"),
+        ("A1 B2 D3:0 B4 D5:1 B6 D7:2 B8 E9:2", "b=[2,4,6] c=9 d=7 @9"),
+        // Nothing comes between.
+        ("A1 B2 D3:2 E4:2", "b=[2] c=4 d=3 @4"),
+        ("A1 B2 B3 E4:2 D5:0 B6 D7:2", "b=[2,3] c=4 d=7 @7"),
+    ];
+    for (text, expected) in rows {
+        assert_eq!(
+            of_the_and(and, ".longest()", "cd", text),
+            [expected],
+            "{text}"
+        );
+    }
+
+    let (refused, taken) = ("A1 B2 D3:0 B4 D5:2 E6:2", "A1 B2 D3:2 B4 E5:2");
+    let each = |text| of_the_and(and, ".each()", "cd", text);
+    assert_eq!(each(refused), ["b=2 c=6 d=5 @6", "b=4 c=6 d=5 @6"]);
+    assert_eq!(each(taken), ["b=2 c=5 d=3 @5"]);
+    let subsets = |text| of_the_and(and, ".subsets()", "cd", text);
+    let of = |b: &str| format!("b=[{b}] c=6 d=5 @6");
+    let mut given = subsets(refused);
+    given.sort();
+    assert_eq!(given, [of("2,4"), of("2"), of("4")]);
+    assert_eq!(subsets(taken), ["b=[2] c=5 d=3 @5"]);
+}
+
+/// An operand of the closure's own type: the closure takes what both would, and the `and`
+/// holds what the closure refuses.
+#[test]
+fn an_operand_of_the_type_of_the_closure_waits_beside_it() {
+    let and = "B as a -> all A where v != 0 as b -> (D as d and A where v == d.v as e)";
+    let given = |text| of_the_and(and, ".longest()", "de", text);
+    assert_eq!(given("B1 A2:2 A3:0 A4:2 D5:2 A6:2"), ["b=[2,4] d=5 e=6 @6"]);
+    assert_eq!(given("B1 A2:2 A3:0 A4:2 D5:0"), ["b=[2] d=5 e=3 @5"]);
+}
+
+/// Of three operands, the last to be taken can be the first that came: the `and` began there.
+#[test]
+fn the_and_begins_at_the_first_of_the_events_that_it_takes() {
+    let and = "A as a -> all B as b
+        -> (E as c and D where v == c.v as d and F where v == d.v as f)";
+    let given = |text| of_the_and(and, ".longest()", "cdf", text);
+    let taken = "b=[2] c=5 d=6 f=3 @6";
+    assert_eq!(given("A1 B2 F3:2 B4 E5:2 D6:2"), [taken]);
+    let refused = "b=[2,4] c=5 d=6 f=7 @7";
+    assert_eq!(given("A1 B2 F3:0 B4 E5:2 D6:2 F7:2"), [refused]);
+    let both = "b=[2] c=7 d=5 f=3 @7";
+    assert_eq!(given("A1 B2 F3:2 B4 D5:2 B6 E7:2"), [both]);
+}
+
+/// Past the twenty events of its list, the closure counts those that came before the `and`,
+/// and its alias reads the last of them.
+#[test]
+fn the_closure_counts_the_events_before_the_and_past_its_list() {
+    let given = |waits: &str| {
+        let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 5m
+            stream S = P .longest()
+            .emit(n: count(b), last: b.id, d: d.id, more: _kleene_truncated)";
+        let bs = |seconds: std::ops::Range<u32>| -> String {
+            seconds.map(|second| format!("B{second} ")).collect()
+        };
+        let text = format!("A1 {}D24:{waits} {}E27:2 D28:2", bs(2..24), bs(25..27));
+        given(vpl, &named(&text))
+    };
+    assert_eq!(given("2"), ["d=24 last=23 more=2 n=20 @27"]);
+    assert_eq!(given("0"), ["d=28 last=26 more=4 n=20 @28"]);
+}
+
+/// An absence between the closure and the `and`: past an event that it forbids, only what
+/// waited by then can begin the `and`, and the closure is over.
+#[test]
+fn an_absence_before_the_and_ends_the_closure_where_it_is_broken() {
+    let and = "A as a -> all B as b -> NOT X -> (E as c and D where v == c.v as d)";
+    let given = |mode, text| of_the_and(and, mode, "cd", text);
+    for (text, expected) in [
+        ("A1 B2 D3:2 X4 E5:2", vec!["b=[2] c=5 d=3 @5"]),
+        ("A1 B2 X3 D4:2 E5:2", vec![]),
+        ("A1 B2 D3:0 X4 D5:2 E6:2", vec![]),
+        ("A1 B2 D3:2 B4 X5 E6:2", vec!["b=[2] c=6 d=3 @6"]),
+        ("A1 B2 D3:0 B4 D5:2 X6 B7 E8:2", vec!["b=[2,4] c=8 d=5 @8"]),
+        ("A1 B2 D3:0 B4 D5:2 E6:2", vec!["b=[2,4] c=6 d=5 @6"]),
+    ] {
+        assert_eq!(given(".longest()", text), expected, "{text}");
+    }
+    let given = |text| given(".each()", text);
+    assert_eq!(
+        given("A1 B2 D3:0 B4 D5:2 E6:2"),
+        ["b=2 c=6 d=5 @6", "b=4 c=6 d=5 @6"]
+    );
+    assert_eq!(given("A1 B2 D3:2 B4 X5 E6:2"), ["b=2 c=6 d=3 @6"]);
+
+    // Asked of each event of the closure, those to come wait for theirs.
+    let and = "A as a -> all B as b -> NOT X where v == b.v -> (E as c and D where v == c.v as d)";
+    let given = |text| of_the_and(and, ".each()", "cd", text);
+    let to_come = "A1 B2:7 D3:0 X4:7 B5:8 D6:2 E7:2";
+    assert_eq!(given(to_come), ["b=5 c=7 d=6 @7"]);
+    let the_other = "A1 B2:7 B3:8 D4:0 X5:7 D6:2 E7:2";
+    assert_eq!(given(the_other), ["b=3 c=7 d=6 @7"]);
+    let by_then = "A1 B2:7 B3:8 D4:2 X5:7 B6:9 E7:2";
+    assert_eq!(given(by_then), ["b=3 c=7 d=4 @7", "b=2 c=7 d=4 @7"]);
+}
+
+/// The `and` as an alternative of an `or`: the closure goes on for each alternative.
+#[test]
+fn an_and_in_an_or_leaves_the_closure_open() {
+    let or = "A as a -> all B as b -> ((E as c and D where v == c.v as d) or F as f)";
+    let given = |text| of_the_and(or, ".longest()", "cdf", text);
+    assert_eq!(given("A1 B2 D3:0 B4 D5:2 E6:2"), ["b=[2,4] c=6 d=5 @6"]);
+    assert_eq!(given("A1 B2 D3:0 B4 F5"), ["b=[2,4] f=5 @5"]);
+    assert_eq!(given("A1 B2 D3:2 B4 E5:2"), ["b=[2] c=5 d=3 @5"]);
+}
+
+/// Unchanged by an event that waits: `.strict()`, `all strict` and a trend end at it.
+#[test]
+fn an_event_that_waits_ends_a_closure_in_a_row_and_a_trend() {
+    let and = |all: &str| format!("A as a -> {all} as b -> (E as c and D where v == c.v as d)");
+    let given = |all: &str, text| of_the_and(&and(all), ".longest()", "cd", text);
+    let text = "A1 B2:1 D3:0 B4:2 E5:2 D6:2";
+    assert_eq!(given("all strict B", text), ["b=[2] c=5 d=6 @6"]);
+    assert_eq!(given("all B.increasing(v)", text), ["b=[2] c=5 d=6 @6"]);
+    assert_eq!(given("all B", text), ["b=[2,4] c=5 d=6 @6"]);
+    let strict = |text| of_the_and(&and("all B"), ".longest().strict()", "cd", text);
+    assert_eq!(strict("A1 B2 D3:2 E4:2"), ["b=[2] c=4 d=3 @4"]);
+    assert_eq!(strict("A1 B2 D3:2 B4 E5:2"), <[&str; 0]>::default());
+}
+
 /// Each closure of a pattern lists twenty events of its own. The match says
 /// how many its closures took past them.
 #[test]

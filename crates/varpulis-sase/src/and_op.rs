@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{beside, Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
+use super::open_closure::HadTaken;
 use super::predicate::{are_equal, note_without_value};
 use super::run_index::{compared_with, CapturedRef, Earlier};
 use super::types::{CompareOp, Predicate, SharedEvent};
@@ -389,6 +390,10 @@ pub struct WaitingEvent {
     pub options: Vec<(usize, usize)>,
     /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
     pub place: u64,
+    /// What the closure right before the `and` had taken when it was read, where that one goes
+    /// on ([`super::nfa::State::closure`]). A run from a snapshot that does not say so had
+    /// taken nothing more: the engine says it as it resumes.
+    pub had_taken: Option<HadTaken>,
 }
 
 impl WaitingEvent {
@@ -463,6 +468,11 @@ impl AndState {
     pub(crate) fn matched(&self) -> u64 {
         let completed = self.completed.iter().enumerate();
         completed.fold(0, |all, (idx, &is)| all | u64::from(is) << idx)
+    }
+
+    /// How many branches have been completed.
+    pub(crate) fn how_many_matched(&self) -> usize {
+        self.completed.iter().filter(|is| **is).count()
     }
 
     /// Whether every sibling that `option` reads has matched.

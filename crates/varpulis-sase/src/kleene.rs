@@ -253,6 +253,17 @@ impl KleeneCapture {
         left_out
     }
 
+    /// The last `listed` events in the list of the closure `alias` leave it, and it has taken
+    /// `past` past its list.
+    pub(crate) fn leave_out(&mut self, alias: &str, listed: usize, past: u32) {
+        if let Some(closure) = self.position(Some(alias)).map(|at| &mut self.closures[at]) {
+            let left = closure.events.len().saturating_sub(listed);
+            closure.events.truncate(left);
+            closure.gone.retain(|&place| (place as usize) < left);
+            closure.truncated = past;
+        }
+    }
+
     /// Whether the run went through the closure `alias`.
     pub(crate) fn lists(&self, alias: &str) -> bool {
         self.position(Some(alias)).is_some()

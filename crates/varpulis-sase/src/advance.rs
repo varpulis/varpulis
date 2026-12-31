@@ -16,6 +16,7 @@ use super::event_parts::{rest_holds, EventParts};
 use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
+use super::open_closure::{comes_too_late, end_closure_at, had_taken, open_closure};
 use super::predicate::{
     equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes, takes_after_base, WasCut,
@@ -1026,7 +1027,19 @@ fn advance_inner(
 
     // AND-01: Handle AND states specially
     if in_and {
-        let offer = offer_to_and(&step(), run, run.current_state, None);
+        let closure = open_closure(nfa, run);
+        let none_waits = || nfa.waited_in(run).is_some_and(|of| !of.one_waits(run));
+        if let Some(closure) = closure.filter(|_| none_waits()) {
+            if inside_gap || !run.or_families.is_empty() {
+                return RunAdvanceResult::Invalidate;
+            }
+            // Nothing comes of what the `and` holds: it came before the events that the
+            // closure takes from now on.
+            run.current_state = closure.id;
+            run.and_state = None;
+            return advance_in_closure(&step(), run, effects, false);
+        }
+        let offer = offer_to_and(&step(), run, run.current_state, closure);
         let and_state = run.and_state.as_mut();
         if inside_gap
             && matches!(offer, AndOffer::NotTaken | AndOffer::Held)
@@ -1037,8 +1050,8 @@ fn advance_inner(
         if of_each && matches!(offer, AndOffer::NotTaken | AndOffer::Held) {
             if let Some(waited) = nfa.waited_in(run) {
                 let forbidden = forbidden_to(&step(), waited, run);
-                hold_apart(waited, run, &forbidden, effects);
-                if !waited.one_waits(run) {
+                hold_apart(nfa, waited, run, &forbidden, effects);
+                if waited.is_over(nfa, run, limits.max_events) {
                     return RunAdvanceResult::Invalidate;
                 }
             }
@@ -1053,7 +1066,10 @@ fn advance_inner(
             AndOffer::NotTaken if strict && fits_event_time(run, None, &event) => {
                 RunAdvanceResult::Invalidate
             }
-            AndOffer::NotTaken => RunAdvanceResult::NoMatch,
+            AndOffer::NotTaken => closure
+                .filter(|_| !inside_gap)
+                .and_then(|_| take_beside_the_and(&step(), run, effects))
+                .unwrap_or(RunAdvanceResult::NoMatch),
         };
     }
 
@@ -1181,7 +1197,7 @@ fn forbid_each(
     (effects.forks).retain(|fork| !fork.waits || waited.one_waits(&fork.run));
     match followed {
         Followed::Moved(RunAdvanceResult::Held) => {
-            hold_apart(waited, run, &forbidden, effects);
+            hold_apart(ctx.nfa, waited, run, &forbidden, effects);
             Some(if waited.one_waits(run) {
                 RunAdvanceResult::Held
             } else {
@@ -1192,7 +1208,7 @@ fn forbid_each(
         Followed::Forked | Followed::Stays | Followed::Nothing => {
             *stays = matches!(followed, Followed::Stays);
             waited.let_go(run, &forbidden);
-            let over = waited.is_over(run, ctx.limits.max_events);
+            let over = waited.is_over(ctx.nfa, run, ctx.limits.max_events);
             over.then_some(RunAdvanceResult::Invalidate)
         }
     }
@@ -1201,8 +1217,8 @@ fn forbid_each(
 /// The `and` where `run` is only holds events, and the absence before it forbids
 /// the event at hand to the events of the closure at `places`. They wait on when
 /// the absence can have ended with an event held by then
-/// ([`AndState::note_forbidden`]), in a copy of the run when others wait too.
-fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effects) {
+/// ([`AndState::note_forbidden`]), in a copy of the run when others wait too, or can come.
+fn hold_apart(nfa: &Nfa, waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effects) {
     if places.is_empty() {
         return;
     }
@@ -1214,15 +1230,18 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
     waited.keep(&mut theirs, places);
     if waited.one_waits(run) {
         theirs.seq = waited.number_after(run);
-        effects.forks.push(Fork {
-            run: theirs,
-            of: run.seq,
-            waits: true,
-            each: false,
-        });
+    } else if waited.takes_more(nfa, run) {
+        run.seq = waited.number_after(&theirs);
     } else {
         *run = theirs;
+        return;
     }
+    effects.forks.push(Fork {
+        run: theirs,
+        of: run.seq,
+        waits: true,
+        each: false,
+    });
 }
 
 /// Advance a run at a closure, which has taken its first event: entering it
@@ -1286,23 +1305,8 @@ fn advance_in_closure(
             .is_none_or(|a| run.captured.contains_key(a)),
         "a run at a closure's self-loop has captured the closure's alias"
     );
-    if step_matches(
-        event,
-        closure,
-        &run.captured,
-        ctx.evaluator,
-        ctx.parts,
-        true,
-    ) {
-        if !take_in_closure(ctx, run, closure) {
-            // The event is the closure's last, and past the ones it lists:
-            // under `.each()` too it gives no match of its own.
-            run.take_past_the_list(Arc::clone(event), closure.alias.as_deref(), ctx.arrival);
-            return RunAdvanceResult::Continue;
-        }
-        // PERF(Opt4): Use push_at_kleene to avoid re-allocating captured key
-        run.push_at_kleene(Arc::clone(event), &closure.alias, *ctx.arrival);
-        return grown(ctx, run, closure, effects);
+    if fits_closure(ctx, run, closure) {
+        return grow(ctx, run, closure, effects);
     }
 
     if ends_pattern {
@@ -1345,6 +1349,38 @@ fn advance_in_closure(
         }
         None => RunAdvanceResult::Invalidate,
     }
+}
+
+/// Whether the event fits the condition of `closure`, which has taken its first.
+fn fits_closure(ctx: &Step<'_>, run: &Run, closure: &State) -> bool {
+    let (evaluator, parts) = (ctx.evaluator, ctx.parts);
+    step_matches(ctx.event, closure, &run.captured, evaluator, parts, true)
+}
+
+/// `closure` takes the event, which fits it.
+fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -> RunAdvanceResult {
+    let event = Arc::clone(ctx.event);
+    if !take_in_closure(ctx, run, closure) {
+        // The event is the closure's last, and past the ones it lists:
+        // under `.each()` too it gives no match of its own.
+        run.take_past_the_list(event, closure.alias.as_deref(), ctx.arrival);
+        return RunAdvanceResult::Continue;
+    }
+    // PERF(Opt4): Use push_at_kleene to avoid re-allocating captured key
+    run.push_at_kleene(event, &closure.alias, *ctx.arrival);
+    grown(ctx, run, closure, effects)
+}
+
+/// The closure before the `and` where `run` is takes the event, which the `and` has not, when
+/// it goes on ([`open_closure`]) and the event is one of its own: `None` when it does not.
+fn take_beside_the_and(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    effects: &mut Effects,
+) -> Option<RunAdvanceResult> {
+    let closure = open_closure(ctx.nfa, run)?;
+    let takes = !comes_too_late(run, ctx.event) && fits_closure(ctx, run, closure);
+    takes.then(|| grow(ctx, run, closure, effects))
 }
 
 /// End `closure`, where the run is, at an event that it does not take: the run goes on without
@@ -1411,7 +1447,7 @@ fn grown(
         if closure.gives.is_some() {
             closure.let_the_last_go(run, ctx.nfa, ctx.event, ctx.evaluator);
             let waited = ctx.nfa.waited_in(run);
-            if waited.is_some_and(|waited| waited.is_over(run, ctx.limits.max_events)) {
+            if waited.is_some_and(|waited| waited.is_over(ctx.nfa, run, ctx.limits.max_events)) {
                 return RunAdvanceResult::Drained;
             }
         }
@@ -1746,7 +1782,13 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
         }
     }
     match state.state_type {
-        StateType::And => options_waiting(state, matched_in(run), event_type, wait),
+        StateType::And => {
+            options_waiting(state, matched_in(run), event_type, wait);
+            let closure = open_closure(nfa, run);
+            if let Some(closure) = closure.filter(|own| !other_type_named(own, event_type)) {
+                wait(Waiting::Step(closure.id));
+            }
+        }
         StateType::Negation => {
             if let Some(info) = state
                 .negation_info
@@ -1906,7 +1948,10 @@ pub(crate) fn passes_over(nfa: &Nfa, run: &Run, event: &SharedEvent) -> bool {
                     .iter()
                     .all(|&t| other_type(&nfa.states[t], event))
         }
-        StateType::And => !lacks_an_operand_for(state, run, event),
+        StateType::And => {
+            !lacks_an_operand_for(state, run, event)
+                && open_closure(nfa, run).is_none_or(|closure| other_type(closure, event))
+        }
         _ => false,
     }
 }
@@ -1964,7 +2009,11 @@ pub(crate) fn could_take(
                         .any(|&e| steps_from(nfa, run, event, e, evaluator, parts))
             }
             StateType::And | StateType::Negation => {
+                let of_the_closure = |closure: &State| {
+                    step_matches(event, closure, &run.captured, evaluator, parts, false)
+                };
                 could_enter(nfa, run, event, state, evaluator, parts)
+                    || open_closure(nfa, run).is_some_and(of_the_closure)
             }
             StateType::Start | StateType::Accept => false,
         }
@@ -2552,6 +2601,7 @@ pub(crate) fn offer_to_and(
         return AndOffer::NotTaken;
     };
     let operands = Operands {
+        nfa,
         id: and_id,
         config,
         parts,
@@ -2590,6 +2640,9 @@ pub(crate) fn offer_to_and(
                 complete_and_branch(run, &mut and_state, idx, option, event, arrival);
                 // A step has ended the absences before the `and`.
                 run.pending_negations.retain(|absence| !absence.until_next);
+                if !end_closure_at(nfa, and_id, run, &and_state, event, None) {
+                    return AndOffer::Refuted;
+                }
                 taken = true;
                 break 'branches;
             }
@@ -2600,10 +2653,16 @@ pub(crate) fn offer_to_and(
         let holds = !waits.is_empty()
             && (waits.iter()).any(|&its| operands.can_wait(run, &and_state, its, event))
             && fits_event_time(run, and_state.anchor.as_ref(), event)
-            && !closure
-                .is_some_and(|c| step_matches(event, c, &run.captured, evaluator, parts, true));
+            && !closure.is_some_and(|c| !comes_too_late(run, event) && fits_closure(ctx, run, c));
         let offer = if holds {
-            operands.hold(run, &mut and_state, event, waits, limits, arrival.place)
+            let goes_on = closure.filter(|c| nfa.states[and_id].closure == Some(c.id));
+            let waiting = WaitingEvent {
+                event: Arc::clone(event),
+                options: waits,
+                place: arrival.place,
+                had_taken: goes_on.and_then(|closure| had_taken(closure, run)),
+            };
+            operands.hold(run, &mut and_state, waiting, limits)
         } else {
             AndOffer::NotTaken
         };
@@ -2633,6 +2692,7 @@ pub(crate) fn offer_to_and(
 
 /// The operands of the AND state `id`, and what reads their conditions.
 struct Operands<'a> {
+    nfa: &'a Nfa,
     id: usize,
     config: &'a AndConfig,
     parts: &'a EventParts,
@@ -2717,7 +2777,7 @@ impl Operands<'_> {
         let Some(WaitingEvent {
             event: anchor,
             options,
-            place: _,
+            ..
         }) = and_state.waiting_anchor()
         else {
             return true;
@@ -2735,18 +2795,16 @@ impl Operands<'_> {
             })
     }
 
-    /// Keep `event`, which `options` may take, until the siblings they read
-    /// have matched, within the cap; past it the oldest waiting event leaves,
+    /// Keep the event at hand until the siblings that the options it waits for
+    /// read have matched, within the cap; past it the oldest waiting event leaves,
     /// the anchor excepted, and is counted. Where none can leave, it is the
     /// event at hand.
     fn hold(
         &self,
         run: &Run,
         and_state: &mut AndState,
-        event: &SharedEvent,
-        options: Vec<(usize, usize)>,
+        at_hand: WaitingEvent,
         limits: KleeneLimits,
-        place: u64,
     ) -> AndOffer {
         // Under strict contiguity each event that waits needs an operand.
         if self.strict && and_state.waiting.len() >= self.config.branches.len() {
@@ -2767,13 +2825,9 @@ impl Operands<'_> {
             }
         }
         if run.stack.is_empty() && and_state.waiting.is_empty() {
-            and_state.anchor = Some(Arc::clone(event));
+            and_state.anchor = Some(Arc::clone(&at_hand.event));
         }
-        and_state.waiting.push(WaitingEvent {
-            event: Arc::clone(event),
-            options,
-            place,
-        });
+        and_state.waiting.push(at_hand);
         AndOffer::Held
     }
 
@@ -2835,10 +2889,14 @@ impl Operands<'_> {
                         && self.leaves_room(run, and_state, (idx, at), &waiting.event)
                         && admit_event_time(run, and_state.anchor.as_ref(), &waiting.event)
                     {
-                        let place = waiting.place;
+                        let (place, had) = (waiting.place, waiting.had_taken.clone());
                         let event = and_state.leaves(i, true);
                         let its_own = Arrival { place, ..*arrival };
                         complete_and_branch(run, and_state, idx, option, &event, &its_own);
+                        let (nfa, had) = (self.nfa, had.as_ref());
+                        if !end_closure_at(nfa, self.id, run, and_state, &event, had) {
+                            return true;
+                        }
                         // New captures: every waiting event is judged again.
                         continue 'again;
                     }

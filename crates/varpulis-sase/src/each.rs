@@ -34,6 +34,7 @@ use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
+use super::open_closure::open_closure;
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::Run;
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
@@ -523,8 +524,15 @@ impl Waited {
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
     /// the closure is over, or lists no more than the `most` it has.
-    pub(crate) fn is_over(&self, run: &Run, most: u32) -> bool {
-        !self.one_waits(run) && (!self.is_open(run) || self.listed(run) >= most)
+    pub(crate) fn is_over(&self, nfa: &Nfa, run: &Run, most: u32) -> bool {
+        !self.one_waits(run) && (!self.takes_more(nfa, run) || self.listed(run) >= most)
+    }
+
+    /// Whether events to come can wait in `run`: it is in the closure, or can go back there
+    /// from the `and` after it, which only holds events ([`open_closure`]). A run in an
+    /// alternative of an `or` cannot: the run before the `or` stands for those events.
+    pub(crate) fn takes_more(&self, nfa: &Nfa, run: &Run) -> bool {
+        self.is_open(run) || (run.or_families.is_empty() && open_closure(nfa, run).is_some())
     }
 
     /// The events at `places` wait no more.

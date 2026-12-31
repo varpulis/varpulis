@@ -11,8 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
-    AndState, Fingerprint, KleeneCapture, OrFamily, ReadAhead, Run, SaseEngine, StackEntry,
-    StepClocks, Timestamp, WaitingEvent,
+    AndState, Fingerprint, HadTaken, KleeneCapture, OrFamily, ReadAhead, Run, SaseEngine,
+    StackEntry, StepClocks, Timestamp, WaitingEvent,
 };
 
 use crate::event::SharedEvent;
@@ -145,6 +145,12 @@ impl RunCheckpointExt for Run {
         let captured = captured.collect();
 
         let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
+        let had_taken = self.had_taken();
+        let had_taken = had_taken.map(|had| persistence::HadTakenCheckpoint {
+            count: had.count,
+            past: had.past.as_ref().map(&mut held),
+        });
+        let and_had_taken: Vec<_> = had_taken.collect();
 
         persistence::RunCheckpoint {
             current_state: self.current_state,
@@ -194,7 +200,8 @@ impl RunCheckpointExt for Run {
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
-            in_a_trend: persistence::TrendCheckpoint::of(self),
+            in_a_trend: persistence::TrendCheckpoint::of(self, !and_had_taken.is_empty()),
+            and_had_taken,
         }
     }
 
@@ -344,6 +351,11 @@ fn restore_and_state(
             options: waits_for(at),
             // `SaseEngine::restore_read_ahead` says it, once every run is back.
             place: 0,
+            // Or `SaseEngine::resume_after_restore`, where the run does not.
+            had_taken: rc.and_had_taken.get(at).map(|had| HadTaken {
+                count: had.count,
+                past: had.past.as_ref().map(|event| event.of(events)),
+            }),
         })
         .collect();
     if rc.and_anchored {
