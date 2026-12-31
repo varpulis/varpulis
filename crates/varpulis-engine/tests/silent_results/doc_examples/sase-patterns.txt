@@ -821,6 +821,366 @@ events:
 => S { session: 2, file: 4 }
 end
 
+example: stream Jump = Reading as before
+says: The Very Next Event: "Readings of 20, 25 and 50 give one alert, from 25 to 50."
+events:
+@0s Reading { sensor: "s", celsius: 20.0 }
+@60s Reading { sensor: "s", celsius: 25.0 }
+@120s Reading { sensor: "s", celsius: 50.0 }
+=> Jump { sensor: "s", from: 25.0, to: 50.0 }
+end
+
+statement: Jump without strict
+program:
+stream Jump = Reading as before
+    -> Reading where celsius > before.celsius + 20.0 as after
+    .partition_by(sensor)
+    .within(10m)
+    .emit(sensor: before.sensor, from: before.celsius, to: after.celsius)
+says: The Very Next Event: "Without the word they give a second one, from 20 to 50".
+events:
+@0s Reading { sensor: "s", celsius: 20.0 }
+@60s Reading { sensor: "s", celsius: 25.0 }
+@120s Reading { sensor: "s", celsius: 50.0 }
+expect:
+Jump { sensor: "s", from: 25.0, to: 50.0 }
+Jump { sensor: "s", from: 20.0, to: 50.0 }
+
+statement: A -> strict B -> C
+program:
+pattern P = A as a -> strict B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "(A1, B1, C1): the event right after A1 is a B".
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s C { id: 3 }
+=> S { a: 1, b: 1, c: 3 }
+end
+
+statement: A -> B -> strict C
+program:
+pattern P = A as a -> B as b -> strict C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: Every Event That Follows: "nothing: the event right after B1 is not a C".
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s C { id: 3 }
+expect: nothing
+
+statement: NOT X before strict
+program:
+pattern P = A as a -> NOT X -> strict B as b -> D as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "in `A -> NOT X -> strict B`, neither an X nor
+  anything else that the pattern names comes between."
+events:
+@0s A { id: 1 }
+@1s X { id: 1 }
+@2s B { id: 2 }
+@3s D { id: 3 }
+@4s A { id: 4 }
+@5s D { id: 5 }
+@6s B { id: 6 }
+@7s D { id: 7 }
+@8s A { id: 8 }
+@9s Y { id: 1 }
+@10s B { id: 9 }
+@11s D { id: 9 }
+expect:
+S { a: 8, b: 9, c: 9 }
+
+statement: strict, a condition on another key
+program:
+pattern P = A as a -> strict B where user == a.user as b
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "`A as a -> strict B where user == a.user`
+  ends at a B of another user."
+events:
+@0s A { id: 1, user: "u" }
+@1s B { id: 2, user: "v" }
+@2s B { id: 3, user: "u" }
+expect: nothing
+
+statement: strict, partitioned by the user
+program:
+pattern P = A as a -> strict B where user == a.user as b
+    within 1m
+
+stream S = P
+    .partition_by(user)
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "Write `.partition_by(user)`." An event of another key passes unseen.
+events:
+@0s A { id: 1, user: "u" }
+@1s B { id: 2, user: "v" }
+@2s B { id: 3, user: "u" }
+=> S { a: 1, b: 3 }
+end
+
+statement: an event of another type passes strict
+program:
+pattern P = A as a -> strict B as b
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "An event of another type, or of another key, passes
+  unseen."
+events:
+@0s A { id: 1 }
+@1s X { id: 1 }
+@2s B { id: 2 }
+expect:
+S { a: 1, b: 2 }
+
+statement: the event that ends a run opens its own
+program:
+pattern P = A as a -> strict B as b
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "with `A -> strict B` and A1, A2, B1, the match
+  is (A2, B1)."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 3 }
+=> S { a: 2, b: 3 }
+end
+
+statement: the steps without the word
+program:
+pattern P = A as a -> strict B as b -> C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "The others take the next event that fits them."
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s A { id: 9 }
+@3s B { id: 2 }
+@4s C { id: 3 }
+expect:
+S { a: 1, b: 1, c: 3 }
+S { a: 9, b: 2, c: 3 }
+
+statement: strict after an and
+program:
+pattern P = (A as a and B as b) -> strict C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "After an `and`, it is the event right after the one that completes it."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 1 }
+@3s C { id: 1 }
+expect:
+S { a: 1, b: 1, c: 1 }
+S { a: 2, b: 1, c: 1 }
+
+statement: .strict() on the operands of an and
+program:
+pattern P = (A as a and B as b) -> C as c
+    within 1m
+
+stream S = P
+    .strict()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "`.strict()` says it of every step, of the events that a closure
+  takes and of the operands of an `and` too."
+events:
+@0s A { id: 1 }
+@1s A { id: 2 }
+@2s B { id: 1 }
+@3s C { id: 1 }
+expect:
+S { a: 2, b: 1, c: 1 }
+
+statement: strict after a closure
+program:
+pattern P = A as a -> all B as b -> strict C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "After a closure, the one right after the last event that the
+  closure took".
+events:
+@0s A { id: 1 }
+@1s C { id: 1 }
+@2s B { id: 1 }
+@3s C { id: 2 }
+expect:
+S { a: 1, b: 1, c: 2 }
+
+statement: .strict() on a closure
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .strict()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "`.strict()` says it of every step, of the events that a closure
+  takes".
+events:
+@0s A { id: 1 }
+@1s C { id: 1 }
+@2s B { id: 1 }
+@3s C { id: 2 }
+expect: nothing
+
+statement: an event that neither the closure nor strict takes
+program:
+pattern P = A as a -> all B where id < 5 as b -> strict C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "an event that neither
+  takes ends the run."
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s B { id: 9 }
+@3s C { id: 3 }
+expect: nothing
+
+statement: strict after each
+program:
+pattern P = A as a -> each B as b -> strict C as c
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id, c: c.id)
+says: The Very Next Event: "After `each B`, the word binds each copy, and not the run that stays."
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s C { id: 1 }
+@4s B { id: 3 }
+@5s C { id: 2 }
+expect:
+S { a: 1, b: 2, c: 1 }
+S { a: 1, b: 3, c: 2 }
+
+statement: strict in an alternative of an or
+program:
+pattern P = A as a -> ((B as b -> strict C as c) or D as d) -> E as e
+    within 1m
+
+stream S = P
+    .emit(a: a.id, c: c.id, e: e.id)
+says: The Very Next Event: "In an alternative of an `or`, it stands past the first step."
+events:
+@0s A { id: 1 }
+@1s B { id: 1 }
+@2s C { id: 1 }
+@3s E { id: 1 }
+@4s A { id: 2 }
+@5s B { id: 2 }
+@6s B { id: 3 }
+@7s C { id: 3 }
+@8s E { id: 3 }
+expect:
+S { a: 1, c: 1, e: 1 }
+
+statement: strict and an event stamped before the last taken
+program:
+pattern P = A as a -> strict B as b
+    within 1m
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "An event stamped before the last one that the run took,
+  or past its `within`, is hidden from the run and does not end it."
+events:
+@5s A { id: 1 }
+@3s A { id: 2 }
+@6s B { id: 3 }
+expect:
+S { a: 1, b: 3 }
+S { a: 2, b: 3 }
+
+statement: strict and an event stamped past the within
+program:
+pattern P = A as a -> strict B as b
+    within 12500ms
+
+stream S = P
+    .emit(a: a.id, b: b.id)
+says: The Very Next Event: "or past its `within`, is hidden from the run and does not end it."
+events:
+@1s A { id: 1 }
+@20s A { id: 2 }
+@5s B { id: 3 }
+expect:
+S { a: 1, b: 3 }
+losses: sequence_steps_out_of_order 1
+
+statement: .strict() and an event stamped past the within
+program:
+pattern P = A as a -> B as b
+    within 12500ms
+
+stream S = P
+    .strict()
+    .emit(a: a.id, b: b.id)
+says: `.strict()`: "An event stamped past the run's `within` breaks nothing either".
+events:
+@1s A { id: 1 }
+@20s A { id: 2 }
+@5s B { id: 3 }
+expect:
+S { a: 1, b: 3 }
+losses: sequence_steps_out_of_order 1
+
+statement: a second match of an event under .latest()
+program:
+pattern P = A as a -> strict X as x -> (B as b and C as c)
+    within 1m
+
+stream S = P
+    .latest()
+    .emit(a: a.id, b: b.id, c: c.id)
+says: `.latest()`: "an operand that is read behind the event which completed a match
+  can give that event a second one."
+events:
+@1s A { id: 1 }
+@2s X { id: 1 }
+@5s A { id: 2 }
+@6s X { id: 2 }
+@3s B { id: 1 }
+@10s C { id: 1 }
+=> S { a: 1, b: 1, c: 1 }
+@7s B { id: 2 }
+=> S { a: 2, b: 2, c: 1 }
+end
+losses: sequence_steps_out_of_order 1
+
 statement: each copy gives its match when what follows has come
 program:
 pattern P = A as a -> each B as b -> C as c

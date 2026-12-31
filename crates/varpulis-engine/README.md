@@ -86,8 +86,8 @@ also tries a rule from a script, in any language.
   match of a pattern that has other steps, an event of a window of another
   length, of a join by another key or of a stream that is not there, is refused.
   The error names the stream, and says of a window or of a join what it was and
-  what it is. What can change between the two: a condition, a `.not()`, an
-  `.emit()`, an aggregate, a constant, the selection mode of a pattern
+  what it is. What can change between the two: a condition, `strict` before a
+  step, a `.not()`, an `.emit()`, an aggregate, a constant, the selection mode of a pattern
   (`.strict()`, `.stnm()`, `.stam()`) or its emission mode (`.each()`,
   `.longest()`, `.subsets()`), `.latest()`, a `.within()`, the period of a timer, the
   `.watermark()` or the `.allowed_lateness()` of a pattern or of a window, a
@@ -266,8 +266,9 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
-`try`/`catch`. A sequence is `A -> B`, which goes on with the first B, and
-`A -> each B` goes on with every B. An absence is `A -> NOT B`, with
+`try`/`catch`. A sequence is `A -> B`, which goes on with the first B;
+`A -> each B` goes on with every B, and `A -> strict B` takes a B that is the
+very next event, or the match is over. An absence is `A -> NOT B`, with
 `within 5s` on the line below, in a `pattern` declaration, where `A and B`
 (both, in either order) and `A or B` (either) combine steps too.
 

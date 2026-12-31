@@ -297,7 +297,7 @@ stream Strict = AdjacentAB.strict().emit(...)
 
 If events arrive `A, X, B` and `X` is of a type the pattern names but does not match the step, it breaks contiguity and the run fails. Useful for parsing log lines, network protocol parsing, DNA sequence matching.
 
-An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds.
+An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds. An event stamped past the run's `within` breaks nothing either: it is hidden from the run too.
 
 In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does. A closure that ends the pattern under `.longest()` or `.subsets()` gives its matches at the `within` once the clock of every type of the pattern has passed it, since an event of any of them ends the closure.
 
@@ -456,9 +456,9 @@ Three logons on a host and a service give one alert, with the user of the third;
 
 It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B. A step that reads the event of the closure, as `C where j == b.j` does, leaves the others to a run of their own: an event that completes both runs gives the matches of the one that was opened last. Of the copies that [`each`](#every-event-that-follows-each) makes of one run, the last one made gives.
 
-The event that completes a match is the latest of its events, whichever was read last: in `A and B`, an A that comes behind a B gives the match that this B completes. A start whose time cannot be read gives way to the others.
+The event that completes a match is the latest of its events, whichever was read last: in `A and B`, an A that comes behind a B gives the match that this B completes. Where an `and` ends a pattern that does not [keep what it reads](#timeout-handling), an operand that is read behind the event which completed a match can give that event a second one. A start whose time cannot be read gives way to the others.
 
-Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, without [`each`](#every-event-that-follows-each), or are an `and` of such steps, and that [keeps what it reads](#timeout-handling), the events that end a match are the same however late each source is, each once; which A the match shows can differ.
+Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, without [`each`](#every-event-that-follows-each) or [`strict`](#the-very-next-event-strict), or are an `and` of such steps, and that [keeps what it reads](#timeout-handling), the events that end a match are the same however late each source is, each once; which A the match shows can differ.
 
 A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags: the runs that wait for it past their end keep their place, and new ones are not opened (`runs_dropped`).
 
@@ -617,7 +617,7 @@ time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
 An input event is read as it comes. Where the source of an earlier step lags, a
-sequence whose steps each take one event, without `each`, or are an `and` of such
+sequence whose steps each take one event, without `each` or `strict`, or are an `and` of such
 steps, finds the steps that arrived before the run that needs them, and the events
 that an absence at
 its end forbids ([Timeout Handling](#timeout-handling)). Under
@@ -709,6 +709,8 @@ stream Exfiltration = SentOut
 | `A -> each B -> C` | (A1, B1, C1) and (A1, B2, C1): every B that follows |
 | `A -> all B -> C` | one match for each B, which holds [the closure](#kleene-plus-all) up to it, or under `.longest()` one with the two Bs |
 | `A -> B -> C` under `.strict()` | nothing: B2 comes between B1 and C1 |
+| `A -> strict B -> C` | (A1, B1, C1): the event [right after](#the-very-next-event-strict) A1 is a B |
+| `A -> B -> strict C` | nothing: the event right after B1 is not a C |
 
 - **A copy goes on, the run stays.** An event that the step takes is taken by a copy of the
   run. The copy holds that event with those that the run had taken, and waits for the step
@@ -753,6 +755,52 @@ an absence, a closure or a trend, in `.not()`, and under `.strict()` and `.stnm(
 step takes one event. It stands before one event, and once: `A -> each (B -> C)` is written
 `A -> each B -> C`, and `A -> each (B or C)` is two patterns, `A -> each B` and `A -> each C`.
 An event type called `each` is still one.
+
+### The Very Next Event (`strict`)
+
+`->` waits for the next event that fits the step, and passes over the others. `strict` before
+the step does not: the event that comes right after the one just taken fits the step, or the
+match is over.
+
+```vpl
+# A sensor whose next reading is more than 20 degrees above the one before it
+stream Jump = Reading as before
+    -> strict Reading where celsius > before.celsius + 20.0 as after
+    .partition_by(sensor)
+    .within(10m)
+    .emit(sensor: before.sensor, from: before.celsius, to: after.celsius)
+```
+
+Readings of 20, 25 and 50 give one alert, from 25 to 50. Without the word they give a second
+one, from 20 to 50, which two readings that follow each other never made. The
+[table of `each`](#every-event-that-follows-each) sets the word beside the other ways to write
+three steps.
+
+- **What comes next is counted among the events that the pattern reads**: the types that it
+  names, in the run's own key. An event of another type, or of another key, passes unseen. To
+  have one end the match, name it in an absence: in `A -> NOT X -> strict B`, neither an X nor
+  anything else that the pattern names comes between.
+- **A key keeps matches apart, a condition does not.** `A as a -> strict B where user == a.user`
+  ends at a B of another user. Write `.partition_by(user)`.
+- **An event that ends a run can open its own**: with `A -> strict B` and A1, A2, B1, the match
+  is (A2, B1).
+- **It is said of one step.** The others take the next event that fits them.
+  [`.strict()`](#strict-strict-contiguity) says it of every step, of the events that a closure
+  takes and of the operands of an `and` too.
+- **After an `and`**, it is the event right after the one that completes it. **After a
+  closure**, the one right after the last event that the closure took: an event that neither
+  takes ends the run. **After `each B`**, the word binds each copy, and not the run that stays.
+- **In an alternative of an `or`**, it stands past the first step.
+- **The order is that of arrival**, as under `.strict()`: the pattern holds nothing for a source
+  that lags. An event stamped before the last one that the run took, or past its `within`, is
+  hidden from the run and does not end it. Write the word for events of one log, or of logs
+  that keep the same pace.
+
+It is refused (E095, or by the parser) on the first event of a pattern, on the first step of an
+alternative, on an operand of an `and`, on an absence, a closure or a trend, in `.not()` and
+`sequence(…)`, beside `each`, and under `.strict()`, which says it already. It stands before one
+event, and once: `A -> strict (B or C)` is written as two patterns, `A -> NOT C -> strict B` and
+`A -> NOT B -> strict C`. An event type called `strict` is still one.
 
 ### Kleene Plus (`all`)
 
@@ -1402,8 +1450,8 @@ it if its deadline has passed.
   place.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
   type of the first or where an `and` starts the pattern, nor in a pattern with a
-  `.not()`, an absence that a step follows, a step after `each`, an `or` of steps or a
-  closure. Nor where
+  `.not()`, an absence that a step follows, a step after `each` or `strict`, an `or` of
+  steps or a closure. Nor where
   the type that comes first decides what an operand of an `and` takes: one that takes
   either of two types, `(B as b or C as c)`; two operands for one type, the first of
   which reads a sibling that the second does not wait for and does not wait for the
