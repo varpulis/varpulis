@@ -2708,7 +2708,7 @@ pattern P = A as a -> all strict B where id > 0 as b -> C as c
 stream S = P
     .longest()
     .emit(n: count(b))
-says: In a closure: "`A -> all strict B -> C` gives its match at a C right after the Bs, and at a later C too."
+says: In a closure: "`A -> all strict B -> C` gives its match at the next C, right after the Bs or later."
 events:
 @0s A { }
 @1s B { id: 1 }
@@ -2717,6 +2717,7 @@ events:
 @4s B { id: 3 }
 @5s C { }
 => S { n: 2 }
+@6s C { }
 end
 
 statement: all strict before a step, a C right after the Bs
@@ -2727,7 +2728,7 @@ pattern P = A as a -> all strict B where id > 0 as b -> C as c
 stream S = P
     .longest()
     .emit(n: count(b))
-says: In a closure: "`A -> all strict B -> C` gives its match at a C right after the Bs"
+says: In a closure: "`A -> all strict B -> C` gives its match at the next C, right after the Bs or later."
 events:
 @0s A { }
 @1s B { id: 1 }

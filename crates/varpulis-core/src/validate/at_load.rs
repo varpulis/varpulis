@@ -601,7 +601,8 @@ pub(super) fn check_latest(
                 closure.written(),
                 closure.event_type,
             ),
-            "write `.stnm()` in its place: one match holds them all, and `.longest()` gives it once",
+            "write `.stnm()` in its place: an event that a match holds begins no other, and \
+             `.longest()` gives each match once",
         ),
         (None, None) => return,
     };

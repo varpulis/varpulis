@@ -4223,6 +4223,16 @@ fn a_strict_closure_is_named_as_it_is_written() {
         };
         assert!(message.contains(says), "{message}\n{vpl}");
     }
+    // Under `.stnm()`, a run whose closure has ended leaves the next event to open one of its own.
+    let vpl = "stream S = all strict A as a -> B as b\n    .within(1m)\n    .latest()\n    \
+               .emit(x: b.x)\n";
+    let result = validate(vpl, &parse(vpl).unwrap());
+    let e094 = result.diagnostics.iter().find(|d| d.code == Some("E094"));
+    let hint = e094.and_then(|d| d.hint.as_deref()).unwrap_or_default();
+    assert!(
+        hint.contains("an event that a match holds begins no other"),
+        "{hint}"
+    );
     // The hint writes the pattern of the closure alone, with its word.
     let vpl = "stream S = all strict A as a\n    .emit(n: count(a))\n";
     let result = validate(vpl, &parse(vpl).unwrap());

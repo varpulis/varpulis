@@ -465,7 +465,7 @@ A flood of logons on one host opens a run for each, and a pattern holds 10,000 o
 It is refused (E094) where it cannot keep the match that is meant:
 
 - on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: time can complete the matches, each at its own deadline, where there is nothing to choose from;
-- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, which keeps one run for them all: each A begins a match, with those that follow it, and the last to begin has the last A alone;
+- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, where an A that a match holds begins no other: each A begins a match, with those that follow it, and the last to begin has the last A alone;
 - beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`, a `.window()` or a `.process()`: it would judge the match that began last alone. Write it in a stream that reads this one.
 
 ### Combining Modes
@@ -833,7 +833,7 @@ before `Reading` gives these `readings`:
 - **After `all strict`, an event can end the closure without ending the match.** Once a B is
   taken, the first event that the closure does not take ends it: the run keeps its Bs, takes no
   more, and waits for what the pattern asks next. That event is offered to the next step first:
-  `A -> all strict B -> C` gives its match at a C right after the Bs, and at a later C too.
+  `A -> all strict B -> C` gives its match at the next C, right after the Bs or later.
 - **At the end of a pattern**, `all strict B` gives a match at each B under `.each()`, the
   default, as without the word. Under `.longest()` and `.subsets()` the closure gives its match
   as soon as an event ends it, and otherwise when the `within` passes.
@@ -1541,9 +1541,10 @@ the same events in time order:
 - An `and` that starts the pattern, where nothing stays, takes the first partner
   read, though it may be stamped before the run's own first event, and has no room
   for the next one.
-- Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
-  An event of the closure that lags behind others of its own type, read once the
-  run it belongs to is over, opens the next one, sooner than in time order.
+- Under `.stnm()`, a pattern that starts with a closure holds one run at a time,
+  and beside it, with `all strict`, those whose closure has ended. An event of the
+  closure that lags behind others of its own type, read once the run it belongs to
+  takes no more, opens the next one, sooner than in time order.
 
 Two runs are matches when their `within` passes:
 
