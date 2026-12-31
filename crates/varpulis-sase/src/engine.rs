@@ -34,6 +34,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
+use super::open_closure::resume_beside_the_closure;
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
@@ -1962,6 +1963,10 @@ impl SaseEngine {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
         let mut tied = self.tied.clone();
         tied.fields.extend(self.partition_by.clone());
+        let key = Tied {
+            fields: self.partition_by.iter().cloned().collect(),
+            ..Tied::default()
+        };
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
         self.nfa.let_each_wait(
@@ -1971,6 +1976,7 @@ impl SaseEngine {
             expressions,
             &mut self.global_negations,
         );
+        (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -3452,6 +3458,7 @@ impl SaseEngine {
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
             }
+            resume_beside_the_closure(&self.nfa, run);
         }
     }
 
@@ -3660,6 +3667,7 @@ impl SaseEngine {
             self.nfa.wait_for_the_next(|_, _| true);
             let trend_of = |at| self.trends.site(at).map(|site| site.trend);
             self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
+            self.let_each_wait();
         }
         self
     }
@@ -5478,7 +5486,7 @@ impl SaseEngine {
         // Emit in run creation order, as `process_runs_shared` does.
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 
@@ -6279,7 +6287,7 @@ impl SaseEngine {
         // matches keep their order (stable sort).
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 

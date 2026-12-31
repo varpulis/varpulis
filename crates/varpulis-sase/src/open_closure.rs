@@ -1,0 +1,277 @@
+//! A closure that goes on beside the `and` after it.
+//!
+//! In `all B -> (E as e and D where v == e.v)`, a D that comes before an E waits for it: no
+//! operand has taken it, so the `and` has not begun and the closure is not over. The run is at
+//! the `and` from the first event that waits there, and the closure takes its events there too,
+//! for as long as the `and` only holds events ([`open_closure`]). The `and` makes of each event
+//! what it would without the closure: one that fits an operand to come waits there as well.
+//!
+//! The closure holds the events that came before the first of those that the operands have.
+//! One that waited came before some of the closure's: each time an operand takes an event, the
+//! closure ends there ([`end_closure_at`]).
+
+use varpulis_core::validate::match_conditions::Tied;
+use varpulis_core::Event;
+
+use super::and_op::AndState;
+use super::nfa::{Nfa, State, StateType};
+use super::run::Run;
+use super::run_index::reads_only;
+use super::types::{GlobalNegation, Predicate, SharedEvent};
+
+/// What a closure had taken as an event was read.
+#[derive(Debug, Clone)]
+pub struct HadTaken {
+    /// How many events, those past its list among them.
+    pub count: u32,
+    /// The last of them, where it is past the list, which does not hold it.
+    pub past: Option<SharedEvent>,
+}
+
+impl Nfa {
+    /// Say which closure goes on while the `and` right after it only holds events
+    /// ([`State::closure`]). Only an `and` with an operand that reads a sibling holds any.
+    ///
+    /// A trend does not, nor a closure that the first event it does not take ends: an event
+    /// that waits ends them. Nor does a closure whose events can each have another answer to
+    /// what is asked of them before the `and` is over, by an operand, by an absence between the
+    /// two or by a `.not()`: which of them it holds is known once the `and` has begun. `tied`
+    /// are the fields that have one value in the events of the pattern's last closure, and
+    /// `key` those that do in the events of any.
+    pub(crate) fn leave_closures_open(
+        &mut self,
+        key: &Tied,
+        tied: &Tied,
+        clauses: &[GlobalNegation],
+    ) {
+        for state in &mut self.states {
+            state.closure = None;
+        }
+        let is_closure = |state: &State| state.state_type == StateType::Kleene && state.self_loop;
+        let last = self.states.iter().rposition(is_closure);
+        for at in 0..self.states.len() {
+            let closure = &self.states[at];
+            let ends_at_once = closure.is_greedy || closure.unbroken || closure.strict;
+            let Some(alias) = closure.alias.as_deref() else {
+                continue;
+            };
+            if !is_closure(closure) || ends_at_once {
+                continue;
+            }
+            let tied = if Some(at) == last { tied } else { key };
+            let asks_each =
+                |read: Option<&Predicate>| read.is_some_and(|read| !reads_only(read, alias, tied));
+            if clauses
+                .iter()
+                .any(|clause| asks_each(clause.predicate.as_ref()))
+            {
+                continue;
+            }
+            let goes_on = |step: &usize| {
+                let and = self.states[*step].and_config.as_ref();
+                let options = || and.into_iter().flat_map(|and| and.options());
+                // The states come in the order of the pattern.
+                let absences = self.states[at..*step].iter();
+                let mut absences = absences.filter_map(|state| state.negation_info.as_ref());
+                options().any(|(_, option)| !option.sibling_refs.is_empty())
+                    && !options().any(|(_, option)| asks_each(option.predicate.as_ref()))
+                    && !absences.any(|absence| asks_each(absence.predicate.as_ref()))
+            };
+            let steps = self.steps_after(at).into_iter();
+            for and in steps.filter(goes_on).collect::<Vec<_>>() {
+                self.states[and].closure = Some(at);
+            }
+        }
+    }
+}
+
+/// The closure that goes on in `run`, at an `and` that only holds events.
+pub(crate) fn open_closure<'n>(nfa: &'n Nfa, run: &Run) -> Option<&'n State> {
+    let closure = &nfa.states[nfa.states[run.current_state].closure?];
+    let and = run.and_state.as_deref()?;
+    if !and.only_holds() || and.closure_is_over {
+        return None;
+    }
+    // A run back from a snapshot of another program may not have gone through it.
+    let taken = run.kleene_capture.as_deref()?;
+    taken.lists(closure.alias.as_deref()?).then_some(closure)
+}
+
+/// Say of `run`, back from a snapshot, what the closure that goes on beside its `and` had taken
+/// as each event that waits was read, where the snapshot does not: all that it has.
+pub(crate) fn resume_beside_the_closure(nfa: &Nfa, run: &mut Run) {
+    let Some(had) = open_closure(nfa, run).and_then(|closure| had_taken(closure, run)) else {
+        return;
+    };
+    let waiting = run.and_state.iter_mut().flat_map(|and| &mut and.waiting);
+    for waiting in waiting.filter(|waiting| waiting.had_taken.is_none()) {
+        waiting.had_taken = Some(had.clone());
+    }
+}
+
+/// Whether `run` took its last event in `closure`, but for those that `in_and` operands have.
+fn is_right_before(closure: &State, run: &Run, in_and: usize) -> bool {
+    let last = run.stack.iter().rev().nth(in_and);
+    let taken = run.kleene_capture.as_deref();
+    last.zip(taken).is_some_and(|(last, taken)| {
+        last.alias == closure.alias
+            && (taken.place_of(closure.alias.as_deref(), &last.event)).is_some()
+    })
+}
+
+/// Whether `event` is stamped before the last event that `run` took, in the order that its
+/// closure takes them ([`Run::hides`]).
+pub(crate) fn comes_too_late(run: &Run, event: &Event) -> bool {
+    in_time(run, event) && (run.latest_event_time).is_some_and(|last| event.timestamp < last)
+}
+
+/// Whether the time of `event` says when it came: under event time, where it was read.
+fn in_time(run: &Run, event: &Event) -> bool {
+    run.event_time_started_at.is_some() && !event.time_unreadable()
+}
+
+/// What `closure` has taken in `run`, as an event comes that the `and` after it holds.
+pub(crate) fn had_taken(closure: &State, run: &Run) -> Option<HadTaken> {
+    let alias = closure.alias.as_deref()?;
+    let taken = run.kleene_capture.as_deref()?;
+    let past = taken.past(alias);
+    Some(HadTaken {
+        count: taken.len_of(alias) + past,
+        past: run.captured.get(alias).filter(|_| past > 0).cloned(),
+    })
+}
+
+impl Run {
+    /// What the closure right before its `and` had taken as each event that waits there was
+    /// read, for the first of them, those that others of the closure came after: it had taken
+    /// all that it has as the rest were.
+    #[doc(hidden)]
+    pub fn had_taken(&self) -> impl Iterator<Item = &HadTaken> {
+        let and = self.and_state.as_deref();
+        let before = and.and_then(|and| self.stack.iter().rev().nth(and.how_many_matched()));
+        let alias = before.and_then(|entry| entry.alias.as_deref());
+        let taken = self.kleene_capture.as_deref().zip(alias);
+        let all = taken.map_or(0, |(taken, alias)| taken.len_of(alias) + taken.past(alias));
+        let waiting = and.into_iter().flat_map(|and| &and.waiting);
+        let had = waiting.map_while(|waiting| waiting.had_taken.as_ref());
+        had.take_while(move |had| had.count < all)
+    }
+}
+
+/// An operand of the `and` after `closure` has taken `event`, which ends the stack: the closure
+/// holds what came before it. `had`: what the closure had taken as the event was read, where it
+/// waited.
+#[inline(never)]
+pub(crate) fn end_closure_at(
+    closure: &State,
+    run: &mut Run,
+    and_state: &AndState,
+    event: &SharedEvent,
+    had: Option<&HadTaken>,
+) {
+    let in_and = and_state.how_many_matched();
+    let alias = closure.alias.as_deref().unwrap_or_default();
+    if !is_right_before(closure, run, in_and) {
+        return;
+    }
+    // An operand can take the alias of the closure again.
+    let of_the_and = &run.stack[run.stack.len() - in_and..];
+    let is_named = of_the_and.iter().all(|entry| entry.alias != closure.alias);
+    let end = End {
+        event,
+        by_time: in_time(run, event),
+        had,
+    };
+    let Some(taken) = run.kleene_capture.as_deref_mut() else {
+        return;
+    };
+    let last = run.captured.get(alias).filter(|_| is_named);
+    let left = end.leaves(taken.listed(alias), taken.past(alias), last, and_state);
+    let Some(leaves) = left else {
+        return;
+    };
+    taken.leave_out(alias, leaves.listed, leaves.still_past);
+    let last = leaves.last.or_else(|| taken.last_waiting(alias).cloned());
+    let named = run.captured.get_mut(alias).filter(|_| is_named);
+    if let Some((named, last)) = named.zip(last) {
+        *named = last;
+    }
+    let before = run.stack.len() - in_and;
+    run.stack.drain(before - leaves.listed..before);
+    run.read_its_latest_time();
+}
+
+/// Where a closure ends: at `event`, which an operand of the `and` after it takes.
+struct End<'a> {
+    event: &'a SharedEvent,
+    /// Whether the time of the event says when it came.
+    by_time: bool,
+    /// What the closure had taken as the event was read, where it waited.
+    had: Option<&'a HadTaken>,
+}
+
+/// What leaves a closure that has ended.
+struct Leaves {
+    /// How many of the events that it lists, the last ones.
+    listed: usize,
+    /// How many it still has past its list.
+    still_past: u32,
+    /// The last of these, where it is known.
+    last: Option<SharedEvent>,
+}
+
+impl End<'_> {
+    /// Whether it comes after `its`, the event that the closure took at `place`: by their times,
+    /// and at one time as they were read.
+    fn comes_after(&self, place: u32, its: &Event) -> bool {
+        if self.by_time && !its.time_unreadable() && its.timestamp != self.event.timestamp {
+            its.timestamp < self.event.timestamp
+        } else {
+            self.had.is_none_or(|had| place < had.count)
+        }
+    }
+
+    /// What leaves a closure that lists `listed` and took `past` events more, `last` being the
+    /// last of them. `None` when nothing does.
+    ///
+    /// Of the events past the list, that one alone is known, and those that were the last as an
+    /// event that waits was read. Where it leaves, those stay that the closure had taken as the
+    /// event was read. One that did not wait comes late, behind the last: the others stay.
+    fn leaves(
+        &self,
+        listed: &[SharedEvent],
+        past: u32,
+        last: Option<&SharedEvent>,
+        and_state: &AndState,
+    ) -> Option<Leaves> {
+        let count = listed.len() as u32;
+        let from_the_last = (0..count).zip(listed).rev();
+        let after = from_the_last.take_while(|(place, its)| !self.comes_after(*place, its));
+        let after = after.count();
+        if after > 0 {
+            return Some(Leaves {
+                listed: after,
+                still_past: 0,
+                last: None,
+            });
+        }
+        if past == 0 || last.is_none_or(|last| self.comes_after(count + past - 1, last)) {
+            return None;
+        }
+        let waiting = and_state.waiting.iter();
+        let known = waiting.filter_map(|its| its.had_taken.as_ref());
+        let known = known.chain(self.had).filter(|had| {
+            let last = had.past.as_ref();
+            last.is_some_and(|last| self.comes_after(had.count - 1, last))
+        });
+        let known = known.max_by_key(|had| had.count);
+        let most = past - 1;
+        Some(Leaves {
+            listed: 0,
+            still_past: self
+                .had
+                .map_or(most, |had| most.min(had.count.saturating_sub(count))),
+            last: known.and_then(|had| had.past.clone()),
+        })
+    }
+}

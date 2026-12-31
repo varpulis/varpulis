@@ -1258,6 +1258,55 @@ stream S = P
         assert!(refused.contains(RUN), "{number}: {refused}");
     }
 
+    // Of the events that wait in the `and` after a closure, how many of its events it had
+    // taken as each was read: not all of them, in order, and the last of them where it is past
+    // its list.
+    let closure = "pattern P = A as a -> all B as b -> (E as c and D where n == c.n as d)
+            within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let input = [
+        ("A", 0, 0),
+        ("B", 1, 1),
+        ("D", 2, 9),
+        ("B", 3, 2),
+        ("D", 4, 8),
+    ];
+    let held = taken_after(closure, &[&input[..], &[("B", 5, 3)]].concat());
+    let had = "/sase_states/S/active_runs/0/and_had_taken";
+    let counts = |of: &[u32]| of.iter().map(|count| json!({ "count": count })).collect();
+    assert_eq!(held.pointer(had), Some(&counts(&[1, 2])));
+    let types: Vec<&Value> = held["events"].as_array().unwrap().iter().collect();
+    let of_type = |ty: &str| types.iter().position(|event| event["event_type"] == ty);
+    let past = |ty: &str| json!([{ "count": 1, "past": of_type(ty).unwrap() }]);
+    for (said, fits) in [
+        (counts(&[1, 2]), true),
+        (counts(&[1]), true),
+        (counts(&[2, 2]), true),
+        (past("B"), true),
+        (past("A"), false),
+        (counts(&[0, 2]), false),
+        (counts(&[1, 3]), false),
+        (counts(&[2, 1]), false),
+        (counts(&[1, 1, 1]), false),
+    ] {
+        let mut changed = held.clone();
+        *changed.pointer_mut(had).unwrap() = said;
+        if fits {
+            restored(closure, &changed);
+        } else {
+            assert!(refusal(closure, &changed).contains(RUN), "{changed}");
+        }
+    }
+    // A closure that lists none of its events, though it counts some past its list.
+    let mut listless = held.clone();
+    let its = "/sase_states/S/active_runs/0/closures/0";
+    let its = listless.pointer_mut(its).unwrap();
+    assert_eq!(its["events"].as_array().unwrap().len(), 3);
+    its["events"] = json!([]);
+    its["truncated"] = json!(3);
+    *listless.pointer_mut(had).unwrap() = past("B");
+    assert!(refusal(closure, &listless).contains(RUN));
+
     let count =
         "stream W = A\n    .window(5, sliding: 2)\n    .aggregate(n: count())\n    .emit(n: n)\n";
     // The number of a turn is past the last one that the snapshot gave.

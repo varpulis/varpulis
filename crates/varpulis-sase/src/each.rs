@@ -597,7 +597,11 @@ impl Waited {
         let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
         let alone = |&place: &u32| {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
-            self.for_the_others(nfa, &run, &others)
+            let mut copy = self.for_the_others(nfa, &run, &others);
+            if let Some(and) = copy.and_state.as_deref_mut() {
+                and.closure_is_over = true;
+            }
+            copy
         };
         let copies: Vec<Run> = places.iter().map(alone).collect();
         self.let_go(&mut run, places);

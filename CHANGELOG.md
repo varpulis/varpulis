@@ -97,6 +97,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
+  that came before the first event that the `and` takes. A D that waits for its C ends
+  nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
+  that waits, and so does a closure of which an operand, an absence before the `and` or a
+  `.not()` reads a field that can differ from one of its events to the next. An earlier
+  version refuses a snapshot taken once a closure has gone on so, and reads the others.
+  [Where a closure ends](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#kleene-plus-all).
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
   keeps the base that it has once a forbidden event has come. A snapshot of an earlier
   version does not hold that one has: its open runs go on as though none had.
