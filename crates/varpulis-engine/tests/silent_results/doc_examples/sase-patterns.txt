@@ -1116,7 +1116,7 @@ pattern P = A as a -> strict B as b
 stream S = P
     .emit(a: a.id, b: b.id)
 says: The Very Next Event: "An event stamped before the last one that the run took,
-  or past its `within`, is hidden from the run and does not end it."
+  or past its `within`, is hidden from the run and is not the one that comes next."
 events:
 @5s A { id: 1 }
 @3s A { id: 2 }
@@ -1132,7 +1132,8 @@ pattern P = A as a -> strict B as b
 
 stream S = P
     .emit(a: a.id, b: b.id)
-says: The Very Next Event: "or past its `within`, is hidden from the run and does not end it."
+says: The Very Next Event: "or past its `within`, is hidden from the run and is not the one
+  that comes next."
 events:
 @1s A { id: 1 }
 @20s A { id: 2 }

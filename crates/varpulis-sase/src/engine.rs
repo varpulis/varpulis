@@ -3557,6 +3557,8 @@ impl SaseEngine {
         }
         if strategy == SelectionStrategy::StrictContiguous {
             self.nfa.wait_for_the_next(|_, _| true);
+            let trend_of = |at| self.trends.site(at).map(|site| site.trend);
+            self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
         }
         self
     }
@@ -5179,7 +5181,7 @@ impl SaseEngine {
             // they were created, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
             // The runs of a trend's other groups are left alone.
-            fingerprints.start_pass(nfa.strict, partition.runs.len());
+            fingerprints.start_pass(partition.runs.len());
             let mut next = 0;
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
@@ -5781,8 +5783,7 @@ impl SaseEngine {
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
         // The runs of a trend's other groups are left alone.
-        self.fingerprints
-            .start_pass(self.nfa.strict, self.runs.len());
+        self.fingerprints.start_pass(self.runs.len());
         let leaving = &mut self.leaving;
         let mut next = 0;
         while let Some(i) = self

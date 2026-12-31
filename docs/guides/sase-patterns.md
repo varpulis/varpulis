@@ -779,7 +779,9 @@ three steps.
 - **What comes next is counted among the events that the pattern reads**: the types that it
   names, in the run's own key. An event of another type, or of another key, passes unseen. To
   have one end the match, name it in an absence: in `A -> NOT X -> strict B`, neither an X nor
-  anything else that the pattern names comes between.
+  anything else that the pattern names comes between. A B that the condition refuses ends the
+  match, whether the condition is written in the step or in
+  [a stream that only filters](#steps-that-name-streams).
 - **A key keeps matches apart, a condition does not.** `A as a -> strict B where user == a.user`
   ends at a B of another user. Write `.partition_by(user)`.
 - **An event that ends a run can open its own**: with `A -> strict B` and A1, A2, B1, the match
@@ -793,8 +795,8 @@ three steps.
 - **In an alternative of an `or`**, it stands past the first step.
 - **The order is that of arrival**, as under `.strict()`: the pattern holds nothing for a source
   that lags. An event stamped before the last one that the run took, or past its `within`, is
-  hidden from the run and does not end it. Write the word for events of one log, or of logs
-  that keep the same pace.
+  hidden from the run and is not the one that comes next. Write the word for events of one log,
+  or of logs that keep the same pace.
 
 It is refused (E095, or by the parser) on the first event of a pattern, on the first step of an
 alternative, on an operand of an `and`, on an absence, a closure or a trend, in `.not()` and

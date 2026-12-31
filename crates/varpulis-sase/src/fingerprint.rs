@@ -24,8 +24,8 @@
 //!   (`SaseEngine::total_events_without_value`);
 //! - no other step the run can take reads events of the event's type
 //!   ([`Site::read_beside`]), and no absence the run watches forbids it;
-//! - the strategy is not strict contiguity, under which an event the run
-//!   does not take ends it.
+//! - the run does not wait for the very next event ([`State::strict`]), where
+//!   an event it does not take ends it.
 //!
 //! [`TrendGroup`]: crate::nfa::TrendGroup
 
@@ -118,7 +118,8 @@ struct Site {
 
 impl Fingerprints {
     /// The trends of `nfa` with keys their condition reads first, each run
-    /// at a state being at, or waiting for, the trend `trend_of` gives.
+    /// at a state being at, or waiting for, the trend `trend_of` gives. A run at
+    /// a state marked [`State::strict`] reads every event.
     pub(crate) fn of(nfa: &Nfa, trend_of: impl Fn(usize) -> Option<usize>) -> Self {
         let mut trends: Vec<Keyed> = Vec::new();
         let mut untaken = vec![Fingerprint::NO_HASH; nfa.states.len()];
@@ -128,7 +129,7 @@ impl Fingerprints {
                 continue;
             }
             let sites: Vec<Site> = (0..nfa.states.len())
-                .filter(|&at| trend_of(at) == Some(trend))
+                .filter(|&at| trend_of(at) == Some(trend) && !nfa.states[at].strict)
                 .filter_map(|at| {
                     Some(Site {
                         state: at,
@@ -136,6 +137,9 @@ impl Fingerprints {
                     })
                 })
                 .collect();
+            if sites.is_empty() {
+                continue;
+            }
             for site in &sites {
                 untaken[site.state] = Fingerprint::NOT_YET;
             }
@@ -156,11 +160,10 @@ impl Fingerprints {
     }
 
     /// Start the pass of an event over `runs` runs. It leaves none alone
-    /// when no trend has a fingerprint, a run takes the next event wherever it
-    /// waits in the pattern (`strict`, [`Nfa::strict`]), or there is one run, which reads
-    /// the event as soon.
-    pub(crate) fn start_pass(&mut self, strict: bool, runs: usize) {
-        self.used = !self.trends.is_empty() && runs > 1 && !strict;
+    /// when no trend has a fingerprint, or there is one run, which reads the
+    /// event as soon.
+    pub(crate) fn start_pass(&mut self, runs: usize) {
+        self.used = !self.trends.is_empty() && runs > 1;
         if self.used {
             self.of_event.copy_from_slice(&self.untaken);
         }
@@ -605,15 +608,38 @@ mod tests {
     }
 
     /// So does one that the trend and the step after it do not take, where that step comes
-    /// after `strict`.
+    /// after `strict`: a run at the trend reads the events of every group. One that waits
+    /// for the trend's first point does not.
     #[test]
-    fn every_run_reads_every_event_where_a_step_is_strict() {
+    fn a_run_at_a_trend_that_a_strict_step_follows_reads_every_event() {
         let next = SasePattern::Strict(Box::new(step("D", "d", None)));
         let mut engine = three_groups(trend(and(rising(), key()), vec![next]));
-        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 0);
+        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 2);
         assert_eq!(engine.runs.len(), 3, "they wait for their first point");
-        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 0);
+        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 1);
         assert_eq!(engine.runs.len(), 2, "that of the first group ended");
+    }
+
+    /// `strict` before the step that a trend starts from asks nothing of the runs past it.
+    #[test]
+    fn a_strict_step_before_a_trend_leaves_the_other_groups_alone() {
+        let mut steps = vec![step("R", "r", None)];
+        steps.push(SasePattern::Strict(Box::new(step("S", "s", None))));
+        let condition = and(rising(), key());
+        steps.push(SasePattern::KleenePlus(Box::new(step(
+            "T",
+            "t",
+            Some(condition),
+        ))));
+        let mut engine = SaseEngine::new(SasePattern::Seq(steps)).with_processing_time();
+        for g in 1..=3 {
+            engine.process(&event("R", g, 0));
+            engine.process(&event("S", g, 0));
+        }
+        assert_eq!(engine.runs.len(), 3);
+        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 2);
+        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 2);
+        assert_eq!(engine.runs.len(), 3);
     }
 
     /// A run past its `within` by the clock, or that the event has just

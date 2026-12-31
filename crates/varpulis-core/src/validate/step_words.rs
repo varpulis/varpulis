@@ -217,9 +217,10 @@ fn at_the_place(word: Word, name: &str, place: Place) -> Option<Refusal> {
                      `each`, or write a stream for each alternative (`A -> each {name}`)"
                 ),
                 Word::Strict => format!(
-                    "an `or` waits for any of its alternatives: remove `strict`, or write a \
-                     stream for each, with the types of the others in a `NOT` \
-                     (`A -> NOT C -> strict {name}`)"
+                    "an `or` waits for any of its alternatives: remove `strict`, or write one \
+                     pattern for each, with the types of the others in a `NOT` \
+                     (`pattern P = A -> NOT {} -> strict {name}`)",
+                    another(name)
                 ),
             },
         )),
@@ -232,6 +233,15 @@ fn at_the_place(word: Word, name: &str, place: Place) -> Option<Refusal> {
     }
 }
 
+/// A type other than `name`, for the program that a hint shows.
+fn another(name: &str) -> &'static str {
+    if name == "C" {
+        "B"
+    } else {
+        "C"
+    }
+}
+
 /// What `word` says beside another word on one step, that of the type `name`: why it is
 /// refused and what to write. `closure`: whether the step is one, and a trend.
 fn beside(word: Word, name: &str, absent: bool, closure: Option<bool>) -> Option<Refusal> {
@@ -241,7 +251,8 @@ fn beside(word: Word, name: &str, absent: bool, closure: Option<bool>) -> Option
             word.on_an_absence(name),
             format!(
                 "an absence takes no event: remove `{says}`, or write it before the step after \
-                 the absence (`A -> NOT {name} -> {says} C`)"
+                 the absence (`A -> NOT {name} -> {says} {}`)",
+                another(name)
             ),
         ));
     }

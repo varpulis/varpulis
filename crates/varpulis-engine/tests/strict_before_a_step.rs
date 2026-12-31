@@ -136,8 +136,17 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
             "1:1",
             [
                 "`strict B` starts an alternative of an `or`",
-                "an `or` waits for any of its alternatives: remove `strict`, or write a stream \
-                 for each, with the types of the others in a `NOT` (`A -> NOT C -> strict B`)",
+                "an `or` waits for any of its alternatives: remove `strict`, or write one pattern \
+                 for each, with the types of the others in a `NOT` \
+                 (`pattern P = A -> NOT C -> strict B`)",
+            ],
+        ),
+        (
+            named("A as a -> (B or strict C) -> D"),
+            "1:1",
+            [
+                "`strict C` starts an alternative of an `or`",
+                "(`pattern P = A -> NOT B -> strict C`)",
             ],
         ),
         (
