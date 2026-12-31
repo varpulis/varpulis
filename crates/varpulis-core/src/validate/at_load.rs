@@ -542,8 +542,10 @@ pub(super) fn check_closure_end<'p>(
 /// E094 on a `.latest()` that has nothing to choose from, or that would keep the last
 /// event alone of the closure that the pattern starts with.
 ///
-/// It keeps one match for each event that completes some: where time completes them,
-/// each has its own deadline. And each event of a closure that starts a pattern
+/// It keeps one match for each event that completes some. Time completes those of a
+/// pattern that ends with an absence, or with a closure whose match comes when it is over,
+/// each at its own deadline. An event can end such a closure too: under `.strict()`, with
+/// `strict` after its `all`, and a trend. And each event of a closure that starts a pattern
 /// begins a match, the last of them with that event alone.
 pub(super) fn check_latest(
     v: &mut Validator,
@@ -590,8 +592,8 @@ pub(super) fn check_latest(
     let (message, hint) = match (by_time, closure) {
         (Some((ends, hint)), _) => (
             format!(
-                "`.latest()` keeps one match for each event that completes some, and no event \
-                 completes those of a pattern that {ends}: time does"
+                "`.latest()` keeps one match for each event that completes some, and time can \
+                 complete those of a pattern that {ends}, each at its own deadline"
             ),
             hint,
         ),

@@ -323,7 +323,7 @@ fn before_every_step_it_is_strict_contiguity() {
 }
 
 /// Where the word says nothing, the pattern is that without it: on the first step, on the
-/// first of an alternative, on an operand of an `and`, on an absence and in a closure.
+/// first of an alternative, on an operand of an `and` and on an absence.
 #[test]
 fn elsewhere_the_word_says_nothing() {
     for (with, without) in [
@@ -339,14 +339,6 @@ fn elsewhere_the_word_says_nothing() {
         (
             vec![on("A"), P::not(strict(on("B"))), on("C")],
             vec![on("A"), P::not(on("B")), on("C")],
-        ),
-        (
-            vec![on("A"), strict(all("B")), on("C")],
-            vec![on("A"), all("B"), on("C")],
-        ),
-        (
-            vec![on("A"), P::one_or_more(strict(on("B"))), on("C")],
-            vec![on("A"), all("B"), on("C")],
         ),
     ] {
         for text in [

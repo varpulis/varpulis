@@ -292,7 +292,7 @@ completes, only the one that began last gives its matches. It was chosen over:
 A match comes as soon as an event completes a run. Where a source lags, a run that
 began later can come behind the event: it has given its match, and gives no other.
 So the events that end a match are those of time order, each once, and the start
-that the match shows can differ. It is refused (E094) where no event completes the
+that the match shows can differ. It is refused (E094) where time can complete the
 matches, where the last start is a closure's last event alone, and beside a
 condition on the whole match, which would judge the last start's alone.
 
