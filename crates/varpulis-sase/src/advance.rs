@@ -1236,6 +1236,7 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
     waited.keep(&mut theirs, places);
     if waited.one_waits(run) {
         theirs.seq = waited.number_after(run);
+        theirs.go_its_own_way();
         effects.forks.push(Fork {
             run: theirs,
             of: run.seq,
@@ -2380,10 +2381,7 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
     if goes_on {
         copy.seq = Run::next_seq();
     }
-    if !copy.or_families.is_empty() {
-        let way = OrFamily::next_id();
-        copy.or_families.iter_mut().for_each(|m| m.way = way);
-    }
+    copy.go_its_own_way();
     move_past_or(nfa, &mut copy, &mut effects.left);
     if goes_on {
         effects.forks.push(Fork {

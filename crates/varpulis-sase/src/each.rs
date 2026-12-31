@@ -35,7 +35,7 @@ use varpulis_core::{Event, Value};
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
-use super::run::Run;
+use super::run::{OrFamily, Run};
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
 use super::types::{CompareOp, GlobalNegation, Predicate, SharedEvent};
 use crate::ExprEvaluator;
@@ -584,26 +584,42 @@ impl Waited {
             copy.current_state = self.after;
         }
         self.let_go(&mut copy, places);
-        // The run leaves with this event the `or`s that the closure ends.
+        // The run leaves with this event the `or`s that the closure ends, not one that it
+        // stands before.
         let state = copy.current_state;
-        (copy.or_families).retain(|m| !nfa.or_groups[m.group].is_left_at(state));
+        let is_left = |m: &OrFamily| nfa.or_groups[m.group].is_left_at(state);
+        (copy.or_families).retain(|m| !m.forked.is_empty() || !is_left(m));
         copy
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
     /// leave the others in `run`, when it can still give a match.
-    pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
+    ///
+    /// In an `or`, the members of a family that hold an event are a family of its own from
+    /// then on: the first to leave the `or` ends the others for that event alone. `families`
+    /// holds its number, by the number of the former family and the place of the event.
+    pub(crate) fn set_apart(
+        &self,
+        nfa: &Nfa,
+        mut run: Run,
+        places: &[u32],
+        families: &mut FxHashMap<(u64, u32), u64>,
+    ) -> Vec<Run> {
         let taken = run.kleene_capture.as_deref();
         let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
-        let alone = |&place: &u32| {
+        let mut alone = |&place: &u32| {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
             let mut copy = self.for_the_others(nfa, &run, &others);
+            for m in &mut copy.or_families {
+                let of_its_own = families.entry((m.family, place));
+                m.family = *of_its_own.or_insert_with(OrFamily::next_id);
+            }
             if let Some(and) = copy.and_state.as_deref_mut() {
                 and.closure_is_over = true;
             }
             copy
         };
-        let copies: Vec<Run> = places.iter().map(alone).collect();
+        let copies: Vec<Run> = places.iter().map(&mut alone).collect();
         self.let_go(&mut run, places);
         let goes_on = self.is_open(&run) || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()

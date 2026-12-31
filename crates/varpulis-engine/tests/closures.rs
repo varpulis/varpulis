@@ -569,16 +569,40 @@ fn an_event_without_a_usable_time_stays_before_a_late_operand() {
     assert_eq!(given, ["@time_unreadable=true b=[2,99] c=8 d=10 @10"]);
 }
 
+/// What the program `after` gives for the events of `rest`, restored from what `before` holds
+/// after those of `taken` ([`named`]), and with a restart after each event of `rest`: sorted.
+fn restored(before: &str, taken: &str, after: &str, rest: &str) -> Vec<String> {
+    let restarted = |program: &Program| {
+        let mut again = compile(after);
+        again.restore(&program.snapshot().unwrap()).unwrap();
+        again
+    };
+    let mut program = compile(before);
+    program.feed_batch(events(&named(taken))).unwrap();
+    let (mut whole, mut again) = (restarted(&program), restarted(&program));
+    let (mut given, mut after_restarts) = (Vec::new(), Vec::new());
+    for event in events(&named(rest)) {
+        given.extend(shown(&whole.feed(event.clone()).unwrap()));
+        after_restarts.extend(shown(&again.feed(event).unwrap()));
+        again = restarted(&again);
+    }
+    given.sort();
+    after_restarts.sort();
+    assert_eq!(after_restarts, given, "restarts, after {taken}\n{after}");
+    given
+}
+
 /// Restored in a program whose closure takes the events of one value, an event taken on other
 /// terms waits by itself, and takes no more beside it: each B to come gives one match, in the
-/// run that it leaves. At an `and` that holds a D, that run ends when no other waits.
+/// run that it leaves. At an `and` that holds a D, that run ends when no other waits. The same
+/// where the `and` is an alternative of an `or`: the B to come go on to the other alternative.
 #[test]
 fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
-    let vpl = |own: &str| {
-        let steps = format!("A as a -> all B {own} as b -> (E as c and D where v == c.v as d)");
+    let and = "(E as c and D where v == c.v as d)";
+    let vpl = |own: &str, and: &str| {
+        let steps = format!("A as a -> all B {own} as b -> {and}");
         format!("pattern P = {steps} within 1m\nstream S = P.emit(b: b.id, c: c.id, d: d.id)")
     };
-    let rest = "B5:7 D6:1 B7:7 D8:2 E9:2";
     let of = |bs: &[u32]| -> Vec<String> {
         let line = |b: &u32| format!("b={b} c=9 d=8 @9");
         bs.iter().map(line).collect()
@@ -590,25 +614,82 @@ fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
         ("A1:7 B2:0", of(&[2, 5, 7])),
         ("A1:7 B2:0 D4:1", of(&[2])),
     ] {
-        let mut before = compile(&vpl(""));
-        before.feed_batch(events(&named(taken))).unwrap();
-        let after = vpl("where v == a.v");
-        let restarted = |program: &Program| {
-            let mut again = compile(&after);
-            again.restore(&program.snapshot().unwrap()).unwrap();
-            again
+        let given = |and: &str| {
+            let (before, after) = (vpl("", and), vpl("where v == a.v", and));
+            restored(&before, taken, &after, "B5:7 D6:1 B7:7 D8:2 E9:2 G10")
         };
-        // Then in one go, and with a restart after each event.
-        let (mut whole, mut again) = (restarted(&before), restarted(&before));
-        let (mut given, mut after_restarts) = (Vec::new(), Vec::new());
-        for event in events(&named(rest)) {
-            given.extend(shown(&whole.feed(event.clone()).unwrap()));
-            after_restarts.extend(shown(&again.feed(event).unwrap()));
-            again = restarted(&again);
+        assert_eq!(given(and), expected, "{taken}");
+        let mut in_an_or = expected;
+        if in_an_or.len() == 1 {
+            in_an_or.extend(["b=5 @10", "b=7 @10"].map(String::from));
         }
-        for mut given in [given, after_restarts] {
-            given.sort();
-            assert_eq!(given, expected, "{taken}");
+        let or = format!("({and} or G as g)");
+        assert_eq!(given(&or), in_an_or, "{taken}, in an `or`");
+    }
+}
+
+/// An event set apart at a restore is out of the `or` with the alternative that gives its
+/// match, and the others are in it still: for them each alternative is open.
+#[test]
+fn an_event_set_apart_at_a_restore_leaves_the_or_by_itself() {
+    let vpl = |own: &str| {
+        let or = "((E as c and D where w == b.w as d) or G as g)";
+        let steps = format!("A as a -> all B {own} as b -> {or}");
+        let fields = "b: b.id, c: c.id, d: d.id, g: g.id";
+        format!("pattern P = {steps} within 1m\nstream S = P.emit({fields})")
+    };
+    let given = restored(
+        &vpl(""),
+        "A1:7 B2:0/1 B3:7/2 E4",
+        &vpl("where v == a.v"),
+        "D5:0/1 G6 D7:0/2",
+    );
+    assert_eq!(given, ["b=2 c=4 d=5 @5", "b=3 g=6 @6"]);
+}
+
+/// What an absence asked of each event of a closure forbids to one of them it forbids to that
+/// one alone. In an alternative of an `or` too, however deep, each of the others has a match
+/// of its own, and goes through the steps after the `and` by itself.
+#[test]
+fn each_event_of_a_closure_has_its_match_of_an_and_in_an_or() {
+    let and = "(E as c and D where v == c.v as d)";
+    let then = &format!("{and} -> F as f");
+    let in_an_or = [
+        format!("({and} or G as g)"),
+        format!("(G as g or ({and} or H as h))"),
+    ];
+    // The step after it in the alternative, after the `or`, and in an `or` after it.
+    let then_in_an_or = [
+        format!("(({then}) or G as g)"),
+        format!("({and} or G as g) -> F as f"),
+        format!("({and} or G as g) -> (H as h or F as f)"),
+    ];
+    for (log, alone, in_an_or, expected) in [
+        // The absence has ended with D4 for the B that X5 forbids it to.
+        (
+            "A1 B2:7 B3:8 D4:1 X5:7 E6:1",
+            and,
+            &in_an_or[..],
+            &["b=3 c=6 d=4 @6", "b=2 c=6 d=4 @6"][..],
+        ),
+        // With E6 taken, D4 leaves: B2 waits no more, and B3 goes on with E6.
+        (
+            "A1 B2:7 B3:8 D4:1 X5:7 E6:2 D7:3 E8:3 D9:2",
+            and,
+            &in_an_or,
+            &["b=3 c=6 d=9 @9"],
+        ),
+        (
+            "A1 B2:7 B3:8 D4:1 X5:7 E6:1 F7 F8",
+            then,
+            &then_in_an_or,
+            &["b=3 c=6 d=4 @7", "b=2 c=6 d=4 @7"],
+        ),
+    ] {
+        for steps in in_an_or.iter().map(String::as_str).chain([alone]) {
+            let steps = format!("A as a -> all B as b -> NOT X where v == b.v -> {steps}");
+            let given = of_the_and(&steps, ".each()", "cd", log);
+            assert_eq!(given, expected, "{steps}: {log}");
         }
     }
 }

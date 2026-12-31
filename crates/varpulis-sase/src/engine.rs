@@ -623,13 +623,13 @@ fn release_evicted(nfa: &Nfa, runs: &mut [Run], victim: &Run) {
 
 /// The runs before an `or` may start these alternatives again, but for one that a run goes
 /// through another way still, among `runs` and `forks`: a copy that a step after `each`
-/// made there, or the run that it was made from.
+/// made there, one that holds events of a closure apart, or the run that it was made from.
 fn reopen_alternatives(nfa: &Nfa, runs: &mut [Run], forks: &[Fork], released: &[Followed]) {
     if released.is_empty() {
         return;
     }
     let mut followed = Vec::new();
-    if nfa.states.iter().any(|state| state.each) {
+    if nfa.waited.is_some() || nfa.states.iter().any(|state| state.each) {
         let copies = forks.iter().map(|fork| &fork.run);
         for run in runs.iter().chain(copies).filter(|run| !run.invalidated) {
             released_alternatives(nfa, run, &mut followed);
@@ -3485,6 +3485,7 @@ impl SaseEngine {
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
         let mut some_are_gone = false;
+        let mut families = FxHashMap::default();
         let mut settle = |runs: &mut Vec<Run>| {
             for run in std::mem::take(runs) {
                 let apart = match own.filter(|_| waited.has_the_alias(&run)) {
@@ -3495,7 +3496,7 @@ impl SaseEngine {
                 if apart.is_empty() {
                     runs.push(run);
                 } else {
-                    runs.extend(waited.set_apart(nfa, run, &apart));
+                    runs.extend(waited.set_apart(nfa, run, &apart, &mut families));
                 }
                 for run in &mut runs[first..] {
                     if !waited.some_are_gone(run) {

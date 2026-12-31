@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.not()` reads a field that can differ from one of its events to the next. An earlier
   version refuses a snapshot taken once a closure has gone on so, and reads the others.
   [Where a closure ends](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#kleene-plus-all).
+- The events of a closure that wait each for its own match go through an `or` each by
+  itself, as where there is none: in `A -> all B as b -> NOT X where v == b.v -> ((C and D) or
+  E)`, an X that forbids one B leaves the others their match. After a restart with a rule whose
+  closure asks something more of its events, so do those that it took before, one match each.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
   keeps the base that it has once a forbidden event has come. A snapshot of an earlier
   version does not hold that one has: its open runs go on as though none had.
