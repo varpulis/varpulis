@@ -710,6 +710,12 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
         .collect();
     assert_eq!(given, ["Share"; 3], "{said:?}");
     assert_eq!(said.losses(), [("events_by_one_name", 2)], "{said:?}");
+    // What reads a stream that is called as a log reads that stream alone.
+    let called = "stream WindowsSecurity = WinEvent4624\n    .emit(at: ts)\n\
+                  stream Log = WindowsSecurity\n    .emit(at: at)\n";
+    let said = dir.simulate(called, lines);
+    assert!(said.results().is_empty(), "{said:?}");
+    assert!(said.losses().is_empty(), "{said:?}");
 }
 
 /// The types a program reads and no event had are said once, at the end, with
@@ -768,16 +774,17 @@ fn the_types_that_never_came_are_said() {
         "event types without an event: R1, R2, R3, R4, R5 and 2 others (the program reads 7). \
          In the file and not read: U6 (6), U5 (5), U4 (4), U3 (3), U2 (2) and 1 other"
     );
-    // Whatever a file writes as a name stays on the line, 200 bytes at most.
+    // Whatever a file writes as a name stays on the line, cut at 200 bytes.
     let long = "é".repeat(150);
     let written = format!(
-        "{{\"type\": \"{long}\"}}\n{{\"type\": \"\"}}\n{{\"type\": \"a\\nb\"}}\n{{\"type\": \"{long}!\"}}\n"
+        "{{\"type\": \"{long}\"}}\n{{\"type\": \"\"}}\n{{\"type\": \"a\\nb\"}}\n{{\"type\": \"{long}!\"}}\n\
+         {{\"type\": \"c:\\\\it's\"}}\n"
     );
     assert_eq!(
         sentence(&dir.simulate("stream S = R\n    .emit(v: v)\n", written)),
         format!(
             "event types without an event: R (the program reads 1). \
-             In the file and not read: {} (2), \"\" (1), a\\nb (1)",
+             In the file and not read: {}… (2), \"\" (1), a\\nb (1), c:\\it's (1)",
             "é".repeat(100)
         )
     );

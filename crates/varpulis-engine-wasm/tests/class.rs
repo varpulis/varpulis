@@ -334,8 +334,9 @@ fn losses_count_what_was_left_out() {
     assert_eq!(read(&engine.losses()), none, "a new program");
 }
 
-/// An array that is refused counts nothing: what a limit cuts from an event
-/// counts when the program takes the event.
+/// An array that is refused counts nothing: what a limit cuts from an event,
+/// or a name that streams read it by and that it does not take, counts when the
+/// program takes the event.
 #[test]
 fn a_refused_array_counts_no_loss() {
     let vpl = "stream S = A\n    .emit(v: v)\n";
@@ -355,6 +356,21 @@ fn a_refused_array_counts_no_loss() {
     engine.load(vpl);
     outputs(&engine.process_event(&cut));
     assert_eq!(read(&engine.losses())["inputs_cut"], 1, "a new program");
+
+    let mut engine = loaded(
+        "stream Share = WinEvent5145\n    .emit(id: EventID)\n\
+         stream Log = WindowsSecurity\n    .emit(id: EventID)\n",
+    );
+    let share = r#"{"EventID": 5145, "Channel": "Security"}"#;
+    for (given, ok, count) in [
+        (format!(r#"[{share}, {share}, {{"v": 2}}]"#), false, 0),
+        (format!("[{share}]"), true, 1),
+        (format!(r#"[{share}, {{"v": 2}}]"#), false, 1),
+    ] {
+        assert_eq!(read(&engine.process_batch(&given))["ok"], ok, "{given}");
+        let losses = read(&engine.losses());
+        assert_eq!(losses["events_by_one_name"], count, "{given}");
+    }
 }
 
 /// A page reads every counter of the engine under its name, but those that stay

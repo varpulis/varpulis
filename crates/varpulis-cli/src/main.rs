@@ -143,7 +143,7 @@ fn meaning(counter: &str) -> &'static str {
             "late pattern runs cut short for want of room: a match missing, shorter, or not forbidden in time"
         }
         "events_by_one_name" => {
-            "Windows events that a stream reads by the name of their log: they came under their own"
+            "Windows events that streams read by two names: they came under one, their own if it is read"
         }
         _ => "see the documentation of the engine's loss counters",
     }
@@ -211,7 +211,7 @@ fn command() -> Result<(), String> {
             let in_file = |e: String| format!("{}: {e}", events.display());
             let mut read = StreamingEventReader::from_file(&events)
                 .map_err(in_file)?
-                .for_types(program.types_read());
+                .for_types(program.types_read(), program.event_types());
             let mut came = types::Came::default();
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.

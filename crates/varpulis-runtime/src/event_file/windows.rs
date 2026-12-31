@@ -194,7 +194,7 @@ static LOGS: &[(&str, &str)] = &[
 pub struct WindowsTypes {
     /// The logs that the program reads by their name: the channel, the name.
     logs: Vec<(&'static str, &'static str)>,
-    /// The types it reads that are an event's own name.
+    /// The types it reads that are an event's own name, those that it makes too.
     own: Vec<Box<str>>,
     /// See [`WindowsTypes::by_one_name`].
     by_one_name: u64,
@@ -210,16 +210,20 @@ impl WindowsTypes {
         }
     }
 
-    /// For a program whose streams read `types`, those that streams of its own
-    /// make included.
-    pub fn of<T: AsRef<str>>(types: &[T]) -> Self {
-        let read = || types.iter().map(AsRef::as_ref);
+    /// For a program whose streams read the types of `read`, and which makes
+    /// those that are not in `from_outside` itself. An event is given the name
+    /// of its log only when that one comes from outside: what a stream called
+    /// `WindowsSecurity` gives is not that log.
+    pub fn of<T: AsRef<str>>(read: &[T], from_outside: &[T]) -> Self {
         let is_own = |ty: &&str| ty.starts_with("WinEvent") || ty.starts_with("Sysmon");
         Self {
             logs: (LOGS.iter().copied())
-                .filter(|(_, name)| read().any(|ty| ty == *name))
+                .filter(|(_, name)| from_outside.iter().any(|ty| ty.as_ref() == *name))
                 .collect(),
-            own: read().filter(is_own).map(Into::into).collect(),
+            own: (read.iter().map(AsRef::as_ref))
+                .filter(is_own)
+                .map(Into::into)
+                .collect(),
             by_one_name: 0,
         }
     }
@@ -231,8 +235,8 @@ impl WindowsTypes {
     }
 
     /// The type of the event `id` of the log `channel`: its own name, or that
-    /// of its log when the program reads that one and not the event's. The
-    /// channel is compared without case.
+    /// of its log when the program reads that one from outside and nothing in it
+    /// reads the event's. The channel is compared without case.
     pub(super) fn type_of(&mut self, id: i64, channel: &str) -> Arc<str> {
         let own = windows_event_type(id, channel);
         let is_of = |log: &&(&str, &str)| log.0.eq_ignore_ascii_case(channel);
@@ -287,7 +291,7 @@ mod tests {
     #[test]
     fn each_log_has_its_name() {
         for &(channel, name) in LOGS {
-            let mut types = WindowsTypes::of(&[name]);
+            let mut types = WindowsTypes::of(&[name], &[name]);
             for written in [
                 channel.to_string(),
                 channel.to_lowercase(),
@@ -297,7 +301,8 @@ mod tests {
             }
             assert_eq!(types.by_one_name(), 0);
         }
-        let mut types = WindowsTypes::of(&LOGS.iter().map(|(_, name)| *name).collect::<Vec<_>>());
+        let every: Vec<&str> = LOGS.iter().map(|(_, name)| *name).collect();
+        let mut types = WindowsTypes::of(&every, &every);
         assert_eq!(&*types.type_of(7, "No such log"), "WinEvent7");
         assert_eq!(&*types.type_of(7, ""), "WinEvent7");
         assert_eq!(types.by_one_name(), 0);
@@ -310,7 +315,7 @@ mod tests {
     #[test]
     fn an_event_that_is_read_by_two_names_counts() {
         let named = |read: &[&str], id, channel| {
-            let mut types = WindowsTypes::of(read);
+            let mut types = WindowsTypes::of(read, read);
             let name = types.type_of(id, channel);
             (name.to_string(), types.by_one_name())
         };

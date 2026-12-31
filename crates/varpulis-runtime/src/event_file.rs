@@ -40,8 +40,8 @@
 //! its `EventID` and `Channel` give: `SysmonProcessCreate`, `WinEvent4624`.
 //! A reader that is told the types of its program
 //! ([`StreamingEventReader::for_types`]) names a Windows event by its log,
-//! `WindowsSecurity` or `WindowsSystem`, when the program reads that name and
-//! not the event's own. These stay fields of the event.
+//! `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
+//! outside and not the event's own. These stay fields of the event.
 //!
 //! # The clock
 //!
@@ -394,13 +394,14 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
         }
     }
 
-    /// The same reader, told the types that its program reads, those that
-    /// streams of the program make included: a JSON line of a Windows event
-    /// that names no type takes the name of its log (`WindowsSecurity`) when
-    /// `types` has that name and not the event's own (`WinEvent5145`).
+    /// The same reader, told the types that the streams of its program read
+    /// (`read`), and those of them that the program does not make itself
+    /// (`from_outside`): a JSON line of a Windows event that names no type
+    /// takes the name of its log (`WindowsSecurity`) when `from_outside` has
+    /// that name and `read` has not the event's own (`WinEvent5145`).
     #[must_use]
-    pub fn for_types<T: AsRef<str>>(mut self, types: &[T]) -> Self {
-        self.lines.windows = WindowsTypes::of(types);
+    pub fn for_types<T: AsRef<str>>(mut self, read: &[T], from_outside: &[T]) -> Self {
+        self.lines.windows = WindowsTypes::of(read, from_outside);
         self
     }
 

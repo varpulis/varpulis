@@ -112,9 +112,10 @@ pub struct Losses {
     /// that was to come to them, for want of room. Once per run that ends so, and for
     /// each event that one takes from before what its sequence has let go.
     pub late_runs_cut: u64,
-    /// Windows events that a stream reads by the name of their log
-    /// (`WindowsSecurity`) and that came under their own (`WinEvent5145`), which
-    /// another stream reads. Once per event.
+    /// Windows events that streams read by two names, that of their log
+    /// (`WindowsSecurity`) and their own (`WinEvent5145`): they came under their
+    /// own, and the streams on the other did not see them. Or by two names of
+    /// their log. Once per event.
     pub events_by_one_name: u64,
 }
 
@@ -285,7 +286,8 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     };
     // All the events first, so that a line that is none stops the run
     // before it gives anything.
-    let mut reader = StreamingEventReader::new(events.as_bytes()).for_types(program.types_read());
+    let mut reader = StreamingEventReader::new(events.as_bytes())
+        .for_types(program.types_read(), program.event_types());
     let events = match reader.by_ref().collect::<Result<Vec<_>, _>>() {
         Ok(events) => events,
         Err(e) => {

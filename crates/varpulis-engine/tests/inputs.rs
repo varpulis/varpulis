@@ -400,7 +400,8 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
             "{sources:?}"
         );
     }
-    // A type that the program makes is read from outside all the same.
+    // An event's own name is read from outside, also where the program makes
+    // that type.
     let mut program = compile(
         "event Trigger:\n    v: int\n\
          event WinEvent5145:\n    id: int\n\
@@ -412,6 +413,30 @@ fn a_windows_event_is_read_by_the_name_of_its_log() {
     assert_eq!(program.event_types(), ["Trigger", "WindowsSecurity"]);
     let event = program.read_json(line).unwrap();
     assert_eq!(&*event.event_type, "WinEvent5145");
+    // The name of its log is not, where the program makes that type: what reads
+    // it reads a stream, or what one emits.
+    for vpl in [
+        "stream WindowsSecurity = WinEvent4624\n    .emit(user: u)\n\
+         stream Logons = WindowsSecurity\n    .emit(who: user)\n",
+        "event WinEvent4624:\n    u: str\n\
+         event WindowsSecurity:\n    user: str\n\
+         stream Named = WinEvent4624\n    .emit as WindowsSecurity(user: u)\n\
+         stream Logons = WindowsSecurity\n    .emit(who: user)\n",
+    ] {
+        let mut program = compile(vpl);
+        assert_eq!(program.event_types(), ["WinEvent4624"]);
+        let event = program.read_json(line).unwrap();
+        assert_eq!(&*event.event_type, "WinEvent5145");
+        assert_eq!(program.losses().events_by_one_name, 0);
+        let logon = br#"{"EventID": 4624, "Channel": "Security", "u": "ana"}"#;
+        let event = program.read_json(logon).unwrap();
+        let given = program.feed(event).unwrap();
+        let who: Vec<_> = (given.iter())
+            .filter(|emit| emit.stream == "Logons")
+            .map(|emit| emit.to_json()["who"].clone())
+            .collect();
+        assert_eq!(who, [json!("ana")], "{given:?}");
+    }
 }
 
 /// The types a program reads from outside, in the order its streams read

@@ -375,7 +375,7 @@ impl Program {
         let streams = program.statements.iter().filter_map(stream_name).collect();
         let connectors = program.statements.iter().filter_map(declared).collect();
         let event_types = engine.types_from_outside();
-        let windows = WindowsTypes::of(engine.types_read());
+        let windows = WindowsTypes::of(engine.types_read(), &event_types);
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
@@ -548,7 +548,7 @@ impl Program {
     /// [`Program::set_max_waiting`]), runs of a sequence that came behind
     /// others and went on, or ended, without all that was to come to them,
     /// for want of room (`late_runs_cut`), Windows events that streams read by
-    /// the name of their log and that took their own (`events_by_one_name`, see
+    /// two names and that took one (`events_by_one_name`, see
     /// [`Program::read_json`]), and payloads that a limit of an input cut
     /// (`inputs_cut`, see [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
@@ -891,14 +891,15 @@ impl Program {
     /// under `type`, or the name of a Windows event, which its `EventID` and
     /// its `Channel` give, as in a line of an event file
     /// ([`varpulis_runtime::event_file`]): the event's own name,
-    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when a stream
-    /// reads that one and none reads the event's own. One that streams read
-    /// by both counts in [`LossCounters::events_by_one_name`] when it is read.
-    /// These stay fields of the event. A payload that says no type is an
-    /// error, and so is one that is not a JSON object. The rest is read as [`Program::feed_json`] reads it, the
-    /// event's time and the limits of an event included: one that a limit
-    /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
-    /// the host then feeds it or not.
+    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when that one is
+    /// among [`Program::event_types`] and no stream reads the event's own. One
+    /// that streams read by both counts in [`LossCounters::events_by_one_name`]
+    /// when it is read. These stay fields of the event. A payload that says no
+    /// type is an error, and so is one that is not a JSON object. The rest is
+    /// read as [`Program::feed_json`] reads it, the event's time and the limits
+    /// of an event included: one that a limit cuts counts in
+    /// [`LossCounters::inputs_cut`] when it is read, whether the host then feeds
+    /// it or not.
     ///
     /// A payload without a time is placed at the time of this call. Fed with its
     /// arrival ([`Program::feed_at`]) it takes that, and counts in

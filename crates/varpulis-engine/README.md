@@ -145,7 +145,7 @@ also tries a rule from a script, in any language.
   several times the first where the types are read one after another; and at the
   maximum of open runs, one that waits past its deadline gives its match before what
   could still forbid it, or go into its closure), Windows events that streams read by
-  the name of their log and that took their own (`events_by_one_name`), and JSON payloads
+  two names and that took one (`events_by_one_name`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was

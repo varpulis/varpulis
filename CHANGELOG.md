@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `varpulis simulate` says at its end, on stderr, how many events of JSON lines
   have none of the fields a time is read from, and what time they took.
 - A Windows event that names no type is read by the name of its log too,
-  `WindowsSecurity` or `WindowsSystem`, when the program reads that name and
-  not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
+  `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
+  outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
   the browser build and `Program::read_json`. Where the program reads both, the
   event takes its own, and `LossCounters::events_by_one_name` counts it
   ([reference](docs/reference/cli-reference.md#json-lines)).

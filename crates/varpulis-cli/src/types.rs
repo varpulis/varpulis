@@ -38,7 +38,8 @@ impl Came {
         let mut name = event_type.clone();
         if !program.reads_type(event_type) {
             if name.len() > NAME_MAX {
-                name = name[..name.floor_char_boundary(NAME_MAX)].into();
+                let first = &name[..name.floor_char_boundary(NAME_MAX)];
+                name = format!("{first}…").into();
             }
             if !self.events.contains_key(&name) {
                 if self.unread == UNREAD_MAX {
@@ -96,13 +97,21 @@ impl Came {
     }
 }
 
-/// A type's name on the line: what an input writes stays on it, and reads as
-/// it is written.
+/// A type's name on the line: what an input writes stays on it. A quote and a
+/// backslash read as they are written.
 fn shown(name: &str) -> String {
     if name.is_empty() {
         return "\"\"".into();
     }
-    name.escape_debug().to_string()
+    let mut shown = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '"' | '\'' | '\\') {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_debug());
+        }
+    }
+    shown
 }
 
 /// The first [`NAMED`] of `names`, and how many others there are: at least
