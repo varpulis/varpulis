@@ -796,14 +796,18 @@ impl Case {
     }
 
     /// The time that says, once `event` is read, whether `run` is past its `within`: that of
-    /// the event, or for a run that its deadline completes the latest time read of each type
-    /// that can still cancel it or extend it, or end its closure: any of the pattern's, for a
+    /// the event, or for a run that its deadline completes the pattern's one clock, the latest
+    /// time read of each type that can cancel or extend such a run: the type of a closure that
+    /// an absence follows, whether the run's has ended or not, and any of the pattern's for a
     /// closure held to the word at the end of the pattern.
     fn clock(&self, run: &Run, event: usize) -> i64 {
         if run.at < self.parts.len() || !self.at_the_deadline() {
             return self.ts(event);
         }
-        let closure = self.open(run);
+        let closure = match self.parts.last() {
+            Some(Part::All(all)) => Some(all),
+            _ => None,
+        };
         let held = closure.is_some_and(|all| all.next || self.strict);
         let types: Vec<&Filter> = if held && self.ends_open() {
             self.filters()
