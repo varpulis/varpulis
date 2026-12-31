@@ -24,6 +24,7 @@
 //! about two minutes for the whole file in CI), `VARPULIS_SILENT_SEED` the
 //! first seed.
 
+mod and_after_a_closure;
 mod at_load;
 #[path = "../common/mod.rs"]
 mod common;
