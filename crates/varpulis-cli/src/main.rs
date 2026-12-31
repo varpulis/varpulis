@@ -23,6 +23,7 @@ use varpulis_runtime::event_file::TIME_FIELDS;
 use varpulis_runtime::{LossCounters, StreamingEventReader};
 
 mod run;
+mod types;
 
 #[derive(Parser)]
 #[command(
@@ -205,7 +206,10 @@ fn command() -> Result<(), String> {
                 eprintln!("{warning}");
             }
             let in_file = |e: String| format!("{}: {e}", events.display());
-            let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
+            let mut read = StreamingEventReader::from_file(&events)
+                .map_err(in_file)?
+                .for_types(program.event_types());
+            let mut came = types::Came::default();
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.
             let unheld = |e: io::Error| format!("the results cannot wait in a temporary file: {e}");
@@ -223,6 +227,7 @@ fn command() -> Result<(), String> {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
                 fed += 1;
+                came.count(&program, &event.event_type);
                 keep(program.feed(event).map_err(|e| e.to_string())?)?;
             }
             keep(program.end_of_input().map_err(|e| e.to_string())?)?;
@@ -233,6 +238,7 @@ fn command() -> Result<(), String> {
             losses.inputs_cut += read.inputs_cut();
             say_losses(&losses);
             say_without_time(read.events_without_time(), fed);
+            came.say(&program, "file");
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
         }

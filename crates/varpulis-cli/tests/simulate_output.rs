@@ -660,3 +660,84 @@ fn the_end_of_the_input_reads_each_stream_in_time_order() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Windows event that names no type is read under the name of its log when
+/// the program reads that name and not the event's own.
+#[test]
+fn a_windows_event_is_read_by_the_name_of_its_log() {
+    let dir = Dir::new("logs");
+    let lines = concat!(
+        r#"{"ts": 1, "EventID": 5145, "Channel": "security"}"#,
+        "\n",
+        r#"{"ts": 2, "EventID": "5145", "Channel": "Security"}"#,
+        "\n",
+        r#"{"ts": 3, "EventID": 5145}"#,
+        "\n",
+        r#"{"ts": 4, "type": "Other", "EventID": 5145, "Channel": "Security"}"#,
+        "\n",
+    );
+    let read_by = |sources: &[&str]| {
+        let program = (sources.iter())
+            .map(|source| format!("stream Of{source} = {source}\n    .emit(at: ts)\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let said = dir.simulate(&program, lines);
+        (said.results().iter())
+            .map(|r| format!("{}{}", r["event_type"].as_str().unwrap(), r["at"]))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        read_by(&["WindowsSecurity"]),
+        "OfWindowsSecurity1 OfWindowsSecurity2"
+    );
+    let all = "OfWinEvent51451 OfWinEvent51452 OfWinEvent51453";
+    assert_eq!(read_by(&["WinEvent5145"]), all);
+    assert_eq!(read_by(&["WinEvent5145", "WindowsSecurity"]), all);
+}
+
+/// The types a program reads and no event had are said once, at the end, with
+/// the types of the file that the program does not read.
+#[test]
+fn the_types_that_never_came_are_said() {
+    let dir = Dir::new("never");
+    let sentence = |said: &Said| {
+        assert!(said.ok, "{said:?}");
+        let lines = said.stderr.lines();
+        let found: Vec<_> = lines.filter(|l| l.starts_with("event types")).collect();
+        assert!(found.len() < 2, "{said:?}");
+        found.concat()
+    };
+    // A stream that reads another and a timer are no types to be fed.
+    let program = "stream Fails = Login\n    .where(ok == false)\n\
+                   stream Then = Fails as f -> Logout as o\n    .emit(at: o.ts)\n\
+                   stream Tick = timer(1s)\n    .emit(at: timestamp)\n";
+    let came = "@1s Login { ok: false }\n@2s Logout { ts: 2 }\n@3s Extra { v: 1 }\n";
+    assert_eq!(sentence(&dir.simulate(program, came)), "");
+    let without = "@1s Login { ok: false }\n@2s Extra { v: 1 }\n";
+    assert_eq!(
+        sentence(&dir.simulate(program, without)),
+        "event types without an event: Logout (the program reads 2). \
+         In the file and not read: Extra (1)"
+    );
+    // A stream with the name of a type does not make that type one to be fed.
+    let derived = "stream Alert = Login\n    .emit(v: 1)\n\
+                   stream Next = Alert\n    .emit(v: v)\n";
+    assert_eq!(
+        sentence(&dir.simulate(derived, "")),
+        "event types without an event: Login (the program reads 1)"
+    );
+    // Past five names, the others are counted; the most frequent comes first.
+    let program = (1..=7)
+        .map(|i| format!("stream S{i} = R{i}\n    .emit(v: v)\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let events: String = (1..=6)
+        .flat_map(|i| std::iter::repeat_n(format!("U{i} {{ v: 1 }}\n"), i))
+        .collect();
+    assert_eq!(
+        sentence(&dir.simulate(&program, events)),
+        "event types without an event: R1, R2, R3, R4, R5 and 2 others (the program reads 7). \
+         In the file and not read: U6 (6), U5 (5), U4 (4), U3 (3), U2 (2) and 1 other"
+    );
+}

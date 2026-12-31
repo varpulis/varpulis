@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([reference](docs/reference/cli-reference.md)).
 - `varpulis simulate` says at its end, on stderr, how many events of JSON lines
   have none of the fields a time is read from, and what time they took.
+- A Windows event that names no type is read by the name of its log too,
+  `WindowsSecurity` or `WindowsSystem`, when the program reads that name and
+  not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
+  the browser build and `Program::read_json`
+  ([reference](docs/reference/cli-reference.md#json-lines)).
+- `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
+  the types the program reads had no event, and which types of their input it
+  does not read. `Program::event_types` in `varpulis-engine` gives the types a
+  program reads from outside.
 - `Program::read_json_at` in `varpulis-engine`: an event read from a payload
   that names its own type, or takes the one the host gives, with the time it
   came.
