@@ -8,10 +8,26 @@ description = "Correlation rules on event streams: \"this, then that, within fiv
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
+# Copies of those at the root of the repository: an archive takes no file from
+# outside this folder.
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 authors = [{ name = "Varpulis Contributors" }]
 keywords = ["event-processing", "correlation", "detection", "siem", "streaming"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Security",
     "Topic :: System :: Monitoring",
@@ -29,3 +45,8 @@ Changelog = "https://github.com/varpulis/varpulis/blob/main/CHANGELOG.md"
 module-name = "varpulis._varpulis"
 python-source = "python"
 features = ["python"]
+
+# A wheel holds the package and its metadata: no list of the crates it is built
+# from.
+[tool.maturin.sbom]
+rust = false
