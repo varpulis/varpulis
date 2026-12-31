@@ -5459,7 +5459,7 @@ impl SaseEngine {
                         continue;
                     }
                     // A run that is cancelled leaves with a copy for a step after `each`.
-                    in_vain = !each_looks && !(steps_after_each && self.holds_a_cancelled_run(key));
+                    in_vain = !(each_looks || steps_after_each && self.holds_a_cancelled_run(key));
                 }
                 if copy.waits {
                     self.total_runs_dropped += 1;
@@ -5472,13 +5472,14 @@ impl SaseEngine {
             }
             let past = usize::from(key.is_some() && self.is_past_its_end(&copy.run));
             let given = completed.len();
-            let mut place = false;
-            if !full[past] && (past == 1 || !in_vain) {
+            let mut place = if full[past] || past == 0 && in_vain {
+                false
+            } else {
                 self.take_the_places(without.drain(..placed).collect(), key, woken);
                 placed = 0;
                 in_vain = false;
-                place = self.has_place(what_comes, past == 1, key, clocks, completed);
-            }
+                self.has_place(what_comes, past == 1, key, clocks, completed)
+            };
             for wait in &mut completed[given..] {
                 wait.comes_with(copy.run.seq);
             }
