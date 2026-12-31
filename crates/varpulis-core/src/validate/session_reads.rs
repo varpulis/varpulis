@@ -673,6 +673,12 @@ impl<'a> Compiled<'a> {
             || own.is_some_and(|(alias, filter)| condition_reads(filter, alias, &is_alias))
     }
 
+    /// Whether the pattern ends on `closure`, one of its own.
+    pub(super) fn ends_on(&self, closure: Closure<'_>) -> bool {
+        let itself = |of: Closure<'_>| of.event_type.as_ptr() == closure.event_type.as_ptr();
+        self.ends_on_closure(&itself).is_some()
+    }
+
     /// The aliases its steps take their events as, which a step's condition
     /// reads them by.
     fn aliases(&self) -> Vec<&'a str> {

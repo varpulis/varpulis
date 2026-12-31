@@ -1352,6 +1352,8 @@ fn advance_in_closure(
 /// come of it: where the events of the closure each wait for their own, one waits.
 ///
 /// The run has taken nothing: it is before the `or` that follows, and its copies in there.
+#[cold]
+#[inline(never)]
 fn close(nfa: &Nfa, run: &mut Run, closure: &State) -> bool {
     if let Some(after) = nfa.after_closure(closure) {
         run.current_state = after;

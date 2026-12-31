@@ -777,11 +777,11 @@ one, from 20 to 50, which two readings that follow each other never made. The
 three steps.
 
 - **What comes next is counted among the events that the pattern reads**: the types that it
-  names, in the run's own key. An event of another type, or of another key, passes unseen. To
-  have one end the match, name it in an absence: in `A -> NOT X -> strict B`, neither an X nor
-  anything else that the pattern names comes between. A B that the condition refuses ends the
-  match, whether the condition is written in the step or in
-  [a stream that only filters](#steps-that-name-streams).
+  names, those of its `.not()` too, in the run's own key. An event of another type, or of
+  another key, passes unseen. To have one end the match, name it in an absence: in
+  `A -> NOT X -> strict B`, neither an X nor anything else that the pattern names comes between.
+  A B that the condition refuses ends the match, whether the condition is written in the step or
+  in [a stream that only filters](#steps-that-name-streams).
 - **A key keeps matches apart, a condition does not.** `A as a -> strict B where user == a.user`
   ends at a B of another user. Write `.partition_by(user)`.
 - **An event that ends a run can open its own**: with `A -> strict B` and A1, A2, B1, the match

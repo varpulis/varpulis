@@ -107,6 +107,11 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         "`strict` on a trend of `B`",
         "a trend ends at the first event of its group that does not continue it: remove `strict`",
     ];
+    let trend_before = [
+        trend[0],
+        "a trend that does not end the pattern skips the events that do not continue it: remove \
+         `strict`, or write `.strict()` for the whole sequence",
+    ];
     let under_strict = |closure| [closure, mode[1]];
     for (program, place, says) in [
         (named("strict A as a -> B"), "1:1", first),
@@ -199,6 +204,22 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         (written("-> each strict all strict B"), "2:5", with_each),
         (written("-> strict B.decreasing(x)"), "2:5", trend),
         (written("-> all strict B where x > b.x as b"), "2:5", trend),
+        (
+            written("-> all strict B where x > b.x as b -> C"),
+            "2:5",
+            trend_before,
+        ),
+        (named("A as a -> strict B.increasing(x) as b"), "1:1", trend),
+        (
+            named("A as a -> strict B.increasing(x) as b -> C"),
+            "1:1",
+            trend_before,
+        ),
+        (
+            named("A as a -> all strict B.increasing(x) as b -> NOT C"),
+            "1:1",
+            trend_before,
+        ),
         (
             written("-> B\n    .not(strict C)"),
             "3:5",

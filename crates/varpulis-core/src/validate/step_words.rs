@@ -149,8 +149,10 @@ pub(super) struct Worded<'a> {
     pub(super) name: &'a str,
     /// Whether it is the absence of one, `NOT name`.
     absent: bool,
-    /// Whether it is a closure, `all name`.
+    /// Whether it is a closure: `all name`, or a trend operator with `all` or without it.
     all: bool,
+    /// Whether it has a trend operator, `name.increasing(…)`.
+    monotonic: bool,
     each: bool,
     strict: bool,
     /// `strict` after `all`.
@@ -163,6 +165,7 @@ impl<'a> From<&'a FollowedByClause> for Worded<'a> {
             name: &clause.event_type,
             absent: false,
             all: is_step_closure(clause),
+            monotonic: clause.monotonic.is_some(),
             each: clause.each,
             strict: clause.strict,
             all_strict: is_step_closure(clause) && clause.all_strict,
@@ -177,6 +180,7 @@ impl<'a> From<&'a SasePatternItem> for Worded<'a> {
             name: absent.unwrap_or(&item.event_type),
             absent: absent.is_some(),
             all: item.kleene.is_some(),
+            monotonic: item.monotonic.is_some(),
             each: item.each,
             strict: item.strict,
             all_strict: item.kleene.is_some() && item.all_strict,
@@ -195,6 +199,7 @@ impl<'a> Worded<'a> {
                 name: name.as_str(),
                 absent: false,
                 all: true,
+                monotonic: false,
                 each: false,
                 strict: false,
                 all_strict: *all_strict,
@@ -211,9 +216,10 @@ impl<'a> Worded<'a> {
         }
     }
 
-    /// `word` and the step, as its program writes them: `strict B`, `all strict B`.
+    /// `word` and the step, as its program writes them: `strict B`, `all strict B`. A trend
+    /// operator may have no `all`: it is said where `strict` comes after it.
     fn written(&self, word: Word) -> String {
-        let step = if self.all {
+        let step = if self.all && (self.all_strict || !self.monotonic) {
             all_of(self.name, self.all_strict)
         } else {
             self.name.to_string()
@@ -258,8 +264,8 @@ fn check_items(
                 let place = if i == 0 { place } else { Place::After };
                 let step = Worded::from(item);
                 let refused = refusals(step, |word| {
-                    let trend = is_closure(item) && pattern.is_trend(Closure::from(item));
-                    let beside = beside(word, step, trend);
+                    let trend = is_closure(item).then(|| trend(pattern, Closure::from(item)));
+                    let beside = beside(word, step, trend.flatten());
                     beside.or_else(|| at_the_place(word, step, place))
                 });
                 for (message, hint) in refused {
@@ -353,9 +359,29 @@ fn another(name: &str) -> &'static str {
     }
 }
 
+/// Where a trend stands in its pattern.
+#[derive(Clone, Copy)]
+enum Trend {
+    /// The pattern ends on it.
+    Last,
+    /// Something follows it.
+    Before,
+}
+
+/// Where `closure` stands in `pattern`, if it is a trend.
+fn trend(pattern: &Compiled<'_>, closure: Closure<'_>) -> Option<Trend> {
+    pattern.is_trend(closure).then(|| {
+        if pattern.ends_on(closure) {
+            Trend::Last
+        } else {
+            Trend::Before
+        }
+    })
+}
+
 /// What `word` says beside another word on `step`: why it is refused and what to write.
-/// `trend`: whether the step is one.
-fn beside(word: Word, step: Worded<'_>, trend: bool) -> Option<Refusal> {
+/// `trend`: where the step stands, if it is one.
+fn beside(word: Word, step: Worded<'_>, trend: Option<Trend>) -> Option<Refusal> {
     let (says, name) = (word.name(), step.name);
     if step.absent {
         return Some((
@@ -367,17 +393,19 @@ fn beside(word: Word, step: Worded<'_>, trend: bool) -> Option<Refusal> {
             ),
         ));
     }
-    if trend {
-        let why = match word {
-            Word::Each => "a trend holds its events in one match",
-            Word::Strict => {
-                "a trend ends at the first event of its group that does not continue it"
+    if let Some(trend) = trend {
+        let hint = match (word, trend) {
+            (Word::Each, _) => "a trend holds its events in one match: remove `each`",
+            (Word::Strict, Trend::Last) => {
+                "a trend ends at the first event of its group that does not continue it: remove \
+                 `strict`"
+            }
+            (Word::Strict, Trend::Before) => {
+                "a trend that does not end the pattern skips the events that do not continue it: \
+                 remove `strict`, or write `.strict()` for the whole sequence"
             }
         };
-        return Some((
-            format!("`{says}` on a trend of `{name}`"),
-            format!("{why}: remove `{says}`"),
-        ));
+        return Some((format!("`{says}` on a trend of `{name}`"), hint.to_string()));
     }
     (word == Word::Each && step.all).then(|| {
         (
@@ -414,8 +442,8 @@ pub(super) fn check_stream(
             StreamOp::FollowedBy(clause) => {
                 let step = Worded::from(clause);
                 refusals(step, |word| {
-                    let is_one = |of: &Compiled<'_>| of.is_trend(Closure::from(clause));
-                    let trend = is_step_closure(clause) && pattern.as_ref().is_some_and(is_one);
+                    let pattern = pattern.as_ref().filter(|_| is_step_closure(clause));
+                    let trend = pattern.and_then(|pattern| trend(pattern, Closure::from(clause)));
                     beside(word, step, trend)
                 })
             }
