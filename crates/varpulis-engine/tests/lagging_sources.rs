@@ -187,22 +187,32 @@ fn a_log_that_lags_gives_every_pair() {
     }
 }
 
+/// Draws the same numbers from a seed on every run (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+    }
+
+    fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len() as u64) as usize]
+    }
+}
+
 /// `n` events of three types with a key and a number, 3 to 40 seconds apart,
 /// drawn from `seed`.
-fn three_logs(mut seed: u64, n: i64) -> Vec<Event> {
-    let mut below = |n: u64| {
-        // xorshift64*
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
-    };
+fn three_logs(seed: u64, n: i64) -> Vec<Event> {
+    let mut rng = Rng(seed);
     let mut at = 0;
     let lines: Vec<String> = (0..n)
         .map(|n| {
-            at += 3 + below(38);
-            let ty = ["A", "B", "C"][below(3) as usize];
-            let (k, ok) = (below(3), below(2) == 0);
+            at += 3 + rng.below(38);
+            let ty = rng.one_of(&["A", "B", "C"]);
+            let (k, ok) = (rng.below(3), rng.below(2) == 0);
             format!("@{at}s {ty} {{ k: {k}, n: {n}, ok: {ok} }}\n")
         })
         .collect();
@@ -4618,13 +4628,19 @@ stream Alert = Alone.emit(site: b.site, n: b.n)
 }
 
 /// At the cap, a wait whose deadline the clock has passed gives its alert
-/// then, the earliest deadline first, and no run is lost.
+/// then, the earliest deadline first, and counts; no run is lost.
 #[test]
 fn at_the_cap_a_wait_past_its_deadline_gives_its_alert() {
     let vpl = "pattern Unacked = Order as o -> NOT Ack where id == o.id within 5s
 
 stream Late = Unacked.emit(id: o.id)
 ";
+    let counted = |losses: &LossCounters| {
+        (
+            losses.late_runs_cut,
+            losses.runs_dropped + losses.runs_evicted,
+        )
+    };
     let lines = "@1000s Ack { id: 99 }
 @2000s Order { id: 0 }
 @10s Order { id: 1 }
@@ -4639,7 +4655,7 @@ stream Late = Unacked.emit(id: o.id)
     let later = later.map(|alert| alert.replacen("1:", "2006:", 1));
     assert_eq!(alerts[..3], later);
     assert_eq!(alerts[3..], ["2006: Late id=0 @2005"]);
-    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    assert_eq!(counted(&losses), (0, 0));
 
     let (alerts, losses) = given_at_most(Some(2), vpl, lines, "Late");
     assert_eq!(
@@ -4651,7 +4667,7 @@ stream Late = Unacked.emit(id: o.id)
             "2006: Late id=0 @2005",
         ]
     );
-    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    assert_eq!(counted(&losses), (2, 0));
 
     // Here an `Ack` passes the deadline of the one that waits on.
     let lines = "@0s Ack { id: 99 }
@@ -4664,12 +4680,12 @@ stream Late = Unacked.emit(id: o.id)
     let (alerts, losses) = given_at_most(Some(2), vpl, lines, "Late");
     let wanted = ["11: Late id=2 @8", "30: Late id=1 @15", "30: Late id=3 @16"];
     assert_eq!(alerts, wanted);
-    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    assert_eq!(counted(&losses), (1, 0));
     // None passes one here: the waits stay, and the order finds no room.
     let none_passed = lines.replace("@9s Ack { id: 99 }\n", "");
     let (alerts, losses) = given_at_most(Some(2), vpl, &none_passed, "Late");
     assert_eq!(alerts, ["30: Late id=2 @8", "30: Late id=1 @15"]);
-    assert_eq!(losses.runs_dropped, 1);
+    assert_eq!(counted(&losses), (0, 1));
 
     // An eighth of the maximum leaves at a time, in the order of the deadlines.
     let latest_first = (25..41).rev();
@@ -4683,7 +4699,7 @@ stream Late = Unacked.emit(id: o.id)
     let mut wanted = vec!["100: Late id=25 @30".into(), "100: Late id=26 @31".into()];
     wanted.extend(at_the_end);
     assert_eq!(alerts, wanted);
-    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    assert_eq!(counted(&losses), (2, 0));
 
     // A wait goes before the runs that wait for a step: order 3 is still paid.
     let vpl =
@@ -4703,7 +4719,56 @@ stream Late = Unacked.emit(id: o.id)
 ";
     let (alerts, losses) = given_at_most(Some(3), vpl, lines, "Late");
     assert_eq!(alerts, ["101: Late id=2 @40", "200: Late id=3 @70"]);
-    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    assert_eq!(counted(&losses), (1, 0));
+}
+
+/// The matches that the clock has passed the deadline of, and that wait on for a source
+/// that lags, are among the open runs: at the maximum, the first by its deadline ends
+/// before what could still forbid it has come. It counts.
+#[test]
+fn a_wait_that_ends_for_its_place_counts() {
+    let rule = |steps: &str, clause: &str| {
+        format!("pattern P = {steps} within 10s\n\nstream Late = P{clause}\n    .emit(id: a.id)\n")
+    };
+    // The third start needs the place of the first, whose `C` comes next.
+    let absence = rule("A as a -> NOT C", "");
+    let lines = "@100s C { id: 99 }
+@100s A { id: 99 }
+@4500ms A { id: 1 }
+@4600ms A { id: 2 }
+@5s C { id: 0 }
+";
+    let (alerts, losses) = given_at_most(Some(2), &absence, lines, "Late");
+    assert_eq!(alerts, ["4.6: Late id=1 @14.5"]);
+    assert_eq!((losses.late_runs_cut, losses.runs_dropped), (1, 0));
+    let (alerts, losses) = given_at_most(Some(3), &absence, lines, "Late");
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert_eq!(losses, LossCounters::default());
+
+    // A closure ends without what it had still to take.
+    for clause in [".longest()", ".subsets()"] {
+        let closure = rule("A as a -> all B as b", &format!("\n    {clause}"));
+        let lines = "@100s B { id: 99 }
+@100s A { id: 99 }
+@4500ms A { id: 1 }
+@4550ms B { id: 1 }
+@4600ms A { id: 2 }
+@5s B { id: 2 }
+";
+        let (matches, losses) = given_at_most(Some(2), &closure, lines, "Late");
+        assert_eq!(matches[0], "4.6: Late id=1 @14.5", "{clause}");
+        assert_eq!(
+            (losses.late_runs_cut, losses.runs_dropped),
+            (1, 0),
+            "{clause}"
+        );
+        let (_, losses) = given_at_most(Some(3), &closure, lines, "Late");
+        assert_eq!(
+            (losses.late_runs_cut, losses.runs_dropped),
+            (0, 0),
+            "{clause}"
+        );
+    }
 }
 
 /// At the cap, a run that waits for a step past its deadline gives its place. One
@@ -4758,8 +4823,8 @@ stream Paid = P.emit(id: o.id)
 }
 
 /// With a key of its own for each order, as many waits stay past their deadline
-/// over all the keys as the maximum of open runs: the others give their match,
-/// the earliest deadline first. A run that waits for a step gives none.
+/// over all the keys as the maximum of open runs: the others give their match, the
+/// earliest deadline first, and count. A run that waits for a step gives none.
 #[test]
 fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
     let rule = |steps: &str, clause: &str| {
@@ -4853,28 +4918,158 @@ stream Late = P{clause}
         "end: Late id=5 @60",
     ];
 
+    // The alerts that come before the end, and the runs that wait for a step.
     let rows = [
-        (absence.clone(), ahead, past_an_order_ahead, 0),
-        (absence, behind, of_a_site_behind, 0),
+        (absence.clone(), ahead, past_an_order_ahead, (8, 0)),
+        (absence, behind, of_a_site_behind, (3, 0)),
         (
             rule("Order as o -> Pay as p -> NOT Ack", ""),
             paid,
             of_those_paid,
-            4,
+            (4, 4),
         ),
         (
             rule("Order as o -> all Reading as r", "\n    .longest()"),
             read,
             of_a_closure,
-            0,
+            (2, 0),
         ),
     ];
     for (vpl, lines, wanted, lost) in rows {
         let (given, losses) = given_at_most(Some(4), &vpl, &lines, "Late");
         assert_eq!(given, wanted, "{vpl}");
-        let counted = (losses.runs_dropped, losses.runs_evicted);
-        assert_eq!(counted, (lost, 0), "{vpl}");
+        let counted = (losses.late_runs_cut, losses.runs_dropped);
+        assert_eq!((counted, losses.runs_evicted), (lost, 0), "{vpl}");
     }
+}
+
+/// A rule that time ends, by an absence or a closure, events for it of which some come
+/// far behind others of their type, and a small maximum of open runs.
+fn a_rule_that_time_ends(rng: &mut Rng) -> (String, Vec<Event>, usize) {
+    let by_step = [
+        ("", ""),
+        (" -> B as b", ", b: b.id"),
+        (" -> B where k == a.k as b", ", b: b.id"),
+        (" -> each B as b", ", b: b.id"),
+        (" -> (B as b and C as c)", ", b: b.id, c: c.id"),
+        (" -> (B as b or C as c)", ""),
+        (" -> (B as b or (C as c -> A as d))", ""),
+    ];
+    let of_a_closure = ", n: count(z), from: first(z).id, to: last(z).id";
+    let ends = [
+        (" -> NOT C", "", ""),
+        (" -> NOT A where k == a.k", "", ""),
+        (" -> NOT C where k == a.k", "", ""),
+        (" -> all B as z", "\n    .longest()", of_a_closure),
+        (
+            " -> all A where k == a.k as z",
+            "\n    .longest()",
+            of_a_closure,
+        ),
+        (
+            " -> all A where k == a.k as z",
+            "\n    .subsets()",
+            of_a_closure,
+        ),
+    ];
+    let (step, of_the_step) = rng.one_of(&by_step);
+    let (end, clause, of_the_end) = rng.one_of(&ends);
+    let by = rng.one_of(&["", "", "", " partition by k"]);
+    let takes = match rng.below(4) {
+        0 if !step.contains("each") => "\n    .stnm()",
+        _ => "",
+    };
+    let waits = rng.one_of(&["", "", "", "\n    .watermark(out_of_order: 3s)"]);
+    let vpl = format!(
+        "pattern P = A as a{step}{end} within 10s{by}
+
+stream Out = P{takes}{clause}{waits}
+    .emit(a: a.id{of_the_step}{of_the_end})
+"
+    );
+    // Each key sends as far behind as it does, each event of it in its turn.
+    let lags = [0, rng.below(60), rng.below(20)];
+    let mut at = 0;
+    let mut coming: Vec<(u64, String)> = (0..10 + rng.below(14))
+        .map(|id| {
+            at += rng.below(5);
+            let (ty, k) = (rng.one_of(&["A", "A", "B", "C"]), rng.below(3));
+            let line = format!("@{at}s {ty} {{ id: {id}, k: {k} }}\n");
+            (at + lags[k as usize], line)
+        })
+        .collect();
+    coming.sort_by_key(|(comes, _)| *comes);
+    let lines: String = coming.into_iter().map(|(_, line)| line).collect();
+    (vpl, events(&lines), 2 + rng.below(5) as usize)
+}
+
+/// At the maximum of open runs, whatever a pattern that time ends gives at another event
+/// than without one counts, and so does what it does not give. One that is restarted at
+/// each event does not know which runs have made room before, and counts what it gives.
+#[test]
+fn at_the_maximum_a_pattern_that_time_ends_counts_what_it_changes() {
+    let mut rng = Rng(0xB0_0D);
+    let cases = 300;
+    let (mut counted, mut wrong) = ([0; 2], Vec::new());
+    for case in 0..cases {
+        let (vpl, input, most) = a_rule_that_time_ends(&mut rng);
+        let load = |most: usize| {
+            let mut program = compile(&vpl);
+            program.set_max_runs(most);
+            program
+        };
+        let call = |program: &mut Program, at: usize| {
+            let given = match input.get(at) {
+                Some(event) => program.feed(event.clone()),
+                None => program.end_of_input(),
+            };
+            shown(&given.unwrap())
+        };
+        let mut free = load(10_000);
+        let wanted: Vec<_> = (0..=input.len()).map(|at| call(&mut free, at)).collect();
+        for (restarted, counted) in [false, true].into_iter().zip(&mut counted) {
+            // Two that take turns, each from the snapshot of the other.
+            let mut programs = [load(most), load(most)];
+            for (at, wanted) in wanted.iter().enumerate() {
+                if restarted && at > 0 {
+                    let snapshot = programs[0].snapshot().unwrap();
+                    programs.swap(0, 1);
+                    programs[0].restore(&snapshot).unwrap();
+                }
+                let given = call(&mut programs[0], at);
+                let [one, other] = programs.each_ref().map(Program::losses);
+                let losses = one.zip_with(other, u64::saturating_add);
+                if losses.late_runs_cut + losses.runs_dropped > 0 {
+                    *counted += 1;
+                    break;
+                }
+                if &given == wanted {
+                    continue;
+                }
+                let is_missing = given.iter().all(|result| wanted.contains(result));
+                if !(restarted && is_missing) {
+                    let read = input.iter().map(|event| format!("{event:?}\n"));
+                    wrong.push(format!(
+                        "case {case}, {most} runs at the most, restarted: {restarted}, call {at}: \
+                         {given:?} for {wanted:?}\n{vpl}\n{}",
+                        read.collect::<String>()
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    let first = wrong.first();
+    assert!(
+        first.is_none(),
+        "{} of {}: {}",
+        wrong.len(),
+        2 * cases,
+        first.unwrap()
+    );
+    // The maximum was met often enough, and as often not.
+    let often = cases / 5..cases * 4 / 5;
+    assert!(counted.iter().all(|n| often.contains(n)), "{counted:?}");
 }
 
 /// A window waits for an alert that comes late, in the stream of the pattern as
