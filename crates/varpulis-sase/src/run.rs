@@ -177,10 +177,10 @@ pub struct OrFamily {
     /// the `or` on the same event, the lowest wins: the leftmost
     /// alternative. Meaningless for the run before the `or`.
     pub rank: usize,
-    /// Which way through its alternative this run goes: a number of its own for a copy
-    /// that a step after `each` made there, 0 for the run that started it. The runs that a
-    /// closure leaves to wait go the way of the run that they were cut from: of one way,
-    /// the first to leave the `or` ends the others.
+    /// Which way through its alternative this run goes: 0 for the run that started it, a
+    /// number of its own for a copy of it that has a match of its own there, made by a step
+    /// after `each`, or for the events of a closure that wait apart from the others. Of one
+    /// way, the first to leave the `or` ends the others.
     pub way: u64,
 }
 
@@ -229,6 +229,15 @@ impl OrFamily {
 }
 
 impl Run {
+    /// This copy of a run has a match of its own, as it has where no `or` is: in an
+    /// alternative of an `or`, neither ends the other ([`OrFamily::way`]).
+    pub(crate) fn go_its_own_way(&mut self) {
+        if !self.or_families.is_empty() {
+            let way = OrFamily::next_id();
+            self.or_families.iter_mut().for_each(|m| m.way = way);
+        }
+    }
+
     /// Other members of the run's families left the `or`s of `left`. The run
     /// ends if it is in one of them. Before an `or` whose alternative starts
     /// with one, it starts no more alternatives of that one, and ends once
