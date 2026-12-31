@@ -457,6 +457,8 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             // A condition, and what the conditions make of it.
             asks: _,
             gives: _,
+            // What the negated steps, which are listed, say for it.
+            hold_the_base: _,
         } = state;
         let kind = match state_type {
             StateType::Start => "start",

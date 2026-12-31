@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
+use super::and_op::NegationInfo;
 use super::event_parts::{rest_holds, EventParts};
 use super::types::{Predicate, SharedEvent};
 use crate::clock::Timestamp;
@@ -36,10 +37,51 @@ pub struct NegationConstraint {
     pub(crate) asks_each: bool,
 }
 
+impl NegationInfo {
+    /// Whether the negated step forbids `event` to a run that holds `captured`, the
+    /// parts of its condition that read the event alone being those the engine read
+    /// once for the event (`EventParts`).
+    pub(crate) fn forbids(
+        &self,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        *event.event_type == self.forbidden_type
+            && condition_holds(
+                self.predicate.as_ref(),
+                self.continue_state,
+                event,
+                captured,
+                evaluator,
+                parts,
+            )
+    }
+}
+
+/// Whether the condition `whole` of the negated step that confirms a run to `next`,
+/// if it has one, holds for an event of the type that it forbids.
+fn condition_holds(
+    whole: Option<&Predicate>,
+    next: usize,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+) -> bool {
+    whole.is_none()
+        || rest_holds(
+            parts.absence(next, whole, event, evaluator, true),
+            event,
+            captured,
+            evaluator,
+        )
+}
+
 impl NegationConstraint {
-    /// Whether the event is one the constraint forbids, the parts of its
-    /// condition that read the event alone being those the engine read once
-    /// for the event (`EventParts`).
+    /// Whether the event is one the constraint forbids
+    /// ([`NegationInfo::forbids`]).
     pub(crate) fn violated_in(
         &self,
         event: &Event,
@@ -47,18 +89,15 @@ impl NegationConstraint {
         evaluator: Option<&dyn ExprEvaluator>,
         parts: &EventParts,
     ) -> bool {
-        if *event.event_type != self.forbidden_type {
-            return false;
-        }
-        match &self.predicate {
-            Some(whole) => rest_holds(
-                parts.absence(self.next_state, Some(whole), event, evaluator, true),
+        *event.event_type == self.forbidden_type
+            && condition_holds(
+                self.predicate.as_ref(),
+                self.next_state,
                 event,
                 captured,
                 evaluator,
-            ),
-            None => true,
-        }
+                parts,
+            )
     }
 
     /// Check if this negation constraint is confirmed (deadline passed without violation)

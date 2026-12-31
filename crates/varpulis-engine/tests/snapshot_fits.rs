@@ -1016,6 +1016,69 @@ stream S = P
     assert_eq!(gives(&snapshot), [1, 4, 3]);
 }
 
+/// A match that waits for its trend keeps its base through a restart, once what an absence
+/// before the base forbids has come: one that waits longer for its late event too. A snapshot
+/// that an earlier release took does not say that it has come, and the base moves on.
+#[test]
+fn a_base_that_an_absence_holds_stays_after_a_restart() {
+    let vpl = "\
+pattern P = A as a -> NOT X -> B as b -> all C.increasing(n) as c within 10s
+
+stream S = P
+    .each()
+    .emit(a: a.n, b: b.n, c: c.n)
+";
+    // The second `A` comes two seconds behind the first.
+    let events = [
+        ("A", 4, 4),
+        ("A", 2, 2),
+        ("B", 5, 0),
+        ("X", 6, 0),
+        ("B", 7, 1),
+        ("C", 8, 3),
+    ];
+    let of = |given: Vec<String>| {
+        let fields = |text: String| {
+            let mut result: Value = serde_json::from_str(&text).unwrap();
+            ["a", "b", "c"].map(|name| result[name].take())
+        };
+        given.into_iter().map(fields).collect::<Vec<_>>()
+    };
+    let matches_from = |base: i64| [4, 2].map(|first| [first, base, 3].map(Value::from));
+    for cut in 0..events.len() {
+        let (before, after) = events.split_at(cut);
+        let mut program = compile(vpl);
+        assert!(feed_each(&mut program, before).is_empty());
+        let mut again = compile(vpl);
+        again.restore(&program.snapshot().unwrap()).unwrap();
+        let given = of(feed_each(&mut again, after));
+        assert_eq!(given, matches_from(0), "restarted after {before:?}");
+    }
+
+    let mut snapshot = taken_after(vpl, &events[..4]);
+    let runs = &mut snapshot["sase_states"]["S"]["active_runs"];
+    let runs = runs.as_array_mut().unwrap();
+    let said = |run: &Value| ["late_ns", "base_stays"].map(|name| run[name].clone());
+    assert_eq!(
+        runs.iter().map(said).collect::<Vec<_>>(),
+        [
+            [Value::Null, json!(true)],
+            [json!(2_000_000_000), json!(true)]
+        ]
+    );
+    for run in runs {
+        run.as_object_mut().unwrap().remove("base_stays");
+    }
+    let given = of(feed_each(&mut restored(vpl, &snapshot), &events[4..]));
+    assert_eq!(given, matches_from(1));
+
+    // In its trend a run has no base to keep.
+    let past = taken_after(vpl, &events);
+    let runs = past["sase_states"]["S"]["active_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.get("base_stays").is_none()));
+}
+
 /// A snapshot has the events that a step's condition lets through, and says the
 /// same whether the step had been asked of them or not.
 #[test]

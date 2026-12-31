@@ -42,6 +42,7 @@ mod shipped;
 mod strict_step;
 mod time_order;
 mod timers_and_idle;
+mod trend_base;
 mod writings;
 
 /// Cases per test.

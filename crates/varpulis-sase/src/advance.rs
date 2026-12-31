@@ -1696,7 +1696,9 @@ pub(crate) enum Waiting {
 
 /// Each condition that advancing `run` may read for an event of type
 /// `event_type`, as [`advance_inner`] reads them: each absence the run
-/// watches, then each step its state leads to, as though none took the
+/// watches, and those before the anchor of the trend it waits for
+/// ([`State::hold_the_base`]), which are read whether or not they hold its
+/// base already; then each step its state leads to, as though none took the
 /// event: the closure's own step, the steps after its state and after
 /// each epsilon transition, past a negated step in the middle of the
 /// pattern, and the operands of an `and` the run has not matched. A
@@ -1710,6 +1712,12 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
         }
     }
     let state = &nfa.states[run.current_state];
+    let hold_the_base = state.hold_the_base.iter();
+    for info in hold_the_base.filter_map(|&absence| nfa.states[absence].negation_info.as_ref()) {
+        if info.forbidden_type == event_type {
+            wait(Waiting::Absence(info.continue_state));
+        }
+    }
     match state.state_type {
         StateType::And => options_waiting(state, matched_in(run), event_type, wait),
         StateType::Negation => {

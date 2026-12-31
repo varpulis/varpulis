@@ -158,6 +158,10 @@ trend:
    keeping its earlier steps and its `within`; the other alternative's
    alias no longer holds an event. An absence between the anchor and the
    trend is watched from the new anchor.
+   *Amended (2026-12-31):* several absences there are, too. Past an absence
+   before the anchor step, once an event that it forbids has come since the
+   step before it, no event completes the anchor step for the run, and the
+   base stays.
 3. **While the trend lasts,** an event of its type and group that does not
    continue it ends a trend that ends the pattern, with its match; that
    event is not in the run, and opens the next run under `SkipTillNextMatch`

@@ -860,10 +860,12 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         or_families,
         // Says where it is (`stacked`).
         and_completed: _,
-        // The key of its partition; what it watches is its step's.
+        // The key of its partition; what it watches is its step's, and so is what holds the
+        // base of its trend.
         partition_key: _,
         invalidated: _,
         pending_negation_count: _,
+        base_stays: _,
         // Its times are its own.
         event_time_started_at_ms: _,
         event_time_deadline_ms: _,

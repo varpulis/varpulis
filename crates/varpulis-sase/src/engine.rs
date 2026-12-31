@@ -1003,66 +1003,40 @@ impl Trends {
             });
             let (mut anchored, mut anchored_first) = (false, false);
             // The anchor steps the trend's first point follows, by where a
-            // run that completed one waits: where it arrived, or at an
-            // absence between the anchor and the trend.
-            for (before, step) in nfa.states.iter().enumerate() {
-                if before == trend || !step.transitions.contains(&trend) {
+            // run that completed one waits: where it arrived, or at the first
+            // of the absences between the anchor and the trend.
+            for (at, ends) in nfa.waits_for(trend) {
+                let Some(anchor) = AnchorStep::of(nfa, &ends) else {
                     continue;
-                }
-                let absences: Vec<usize> = (0..nfa.states.len())
-                    .filter(|&n| {
-                        nfa.states[n]
-                            .negation_info
-                            .as_ref()
-                            .is_some_and(|info| info.continue_state == before)
-                    })
-                    .collect();
-                let waits: Vec<(usize, Vec<usize>)> = if absences.is_empty() {
-                    vec![(before, vec![before])]
-                } else {
-                    absences
-                        .iter()
-                        .map(|&absence| {
-                            let ends = (0..nfa.states.len())
-                                .filter(|&a| nfa.states[a].transitions.contains(&absence))
-                                .collect();
-                            (absence, ends)
-                        })
-                        .collect()
                 };
-                for (at, ends) in waits {
-                    let Some(anchor) = AnchorStep::of(nfa, &ends) else {
-                        continue;
-                    };
-                    let at_first = match &anchor {
-                        AnchorStep::Single(state) => first(*state),
-                        AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
-                        AnchorStep::And(and) => first(*and),
-                    };
-                    // After `each`, the run before the anchor opens one with the event; after
-                    // `strict`, the event is not the next one.
-                    let has_a_word = matches!(anchor, AnchorStep::Single(at)
-                        if nfa.states[at].each || nfa.is_the_next_at(at));
-                    let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
-                        let from = rebinds.len() as u32;
-                        rebinds.extend(anchor.singles(nfa));
-                        (from, rebinds.len() as u32)
-                    });
-                    if at_first {
-                        let singles = anchor.singles(nfa);
-                        keyed(&singles);
-                        at_sites.extend(singles);
-                    }
-                    sites[at] = Some(TrendSite {
-                        trend,
-                        waiting: true,
-                        first_is_base: false,
-                        first: at_first,
-                        rebind,
-                    });
-                    anchored |= true;
-                    anchored_first |= at_first;
+                let at_first = match &anchor {
+                    AnchorStep::Single(state) => first(*state),
+                    AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
+                    AnchorStep::And(and) => first(*and),
+                };
+                // After `each`, the run before the anchor opens one with the event; after
+                // `strict`, the event is not the next one.
+                let has_a_word = matches!(anchor, AnchorStep::Single(at)
+                    if nfa.states[at].each || nfa.is_the_next_at(at));
+                let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
+                    let from = rebinds.len() as u32;
+                    rebinds.extend(anchor.singles(nfa));
+                    (from, rebinds.len() as u32)
+                });
+                if at_first {
+                    let singles = anchor.singles(nfa);
+                    keyed(&singles);
+                    at_sites.extend(singles);
                 }
+                sites[at] = Some(TrendSite {
+                    trend,
+                    waiting: true,
+                    first_is_base: false,
+                    first: at_first,
+                    rebind,
+                });
+                anchored |= true;
+                anchored_first |= at_first;
             }
             // A run at the trend is past an anchor step that is the
             // pattern's first, or the trend is.
@@ -1101,6 +1075,86 @@ impl Trends {
             keyed_by_event,
             anchors: anchors.into_boxed_slice(),
         }
+    }
+
+    /// Where the runs of `nfa` stand with respect to its trends, with their
+    /// fingerprints there, once each state where the base of a trend moves has the
+    /// absences that hold it ([`State::hold_the_base`]).
+    fn read_in(nfa: &mut Nfa) -> (Self, Fingerprints) {
+        let trends = Self::of(nfa);
+        for (at, site) in trends.sites.iter().enumerate() {
+            // They stand before each alternative of the anchor step.
+            let anchor = site.and_then(|site| trends.anchors_past_the_first(site).first());
+            let before = anchor.map(|&anchor| nfa.absences_before(anchor));
+            nfa.states[at].hold_the_base = before.unwrap_or_default().into_boxed_slice();
+        }
+        let trend_of = |at| trends.site(at).map(|site| site.trend);
+        let fingerprints = Fingerprints::of(nfa, trend_of);
+        (trends, fingerprints)
+    }
+
+    /// The states that take an event in place of the anchor of a run that waits
+    /// at `site` ([`TrendSite::rebind`]).
+    fn anchors_past_the_first(&self, site: TrendSite) -> &[usize] {
+        let range = site.rebind.map(|(from, to)| from as usize..to as usize);
+        range.map_or(&[], |range| &self.rebinds[range])
+    }
+
+    /// Whether an absence before the anchor of `run`, which waits at `site` for the first
+    /// point of its trend, forbids `event`, read after the step before that absence: no later
+    /// event completes the anchor step for the run. The anchor itself can be one that they
+    /// forbid, as an event that takes the step is not inside the gap that it closes.
+    ///
+    /// `hidden`: the run hides the event ([`Run::hides`]), so its time says whether it is
+    /// in the gap, after the step before. The conditions read what the run held there.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn holds_the_base(
+        &self,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        hidden: bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        // Asked for each open run: most patterns have no such absence.
+        let absences = &nfa.states[run.current_state].hold_the_base;
+        !absences.is_empty()
+            && self.one_holds_the_base(absences, site, nfa, run, event, hidden, evaluator, parts)
+    }
+
+    /// [`Self::holds_the_base`], where the states of `absences` are there.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn one_holds_the_base(
+        &self,
+        absences: &[usize],
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        hidden: bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        let mut absences = absences
+            .iter()
+            .filter_map(|&at| nfa.states[at].negation_info.as_ref())
+            .filter(|absence| absence.forbidden_type == *event.event_type)
+            .peekable();
+        if absences.peek().is_none() {
+            return false;
+        }
+        let from = hidden.then(|| run.began_before_the_anchor()).flatten();
+        if from.is_some_and(|from| event.timestamp < from) {
+            return false;
+        }
+        let anchors = self.anchors_past_the_first(site).iter();
+        let aliases = anchors.filter_map(|&at| nfa.states[at].alias.as_deref());
+        let captured = run.captured_before_the_anchor(aliases);
+        absences.any(|absence| absence.forbids(event, &captured, evaluator, parts))
     }
 
     /// Whether the pattern has a trend.
@@ -1253,10 +1307,16 @@ impl Offered {
                 if !site.waiting =>
             {
                 self.group_holds |= site.first;
+                run.base_stays = false;
             }
             // Out of an anchor step, the pattern's first, that it was in.
             RunAdvanceResult::Continue if site.first && trends.site(before).is_none() => {
                 self.arrived.push(run.seq);
+            }
+            // It took its anchor.
+            RunAdvanceResult::Continue => {
+                run.base_stays =
+                    trends.holds_the_base(site, nfa, run, event, false, evaluator, parts);
             }
             RunAdvanceResult::NoMatch => {
                 self.not_taken(trends, site, nfa, run, event, evaluator, parts);
@@ -1266,8 +1326,26 @@ impl Offered {
     }
 
     /// `run`, at `site`, did not take `event`: it refused it, or passed
-    /// over it (an event of another type than the steps it waits for).
-    ///
+    /// over it (an event of another type than the steps it waits for). It
+    /// moves the trend's base to it, unless an absence before the anchor step has it
+    /// stay ([`Run::base_stays`]), which this event can do for those after it.
+    #[allow(clippy::too_many_arguments)]
+    fn not_taken(
+        &mut self,
+        trends: &Trends,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &mut Run,
+        event: &SharedEvent,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) {
+        if !run.base_stays {
+            self.move_the_base(trends, site, nfa, run, event, evaluator, parts);
+            run.base_stays = trends.holds_the_base(site, nfa, run, event, false, evaluator, parts);
+        }
+    }
+
     /// An event of another group leaves the run as it is. Holding only its
     /// trend's base, the run moves the base to an event of its group that
     /// says something about the trend and that the anchor step takes. At
@@ -1277,7 +1355,7 @@ impl Offered {
     /// keeping its earlier steps and its `within`. Otherwise the run keeps
     /// its group.
     #[allow(clippy::too_many_arguments)]
-    fn not_taken(
+    fn move_the_base(
         &mut self,
         trends: &Trends,
         site: TrendSite,
@@ -1300,13 +1378,10 @@ impl Offered {
             self.giving_way.push(run.seq);
             return;
         }
-        let Some((from, to)) = site.rebind else {
-            return;
-        };
         // At an absence, the run stays there; otherwise it is at the step
         // that took its anchor.
         let moves = nfa.states[run.current_state].state_type != StateType::Negation;
-        for &anchor in &trends.rebinds[from as usize..to as usize] {
+        for &anchor in trends.anchors_past_the_first(site) {
             let step = &nfa.states[anchor];
             if step_matches(event, step, &run.captured, evaluator, parts, false) {
                 let now = Timestamp::now();
@@ -1326,19 +1401,23 @@ impl Offered {
     }
 
     /// `run` hides `event`, stamped before its latest event: a run of the
-    /// event's group at a trend, or waiting for it, keeps its group.
+    /// event's group at a trend, or waiting for it, keeps its group. One that waits past
+    /// an absence keeps its base from there on where the event is one that the absence
+    /// forbids, stamped after the step before it.
     fn hidden(
         &mut self,
         trends: &Trends,
         nfa: &Nfa,
-        run: &Run,
+        run: &mut Run,
         event: &varpulis_core::Event,
         evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
     ) {
         if let Some(site) = trends.site(run.current_state) {
             if site.first && of_the_group(&nfa.states[site.trend], run, event, evaluator) {
                 self.group_holds = true;
             }
+            run.base_stays |= trends.holds_the_base(site, nfa, run, event, true, evaluator, parts);
         }
     }
 }
@@ -1466,12 +1545,11 @@ fn end_on_the_wall_clock(
 impl SaseEngine {
     /// Create a new engine that matches the given pattern.
     pub fn new(pattern: SasePattern) -> Self {
-        let nfa = NfaCompiler::new().compile(&pattern);
+        let mut nfa = NfaCompiler::new().compile(&pattern);
         // IDX-01: Build event type index from NFA
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
         let parts = EventParts::new(&nfa, &[], None);
-        let trends = Trends::of(&nfa);
-        let fingerprints = Fingerprints::of(&nfa, |at| trends.site(at).map(|site| site.trend));
+        let (trends, fingerprints) = Trends::read_in(&mut nfa);
         let mut engine = Self {
             nfa,
             runs: Vec::new(),
@@ -3553,7 +3631,7 @@ impl SaseEngine {
         let one_way = strategy != SelectionStrategy::SkipTillAnyMatch;
         if one_way && self.nfa.states.iter().any(|state| state.each) {
             (self.nfa.states.iter_mut()).for_each(|state| state.each = false);
-            self.trends = Trends::of(&self.nfa);
+            (self.trends, self.fingerprints) = Trends::read_in(&mut self.nfa);
         }
         if strategy == SelectionStrategy::StrictContiguous {
             self.nfa.wait_for_the_next(|_, _| true);
@@ -5227,7 +5305,7 @@ impl SaseEngine {
                 if passes_over(nfa, run, &event) {
                     if let Some(site) = trends.site(run.current_state) {
                         if ordered && run.hides(event.timestamp) {
-                            offered.hidden(trends, nfa, run, &event, evaluator);
+                            offered.hidden(trends, nfa, run, &event, evaluator, parts);
                         } else {
                             offered.not_taken(trends, site, nfa, run, &event, evaluator, parts);
                         }
@@ -5250,7 +5328,7 @@ impl SaseEngine {
                         continue;
                     }
                     if trend {
-                        offered.hidden(trends, nfa, run, &event, evaluator);
+                        offered.hidden(trends, nfa, run, &event, evaluator, parts);
                     }
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
@@ -5852,6 +5930,7 @@ impl SaseEngine {
                             run,
                             &event,
                             self.evaluator.as_deref(),
+                            &self.parts,
                         );
                     } else {
                         offered.not_taken(
@@ -5897,6 +5976,7 @@ impl SaseEngine {
                         run,
                         &event,
                         self.evaluator.as_deref(),
+                        &self.parts,
                     );
                 }
                 hidden = hidden
