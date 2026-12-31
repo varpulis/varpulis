@@ -5,7 +5,8 @@
 //! accepts, or the run ends there. `.strict()` says it for every step. What goes with it, from
 //! sase-patterns.md:
 //!
-//! - "An event stamped earlier is hidden from the run": it does not end it.
+//! - "An event stamped earlier is hidden from the run": it does not end it. No more does one
+//!   stamped past the `within` of the run.
 //! - A type is named by a step, by an absence, in the middle or at the end, or by a `.not()`. An
 //!   event that the filter of a named stream refuses is still one of its type.
 //! - After an `and`, the step is offered what comes right after the event that completes it.
@@ -20,7 +21,9 @@
 //! - `.stnm()`: "An event that a run takes, to extend it or to complete it, does not also open
 //!   a new run".
 //! - A pattern holds as many open runs as its host says, for each key. Where there is no place
-//!   it opens none, and counts it: a run that `strict` has ended holds no place.
+//!   it opens none, and counts it: a run that `strict` has ended holds no place, nor does one
+//!   past its `within`. One that waits for its deadline, at an absence or in a closure that ends
+//!   the pattern, holds its own until the clock of what it waits for has passed it.
 //!
 //! The model plays every run by hand, one event after another, in the order that they are read.
 //! What it says of `each`, of closures, absences and alternatives is what `each_step` says. No
@@ -608,7 +611,7 @@ impl Case {
         let grew = stays
             .as_mut()
             .is_some_and(|run| seen && self.grows(run, event));
-        if strict && !hidden && !grew {
+        if strict && seen && !grew {
             // At the end of the pattern the closure alone is over.
             let holds = stays.take().filter(|_| run.at == self.parts.len());
             if self.last.is_some() {
@@ -727,6 +730,25 @@ impl Case {
         }
     }
 
+    /// The time that says, once `event` is read, whether `run` is past its `within`: that of
+    /// the event, or for a run that its deadline completes the latest time read of each type
+    /// that can still cancel it or extend it.
+    fn clock(&self, run: &Run, event: usize) -> i64 {
+        if run.at < self.parts.len() || !self.at_the_deadline() {
+            return self.ts(event);
+        }
+        let closure = self.closure().filter(|_| run.grows).map(|(takes, _)| takes);
+        let types = self.last.iter().chain(&self.not).chain(closure);
+        let read = |ty: &str| {
+            let of = self.events[..=event].iter().filter(|ev| ev.ty == ty);
+            of.map(|ev| ev.ts).max().unwrap_or(i64::MIN)
+        };
+        types
+            .map(|filter| read(filter.ty))
+            .min()
+            .unwrap_or(i64::MIN)
+    }
+
     fn waits_strictly(&self, run: &Run) -> bool {
         match (self.parts.get(run.at), run.inside) {
             (Some(Part::One(step)), _) => step.word == Word::Strict,
@@ -756,7 +778,7 @@ impl Case {
                 let open = then.iter().filter(|then| {
                     then.place != Place::Gives
                         && self.of_one_key(then.run.opened, event)
-                        && then.run.from + self.within >= self.ts(event)
+                        && then.run.from + self.within >= self.clock(&then.run, event)
                 });
                 if !opened.is_empty() && self.max_runs.is_some_and(|max| open.count() >= max) {
                     played.dropped += 1;
@@ -1387,7 +1409,7 @@ fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
     let one_run: Set = |case| case.max_runs = Some(1);
     let then_no_x: Set = |case| case.last = Some(written("X")[0].takes()[0].clone());
     let not_x: Set = |case| case.not = Some(written("X")[0].takes()[0].clone());
-    let rows: [(&str, Set, &str, &[&str]); 47] = [
+    let rows: [(&str, Set, &str, &[&str]); 48] = [
         ("A strict:B", plain, "AB", &["1 2"]),
         // A type that the pattern does not name is not read.
         ("A strict:B", plain, "ADB", &["1 3"]),
@@ -1411,8 +1433,9 @@ fn by_hand() -> Vec<(&'static str, Case, Vec<&'static str>)> {
         ("A strict:B", plain, "A5A3B6", &["1 3", "2 3"]),
         ("A strict:B", plain, "A5B3B6", &["1 3"]),
         ("A strict:B", plain, "A5A5B6", &["2 3"]),
-        // An event past the `within` is still the next one.
-        ("A strict:B", plain, "A1A20B5", &[]),
+        // One stamped past its `within` is hidden from it too.
+        ("A strict:B", plain, "A1A20B5", &["1 3"]),
+        ("A strict:B", plain, "A1A13B5", &[]),
         // Right after the event that completes the `and`.
         ("(A&B) strict:C", plain, "AABC", &["1 3 4", "2 3 4"]),
         ("(A&B) strict:C", plain, "ABAC", &["3 2 4"]),
