@@ -121,6 +121,11 @@ class ProgramTest(unittest.TestCase):
         self.assertEqual(program.feed(nameless, "A"), [])
         self.assertEqual(len(program.feed(nameless, event_type="B")), 1)
 
+    def test_a_windows_event_is_read_by_the_name_of_its_log(self):
+        program = varpulis.Program("stream S = WindowsSecurity.emit(id: EventID)")
+        given = program.feed({"EventID": 5145, "Channel": "security"})
+        self.assertEqual([r["id"] for r in given], [5145])
+
     def test_a_refusal_says_where(self):
         for load in (varpulis.Program, varpulis.check):
             with self.assertRaisesRegex(varpulis.Error, r"^3:\d+: error\[E055\]"):

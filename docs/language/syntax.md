@@ -459,6 +459,12 @@ A JSON event that holds more than an event can (a text of more than
 rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
+A Windows event that names no type has two names, its own (`WinEvent5145`) and
+that of its log (`WindowsSecurity`), and takes one. Where streams of the program
+read both, it takes its own, the streams on the name of its log do not see it,
+and it counts in `events_by_one_name`. See
+[JSON lines](../reference/cli-reference.md#json-lines).
+
 A pattern holds at most 10,000 open runs, for each key with
 `.partition_by()`, unless its host sets another number (`max_runs`). At that
 number it lets go first of the runs that nothing can complete any more, then of

@@ -358,6 +358,25 @@ fn a_line_that_names_no_type_takes_the_one_given() {
     live.end();
 }
 
+/// A Windows event is read by the name of its log, and at the end the types
+/// that no event of the run had are said.
+#[test]
+fn a_windows_event_and_a_type_that_never_came() {
+    let dir = Dir::new(
+        "logs",
+        "stream Share = WindowsSecurity\n    .emit(id: EventID)\n\
+         stream Boot = WindowsSystem\n    .emit(id: EventID)\n",
+    );
+    let mut live = dir.run(&[]);
+    live.send(r#"{"EventID": 5145, "Channel": "security"}"#);
+    live.send(r#"{"EventID": 1, "Channel": "Application"}"#);
+    assert_eq!(live.alert()["id"], 5145);
+    let (_, said) = live.end();
+    let line = "event types without an event: WindowsSystem (the program reads 2). \
+                In the input and not read: WinEvent1 (1)";
+    assert!(said.contains(line), "{said}");
+}
+
 /// Without a file for the state, the end of the input is that of the program:
 /// the run gives what `simulate` gives over the same events.
 #[test]

@@ -3251,6 +3251,7 @@ name = "varpulis-cli"
 version = "0.12.0"
 dependencies = [
  "clap",
+ "rustc-hash",
  "serde_json",
  "signal-hook",
  "tempfile",
