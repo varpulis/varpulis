@@ -297,7 +297,7 @@ fn named(text: &str) -> String {
 /// What `steps` gives for the events of `text` ([`named`]) under `mode`: the events of the
 /// closure `b`, and the one under each alias of `also`.
 fn of_the_and(steps: &str, mode: &str, also: &str, text: &str) -> Vec<String> {
-    let of_b = if mode == ".each()" {
+    let of_b = if [".each()", ".stnm()"].contains(&mode) {
         "b.id"
     } else {
         "collect(b.id)"
@@ -372,6 +372,129 @@ fn the_and_begins_at_the_first_of_the_events_that_it_takes() {
     assert_eq!(given("A1 B2 F3:0 B4 E5:2 D6:2 F7:2"), [refused]);
     let both = "b=[2] c=7 d=5 f=3 @7";
     assert_eq!(given("A1 B2 F3:2 B4 D5:2 B6 E7:2"), [both]);
+}
+
+/// Under every emission mode, `steps` give for `text` the events `b` of the closure beside
+/// `rest`: all in one match, a match for each, or one for each of their subsets.
+fn gives_in_every_mode(steps: &str, also: &str, text: &str, b: &[u32], rest: &str) {
+    let given = |mode| of_the_and(steps, mode, also, text);
+    let list = |of: &[u32]| {
+        let of: Vec<String> = of.iter().map(u32::to_string).collect();
+        format!("b=[{}] {rest}", of.join(","))
+    };
+    assert_eq!(given(".longest()"), [list(b)], "{text}");
+    let of_each: Vec<String> = b.iter().map(|b| format!("b={b} {rest}")).collect();
+    assert_eq!(given(".each()"), of_each, "{text}");
+    assert_eq!(given(".stnm()"), of_each, "{text}");
+    let subset = |bits: usize| {
+        let its = b.iter().enumerate().filter(|(at, _)| bits >> at & 1 == 1);
+        list(&its.map(|(_, b)| *b).collect::<Vec<_>>())
+    };
+    let mut subsets: Vec<String> = (1..1 << b.len()).map(subset).collect();
+    subsets.sort();
+    let mut given = given(".subsets()");
+    given.sort();
+    assert_eq!(given, subsets, "{text}");
+}
+
+/// An event that the closure had taken after the first that the `and` takes leaves the
+/// closure, and is offered to the `and`, as those that come next are.
+#[test]
+fn an_event_that_leaves_the_closure_is_offered_to_the_and() {
+    let and = "A as a -> all B as b
+        -> (D as c and E where v == c.v as d and B where v >= d.v as e)";
+    for (text, b, rest) in [
+        ("A1 B2 E3:1 B4:1 D5:1", &[2][..], "c=5 d=3 e=4 @5"),
+        // The first of them that the operand takes, or the next to come.
+        ("A1 B2 E3:1 B4:0 B5:1 B6:1 D7:1", &[2], "c=7 d=3 e=5 @7"),
+        ("A1 B2 E3:1 B4:0 D5:1 B6:1", &[2], "c=5 d=3 e=6 @6"),
+        // The `and` begins at the D: the B before it is the closure's.
+        ("A1 B2 E3:0 B4:9 D5:5 E6:5 B7:5", &[2, 4], "c=5 d=6 e=7 @7"),
+        // It begins at an event that comes late, at hand and one that waited.
+        ("A1 B2 E3:0 B4:9 D3.5:5 E5:5", &[2], "c=3.5 d=5 e=4 @5"),
+        ("A1 B2 E3:0 B4:9 E3.5:5 D5:5", &[2], "c=5 d=3.5 e=4 @5"),
+    ] {
+        gives_in_every_mode(and, "cde", text, b, rest);
+    }
+
+    // They are asked in the order that they came, among those that waited: of two that an
+    // operand would take, the first.
+    let beside = |refused: u32| {
+        format!(
+            "A as a -> all B where id != {refused} as b
+                -> (E as c and D where v == c.v as d and B where v == c.v as e)"
+        )
+    };
+    let text = "A1 B2:2 D3:2 B4:2 B5:2 E6:2";
+    for refused in [4, 5] {
+        gives_in_every_mode(&beside(refused), "cde", text, &[2], "c=6 d=3 e=4 @6");
+    }
+    // Also where the closure ends at the D, then before it at the F.
+    let four = "A as a -> all B as b -> (E as c and D where v == c.v as d
+        and F where v == d.v as f and B where v == c.v as e)";
+    let text = "A1 B2 F3:2 B4:2 D5:2 B6:2 E7:2";
+    gives_in_every_mode(four, "cdef", text, &[2], "c=7 d=5 e=4 f=3 @7");
+}
+
+/// What `vpl` gives for the events of `text` ([`named`]), and the counters of `losses` that it
+/// leaves: of the events past the list of a closure, then of those that a full `and` let go of.
+fn with_losses(vpl: &str, text: &str) -> (Vec<String>, u64, u64) {
+    let given = given(vpl, &named(text));
+    let mut program = compile(vpl);
+    program.feed_batch(events(&named(text))).unwrap();
+    let losses = program.losses();
+    let counted = (losses.closure_events_unasked, losses.and_events_evicted);
+    (given, counted.0, counted.1)
+}
+
+/// `n` events of a second each from `from` on, all of the type `ty` with `v`, as [`named`]
+/// reads them.
+fn in_a_row(ty: &str, from: u32, n: u32, v: u32) -> String {
+    let words = (from..from + n).map(|second| format!("{ty}{second}:{v} "));
+    words.collect()
+}
+
+/// Past its twenty the closure lists none: such an event is offered to no operand, and counts
+/// while one could take it.
+#[test]
+fn an_event_past_the_list_that_leaves_the_closure_counts() {
+    let vpl = |absence: &str, mode: &str| {
+        format!(
+            "pattern P = A as a -> all B as b {absence}
+                -> (D as c and E where v == c.v as d and B where v >= d.v as e) within 5m
+            stream S = P {mode}
+                .emit(b: b.id, n: count(b), c: c.id, d: d.id, e: e.id, more: _kleene_truncated)"
+        )
+    };
+    // Of the 24 Bs, B2 stays, the 19 after the E are asked, and four are past the list.
+    let text = |first: u32, last: u32| {
+        let bs = in_a_row("B", 5, 22, 0);
+        format!("A1 B2:0 E3:1 B4:{first} {bs} D27:1 B28:1 B29:{last}")
+    };
+    let of_the_next = |mode| with_losses(&vpl("", mode), &text(0, 0));
+    let expected = vec!["b=2 c=27 d=3 e=28 n=1 @28".to_string()];
+    for mode in ["", ".longest()", ".subsets()", ".stnm()"] {
+        assert_eq!(of_the_next(mode), (expected.clone(), 4, 0), "{mode}");
+        let of_the_first = with_losses(&vpl("", mode), &text(1, 0));
+        let taken = vec!["b=2 c=27 d=3 e=4 n=1 @27".to_string()];
+        assert_eq!(of_the_first, (taken, 0, 0), "{mode}");
+    }
+    // Each asked of the absence, they have counted as they came.
+    let asked = with_losses(&vpl("-> NOT X where v == b.v", ".each()"), &text(0, 0));
+    assert_eq!(asked, (expected, 4, 0));
+}
+
+/// A run holds twenty events that wait in its `and`, those that have left the closure among
+/// them: past it the oldest leaves.
+#[test]
+fn the_events_that_leave_the_closure_wait_within_the_cap() {
+    let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d and F as f
+            and B where v == f.v as e and G where v == f.v as g) within 5m
+        stream S = P .emit(b: b.id, c: c.id, d: d.id, e: e.id, f: f.id, g: g.id)";
+    let (gs, bs) = (in_a_row("G", 4, 12, 7), in_a_row("B", 16, 12, 7));
+    let text = format!("A1 B2:0 D3:2 {gs} {bs} E28:2 F29:7");
+    let given = vec!["b=2 c=28 d=3 e=16 f=29 g=8 @29".to_string()];
+    assert_eq!(with_losses(vpl, &text), (given, 0, 1));
 }
 
 /// Past the twenty events of its list, the closure counts those that came before the `and`,

@@ -208,16 +208,23 @@ impl Look {
 }
 
 thread_local! {
-    /// Set when a closure whose events are each asked takes the event being processed
-    /// on this thread past those that it lists. The engine reads and clears it once per
-    /// event (`SaseEngine::total_closure_events_unasked`).
-    static UNASKED: Cell<bool> = const { Cell::new(false) };
+    /// How many events that a closure had taken past those that it lists are asked nothing
+    /// for good, as of the event being processed on this thread: that one, where the closure's
+    /// events are each asked, or those that leave the closure for the `and` after it. The
+    /// engine reads and clears it once per event (`SaseEngine::total_closure_events_unasked`).
+    static UNASKED: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Whether a closure took the event past those that it asks since the last call, and
+/// How many events past the list of a closure have been noted since the last call, and
 /// clear it.
-pub(crate) fn take_unasked() -> bool {
-    UNASKED.with(|noted| noted.replace(false))
+pub(crate) fn take_unasked() -> u32 {
+    UNASKED.with(|noted| noted.replace(0))
+}
+
+/// A run has `events` that were past the list of a closure and are asked nothing. The runs
+/// that one event moves have most of theirs in common: the greatest number counts.
+pub(crate) fn note_unasked(events: u32) {
+    UNASKED.with(|noted| noted.set(noted.get().max(events)));
 }
 
 impl Nfa {
@@ -433,9 +440,15 @@ impl Waited {
     /// The closure `state` took the event at hand past those that it lists: it waits for
     /// nothing, and its match does not come.
     pub(crate) fn note_past_the_list(&self, state: usize) {
-        if self.asks_each && state == self.closure {
-            UNASKED.with(|noted| noted.set(true));
+        if self.counts_past_the_list(state) {
+            note_unasked(1);
         }
+    }
+
+    /// Whether each event that the closure `state` takes past those that it lists counts as
+    /// it comes.
+    pub(crate) fn counts_past_the_list(&self, state: usize) -> bool {
+        self.asks_each && state == self.closure
     }
 
     /// How many events the closure lists.

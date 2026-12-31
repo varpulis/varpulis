@@ -166,7 +166,9 @@ pub struct SaseEngine {
     /// Cumulative count of events that a closure took past those it lists, where a later
     /// step, an absence, a `.not()` or a condition on the closure's event asks each: such
     /// an event waits for nothing, and gives no match. One per event, however many runs
-    /// took it so; not kept in a checkpoint.
+    /// took it so; not kept in a checkpoint. And of those past the list that leave the
+    /// closure for the `and` after it (`open_closure`), while an operand could take one: the
+    /// most that one run has, at each event.
     pub total_closure_events_unasked: u64,
     /// See [`Self::late_runs_cut`]: what the pattern holds `ahead` counts there too.
     late_runs_cut: Arc<LateRunsCut>,

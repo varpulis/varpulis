@@ -7,16 +7,16 @@ use std::sync::Arc;
 
 use varpulis_core::beside::Time;
 use varpulis_core::event::every_event_has;
-use varpulis_core::Value;
+use varpulis_core::{Event, Value};
 
 use super::and_op::{note_evicted, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 use super::completed::Completed;
-use super::each::{Asks, Waited};
+use super::each::{note_unasked, Asks, Waited};
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
-use super::nfa::{GroupKey, Nfa, State, StateType};
-use super::open_closure::{comes_too_late, end_closure_at, had_taken, open_closure};
+use super::nfa::{GroupKey, Nfa, Place, State, StateType};
+use super::open_closure::{comes_too_late, end_closure_at, had_taken, open_closure, HadTaken};
 use super::predicate::{
     equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes, takes_after_base, WasCut,
@@ -2607,6 +2607,7 @@ pub(crate) fn offer_to_and(
         parts,
         evaluator,
         strict,
+        past_the_list: Cell::new(0),
     };
     // Entering the `and`: its branches come after the run's latest event.
     let mut and_state = run
@@ -2640,7 +2641,7 @@ pub(crate) fn offer_to_and(
                 complete_and_branch(run, &mut and_state, idx, option, event, arrival);
                 // A step has ended the absences before the `and`.
                 run.pending_negations.retain(|absence| !absence.until_next);
-                if !end_closure_at(nfa, and_id, run, &and_state, event, None) {
+                if !operands.end_closure(run, &mut and_state, event, None) {
                     return AndOffer::Refuted;
                 }
                 taken = true;
@@ -2679,6 +2680,10 @@ pub(crate) fn offer_to_and(
     if operands.drain_waiting(run, &mut and_state, arrival) {
         return AndOffer::Refuted;
     }
+    let after_a_closure = nfa.states[and_id].closure.map(|at| &nfa.states[at]);
+    if after_a_closure.is_some_and(|its| operands.keep_within(run, &mut and_state, its, limits)) {
+        return AndOffer::Refuted;
+    }
 
     if and_state.all_completed(config.branches.len()) {
         // Nothing waits any more: no branch is left to wait for.
@@ -2699,6 +2704,9 @@ struct Operands<'a> {
     evaluator: Option<&'a dyn ExprEvaluator>,
     /// Under strict contiguity.
     strict: bool,
+    /// How many events have left the closure before the `and` that were past its list: they
+    /// are held nowhere, and offered to no operand.
+    past_the_list: Cell<u32>,
 }
 
 impl Operands<'_> {
@@ -2816,11 +2824,7 @@ impl Operands<'_> {
                 self.evicted(limits);
                 return AndOffer::NotTaken;
             }
-            let left = and_state.leaves(oldest, false);
-            if fits_event_time(run, and_state.anchor.as_ref(), &left) {
-                self.evicted(limits);
-            }
-            if self.is_over(and_state) {
+            if self.evict(run, and_state, oldest, limits) {
                 return AndOffer::Refuted;
             }
         }
@@ -2829,6 +2833,15 @@ impl Operands<'_> {
         }
         and_state.waiting.push(at_hand);
         AndOffer::Held
+    }
+
+    /// The waiting event at `at` leaves, at the cap. `true` when the run is over.
+    fn evict(&self, run: &Run, and_state: &mut AndState, at: usize, limits: KleeneLimits) -> bool {
+        let left = and_state.leaves(at, false);
+        if fits_event_time(run, and_state.anchor.as_ref(), &left) {
+            self.evicted(limits);
+        }
+        self.is_over(and_state)
     }
 
     /// Count an event that leaves at the cap while an operand could take it,
@@ -2867,6 +2880,85 @@ impl Operands<'_> {
             .is_none_or(|rest| eval_predicate(rest, event, captured, self.evaluator))
     }
 
+    /// An operand has taken `event`: the closure before the `and` holds what came before it
+    /// ([`end_closure_at`]). What leaves the closure came after the `and` had begun: it waits
+    /// for the operands that may take it. `false` when nothing can come of the run.
+    fn end_closure(
+        &self,
+        run: &mut Run,
+        and_state: &mut AndState,
+        event: &SharedEvent,
+        had: Option<&HadTaken>,
+    ) -> bool {
+        let Some(left) = end_closure_at(self.nfa, self.id, run, and_state, event, had) else {
+            return true;
+        };
+        for (count, event) in (left.first..).zip(left.events) {
+            let options = self.may_wait(and_state, &event);
+            if !options.is_empty() {
+                and_state.wait_since(count, event, options);
+            }
+        }
+        self.past_the_list.set(self.past_the_list.get() + left.past);
+        left.goes_on
+    }
+
+    /// The options that may take `event`, which has left the closure before the `and`, once
+    /// the siblings that they read have matched. One that reads none has refused it: the
+    /// `and` is asked before the closure.
+    fn may_wait(&self, and_state: &AndState, event: &Event) -> Vec<(usize, usize)> {
+        let options = self.open_to(and_state, &event.event_type);
+        let may_take = |&its: &(usize, usize)| {
+            let place = Place::option(self.id, its);
+            self.parts.may_take(place, event, self.evaluator)
+        };
+        options.filter(may_take).collect()
+    }
+
+    /// The options for the events of `event_type` that read a sibling, of the operands that
+    /// have none.
+    fn open_to<'s>(
+        &'s self,
+        and_state: &'s AndState,
+        event_type: &'s str,
+    ) -> impl Iterator<Item = (usize, usize)> + 's {
+        let options = self.config.options();
+        let options = options.filter(move |((branch, _), option)| {
+            let is_open = !and_state.is_branch_completed(*branch);
+            is_open && !option.sibling_refs.is_empty() && option.event_type == event_type
+        });
+        options.map(|(its, _)| its)
+    }
+
+    /// Of the events that have left `closure`, the one before the `and`, hold no more than a
+    /// run does: past the cap the oldest that waits leaves. `true` when the run is over.
+    ///
+    /// Those that were past its list count while an operand could take one, but for those
+    /// that have counted as the closure took them.
+    fn keep_within(
+        &self,
+        run: &Run,
+        and_state: &mut AndState,
+        closure: &State,
+        limits: KleeneLimits,
+    ) -> bool {
+        while and_state.waiting.len() > limits.max_events as usize {
+            if self.evict(run, and_state, 0, limits) {
+                return true;
+            }
+        }
+        let past = self.past_the_list.get();
+        if past > 0 {
+            let waited = self.nfa.waited_in(run);
+            let counted = waited.is_some_and(|waited| waited.counts_past_the_list(closure.id));
+            let event_type = closure.event_type.as_deref().unwrap_or_default();
+            if !counted && self.open_to(and_state, event_type).next().is_some() {
+                note_unasked(past);
+            }
+        }
+        false
+    }
+
     /// Judge the waiting events whose siblings have now matched, until none
     /// can move. `true` when the run is over.
     fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, arrival: &Arrival) -> bool {
@@ -2893,8 +2985,7 @@ impl Operands<'_> {
                         let event = and_state.leaves(i, true);
                         let its_own = Arrival { place, ..*arrival };
                         complete_and_branch(run, and_state, idx, option, &event, &its_own);
-                        let (nfa, had) = (self.nfa, had.as_ref());
-                        if !end_closure_at(nfa, self.id, run, and_state, &event, had) {
+                        if !self.end_closure(run, and_state, &event, had.as_ref()) {
                             return true;
                         }
                         // New captures: every waiting event is judged again.

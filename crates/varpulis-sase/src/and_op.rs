@@ -415,7 +415,8 @@ pub struct AndState {
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
     /// matched, and is not taken until then. Bounded by the Kleene event cap;
-    /// past it the oldest leaves, but for the anchor.
+    /// past it the oldest leaves, but for the anchor. Those that have left the
+    /// closure before the `and` are among them.
     pub waiting: Vec<WaitingEvent>,
     /// The waiting event that opened this run, when an AND at the start of
     /// the pattern opened it with one (see `offer_to_and`). The oldest of
@@ -505,6 +506,30 @@ impl AndState {
     pub(crate) fn note_forbidden(&mut self) -> bool {
         let held = self.waiting.len();
         *self.before_forbidden.get_or_insert(held) > 0
+    }
+
+    /// The closure before the `and` had taken `event` after `count` others, and the `and` had
+    /// begun by then: the event waits for `options`, among those that wait at its place in the
+    /// order that they were read.
+    pub(crate) fn wait_since(
+        &mut self,
+        count: u32,
+        event: SharedEvent,
+        options: Vec<(usize, usize)>,
+    ) {
+        let had = |its: &WaitingEvent| its.had_taken.as_ref().map(|had| had.count);
+        let came_before = |its: &WaitingEvent| had(its).is_some_and(|had| had <= count);
+        let at = self.waiting.partition_point(came_before);
+        let before = at.checked_sub(1).map(|before| self.waiting[before].place);
+        let waiting = WaitingEvent {
+            event,
+            options,
+            place: before.unwrap_or_default(),
+            had_taken: Some(HadTaken { count, past: None }),
+        };
+        self.waiting.insert(at, waiting);
+        // The closure takes none past an event that the absence before the `and` forbids.
+        self.before_forbidden = self.before_forbidden.map(|before| before + 1);
     }
 
     /// The waiting event at `at` leaves, `taken` by an operand or by none.

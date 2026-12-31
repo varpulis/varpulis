@@ -7,7 +7,9 @@
 //!
 //! The closure holds the events that came before the first of those that the operands have.
 //! One that waited came before some of the closure's: each time an operand takes an event,
-//! those of the closure that came after it leave ([`end_closure_at`]).
+//! those of the closure that came after it leave ([`end_closure_at`]). The `and` had begun when
+//! they came: they wait there, for the operands that may take them, as those that come next do
+//! ([`AndState::wait_since`]).
 
 use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::Event;
@@ -139,12 +141,22 @@ impl Run {
     }
 }
 
+/// What has left a closure, in the order that it took them.
+pub(crate) struct Left {
+    /// The events that it listed.
+    pub(crate) events: Vec<SharedEvent>,
+    /// The place of the first of them in its list.
+    pub(crate) first: u32,
+    /// How many came past its list, which nothing holds.
+    pub(crate) past: u32,
+    /// Whether something can come of the run: where the events of the closure each wait for
+    /// their own, one of those that it still has waits.
+    pub(crate) goes_on: bool,
+}
+
 /// An operand of the `and` at `and_id` has taken `event`, which ends the stack: the closure
 /// before the `and` holds what came before it. `had`: what the closure had taken as the event
-/// was read, where it waited.
-///
-/// Whether something can come of the run: where the events of the closure each wait for their
-/// own, one of those left waits.
+/// was read, where it waited. Returns what has left the closure, `None` when nothing has.
 pub(crate) fn end_closure_at(
     nfa: &Nfa,
     and_id: usize,
@@ -152,14 +164,12 @@ pub(crate) fn end_closure_at(
     and_state: &AndState,
     event: &SharedEvent,
     had: Option<&HadTaken>,
-) -> bool {
-    let Some(closure) = nfa.states[and_id].closure.map(|at| &nfa.states[at]) else {
-        return true;
-    };
+) -> Option<Left> {
+    let closure = &nfa.states[nfa.states[and_id].closure?];
     let in_and = and_state.how_many_matched();
     let alias = closure.alias.as_deref().unwrap_or_default();
     if !is_right_before(closure, run, in_and) {
-        return true;
+        return None;
     }
     // An operand can take the alias of the closure again.
     let of_the_and = &run.stack[run.stack.len() - in_and..];
@@ -169,26 +179,28 @@ pub(crate) fn end_closure_at(
         by_time: in_time(run, event),
         had,
     };
-    let taken = run.kleene_capture.as_deref();
-    let Some(left) = taken.and_then(|taken| {
-        let last = run.captured.get(alias).filter(|_| is_named);
-        end.leaves(taken.listed(alias), taken.past(alias), last, and_state)
-    }) else {
-        return true;
-    };
-    let before = run.stack.len() - in_and;
-    run.stack.drain(before - left.listed..before);
-    if let Some(taken) = run.kleene_capture.as_deref_mut() {
-        taken.leave_out(alias, left.listed, left.still_past);
-        let last = left.last.or_else(|| taken.last_waiting(alias).cloned());
-        let named = run.captured.get_mut(alias).filter(|_| is_named);
-        if let Some((named, last)) = named.zip(last) {
-            *named = last;
-        }
+    let taken = run.kleene_capture.as_deref_mut()?;
+    let last = run.captured.get(alias).filter(|_| is_named);
+    let past = taken.past(alias);
+    let leaves = end.leaves(taken.listed(alias), past, last, and_state)?;
+    taken.leave_out(alias, leaves.listed, leaves.still_past);
+    let first = taken.len_of(alias);
+    let last = leaves.last.or_else(|| taken.last_waiting(alias).cloned());
+    let named = run.captured.get_mut(alias).filter(|_| is_named);
+    if let Some((named, last)) = named.zip(last) {
+        *named = last;
     }
+    let before = run.stack.len() - in_and;
+    let entries = run.stack.drain(before - leaves.listed..before);
+    let events = entries.map(|entry| entry.event).collect();
     run.read_its_latest_time();
     let waited = nfa.waited_in(run);
-    waited.is_none_or(|waited| waited.one_waits(run))
+    Some(Left {
+        events,
+        first,
+        past: past - leaves.still_past,
+        goes_on: waited.is_none_or(|waited| waited.one_waits(run)),
+    })
 }
 
 /// Where a closure ends: at `event`, which an operand of the `and` after it takes.
