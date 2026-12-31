@@ -623,6 +623,17 @@ fn release_evicted(nfa: &Nfa, runs: &mut [Run], victim: &Run) {
     reopen_alternatives(nfa, runs, &[], &released);
 }
 
+/// Give back the alternatives of the copies that a `.not()` has ended as their `and` only
+/// held events: they had taken nothing there. The run before the `or` takes the events of the
+/// closure to come, and the alternative again for them.
+fn release_those_that_held(nfa: &Nfa, runs: &mut [Run]) {
+    let mut released = Vec::new();
+    for run in runs.iter().filter(|run| run.invalidated && only_holds(run)) {
+        released_alternatives(nfa, run, &mut released);
+    }
+    reopen_alternatives(nfa, runs, &[], &released);
+}
+
 /// The runs before an `or` may start these alternatives again, but for one that a run goes
 /// through another way still, among `runs` and `forks`: a copy that a step after `each`
 /// made there, or the run that it was made from.
@@ -6895,6 +6906,7 @@ impl SaseEngine {
             for run in &mut self.runs {
                 judge(run);
             }
+            release_those_that_held(nfa, &mut self.runs);
 
             // Also check partitioned runs — but only the partition this event
             // belongs to.
@@ -6915,11 +6927,13 @@ impl SaseEngine {
                 Some(Some(key)) => {
                     if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                         partition.runs.iter_mut().for_each(judge);
+                        release_those_that_held(nfa, &mut partition.runs);
                     }
                 }
                 None => {
                     for partition in self.partitioned_runs.values_mut() {
                         partition.runs.iter_mut().for_each(judge);
+                        release_those_that_held(nfa, &mut partition.runs);
                     }
                 }
             }
