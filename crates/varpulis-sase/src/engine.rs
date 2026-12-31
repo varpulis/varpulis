@@ -5385,7 +5385,10 @@ impl SaseEngine {
     /// File the copies that runs made of themselves for the event at hand, in their order
     /// ([`in_parent_order`]). One that goes into an alternative of an `or`, or that waits for
     /// the events of a closure that this one did not fit, finds its place as a start does
-    /// ([`Self::admit_fork`]).
+    /// ([`Self::finds_a_place`]). Where there is none, the run commits to the alternative
+    /// itself: the copy takes its place, and the alternatives that the run still held open are
+    /// lost, counted as a dropped run. A copy that waits is lost itself, and counted so: the
+    /// run has taken the event.
     ///
     /// One for a step after `each` takes a free place under the run cap, or that of a run
     /// that nothing can complete any more ([`Self::has_place`]). Else it takes the place of
@@ -5393,6 +5396,11 @@ impl SaseEngine {
     /// the run itself takes the event, as it does without the word, so such a copy never
     /// costs a match that another run would give. Once one has found no place, no later one
     /// does, and none looks again before a run leaves for another reason.
+    ///
+    /// So the copies of one event look over the open runs a few times, however many they are:
+    /// where none could leave for a start, none can for a later copy either, before one takes
+    /// a place that could itself leave ([`Self::can_leave`]). The copies that take the place
+    /// of their run take it together, before the runs are looked over again.
     ///
     /// Where runs leave for others, under `.latest()` and the evicting strategies, each of
     /// these looks for itself ([`RoomFor::Evicting`]), and an evicting strategy evicts a run
@@ -5426,21 +5434,51 @@ impl SaseEngine {
         } else {
             RoomFor::Copy
         };
+        // Where runs leave for others, each copy looks for itself.
+        let each_looks = self.latest || evicting;
+        let steps_after_each = copies.iter().any(|copy| copy.each);
+        // Whether a look over the runs would find none to leave: the last one, for a start,
+        // found none, and no copy that has a place since can leave.
+        let mut in_vain = false;
         // By whether the copy is past its end, where these are counted apart.
         let mut full = [false; 2];
+        // The copies that have found no place, each to take that of its run. The first `placed`
+        // have it already for a look over the runs, which they are to take before it.
         let mut without = Vec::new();
+        let mut placed = 0;
         for copy in copies {
             if !copy.each {
-                // It looks over the runs as the copies before it leave them.
-                self.take_the_places(std::mem::take(&mut without), key, woken);
-                self.admit_fork(copy, key, clocks, completed);
                 full = [false; 2];
+                if !in_vain {
+                    // It looks over the runs as the copies before it leave them.
+                    self.take_the_places(std::mem::take(&mut without), key, woken);
+                    if self.finds_a_place(&copy, key, clocks, completed) {
+                        self.file_copy(copy.run, key);
+                        self.total_runs_created += 1;
+                        placed = 0;
+                        continue;
+                    }
+                    // A run that is cancelled leaves with a copy for a step after `each`.
+                    in_vain = !each_looks && !(steps_after_each && self.holds_a_cancelled_run(key));
+                }
+                if copy.waits {
+                    self.total_runs_dropped += 1;
+                } else {
+                    in_vain &= !self.can_leave(&copy.run, key, clocks);
+                    without.push(copy);
+                }
+                placed = without.len();
                 continue;
             }
             let past = usize::from(key.is_some() && self.is_past_its_end(&copy.run));
             let given = completed.len();
-            let mut place =
-                !full[past] && self.has_place(what_comes, past == 1, key, clocks, completed);
+            let mut place = false;
+            if !full[past] && (past == 1 || !in_vain) {
+                self.take_the_places(without.drain(..placed).collect(), key, woken);
+                placed = 0;
+                in_vain = false;
+                place = self.has_place(what_comes, past == 1, key, clocks, completed);
+            }
             for wait in &mut completed[given..] {
                 wait.comes_with(copy.run.seq);
             }
@@ -5452,6 +5490,7 @@ impl SaseEngine {
                 self.total_runs_created += 1;
                 continue;
             }
+            in_vain &= !self.can_leave(&copy.run, key, clocks);
             without.push(copy);
             if one_by_one {
                 self.take_the_places(std::mem::take(&mut without), key, woken);
@@ -5462,64 +5501,70 @@ impl SaseEngine {
         self.take_the_places(without, key, woken);
     }
 
-    /// File a copy that a run forked into an `or` alternative, or that waits for
-    /// the events of its closure that the event did not fit. Within the run cap
-    /// it is simply filed. At the cap, under an evicting strategy it evicts a run
-    /// outside its own family; when it cannot (a strategy that does not evict, or
-    /// only its family to evict), the parent commits to the alternative itself:
-    /// the copy takes its place, and the alternatives the parent still held open
-    /// are lost, counted as a dropped run. A copy that waits is lost itself, and
-    /// counted so: the parent has taken the event. The matches of the waits that
-    /// make room for the copy go to `completed`, numbered after those that the event
-    /// gives.
-    fn admit_fork(
+    /// Whether there is a place for `copy`, which a run forked into an `or` alternative, or
+    /// which waits for the events of its closure that the event did not fit: free under the
+    /// run cap, or that of a run that leaves for it ([`Self::make_room`]), or that an evicting
+    /// strategy evicts outside its own family. The matches of the waits that make room for
+    /// the copy go to `completed`, numbered after those that the event gives.
+    fn finds_a_place(
         &mut self,
-        fork: Fork,
-        partition_key: Option<&PartitionKey>,
+        copy: &Fork,
+        key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
-    ) {
-        let held = self.held_with(partition_key);
-        let given = completed.len();
+    ) -> bool {
+        let held = self.held_with(key);
         self.look_near_the_bound(held);
-        let mut room = held < self.max_runs
-            || self.make_room(RoomFor::Start, partition_key, clocks, completed);
+        if held < self.max_runs {
+            return true;
+        }
+        self.count_a_look_for_room();
+        let given = completed.len();
+        let room = self.make_room(RoomFor::Start, key, clocks, completed);
         if completed.len() > given {
-            let after = if fork.waits {
+            let after = if copy.waits {
                 Run::next_seq()
             } else {
-                fork.run.seq
+                copy.run.seq
             };
             for wait in &mut completed[given..] {
                 wait.comes_with(after);
             }
         }
-        if !room && self.evicts() {
-            room = self.evict_for(&fork, partition_key);
-        }
-        if room {
-            self.file_copy(fork.run, partition_key);
-            self.total_runs_created += 1;
-            return;
-        }
-        self.total_runs_dropped += 1;
-        if fork.waits {
-            return;
-        }
-        // No room: the parent commits to this alternative.
-        let runs = match partition_key {
-            Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
-            None => &mut self.runs,
+        room || (self.evicts() && self.evict_for(copy, key))
+    }
+
+    /// Whether `run`, which takes a place at the bound in the partition `key` (in the pattern
+    /// without one), can leave it for the next that comes with the same event: whether
+    /// [`Self::make_room`] finds it. That is a wait for time that is late and past its
+    /// deadline, or one for a step that the pattern has read past and that is not awaited.
+    /// With a key, one that the clock has passed goes under another cap, awaited or not
+    /// ([`Self::keep_the_passed`]).
+    fn can_leave(&self, run: &Run, key: Option<&PartitionKey>, clocks: &StepClocks<'_>) -> bool {
+        let passed = |at: DateTime<Utc>| run.is_timed_out_event_time(at);
+        let by_the_clock = self.watermark.is_some_and(passed);
+        let steps = self.steps.as_ref();
+        let Some(steps) = steps.filter(|steps| steps.waits_for_a_step(run.current_state)) else {
+            return by_the_clock && !run.late.is_zero();
         };
-        if let Some(slot) = runs.iter().position(|r| r.seq == fork.of && !r.invalidated) {
-            let was = runs[slot].held();
-            match partition_key {
-                Some(key) => self.partition_deadlines.moved(was, &fork.run, key),
-                None => self.listed_deadlines.moved(was, &fork.run),
-            }
-            runs[slot] = fork.run;
-            back_in_creation_order(runs);
+        let kept = self.leaves_the_passed(clocks).is_some() || self.behind_from.is_some();
+        if by_the_clock && kept && key.is_some() {
+            return true;
         }
+        let read = self.read_past();
+        let awaited_from = |read| steps.awaited_from(run.current_state, read, clocks);
+        (by_the_clock || read.is_some_and(passed))
+            && read.is_none_or(|read| passed(awaited_from(read)))
+    }
+
+    /// Whether a run that a `.not()` clause cancelled is still among those of the partition
+    /// `key` (among all without one).
+    fn holds_a_cancelled_run(&self, key: Option<&PartitionKey>) -> bool {
+        self.runs_of(key).is_some_and(|(runs, index)| {
+            let filed = index.iter().flat_map(|index| index.runs_by_slot());
+            let runs = runs.iter().chain(filed.map(|(_, run)| run));
+            runs.into_iter().any(|run| run.invalidated)
+        })
     }
 
     /// Whether a run is evicted for another that finds no room.
@@ -5618,12 +5663,15 @@ impl SaseEngine {
         evicted.is_some()
     }
 
-    /// The `copies` for a step after `each` that have found no place: the first of each run
-    /// takes that of the run, wherever it waits, which so goes on with the event itself. The
-    /// later events of the step are lost, counted as a dropped run. So is each other copy.
+    /// The `copies` that have found no place, those of a run one after the other: the first of
+    /// each run takes that of the run, which so goes on with the event itself. One for a step
+    /// after `each` takes it wherever the run waits, and the later events of the step are lost.
+    /// One that went into an alternative of an `or` takes it in the list, where such a run
+    /// stays, and the other alternatives are lost. Each counts as a dropped run, and so does
+    /// each other copy.
     fn take_the_places(
         &mut self,
-        copies: Vec<Fork>,
+        mut copies: Vec<Fork>,
         key: Option<&PartitionKey>,
         woken: &[(u64, Woken)],
     ) {
@@ -5631,6 +5679,14 @@ impl SaseEngine {
             return;
         }
         self.total_runs_dropped += copies.len() as u64;
+        // Of those that take it in the list, the first copy of the run alone can.
+        copies.dedup_by(|copy, before| !copy.each && copy.of == before.of);
+        let (copies, into_or): (Vec<Fork>, Vec<Fork>) =
+            copies.into_iter().partition(|copy| copy.each);
+        self.commit_to(into_or, key);
+        if copies.is_empty() {
+            return;
+        }
         let of: FxHashSet<u64> = copies.iter().map(|copy| copy.of).collect();
         let gone = self.take_numbered(&of, key, woken);
         let gone = gone.iter().filter(|run| !run.invalidated);
@@ -5639,6 +5695,37 @@ impl SaseEngine {
             if free.remove(&copy.of) {
                 self.file_copy(copy.run, key);
             }
+        }
+    }
+
+    /// The runs that `copies` were made from, one each, commit to the alternatives of an `or`
+    /// that these went into: a copy takes the place of its run where the list still has it. One
+    /// walk of the list puts them all in.
+    fn commit_to(&mut self, mut copies: Vec<Fork>, key: Option<&PartitionKey>) {
+        if copies.is_empty() {
+            return;
+        }
+        let runs = match key {
+            Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
+            None => &mut self.runs,
+        };
+        let copy_of = copies.iter().enumerate().map(|(at, copy)| (copy.of, at));
+        let copy_of: FxHashMap<u64, usize> = copy_of.collect();
+        let mut moved = false;
+        for run in runs.iter_mut().filter(|run| !run.invalidated) {
+            let Some(&at) = copy_of.get(&run.seq) else {
+                continue;
+            };
+            let was = run.held();
+            std::mem::swap(run, &mut copies[at].run);
+            match key {
+                Some(key) => self.partition_deadlines.moved(was, run, key),
+                None => self.listed_deadlines.moved(was, run),
+            }
+            moved = true;
+        }
+        if moved {
+            back_in_creation_order(runs);
         }
     }
 
@@ -7057,6 +7144,41 @@ mod tests {
             let stats = engine.extended_stats();
             assert_eq!((stats.active_runs, stats.total_runs_dropped), (8, 8));
             assert_eq!(engine.process(&ev("C", 3)).len(), 8);
+        }
+    }
+
+    /// At the bound, the copies that go into an alternative of an `or` have the open runs looked
+    /// over once for them all, however many they are, and each goes on in the place of its run.
+    #[test]
+    fn the_copies_into_an_or_look_for_room_once() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let into = SasePattern::Seq(vec![step("C"), step("D")]);
+        let or = SasePattern::Or(Box::new(step("B")), Box::new(into));
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![step("A"), or])),
+            Duration::from_secs(10),
+        );
+        for (most, by_key) in [(8, false), (8, true), (64, false), (64, true)] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let mut engine = engine.with_max_runs(most);
+            if by_key {
+                engine = engine.with_partition_by("k".to_string());
+            }
+            for _ in 0..most {
+                assert!(engine.process(&keyed("A", "k", 1)).is_empty());
+            }
+            assert!(engine.process(&keyed("C", "k", 2)).is_empty());
+            assert_eq!(engine.looks_for_room, 1, "{most} runs, by key: {by_key}");
+            let stats = engine.extended_stats();
+            assert_eq!(stats.active_runs, most);
+            assert_eq!(stats.total_runs_dropped, most as u64);
+            // Each has left the alternative that waits for a B.
+            assert!(engine.process(&keyed("B", "k", 3)).is_empty());
+            assert_eq!(engine.process(&keyed("D", "k", 4)).len(), most);
         }
     }
 

@@ -82,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, because its events came behind others of their type. An event read later could
   have forbidden that match.
   [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+- At the maximum of open runs, an event that many open runs take into an alternative of
+  an `or` is read in less time. The matches, their order and the counters are the same.
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
   a run holds in memory what the program keeps open and up to 16 MiB of results
   (more wait in a temporary file); it takes less time too. It prints the results
