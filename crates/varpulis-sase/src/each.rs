@@ -596,8 +596,9 @@ impl Waited {
     /// leave the others in `run`, when it can still give a match.
     ///
     /// In an `or`, the members of a family that hold an event are a family of its own from
-    /// then on: the first to leave the `or` ends the others for that event alone. `families`
-    /// holds its number, by the number of the former family and the place of the event.
+    /// then on: the first to leave the `or` ends the others for that event alone. An
+    /// alternative that had begun before the event was read stays closed to it. `families`
+    /// holds the number, by the number of the former family and the place of the event.
     pub(crate) fn set_apart(
         &self,
         nfa: &Nfa,

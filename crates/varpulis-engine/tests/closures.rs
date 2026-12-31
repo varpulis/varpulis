@@ -647,6 +647,70 @@ fn an_event_set_apart_at_a_restore_leaves_the_or_by_itself() {
     assert_eq!(given, ["b=2 c=4 d=5 @5", "b=3 g=6 @6"]);
 }
 
+/// An alternative that had begun before the event was read goes on without it, and an `and`
+/// leaves it out with the first event that it takes from before: as where there is no `or`, the
+/// event gets no match there. It is in the `or` still, for the other alternative, at the end of
+/// the pattern and before a step.
+#[test]
+fn an_event_set_apart_has_the_alternatives_that_had_not_begun() {
+    let and = "(E as c and D where v == c.v as d)";
+    for (alternative, log, rest, first) in [
+        (
+            and,
+            "A1:7 B2:7 D3:1 B4:0",
+            "E5:1 D6:2 E7:2",
+            "b=2 c=5 d=3 @5",
+        ),
+        (
+            "(C as c -> D as d)",
+            "A1:7 B2:7 C3 B4:0",
+            "C5 D6 D7",
+            "b=2 c=3 d=6 @6",
+        ),
+    ] {
+        for then in ["", " -> F as f"] {
+            let vpl = |own: &str| {
+                let steps =
+                    format!("A as a -> all B {own} as b -> ({alternative} or G as g){then}");
+                let fields = "b: b.id, c: c.id, d: d.id, g: g.id";
+                format!("pattern P = {steps} within 1m\nstream S = P.emit({fields})")
+            };
+            let after = vpl("where v == a.v");
+            let given = restored(&vpl(""), log, &after, &format!("{rest} G8 F9"));
+            let at = |line: &str| match then {
+                "" => line.to_string(),
+                _ => format!("{} @9", line.rsplit_once(" @").unwrap().0),
+            };
+            assert_eq!(given, [at(first), at("b=4 g=8 @8")], "{after}");
+        }
+    }
+}
+
+/// What the closure's condition read as it took an event is read again at a restore, where an
+/// alternative has taken an alias again since: the closure's, or one that its condition reads.
+/// The same program goes on as it was, and in another one the event has one match.
+#[test]
+fn an_alias_taken_again_in_an_alternative_sets_no_event_apart() {
+    let vpl = |own: &str, again: &str| {
+        let or = format!("((C as {again} -> D as d) or F as f)");
+        let steps = format!("A as a -> all B {own} as b -> {or}");
+        format!("pattern P = {steps} within 1m\nstream S = P.emit(d: d.id, f: f.id)")
+    };
+    let (own, two) = ("where w == a.w", ["d=5 @5", "d=5 @5"]);
+    for (before, again, taken, expected) in [
+        (own, "a", "A1:0/0 B2:0/0 C3:0/1", &two[..1]),
+        (own, "a", "A1:0/0 B2:0/0 B3:0/0 C4:0/1", &two),
+        ("", "b", "A1:0/0 B2:0/1 B3:0/1 C4:0/0", &two),
+        ("", "a", "A1:0/0 B2:0/1 B3:0/1 C4:0/1", &two),
+    ] {
+        let (before, after) = (vpl(before, again), vpl(own, again));
+        let given = |rest| restored(&before, taken, &after, rest);
+        assert_eq!(given("D5 F6"), expected, "{taken}\n{after}");
+        let expected = vec!["f=5 @5"; expected.len()];
+        assert_eq!(given("F5 D6"), expected, "{taken}\n{after}");
+    }
+}
+
 /// What an absence asked of each event of a closure forbids to one of them it forbids to that
 /// one alone. In an alternative of an `or` too, however deep, each of the others has a match
 /// of its own, and goes through the steps after the `and` by itself.
@@ -687,6 +751,34 @@ fn each_event_of_a_closure_has_its_match_of_an_and_in_an_or() {
         ),
     ] {
         for steps in in_an_or.iter().map(String::as_str).chain([alone]) {
+            let steps = format!("A as a -> all B as b -> NOT X where v == b.v -> {steps}");
+            let given = of_the_and(&steps, ".each()", "cd", log);
+            assert_eq!(given, expected, "{steps}: {log}");
+        }
+    }
+}
+
+/// The same where the event forbidden to one of them is one that the `and` of the alternative
+/// holds: it ends the absence for that one if an operand takes it, and waits as any other for
+/// the rest.
+#[test]
+fn an_and_in_an_or_holds_what_is_forbidden_to_one_event_of_a_closure() {
+    let and = "(E as c and X where w == c.w as d)";
+    for (log, expected) in [
+        ("A1 B2:7 B3:8 X4:7/1 X5:9/2 E6:0/2", &["b=3 c=6 d=5 @6"][..]),
+        (
+            "A1 B2:7 B3:8 X4:7/1 E5:0/1",
+            &["b=3 c=5 d=4 @5", "b=2 c=5 d=4 @5"],
+        ),
+        // Forbidden to both.
+        ("A1 B2:7 B3:7 X4:7/1 X5:9/2 E6:0/2", &[]),
+    ] {
+        for steps in [
+            and,
+            &format!("({and} or G as g)"),
+            &format!("(G as g or ({and} or H as h))"),
+            &format!("({and} or (G as g and X where w == g.w as h))"),
+        ] {
             let steps = format!("A as a -> all B as b -> NOT X where v == b.v -> {steps}");
             let given = of_the_and(&steps, ".each()", "cd", log);
             assert_eq!(given, expected, "{steps}: {log}");

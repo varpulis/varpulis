@@ -628,14 +628,17 @@ fn reopen_alternatives(nfa: &Nfa, runs: &mut [Run], forks: &[Fork], released: &[
     if released.is_empty() {
         return;
     }
+    let of = |a: &Followed| (a.family, a.entry);
     let mut followed = Vec::new();
     if nfa.waited.is_some() || nfa.states.iter().any(|state| state.each) {
         let copies = forks.iter().map(|fork| &fork.run);
         for run in runs.iter().chain(copies).filter(|run| !run.invalidated) {
             released_alternatives(nfa, run, &mut followed);
         }
+        let mut asked: Vec<_> = released.iter().map(of).collect();
+        asked.sort_unstable();
+        followed.retain(|f| asked.binary_search(&of(f)).is_ok());
     }
-    let of = |a: &Followed| (a.family, a.entry);
     followed.sort_unstable_by_key(|f| (of(f), f.way));
     // Its ways in their order: all are that of `a`, or the first or the last is not.
     let is_free = |a: &&Followed| {
@@ -3488,10 +3491,9 @@ impl SaseEngine {
         let mut families = FxHashMap::default();
         let mut settle = |runs: &mut Vec<Run>| {
             for run in std::mem::take(runs) {
-                let apart = match own.filter(|_| waited.has_the_alias(&run)) {
-                    Some(own) => taken_on_other_terms(own, &waited.alias, &run, evaluator),
-                    None => Vec::new(),
-                };
+                let apart = own.map_or_else(Vec::new, |own| {
+                    taken_on_other_terms(own, &waited.alias, &run, evaluator)
+                });
                 let first = runs.len();
                 if apart.is_empty() {
                     runs.push(run);

@@ -21,7 +21,7 @@ use super::predicate::{
     equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes, takes_after_base, WasCut,
 };
-use super::types::{CompareOp, Predicate};
+use super::types::{CompareOp, Predicate, StackEntry};
 
 /// Whether `prev` carries every field the condition reads through `alias`:
 /// a closure's first event then reads its condition with the alias bound to
@@ -125,7 +125,8 @@ pub(crate) fn taken_on_other_terms(
     };
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-    let mut captured = run.captured.clone();
+    let held = captured_in_the_closure(run, alias);
+    let mut captured = held.clone();
     captured.remove(alias);
     let mut fits_after_the_one_before = |event: &SharedEvent| {
         let fits = if captured.contains_key(alias) {
@@ -140,13 +141,39 @@ pub(crate) fn taken_on_other_terms(
     if quietly(|| listed.all(&mut fits_after_the_one_before)) {
         return Vec::new();
     }
-    let fits = |event: &SharedEvent| takes(own, event, &run.captured, evaluator);
+    let fits = |event: &SharedEvent| takes(own, event, &held, evaluator);
     let mut waiting = taken.waiting_places(alias);
     waiting.retain(|&place| {
         let event = &taken.listed(alias)[place as usize];
         !quietly(|| fits(event))
     });
     waiting
+}
+
+/// What `run` held under each alias once its closure `alias` had taken the last event that it
+/// lists. A step after the closure can have taken one of the aliases again, its own as well.
+fn captured_in_the_closure(run: &Run, alias: &str) -> rustc_hash::FxHashMap<String, SharedEvent> {
+    let mut captured = run.captured.clone();
+    let listed = run
+        .kleene_capture
+        .as_deref()
+        .map(|taken| taken.listed(alias));
+    let last = listed.and_then(|listed| listed.last());
+    let is_last = |entry: &StackEntry| last.is_some_and(|last| Arc::ptr_eq(last, &entry.event));
+    let Some(at) = run.stack.iter().rposition(is_last) else {
+        return captured;
+    };
+    let (held, after) = run.stack.split_at(at + 1);
+    for again in after.iter().filter_map(|entry| entry.alias.as_deref()) {
+        let before = held
+            .iter()
+            .rfind(|entry| entry.alias.as_deref() == Some(again));
+        match before {
+            Some(entry) => captured.insert(again.to_string(), Arc::clone(&entry.event)),
+            None => captured.remove(again),
+        };
+    }
+    captured
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path
@@ -940,15 +967,18 @@ fn move_past_or(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
 }
 
 /// Drop the run's memberships of the `or`s it has just left, recording
-/// them in `left`.
+/// them in `left`. A run whose closure the `and` that it completed has left without an
+/// event that waits gives no match: it ends none of the others.
 pub(crate) fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
     if run.or_families.is_empty() {
         return;
     }
     let (state, seq) = (run.current_state, run.seq);
+    let waited = nfa.waited_in(run);
+    let gives = waited.is_none_or(|waited| waited.one_waits(run));
     run.or_families.retain(|m| {
         let gone = nfa.or_groups[m.group].is_left_at(state);
-        if gone {
+        if gone && gives {
             left.push(m.left_by(seq));
         }
         !gone
@@ -1193,11 +1223,24 @@ fn forbid_each(
     } else {
         Followed::Nothing
     };
-    for fork in &mut effects.forks {
+    for at in 0..effects.forks.len() {
+        let fork = &mut effects.forks[at];
         if fork.waits {
             waited.let_go(&mut fork.run, &forbidden);
-        } else if let Some(and) = fork.run.and_state.as_mut().filter(|and| and.only_holds()) {
-            and.note_forbidden();
+        } else if (fork.run.and_state.as_deref()).is_some_and(AndState::only_holds) {
+            // The `and` that an alternative begins with holds the event.
+            let theirs = held_apart(waited, &mut fork.run, &forbidden);
+            let (of, each) = (fork.of, fork.each);
+            effects.forks.extend(theirs.map(|mut run| {
+                run.seq = Run::next_seq();
+                let waits = false;
+                Fork {
+                    run,
+                    of,
+                    waits,
+                    each,
+                }
+            }));
         }
     }
     (effects.forks).retain(|fork| !fork.waits || waited.one_waits(&fork.run));
@@ -1225,27 +1268,35 @@ fn forbid_each(
 /// the absence can have ended with an event held by then
 /// ([`AndState::note_forbidden`]), in a copy of the run when others wait too.
 fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effects) {
-    if places.is_empty() {
-        return;
-    }
-    let mut theirs = run.clone();
-    waited.let_go(run, places);
-    if !(theirs.and_state.as_mut()).is_some_and(|and| and.note_forbidden()) {
-        return;
-    }
-    waited.keep(&mut theirs, places);
-    if waited.one_waits(run) {
+    if let Some(mut theirs) = held_apart(waited, run, places) {
         theirs.seq = waited.number_after(run);
-        theirs.go_its_own_way();
         effects.forks.push(Fork {
             run: theirs,
             of: run.seq,
             waits: true,
             each: false,
         });
-    } else {
-        *run = theirs;
     }
+}
+
+/// The copy of `run` where the events at `places` wait on ([`hold_apart`]), when others wait
+/// too: `run` is theirs alone otherwise.
+fn held_apart(waited: &Waited, run: &mut Run, places: &[u32]) -> Option<Run> {
+    if places.is_empty() {
+        return None;
+    }
+    let mut theirs = run.clone();
+    waited.let_go(run, places);
+    if !(theirs.and_state.as_mut()).is_some_and(|and| and.note_forbidden()) {
+        return None;
+    }
+    waited.keep(&mut theirs, places);
+    if !waited.one_waits(run) {
+        *run = theirs;
+        return None;
+    }
+    theirs.go_its_own_way();
+    Some(theirs)
 }
 
 /// Advance a run at a closure, which has taken its first event: entering it
