@@ -97,4 +97,4 @@ The lines of `.log()` and `.alert()` go to the `logging` logger `varpulis`, at t
 
 A rule that cannot mean what it says is refused, with its place and what to write; `warnings` holds what looks wrong and still runs. An event that cannot be read raises `varpulis.Error` too. `losses()` counts what a program had to leave out, such as an event without a readable time.
 
-One package for each system serves every CPython from 3.10 on (not its free-threaded build). To build it from the sources: `pip install maturin`, then `maturin develop --release` in this folder.
+One package for each system serves every CPython from 3.10 on (not its free-threaded build). To build it from the sources: `pip install maturin`, then `maturin develop --release` in [`crates/varpulis-python`](https://github.com/varpulis/varpulis/tree/main/crates/varpulis-python) of the repository.
