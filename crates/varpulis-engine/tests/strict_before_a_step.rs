@@ -1,5 +1,6 @@
 //! `strict` before a step, `A -> strict B`: the event that comes right after the one that A
-//! took, among those that the pattern reads, is the step's, or the match is over.
+//! took, among those that the pattern reads, is the step's, or the match is over. It goes with
+//! a closure too, before its `all`, after it, or both.
 
 mod common;
 
@@ -73,7 +74,8 @@ fn the_event_right_after_continues_the_match_or_ends_it() {
 }
 
 /// The word is refused where no step takes an event after another, beside another word on one
-/// step, and where a mode says it already (E095).
+/// step, and where a mode says it already (E095). Before the `all` of a closure it is refused
+/// where it is before a step; after it, where the closure is a trend, or has `each`.
 #[test]
 fn strict_is_refused_where_a_step_takes_no_event_after_another() {
     let first = [
@@ -91,9 +93,26 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         "under `.strict()` each step takes the event right after the one before it: remove one \
          of the two",
     ];
+    let closure_first = [
+        first[0],
+        "remove it, or write it after `all`: in `all strict B`, each B past the first comes right \
+         after the one before it",
+    ];
+    let with_each = [
+        "`each` and `all` on `B`",
+        "keep one: with `each B` the match goes on from each `B` by itself, and `all B` is a \
+         closure, which holds those that it took",
+    ];
+    let trend = [
+        "`strict` on a trend of `B`",
+        "a trend ends at the first event of its group that does not continue it: remove `strict`",
+    ];
+    let under_strict = |closure| [closure, mode[1]];
     for (program, place, says) in [
         (named("strict A as a -> B"), "1:1", first),
         (named("(strict A as a -> C) or B"), "1:1", first),
+        (named("strict all A as a -> B"), "1:1", closure_first),
+        (named("strict all strict A as a -> B"), "1:1", closure_first),
         (
             named("A as a -> strict NOT B -> C"),
             "1:1",
@@ -108,28 +127,20 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
             "1:1",
             ["`strict` on `NOT B`", "an absence takes no event"],
         ),
+        (named("A as a -> each all strict B"), "1:1", with_each),
+        (named("A as a -> strict all each B -> C"), "1:1", with_each),
+        (named("A as a -> strict B.increasing(x)"), "1:1", trend),
+        (named("A as a -> all strict B.increasing(x)"), "1:1", trend),
+        // One by its condition, which reads the event that the closure took before.
         (
-            named("A as a -> strict all B"),
+            named("A as a -> all strict B where x > b.x as b"),
             "1:1",
-            [
-                "`strict` and `all` on `B`",
-                "keep one: `strict B` takes the one event that comes right after, and `all B` is \
-                 a closure, which takes those that follow",
-            ],
+            trend,
         ),
         (
-            named("A as a -> all strict B -> C"),
+            named("A as a -> strict all B where x > b.x as b"),
             "1:1",
-            ["`strict` and `all` on `B`", "keep one: `strict B`"],
-        ),
-        (
-            named("A as a -> strict B.increasing(x)"),
-            "1:1",
-            [
-                "`strict` on a trend of `B`",
-                "a trend ends at the first event of its group that does not continue it: remove \
-                 `strict`",
-            ],
+            trend,
         ),
         (
             named("A as a -> (strict B or C) -> D"),
@@ -158,6 +169,22 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
             ],
         ),
         (
+            named("A as a -> (strict all B or C) -> D"),
+            "1:1",
+            [
+                "`strict all B` starts an alternative of an `or`",
+                "an `or` waits for any of its alternatives: remove `strict`",
+            ],
+        ),
+        (
+            named("A as a -> B and strict all strict C"),
+            "1:1",
+            [
+                "`strict all strict C` inside an `and`",
+                "in any order: remove `strict`",
+            ],
+        ),
+        (
             named("A as a -> B and strict C"),
             "1:1",
             [
@@ -169,16 +196,9 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         (named("A as a -> strict each B"), "1:1", both),
         (written("-> each strict B"), "2:5", both),
         (written("-> strict each B -> C"), "2:5", both),
-        (
-            written("-> all strict B"),
-            "2:5",
-            ["`strict` and `all` on `B`", "keep one: `strict B`"],
-        ),
-        (
-            written("-> strict B.decreasing(x)"),
-            "2:5",
-            ["`strict` on a trend of `B`", "remove `strict`"],
-        ),
+        (written("-> each strict all strict B"), "2:5", with_each),
+        (written("-> strict B.decreasing(x)"), "2:5", trend),
+        (written("-> all strict B where x > b.x as b"), "2:5", trend),
         (
             written("-> B\n    .not(strict C)"),
             "3:5",
@@ -190,6 +210,21 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         (written("-> strict B\n    .strict()"), "3:5", mode),
         (written("-> C -> strict B\n    .strict()"), "3:5", mode),
         (
+            written("-> strict all B\n    .strict()"),
+            "3:5",
+            under_strict("`.strict()` on a sequence with `strict all B`"),
+        ),
+        (
+            written("-> all strict B -> C\n    .strict()"),
+            "3:5",
+            under_strict("`.strict()` on a sequence with `all strict B`"),
+        ),
+        (
+            written("-> B\n    .strict()").replace("= A", "= all strict A"),
+            "3:5",
+            under_strict("`.strict()` on a sequence with `all strict A`"),
+        ),
+        (
             named("A as a -> strict B").replace("S = P\n", "S = P\n    .strict()\n"),
             "4:5",
             mode,
@@ -198,9 +233,19 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         check_refused(&program, place, "E095", &says);
     }
     // Two words that a step does not go with: each is refused, and says why.
-    let two = refused(&written("-> each strict all B"));
-    for says in ["`each` and `all` on `B`", "`strict` and `all` on `B`"] {
+    let two = refused(&written("-> each strict B.increasing(x)"));
+    for says in ["`each` on a trend of `B`", "`strict` on a trend of `B`"] {
         assert!(two.contains(says), "{two}");
+    }
+    // An operand and an alternative take one event: a closure is refused there (E035), and what
+    // `strict` says after its `all` is not.
+    for pattern in [
+        "A as a -> (all strict B or C)",
+        "A as a -> all strict B and C",
+    ] {
+        let error = refused(&named(pattern));
+        let one = error.contains("error[E035] `all strict B` inside `and` / `or`");
+        assert!(one && !error.contains("E095"), "{error}");
     }
     // What the parser refuses: a group, a second word, an absence among a stream's steps, the
     // steps of `sequence(…)`.
@@ -217,6 +262,7 @@ fn strict_is_refused_where_a_step_takes_no_event_after_another() {
         (named("A as a -> strict (B or C)"), 1, 23, group),
         (written("-> strict (B -> C)"), 2, 8, group),
         (named("A as a -> strict strict B"), 1, 30, twice),
+        (named("A as a -> strict all strict strict B"), 1, 41, twice),
         (written("-> strict strict B"), 2, 15, twice),
         (
             written("-> strict NOT B -> C"),
@@ -267,6 +313,28 @@ fn strict_goes_before_any_step_that_takes_an_event_after_another() {
         written("-> strict B\n    .latest()\n    .not(C)"),
         written("-> strict B -> A\n    .stnm()"),
         written("-> strict B -> C\n    .partition_by(k)"),
+        // A closure: its first event, those past that one, or all.
+        named("A as a -> strict all B"),
+        named("A as a -> all strict B -> C"),
+        named("A as a -> strict all strict B -> strict C"),
+        named("all strict A as a"),
+        named("all strict A as a -> B"),
+        named("(A as a or B) -> strict all C"),
+        named("(A as a and B) -> strict all strict C"),
+        named("A as a -> all B -> strict all C -> D"),
+        named("A as a -> each B -> strict all strict C"),
+        named("A as a -> NOT B -> strict all strict C"),
+        named("A as a -> all strict B -> NOT C"),
+        named("A as a -> all strict B -> NOT D -> C"),
+        named("A as a -> all strict B -> each C"),
+        named("A as a -> all strict B -> (C or D)"),
+        named("A as a -> all strict B -> C and D"),
+        written("-> all strict B").replace("= A", "= all strict A"),
+        written("-> all strict B where x > 1 as b -> C\n    .longest()"),
+        written("-> strict all B where x > a.x as b\n    .each()\n    .latest()"),
+        written("-> all strict B -> C\n    .subsets()\n    .not(D)"),
+        written("-> all strict B -> A\n    .stnm()"),
+        written("-> all strict B\n    .partition_by(k)"),
     ] {
         let program = format!("{TYPES}{program}");
         Program::check(&program).unwrap_or_else(|e| panic!("{program}\n{e}"));
@@ -291,6 +359,11 @@ fn a_start_is_kept_where_a_step_is_not_strict() {
         ("B -> strict C", true),
         ("all B -> strict C", true),
         ("each B -> strict C", true),
+        ("strict all B -> strict C", false),
+        ("strict all strict B -> strict C", false),
+        ("strict all strict B -> C", true),
+        // Its first event can come after any other.
+        ("all strict B -> strict C", true),
     ] {
         assert_eq!(kept(steps), [is_kept; 2], "{steps}");
     }
@@ -302,6 +375,7 @@ fn a_start_is_kept_where_a_step_is_not_strict() {
         ("A as a -> (B or C) -> strict D", true),
         ("A as a -> ((B -> strict C) or D)", true),
         ("all A as a -> strict B", true),
+        ("all strict A as a -> strict B", true),
     ] {
         let program = format!("pattern P = {pattern}\n\nstream S = P\n    .emit(x: a.x)\n");
         let warned = warnings(&program).concat();

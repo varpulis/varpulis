@@ -39,7 +39,7 @@
 
 use std::collections::BTreeMap;
 
-use super::step_words::Word;
+use super::step_words::{Word, Worded};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, JoinType, Program, SasePatternExpr,
@@ -483,6 +483,21 @@ pub(super) struct Closure<'a> {
     pub(super) filter: Option<&'a Expr>,
     /// Whether it is `.increasing()` or `.decreasing()`.
     pub(super) monotonic: bool,
+    /// Whether `strict` comes after its `all`: it ends at the first event that it refuses.
+    pub(super) all_strict: bool,
+}
+
+impl Closure<'_> {
+    /// Its words, as [`all_of`] gives them.
+    pub(super) fn written(&self) -> String {
+        all_of(self.event_type, self.all_strict)
+    }
+}
+
+/// A closure of `event_type`, as its program writes it: `all B`, `all strict B`.
+pub(super) fn all_of(event_type: &str, all_strict: bool) -> String {
+    let strict = if all_strict { "strict " } else { "" };
+    format!("all {strict}{event_type}")
 }
 
 impl<'a> From<&'a FollowedByClause> for Closure<'a> {
@@ -492,6 +507,7 @@ impl<'a> From<&'a FollowedByClause> for Closure<'a> {
             alias: clause.alias.as_deref(),
             filter: clause.filter.as_ref(),
             monotonic: clause.monotonic.is_some(),
+            all_strict: clause.all_strict,
         }
     }
 }
@@ -503,6 +519,7 @@ impl<'a> From<&'a SasePatternItem> for Closure<'a> {
             alias: item.alias.as_deref(),
             filter: item.filter.as_ref(),
             monotonic: item.monotonic.is_some(),
+            all_strict: item.all_strict,
         }
     }
 }
@@ -550,33 +567,40 @@ impl<'a> Compiled<'a> {
         }
     }
 
-    /// The type of the closure that the pattern starts with, if it does.
-    pub(super) fn starts_on_closure(&self) -> Option<&'a str> {
+    /// The closure that the pattern starts with, if it does.
+    pub(super) fn starts_on_closure(&self) -> Option<Closure<'a>> {
         match self {
             Self::Written {
-                source: StreamSource::AllWithAlias { name, .. },
+                source:
+                    StreamSource::AllWithAlias {
+                        name,
+                        alias,
+                        all_strict,
+                    },
                 ..
-            } => Some(name),
+            } => Some(Closure {
+                event_type: name,
+                alias: alias.as_deref(),
+                filter: None,
+                monotonic: false,
+                all_strict: *all_strict,
+            }),
             Self::Written { .. } => None,
             Self::Named { expr, .. } => starts_on_closure(expr),
         }
     }
 
-    /// The type of the first step that `word` stands before, if any.
-    pub(super) fn step_after(&self, word: Word) -> Option<&'a str> {
-        let is_there = |each, strict| match word {
-            Word::Each => each,
-            Word::Strict => strict,
-        };
+    /// The first step that `word` stands before, if any.
+    pub(super) fn step_after(&self, word: Word) -> Option<Worded<'a>> {
+        let has_it = |step: &Worded<'_>| step.has(word);
         match self {
-            Self::Written { clauses, .. } => {
-                let step = clauses.iter().find(|step| is_there(step.each, step.strict));
-                step.map(|clause| clause.event_type.as_str())
+            Self::Written { source, clauses } => {
+                let steps = clauses.iter().map(|clause| Worded::from(*clause));
+                Worded::source(source).into_iter().chain(steps).find(has_it)
             }
             Self::Named { expr, .. } => {
                 let items = expr.items().into_iter();
-                let step = items.clone().find(|step| is_there(step.each, step.strict));
-                step.map(|item| item.event_type.trim_start_matches('!'))
+                items.map(Worded::from).find(has_it)
             }
         }
     }
@@ -707,12 +731,12 @@ fn ends_on_closure<'a>(
     }
 }
 
-/// The type of the closure that `expr` starts with, if it does.
-fn starts_on_closure(expr: &SasePatternExpr) -> Option<&str> {
+/// The closure that `expr` starts with, if it does.
+fn starts_on_closure(expr: &SasePatternExpr) -> Option<Closure<'_>> {
     match expr {
         SasePatternExpr::Seq(items) => {
             let first = items.first().filter(|item| is_closure(item))?;
-            Some(&first.event_type)
+            Some(Closure::from(first))
         }
         SasePatternExpr::FollowedBy(parts) => starts_on_closure(parts.first()?),
         SasePatternExpr::Or(alternatives) => alternatives.iter().find_map(starts_on_closure),

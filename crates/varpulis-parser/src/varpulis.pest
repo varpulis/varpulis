@@ -129,6 +129,7 @@ full_join_source = { "full_join" ~ "(" ~ join_clause_list ~ ")" }
 sequence_source = { "sequence" ~ "(" ~ sequence_decl ~ ")" }
 timer_source = { "timer" ~ "(" ~ timer_args ~ ")" }
 timer_args = { expr ~ ("," ~ named_arg)? }
+// `strict` stands there, which says how the events of the closure follow one another.
 all_source = { &kw_all ~ "all" ~ step_word* ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
 // Read to be refused: the first event of a stream follows none.
 word_source = { step_word+ ~ (all_source | filtered_source | aliased_source | identifier) }
@@ -197,9 +198,10 @@ followed_by_op = { "->" ~ step_word* ~ match_all_keyword? ~ step_word* ~ identif
 
 // The words before a step. `each`: every event that the step takes continues the match,
 // where a step takes the first alone. `strict`: the step takes the event right after the
-// last one of the match, or the match is over. The checker says where a word can stand, so
-// they are read beside `all`, `NOT` and one another too. Written more than once before a
-// step, one is read to be refused.
+// last one of the match, or the match is over. Of a closure, `strict` before `all` says it
+// of the first event, and after `all` of each past that one. The checker says where a word
+// can stand, so they are read beside `all`, `NOT` and one another too. Written more than
+// once before a step, on one side of its `all`, one is read to be refused.
 //
 // An event type may have such a name. It is the type where what comes next is what can
 // follow one: its condition, its alias, the end of the pattern, another statement.

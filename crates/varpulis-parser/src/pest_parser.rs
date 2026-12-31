@@ -1159,21 +1159,23 @@ fn word_before_no_event(text: &str, position: usize) -> Option<ParseError> {
         first = word;
     };
     // Then all of them, and what they stand before.
-    let (mut refused, mut absent) = (None, false);
+    let (mut refused, mut absent, mut all) = (None, false, false);
     let mut rest = code[first..].trim_start();
     let name = loop {
         let next = rest.trim_start_matches(is_name);
         match &rest[..rest.len() - next.len()] {
             "NOT" => absent = true,
-            "all" => {}
+            "all" => all = true,
             name => match Word::named(name) {
-                Some(word) => refused = refused.or(Some((word, code.len() - rest.len()))),
+                Some(word) => refused = refused.or(Some((word, code.len() - rest.len(), all))),
                 None => break name,
             },
         }
         rest = next.trim_start();
     };
-    let (word, at) = refused?;
+    let (word, at, after_all) = refused?;
+    // After `all`, `strict` says nothing of what comes before the step, which can be the first.
+    let follows = !(after_all && word == Word::Strict);
     // `sequence(label: each B, …)`: the grammar read `each` as the type of the step. A
     // `:` after the next name is a comma that is missing.
     if let Some(first) = step_of_a_sequence(before) {
@@ -1187,7 +1189,7 @@ fn word_before_no_event(text: &str, position: usize) -> Option<ParseError> {
             .trim_start()
             .starts_with(':');
         return (rest.starts_with('(') || types && !label).then(|| {
-            let refusal = if first {
+            let refusal = if first && follows {
                 word.before_the_first()
             } else {
                 word.among_the_steps_of_a_call()
@@ -1200,9 +1202,10 @@ fn word_before_no_event(text: &str, position: usize) -> Option<ParseError> {
     let after =
         before.ends_with("->") || matches!(&before[last_word(before)..], "or" | "and" | "not");
     if rest.starts_with('(') {
-        let refusal = if after {
+        let first = before.ends_with('=');
+        let refusal = if after || (first && !follows) {
             word.before_a_group()
-        } else if before.ends_with('=') {
+        } else if first {
             word.before_the_first()
         } else {
             return None;
@@ -1925,13 +1928,12 @@ fn followed_by(steps: Vec<SasePatternExpr>) -> SasePatternExpr {
 }
 
 /// One arrow item: `[all | each | strict | NOT] EventType[.increasing(f)] [where filter]
-/// [as alias]`. The checker says which of the words can stand together, and `each` and
-/// `strict` stand once.
+/// [as alias]`. The checker says which of the words can stand together. `each` stands once,
+/// and `strict` once on either side of `all`.
 fn parse_pattern_arrow_item(
     item_pair: pest::iterators::Pair<Rule>,
 ) -> ParseResult<SasePatternItem> {
     let mut item_inner = item_pair.into_inner();
-    let mut match_all = false;
     let mut words = StepWords::default();
     let mut negated = false;
     let mut event_type = String::new();
@@ -1941,8 +1943,9 @@ fn parse_pattern_arrow_item(
 
     for p in item_inner.by_ref() {
         match p.as_rule() {
-            Rule::match_all_keyword => match_all = true,
-            Rule::each_keyword | Rule::strict_keyword => words.read(&p)?,
+            Rule::match_all_keyword | Rule::each_keyword | Rule::strict_keyword => {
+                words.read(&p)?;
+            }
             Rule::sase_not_keyword => negated = true,
             Rule::identifier if event_type.is_empty() => {
                 event_type = p.as_str().to_string();
@@ -1962,7 +1965,7 @@ fn parse_pattern_arrow_item(
         event_type = format!("!{event_type}");
     }
 
-    let kleene = if match_all || monotonic.is_some() {
+    let kleene = if words.all || monotonic.is_some() {
         Some(KleeneOp::Plus)
     } else {
         None
@@ -1976,6 +1979,7 @@ fn parse_pattern_arrow_item(
         monotonic,
         each: words.each,
         strict: words.strict,
+        all_strict: words.all_strict,
     })
 }
 
@@ -1986,13 +1990,19 @@ fn parse_sase_where_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<Exp
 
 fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamSource> {
     let inner = pair.into_inner().expect_next("stream source type")?;
+    let at = source_span(&inner).start;
 
-    // The first event of a stream follows none. The checker says so of the first step of a
-    // named pattern (E095).
+    // The first event of a stream follows none, and no word stands before it. The checker says
+    // so of the first step of a named pattern (E095).
     let mut parts = inner.clone().into_inner();
-    if let Some(word) = parts.next().and_then(|first| step_word(&first)) {
-        let at = source_span(&inner).start;
-        return Err(word_refused(at, word.before_the_first()));
+    let first = parts.next().and_then(|first| step_word(&first));
+    if let (Rule::word_source, Some(word)) = (inner.as_rule(), first) {
+        let refusal = if parts.any(|part| part.as_rule() == Rule::all_source) {
+            word.before_the_first_closure()
+        } else {
+            word.before_the_first()
+        };
+        return Err(word_refused(at, refusal));
     }
     match inner.as_rule() {
         Rule::from_connector_source => {
@@ -2056,10 +2066,24 @@ fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamS
             Ok(StreamSource::Timer(decl))
         }
         Rule::all_source => {
-            let mut inner_iter = inner.into_inner();
+            let mut inner_iter = inner.into_inner().peekable();
+            let mut words = StepWords {
+                all: true,
+                ..StepWords::default()
+            };
+            while let Some(word) = inner_iter.next_if(|p| step_word(p).is_some()) {
+                words.read(&word)?;
+            }
+            if words.each {
+                return Err(word_refused(at, Word::Each.before_the_first()));
+            }
             let name = inner_iter.expect_next("event name")?.as_str().to_string();
             let alias = inner_iter.next().map(|p| p.as_str().to_string());
-            Ok(StreamSource::AllWithAlias { name, alias })
+            Ok(StreamSource::AllWithAlias {
+                name,
+                alias,
+                all_strict: words.all_strict,
+            })
         }
         Rule::filtered_source => {
             let mut inner_iter = inner.into_inner();
@@ -2091,19 +2115,25 @@ fn parse_stream_source(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamS
 /// The words before a step, as its tree says that it has them.
 #[derive(Default)]
 struct StepWords {
+    /// `all`, which makes a closure of the step.
+    all: bool,
     each: bool,
     strict: bool,
+    /// `strict` after `all`.
+    all_strict: bool,
 }
 
 impl StepWords {
-    /// Reads `pair`, one of them. The tree says whether a step has a word: a second one says
-    /// nothing, and is refused.
+    /// Reads `pair`, one of them. The tree says whether a step has a word, and of `strict` on
+    /// which side of `all`: a second one there says nothing, and is refused.
     fn read(&mut self, pair: &pest::iterators::Pair<Rule>) -> ParseResult<()> {
+        self.all |= pair.as_rule() == Rule::match_all_keyword;
         let Some(word) = step_word(pair) else {
             return Ok(());
         };
         let has_it = match word {
             Word::Each => &mut self.each,
+            Word::Strict if self.all => &mut self.all_strict,
             Word::Strict => &mut self.strict,
         };
         if std::mem::replace(has_it, true) {
@@ -2493,6 +2523,7 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
                 monotonic: None,
                 each: words.each,
                 strict: words.strict,
+                all_strict: words.all_strict,
             }))
         }
         Rule::fork_op => {
@@ -2763,14 +2794,11 @@ fn parse_fork_path(pair: pest::iterators::Pair<Rule>) -> ParseResult<ForkPath> {
 
 fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
     let mut inner = pair.into_inner().peekable();
-    let (mut match_all, mut words) = (false, StepWords::default());
+    let mut words = StepWords::default();
     while let Some(word) =
         inner.next_if(|p| p.as_rule() == Rule::match_all_keyword || step_word(p).is_some())
     {
-        match word.as_rule() {
-            Rule::match_all_keyword => match_all = true,
-            _ => words.read(&word)?,
-        }
+        words.read(&word)?;
     }
     let event_type = inner.expect_next("event type")?.as_str().to_string();
 
@@ -2787,19 +2815,16 @@ fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stream
         }
     }
 
-    // Monotonic operators imply match_all (Kleene+)
-    if monotonic.is_some() {
-        match_all = true;
-    }
-
     Ok(StreamOp::FollowedBy(FollowedByClause {
         event_type,
         filter,
         alias,
-        match_all,
+        // Monotonic operators imply match_all (Kleene+)
+        match_all: words.all || monotonic.is_some(),
         monotonic,
         each: words.each,
         strict: words.strict,
+        all_strict: words.all_strict,
     }))
 }
 

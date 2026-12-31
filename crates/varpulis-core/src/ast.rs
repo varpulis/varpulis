@@ -706,9 +706,14 @@ pub struct SasePatternItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each: bool,
     /// `strict` before the step: it takes the event right after the last one of the
-    /// match, or the match is over
+    /// match, or the match is over. Before a closure, `strict all B`, it says so of the
+    /// closure's first event
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
+    /// `strict` after the `all` of a closure, `all strict B`: each event that it takes
+    /// past its first comes right after the one before it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_strict: bool,
 }
 
 /// Kleene operators for SASE+ patterns
@@ -792,6 +797,10 @@ pub enum StreamSource {
         name: String,
         /// Optional alias for the source.
         alias: Option<String>,
+        /// `strict` after `all`, `all strict EventType`: each event that the closure takes
+        /// past its first comes right after the one before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_strict: bool,
     },
     /// From connector: `EventType.from(Connector, topic: "...", qos: 1)`
     FromConnector {
@@ -1094,9 +1103,14 @@ pub struct FollowedByClause {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each: bool,
     /// `strict` before the step (`A -> strict B`): it takes the event right after the
-    /// last one of the match, or the match is over
+    /// last one of the match, or the match is over. Before a closure (`A -> strict all B`),
+    /// it says so of the closure's first event
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict: bool,
+    /// `strict` after the `all` of a closure (`A -> all strict B`): each event that it takes
+    /// past its first comes right after the one before it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_strict: bool,
 }
 
 /// Select item in projection

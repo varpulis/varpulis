@@ -2491,7 +2491,9 @@ impl<'p> Shapes<'p> {
             StreamSource::Ident(name) => self.event(name),
             StreamSource::IdentWithAlias { name, alias } => self.aliased(name, Some(alias)),
             StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-            | StreamSource::AllWithAlias { name, alias } => self.aliased(name, alias.as_deref()),
+            | StreamSource::AllWithAlias { name, alias, .. } => {
+                self.aliased(name, alias.as_deref())
+            }
             // The events of the outside: a stream may have their name.
             StreamSource::FromConnector { event_type, .. } => {
                 if self.results.contains_key(event_type.as_str()) {
@@ -2533,7 +2535,7 @@ impl<'p> Shapes<'p> {
             StreamSource::IdentWithFilterAndAlias { name, alias, .. } if last_arrow.is_some() => {
                 vec![self.step(name, alias.as_deref())]
             }
-            StreamSource::AllWithAlias { name, alias } => vec![Taken {
+            StreamSource::AllWithAlias { name, alias, .. } => vec![Taken {
                 closure: true,
                 ..self.step(name, alias.as_deref())
             }],

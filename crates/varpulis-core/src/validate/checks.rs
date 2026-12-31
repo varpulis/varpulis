@@ -11,6 +11,7 @@ use super::builtins::{
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
+use super::session_reads::all_of;
 use super::shapes::{naming, Naming, Shape, Shapes, OF_A_MATCH};
 use super::suggest::did_you_mean;
 use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
@@ -545,7 +546,7 @@ fn check_stream_ops<'p>(
                 alias_to_event.insert(name.clone(), name.clone());
             }
         }
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias { name, alias, .. } => {
             if let Some(a) = alias {
                 alias_to_event.insert(a.clone(), name.clone());
             } else {
@@ -1048,7 +1049,8 @@ fn check_stream_ops<'p>(
             StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
                 check_source_name(v, &clause.event_type, op_span);
                 if clause.match_all {
-                    warn_of_the_list_of_a_closure(v, &clause.event_type, op_span);
+                    let all = all_of(&clause.event_type, clause.all_strict);
+                    warn_of_the_list_of_a_closure(v, &all, op_span);
                 }
                 in_sequence = true;
             }
@@ -2334,21 +2336,21 @@ fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span
             item.kleene,
             Some(crate::ast::KleeneOp::Plus | crate::ast::KleeneOp::Star)
         ) {
-            warn_of_the_list_of_a_closure(v, name, span);
+            warn_of_the_list_of_a_closure(v, &all_of(name, item.all_strict), span);
         }
     }
 }
 
 /// A closure lists its first [`MAX_KLEENE_EVENTS`](crate::validate::MAX_KLEENE_EVENTS)
 /// events, as it enumerates up to 2^n combinations of them: what reads the
-/// list is a floor for a longer closure (W003).
-fn warn_of_the_list_of_a_closure(v: &mut Validator, event_type: &str, span: Span) {
+/// list is a floor for a longer closure (W003). `all`: the closure, as it is written.
+fn warn_of_the_list_of_a_closure(v: &mut Validator, all: &str, span: Span) {
     v.emit_with_hint(
         Severity::Warning,
         span,
         "W003",
         format!(
-            "`all {event_type}` lists at most {} events",
+            "`{all}` lists at most {} events",
             crate::validate::MAX_KLEENE_EVENTS,
         ),
         "a longer closure goes on, and under .longest() `b.x` reads the last event it \
@@ -2438,7 +2440,10 @@ fn check_pattern_combinators(
                         Severity::Error,
                         span,
                         "E035",
-                        format!("`all {}` inside `and` / `or`", item.event_type),
+                        format!(
+                            "`{}` inside `and` / `or`",
+                            all_of(&item.event_type, item.all_strict)
+                        ),
                         "a closure is a step of its own: put it before or after the `and` / \
                          `or` with `->`"
                             .to_string(),

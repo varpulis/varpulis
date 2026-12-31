@@ -4121,6 +4121,121 @@ fn e045_names_the_type_that_a_closure_reads_through_a_filter() {
     }
 }
 
+/// A closure with `strict` after its `all` ends at the first event that it
+/// refuses, as every closure does under `.strict()`: with no bound in time, E045
+/// refuses the one that refuses none, and says why. `strict` before the `all`
+/// is said of its first event alone.
+#[test]
+fn e045_is_said_of_a_strict_closure_that_refuses_no_event() {
+    let written = |steps: &str| format!("stream S = {steps}\n    .emit(x: a.x)\n");
+    let named = |steps: &str| {
+        format!("pattern P = {steps}\nstream S = P\n    .longest()\n    .emit(x: a.x)\n")
+    };
+    let none = "the closure ends at the first event it refuses, and it refuses none: it has no \
+                condition and the pattern reads no type but `B`";
+    for (vpl, says) in [
+        // An `A`, which the pattern reads, ends it.
+        (written("A as a -> all strict B as b"), None),
+        (written("A as a -> strict all strict B as b"), None),
+        (named("A as a -> all strict B as b"), None),
+        (
+            written("B as a -> all strict B as b"),
+            Some([
+                "`all strict B`, which ends the pattern, with no `.within()`",
+                none,
+            ]),
+        ),
+        (
+            named("B as a -> strict all strict B as b"),
+            Some([
+                "`.longest()` on `all strict B`, which ends the pattern",
+                none,
+            ]),
+        ),
+        (named("all strict B as a"), Some(["`all strict B`", none])),
+        // Its condition refuses some.
+        (written("B as a -> all strict B where x > 1 as b"), None),
+        (
+            written("A as a -> strict all B as b"),
+            Some([
+                "`all B`, which ends the pattern",
+                "nothing ends the closure",
+            ]),
+        ),
+    ] {
+        let found = validate_vpl(&vpl).into_iter();
+        let e045: Vec<_> = found.filter(|(_, code, _)| *code == Some("E045")).collect();
+        match says {
+            None => assert!(e045.is_empty(), "{e045:?}\n{vpl}"),
+            Some(says) => {
+                let [(_, _, message)] = &e045[..] else {
+                    panic!("{e045:?}\n{vpl}");
+                };
+                for text in says {
+                    assert!(message.contains(text), "{message}\n{vpl}");
+                }
+            }
+        }
+    }
+}
+
+/// What is said of a closure names it as the program writes it.
+#[test]
+fn a_strict_closure_is_named_as_it_is_written() {
+    for (vpl, code, says) in [
+        (
+            "stream S = all strict A as a\n    .emit(n: count(a))\n",
+            "E020",
+            "`all strict A` on a stream with no `->` has no meaning",
+        ),
+        (
+            "pattern P = A as a -> (all strict B or C) within 1m\nstream S = P\n    .emit(x: a.x)\n",
+            "E035",
+            "`all strict B` inside `and` / `or`",
+        ),
+        (
+            "stream S = A as a -> strict all strict B as b\n    .within(1m)\n    .emit(x: a.x)\n",
+            "W003",
+            "`all strict B` lists at most 20 events",
+        ),
+        (
+            "pattern P = A as a -> all strict B within 1m\nstream S = P\n    .emit(x: a.x)\n",
+            "W003",
+            "`all strict B` lists at most 20 events",
+        ),
+        (
+            "stream S = A as a -> all strict B as b\n    .within(1m)\n    .longest()\n    .latest()\n    \
+             .emit(x: a.x)\n",
+            "E094",
+            "a pattern that ends with `all strict B`",
+        ),
+        (
+            "stream S = all strict A as a -> B as b\n    .within(1m)\n    .latest()\n    .emit(x: b.x)\n",
+            "E094",
+            "starts with `all strict A` would keep the last `A` alone",
+        ),
+    ] {
+        let found = validate_vpl(vpl);
+        let said = found.iter().filter(|(_, c, _)| *c == Some(code));
+        let said: Vec<_> = said.map(|(_, _, message)| message.as_str()).collect();
+        let [message] = said[..] else {
+            panic!("{found:?}\n{vpl}");
+        };
+        assert!(message.contains(says), "{message}\n{vpl}");
+    }
+    // The hint writes the pattern of the closure alone, with its word.
+    let vpl = "stream S = all strict A as a\n    .emit(n: count(a))\n";
+    let result = validate(vpl, &parse(vpl).unwrap());
+    let e020 = result.diagnostics.iter().find(|d| d.code == Some("E020"));
+    let hint = e020.and_then(|d| d.hint.as_deref()).unwrap_or_default();
+    for written in [
+        "`pattern P = all strict A as a within 1m`",
+        "`X as x -> all strict A as a`",
+    ] {
+        assert!(hint.contains(written), "{hint}");
+    }
+}
+
 /// A stream that closes on the clock, a time window, a pattern that time
 /// completes or an outer join, reads no session window whose events go on,
 /// through any chain of streams (E017). The message names both streams and
