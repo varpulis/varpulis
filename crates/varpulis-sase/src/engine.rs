@@ -15,7 +15,7 @@ use super::advance::{
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, OrsLeft, RunAdvanceResult, Step,
     Uncounted,
 };
-use super::ahead::{apart, offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
+use super::ahead::{apart, offer, Ahead, HeldAhead, LateRunsCut, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -167,6 +167,8 @@ pub struct SaseEngine {
     /// an event waits for nothing, and gives no match. One per event, however many runs
     /// took it so; not kept in a checkpoint.
     pub total_closure_events_unasked: u64,
+    /// See [`Self::late_runs_cut`]: what the pattern holds `ahead` counts there too.
+    late_runs_cut: Arc<LateRunsCut>,
     /// Cumulative count of events an open run hid for being stamped before
     /// the latest event it took ([`Run::hides`], H45), and could have taken
     /// in a step (`advance::could_take`): under event time, a step out of
@@ -370,6 +372,7 @@ impl std::fmt::Debug for SaseEngine {
                 "total_closure_events_unasked",
                 &self.total_closure_events_unasked,
             )
+            .field("late_runs_cut", &self.late_runs_cut())
             .field("total_steps_out_of_order", &self.total_steps_out_of_order)
             .field("total_and_events_evicted", &self.total_and_events_evicted)
             .field("instrumentation_enabled", &self.instrumentation_enabled)
@@ -1504,6 +1507,7 @@ impl SaseEngine {
             total_runs_completed: 0,
             total_events_without_value: 0,
             total_closure_events_unasked: 0,
+            late_runs_cut: Arc::default(),
             total_steps_out_of_order: 0,
             total_and_events_evicted: 0,
             event_type_index,
@@ -2023,6 +2027,9 @@ impl SaseEngine {
         let alone = self.steps_decide_alone() && !self.trends.any();
         let ahead = alone.then(|| Ahead::new(&self.nfa, takes_starts, &mut asked, room, lags));
         self.ahead = ahead.flatten();
+        if let Some(ahead) = &mut self.ahead {
+            ahead.count_in(&self.late_runs_cut);
+        }
         if let Some(steps) = &mut self.steps {
             steps.holds = self.ahead.is_some();
         }
@@ -2109,11 +2116,15 @@ impl SaseEngine {
         ahead.goes_on_from(places.len() as u64);
     }
 
-    /// How many times a run that takes a late event has gone on without all that
-    /// the pattern had read after it: some had made room for later ones. Not in a
-    /// snapshot.
+    /// How many times a run behind the clocks has gone without all that was to come to
+    /// it, for want of room. One that takes a late event has gone on, some of what the
+    /// pattern had read after it having made room for later events. One that waits for
+    /// time has ended at its deadline, before the events that were still to come to it: it
+    /// left its place to another run, or was one too many past their deadline over all
+    /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
+    /// one that forbids its match. Not in a snapshot.
     pub fn late_runs_cut(&self) -> u64 {
-        self.ahead.as_ref().map_or(0, Ahead::runs_cut)
+        self.late_runs_cut.runs()
     }
 
     /// Whether an event behind the clocks can leave, among the runs the host's
@@ -2424,7 +2435,8 @@ impl SaseEngine {
     /// So are some of those that it finds past their deadline alone, where they
     /// are more than one run cap in all, the earliest deadlines first: under
     /// `partition by`, each key has a cap of its own, and no other cap holds
-    /// them.
+    /// them. Each of these counts ([`Self::late_runs_cut`]): an event still to come
+    /// could forbid its match.
     ///
     /// A host whose clock goes through several times in one go, each a close,
     /// calls it first: a late run can be over by the last of them and due at
@@ -2437,7 +2449,9 @@ impl SaseEngine {
     /// left, or however many there are.
     fn end_lateness_by(&mut self, clock: DateTime<Utc>, most: Option<usize>) {
         let mut due = None;
+        let mut cut = 0;
         while let Some(those) = self.partition_deadlines.no_more_late(clock, most) {
+            cut += those.too_many();
             let key = those.key.as_ref();
             let partition = key.and_then(|key| self.partitioned_runs.get_mut(key));
             let runs = partition.into_iter().flat_map(|of| of.runs.iter_mut());
@@ -2447,12 +2461,14 @@ impl SaseEngine {
             due = due.into_iter().chain(first).min();
         }
         while let Some(those) = self.listed_deadlines.no_more_late(clock, most) {
+            cut += those.too_many();
             let deadlines = &mut self.listed_deadlines;
             let runs = self.runs.iter_mut();
             let found = |run: &mut Run| deadlines.no_longer_late(run, &those);
             let first = no_longer_late(runs, those.held, found);
             due = due.into_iter().chain(first).min();
         }
+        self.count_cut(cut);
         if due.is_some() {
             self.behind_from = self.behind_from.into_iter().chain(due).min();
         }
@@ -4579,7 +4595,17 @@ impl SaseEngine {
         in_creation_order(&mut given);
         given.sort_by_key(Completed::completed_at);
         completed.extend(given);
+        self.count_cut(leave.len());
         !leave.is_empty()
+    }
+
+    /// Count `waits` that ended before the events that were still to come to them
+    /// ([`Self::late_runs_cut`]).
+    #[inline]
+    fn count_cut(&self, waits: usize) {
+        if waits > 0 {
+            self.late_runs_cut.note(waits as u64);
+        }
     }
 
     /// Make room for `what_comes` among the runs of the partition `key` (among all runs

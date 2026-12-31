@@ -418,7 +418,9 @@ pub struct LossCounters {
     /// does one under `.longest()` or `.subsets()`: its matches say in
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
-    /// Runs of a sequence that may miss an event which had left for want of room.
+    /// Runs of a sequence that went on, or ended, without all that was to come to them,
+    /// for want of room: their match can be missing, or be one that an event forbids.
+    ///
     /// A sequence whose steps each take one event, or are an `and` of such steps,
     /// keeps what it reads for a later step, or that an absence at its end forbids,
     /// until the sources of the steps before that one, and of the other operands of an
@@ -427,11 +429,18 @@ pub struct LossCounters {
     /// where the types are read one after another several times that can be held.
     /// Past it the earliest leave. An event stamped before one that left opens or
     /// moves on a run that no longer finds it: its match takes a later event, or is
-    /// not found, and an absence is reported though the event has come.
-    ///
-    /// Counted once per run for each such event that it takes, whether one that
+    /// not found, and an absence is reported though the event has come. It counts
+    /// once for each such event that it takes, whether one that
     /// left was for that run or not. An event leaves uncounted once the sources of
     /// the steps before have come to its time: none of theirs can come before it.
+    ///
+    /// A run whose events came behind others of their type waits on past its deadline
+    /// for as long, for an absence at the end of its pattern, or in a closure that ends
+    /// it under `.longest()` or `.subsets()`. At the maximum of open runs, those with the
+    /// earliest deadlines end for others; over all the keys of a `partition by`, no more
+    /// than that maximum wait on. A run that ends so gives the match of its deadline
+    /// then, though an event still to come could have forbidden it, or have been for its
+    /// closure. It counts once.
     pub late_runs_cut: u64,
 }
 
