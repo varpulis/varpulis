@@ -778,13 +778,13 @@ fn the_types_that_never_came_are_said() {
     let long = "é".repeat(150);
     let written = format!(
         "{{\"type\": \"{long}\"}}\n{{\"type\": \"\"}}\n{{\"type\": \"a\\nb\"}}\n{{\"type\": \"{long}!\"}}\n\
-         {{\"type\": \"c:\\\\it's\"}}\n"
+         {{\"type\": \"c:\\\\it's cafe\u{301}\"}}\n"
     );
     assert_eq!(
         sentence(&dir.simulate("stream S = R\n    .emit(v: v)\n", written)),
         format!(
             "event types without an event: R (the program reads 1). \
-             In the file and not read: {}… (2), \"\" (1), a\\nb (1), c:\\it's (1)",
+             In the file and not read: {}… (2), \"\" (1), a\\nb (1), c:\\it's cafe\u{301} (1)",
             "é".repeat(100)
         )
     );

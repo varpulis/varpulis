@@ -220,8 +220,10 @@ by. The event is read under that name when the program reads it and does not
 read the event's own: a program on `WindowsSecurity` reads
 `{"EventID": 5145, "Channel": "Security"}`, and one on `WinEvent5145` reads it
 under that name. The channel is compared without case. Where a stream of the
-program is called `WindowsSecurity`, or makes that type (`.emit as`), what reads
-that name reads the stream, and the event keeps its own.
+program is called `WindowsSecurity`, or makes that type, what reads that name
+reads the stream alone. Call no stream by an event's own name: what reads
+`stream WinEvent4624 = WindowsSecurity .where(EventID == 4624)` receives the raw
+events, and the stream none.
 
 An event takes one name. Of a program that reads both, this one is a
 `WinEvent5145`, the streams on `WindowsSecurity` do not see it, and

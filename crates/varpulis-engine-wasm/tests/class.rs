@@ -146,6 +146,14 @@ fn an_event_says_its_type_as_a_line_of_a_file_does() {
         let file = simulate::run(vpl, payload);
         assert_eq!(file.emits[0]["event_type"], stream, "{payload}");
     }
+    // What reads a stream that is called as a log reads that stream alone.
+    let called = "stream WindowsSecurity = WinEvent4624\n    .emit(n: n)\n\
+                  stream Log = WindowsSecurity\n    .emit(n: n)\n";
+    for (id, came) in [(4624, 2), (5145, 0)] {
+        let payload = format!(r#"{{"EventID": {id}, "Channel": "Security", "n": 1}}"#);
+        assert_eq!(outputs(&loaded(called).process_event(&payload)).len(), came);
+        assert_eq!(simulate::run(called, &payload).emits.len(), came, "{id}");
+    }
     let no_type = "event: Missing event_type field (or a text under 'type', or an 'EventID')";
     for payload in [
         r#"{"n": 1}"#,

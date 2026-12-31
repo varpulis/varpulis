@@ -114,8 +114,8 @@ pub struct Losses {
     pub late_runs_cut: u64,
     /// Windows events that streams read by two names, that of their log
     /// (`WindowsSecurity`) and their own (`WinEvent5145`): they came under their
-    /// own, and the streams on the other did not see them. Or by two names of
-    /// their log. Once per event.
+    /// own, and the streams on the other did not see them. Or by two names that
+    /// their log has: they came under the first that the engine knows. Once per event.
     pub events_by_one_name: u64,
 }
 

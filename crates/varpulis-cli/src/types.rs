@@ -104,12 +104,10 @@ fn shown(name: &str) -> String {
         return "\"\"".into();
     }
     let mut shown = String::with_capacity(name.len());
-    for c in name.chars() {
-        if matches!(c, '"' | '\'' | '\\') {
-            shown.push(c);
-        } else {
-            shown.extend(c.escape_debug());
-        }
+    for part in name.split_inclusive(['"', '\'', '\\']) {
+        let text = part.trim_end_matches(['"', '\'', '\\']);
+        shown.extend(text.escape_debug());
+        shown.push_str(&part[text.len()..]);
     }
     shown
 }
