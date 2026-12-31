@@ -1366,6 +1366,7 @@ fn advance_in_closure(
 }
 
 /// Whether the event fits the condition of `closure`, which has taken its first.
+#[allow(clippy::inline_always)] // a run in its closure costs no other call
 #[inline(always)]
 fn fits_closure(ctx: &Step<'_>, run: &Run, closure: &State) -> bool {
     let (evaluator, parts) = (ctx.evaluator, ctx.parts);
@@ -1373,6 +1374,7 @@ fn fits_closure(ctx: &Step<'_>, run: &Run, closure: &State) -> bool {
 }
 
 /// `closure` takes the event, which fits it.
+#[allow(clippy::inline_always)] // a run in its closure costs no other call
 #[inline(always)]
 fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -> RunAdvanceResult {
     let event = Arc::clone(ctx.event);

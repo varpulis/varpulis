@@ -279,17 +279,18 @@ fn an_event_an_and_would_hold_stays_in_the_closure() {
 }
 
 /// The events that `text` names, as the lines of an event file: `D3.5:2` is of type `D`, comes
-/// at 3.5 s and has 2 in `v` (nothing where none is written); `id` is its second.
+/// at 3.5 s and has 2 in `v` (nothing where none is written), `D3:2/7` has 7 in `w` too; `id`
+/// is its second.
 fn named(text: &str) -> String {
     let line = |word: &str| {
-        let (at, v) = word[1..].split_once(':').unwrap_or((&word[1..], ""));
+        let (at, values) = word[1..].split_once(':').unwrap_or((&word[1..], ""));
         let ms = (at.parse::<f64>().unwrap() * 1e3) as i64;
-        let v = if v.is_empty() {
-            String::new()
-        } else {
-            format!(", v: {v}")
-        };
-        format!("@{ms}ms {} {{ id: {at}{v} }}\n", &word[..1])
+        let values = values.split('/').filter(|value| !value.is_empty());
+        let fields = [", v: ", ", w: "].iter().zip(values);
+        let fields: Vec<String> = fields
+            .map(|(name, value)| format!("{name}{value}"))
+            .collect();
+        format!("@{ms}ms {} {{ id: {at}{} }}\n", &word[..1], fields.concat())
     };
     text.split_whitespace().map(line).collect()
 }
@@ -834,6 +835,99 @@ fn an_and_that_only_held_events_is_open_to_those_of_the_closure_to_come() {
             let after_an_e = given("A1 B2:7 D3:0 G4:0 X5:7 E6:2 B7:8 D8:2 E9:2");
             assert_eq!(after_an_e, ["b=7 c=9 d=8 @9"], "{vpl}");
         }
+    }
+}
+
+/// An `and` after a closure, beside what else a pattern can have: a row for each.
+#[test]
+fn an_and_after_a_closure_among_other_steps() {
+    let and = "(E as c and D where v == c.v as d)";
+    let in_a_row = (2..23).map(|second| format!("B{second}"));
+    let in_a_row: Vec<String> = in_a_row.collect();
+    let more_than_it_lists = format!("A1 {} D23:0 B24 B25 E23.5:2 D27:2", in_a_row.join(" "));
+    let rows = [
+        // An event that leaves the closure is asked the operand's own condition,
+        (
+            "all B as b -> (D as c and E where w == c.w as d and B where v == 7 and w == c.w as e)",
+            ".longest()",
+            "b: collect(b.id), c: c.id, d: d.id, e: e.id",
+            "A1:0/0 B2:0/0 E3:0/0 B4:0/0 D5:0/0",
+            "",
+        ),
+        // and where each event is to be taken it is the operand's at once.
+        (
+            "all B as b -> (D as c and E where w == c.w as d and B where w == c.w as e)",
+            ".strict().longest()",
+            "b: collect(b.id), c: c.id, d: d.id, e: e.id",
+            "A1:0/0 B2:0/0 E3:0/0 B4:0/0 D5:0/0",
+            "b=[2] c=5 d=3 e=4 @5",
+        ),
+        // An X that the absence before the `and` forbids ends the run: the next A begins another.
+        (
+            &format!("all A as b -> NOT X -> {and}"),
+            ".stnm().longest()",
+            "a: a.id, b: collect(b.id), c: c.id, d: d.id",
+            "A1 A2 D3:2 X4 A5 A6 D7:3 E8:3",
+            "a=5 b=[6] c=8 d=7 @8",
+        ),
+        // An event that has left the closure keeps no step out by its time.
+        (
+            &format!("all B as b -> {and} -> F as f"),
+            ".longest()",
+            "b: collect(b.id), c: c.id, d: d.id, f: f.id",
+            "A1 B2 D3:2 B4 E3.5:2 F3.7",
+            "b=[2] c=3.5 d=3 f=3.7 @3.7",
+        ),
+        // An operand gives the closure's alias again,
+        (
+            "all B as b -> (E as c and F as b and D where v == c.v as d) -> G where w == b.w as g",
+            ".longest()",
+            "c: c.id, d: d.id, g: g.id",
+            "A1:0/0 B2:0/0 D3:2/0 B4:0/0 F5:0/5 E6:2/0 G7:0/5",
+            "c=6 d=3 g=7 @7",
+        ),
+        // another closure follows, held to a value of its own,
+        (
+            "all B as b -> (E as c and D where v == c.v and w >= b.w as d)
+                -> all F where w == a.w as f -> G as g",
+            ".longest()",
+            "b: collect(b.id), c: c.id, d: d.id, g: g.id",
+            "A1:0/1 B2:0/1 D3:0/5 B4:0/9 E5:2/0 D6:2/5 F7:0/1 G8:0/0",
+            "b=[2] c=5 d=6 g=8 @8",
+        ),
+        // or a step that reads the event that the match is for, not the last of the list.
+        (
+            &format!(
+                "all B as b -> NOT X where w == b.w -> {and} -> (G where w == b.w as g or H as h)"
+            ),
+            ".each()",
+            "b: b.id, c: c.id, d: d.id, g: g.id",
+            "A1:0/0 B2:0/2 B3:0/1 X4:0/1 D5:2/0 B6:0/3 E7:2/0 G8:0/2",
+            "b=2 c=7 d=5 g=8 @8",
+        ),
+        // Once the X has forbidden the only event that waits, a Y ends the run still.
+        (
+            &format!("all B as b -> NOT X where w == b.w -> NOT Y -> {and}"),
+            ".each()",
+            "b: b.id, c: c.id, d: d.id",
+            "A1:0/0 B2:0/0 D3:0/0 X4:0/0 Y5:0/0 B6:0/1 D7:2/0 E8:2/0",
+            "",
+        ),
+        // Those of the closure after an event that comes late to the `and` are not in the count.
+        (
+            &format!("all B as b -> {and}"),
+            ".longest()",
+            "last: b.id, c: c.id, d: d.id, more: _kleene_truncated",
+            &more_than_it_lists,
+            "c=23.5 d=27 last=22 more=1 @27",
+        ),
+    ];
+    for (steps, mode, emitted, text, expected) in rows {
+        let vpl = format!(
+            "pattern P = A as a -> {steps} within 1m\nstream S = P {mode} .emit({emitted})\n"
+        );
+        let given = given(&vpl, &named(text));
+        assert_eq!(given.join(", "), expected, "{vpl}{text}");
     }
 }
 
