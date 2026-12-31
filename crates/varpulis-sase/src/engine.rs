@@ -2281,8 +2281,8 @@ impl SaseEngine {
     ///
     /// Under `.strict()` the closure ends at the first event it refuses: one
     /// its condition refuses, or one of another type the pattern reads (a
-    /// step's, or a `.not()`'s). With no condition and no other type, it
-    /// refuses none.
+    /// step's, an absence's or a `.not()`'s). With no condition and no other
+    /// type, it refuses none.
     ///
     /// The validator finds the same closure on the syntax tree, as the
     /// runtime compiles it (`check_closure_end` in
@@ -2292,11 +2292,8 @@ impl SaseEngine {
             return false;
         }
         let read = || {
-            self.nfa
-                .states
-                .iter()
-                .filter_map(|s| s.event_type.as_deref())
-                .chain(self.global_negations.iter().map(|n| n.event_type.as_str()))
+            let forbidden = self.global_negations.iter().map(|n| n.event_type.as_str());
+            self.nfa.types_read().chain(forbidden)
         };
         self.nfa.states.iter().any(|s| {
             s.state_type == StateType::Kleene

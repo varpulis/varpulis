@@ -2949,6 +2949,35 @@ fn an_absence_has_a_within() {
     assert_eq!(results(&bounded, later), vec![json!({ "x": 5.0 })]);
 }
 
+/// With no `within`, a closure held to the very next event ends at any other
+/// type that the pattern reads, were it only an absence's or an operand's.
+#[test]
+fn a_strict_closure_ends_at_the_type_of_an_absence_or_of_an_operand() {
+    let (a, b) = (("A", r#""v": 1.0"#), ("B", r#""v": 2.0"#));
+    let (c, d) = (("C", r#""v": 3.0"#), ("C", r#""v": 4.0"#));
+    let program = |steps: &str, strict: &str| {
+        format!("pattern P = {steps}\nstream S = P{strict}\n    .longest()\n    .emit(x: z.v)\n")
+    };
+    let rows: [(&str, Events<'_>); 2] = [
+        ("(A as a and B as b)", &[a, b, c, a, d]),
+        ("C as a -> NOT A", &[c, c, a, d]),
+    ];
+    for (before, events) in rows {
+        for ended in [
+            program(&format!("{before} -> all strict C as z"), ""),
+            program(&format!("{before} -> all C as z"), "\n    .strict()"),
+        ] {
+            assert_eq!(results(&ended, events), [json!({ "x": 3.0 })], "{ended}");
+        }
+    }
+    // Nothing ends it in a pattern that reads the closure's type alone.
+    for before in ["C as a", "(C as a and C as b)"] {
+        let endless = program(&format!("{before} -> all strict C as z"), "");
+        let why = "the pattern reads no type but `C`";
+        check_refused(&endless, "3:5", "E045", &[why]);
+    }
+}
+
 /// A sequence with no bound keeps each start that nothing completes, up to
 /// as many as the engine holds: right on a file, and a warning.
 #[test]

@@ -18,8 +18,8 @@ use super::shapes::Shapes;
 use super::step_words::Word;
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
-    AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
-    StreamOp, StreamSource, WindowArgs,
+    AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SelectionMode, Stmt, StreamOp, StreamSource,
+    WindowArgs,
 };
 use crate::span::Span;
 
@@ -345,9 +345,9 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// written in it, and a named pattern's `within` the pattern: the message
 /// and its hint name the one that applies. A `.strict()` closure, or one with
 /// `strict` after its `all`, refuses no event when it has no condition and the
-/// pattern reads no type but its own, in its steps and its `.not()`s. A step, or
-/// a `.not()`, that names a stream which only filters reads that stream's source,
-/// through its conditions ([`Filters`]).
+/// pattern reads no type but its own, in its steps, its absences and its
+/// `.not()`s. A step, or a `.not()`, that names a stream which only filters reads
+/// that stream's source, through its conditions ([`Filters`]).
 ///
 /// An absence that ends a named pattern (`A -> NOT B`) is a match once the
 /// `within` has passed with no `B`: with none, the stream never emits (E045),
@@ -409,10 +409,9 @@ pub(super) fn check_closure_end<'p>(
             return;
         }
     }
-    // The types the pattern reads, each step and `.not()` at its source.
+    // The types the pattern reads, each step, absence and `.not()` at its
+    // source (`None`: a source whose type this check cannot name).
     let resolved = |name: &'p str| filters.source(name);
-    // Its states' and its `.not()`s' (`None`: a source whose type this check
-    // cannot name).
     let mut read: Vec<Option<&str>> = ops
         .iter()
         .filter_map(|op| match op {
@@ -446,11 +445,9 @@ pub(super) fn check_closure_end<'p>(
             );
         }
         Compiled::Named { expr, .. } => {
-            read.extend(
-                state_items(expr)
-                    .into_iter()
-                    .map(|item| Some(resolved(&item.event_type))),
-            );
+            // The type of an absence is written `!X` there.
+            let types = expr.items().into_iter();
+            read.extend(types.map(|item| Some(resolved(item.event_type.trim_start_matches('!')))));
         }
     }
     let selection = ops
@@ -688,23 +685,6 @@ fn no_bound(
         ),
         format!("{add}, the longest time from the first step to the last"),
     );
-}
-
-/// The items of a named pattern the engine compiles as states that take an
-/// event, whose types `closure_never_ends` reads: all but a negated item,
-/// whose state waits for none, and the operands of an `and`, which the
-/// `and`'s own state holds.
-fn state_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
-    match expr {
-        SasePatternExpr::Seq(items) => items
-            .iter()
-            .filter(|item| !item.event_type.starts_with('!'))
-            .collect(),
-        SasePatternExpr::FollowedBy(parts) | SasePatternExpr::Or(parts) => {
-            parts.iter().flat_map(state_items).collect()
-        }
-        SasePatternExpr::And(_) => Vec::new(),
-    }
 }
 
 /// A `.where()` written before a `->`, at `ops[i]`, reads the events of
