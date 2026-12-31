@@ -14,6 +14,8 @@ use rustc_hash::FxHashMap;
 pub struct EventRouter {
     /// event_type -> stream names (Arc<[String]> for O(1) clone in hot path)
     routes: FxHashMap<String, Arc<[String]>>,
+    /// The event types, in the order each was first given a route.
+    types: Vec<String>,
 }
 
 impl EventRouter {
@@ -21,6 +23,7 @@ impl EventRouter {
     pub fn new() -> Self {
         Self {
             routes: FxHashMap::default(),
+            types: Vec::new(),
         }
     }
 
@@ -28,6 +31,9 @@ impl EventRouter {
     /// Uses Arc internally to avoid Vec cloning in the hot path.
     pub fn add_route(&mut self, event_type: &str, stream_name: &str) {
         let existing = self.routes.remove(event_type);
+        if existing.is_none() {
+            self.types.push(event_type.to_string());
+        }
         let mut streams: Vec<String> = existing
             .map(|arc| arc.iter().cloned().collect())
             .unwrap_or_default();
@@ -42,6 +48,12 @@ impl EventRouter {
     #[inline]
     pub fn get_routes(&self, event_type: &str) -> Option<&Arc<[String]>> {
         self.routes.get(event_type)
+    }
+
+    /// The event types that have a route, in the order each was first given
+    /// one.
+    pub fn types(&self) -> &[String] {
+        &self.types
     }
 
     /// Get all routes for topology building and introspection.

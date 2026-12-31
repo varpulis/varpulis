@@ -4,7 +4,9 @@
 use serde_json::json;
 use varpulis_core::event_time::{TIME_FIELDS, TIME_UNREADABLE_FIELD};
 use varpulis_core::{limits, Value};
-use varpulis_engine::{event_from_json, DateTime, Emit, Event, Program, TimeHint, Utc};
+use varpulis_engine::{
+    event_from_json, CompileOptions, DateTime, Emit, Event, Program, TimeHint, TimerClock, Utc,
+};
 use varpulis_runtime::event_file::{EventFileParser, StreamingEventReader};
 
 fn compile(vpl: &str) -> Program {
@@ -366,6 +368,51 @@ fn a_file_and_a_host_cut_the_same_events_and_count_them() {
     assert_eq!(program.losses().inputs_cut, 6);
 }
 
+/// A payload that names no type is read under the name of its Windows log
+/// when the program reads that name and not the event's own.
+#[test]
+fn a_windows_event_is_read_by_the_name_of_its_log() {
+    let line = br#"{"EventID": 5145, "Channel": "security"}"#;
+    let came = DateTime::from_timestamp_millis(1000).unwrap();
+    for (sources, expected) in [
+        (&["WindowsSecurity"][..], "WindowsSecurity"),
+        (&["WinEvent5145"], "WinEvent5145"),
+        (&["WindowsSecurity", "WinEvent5145"], "WinEvent5145"),
+        (&["Login"], "WinEvent5145"),
+    ] {
+        let vpl = (sources.iter())
+            .map(|source| format!("stream Of{source} = {source}\n    .emit(id: EventID)\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let mut program = compile(&vpl);
+        assert_eq!(program.event_types(), sources);
+        let event = program.read_json(line).unwrap();
+        assert_eq!(&*event.event_type, expected, "{sources:?}");
+        let event = program.read_json_at(None, line, came).unwrap();
+        assert_eq!(&*event.event_type, expected, "{sources:?}");
+        let typed = br#"{"type": "Login", "EventID": 5145, "Channel": "Security"}"#;
+        assert_eq!(&*program.read_json(typed).unwrap().event_type, "Login");
+    }
+}
+
+/// The types a program reads from outside, in the order its streams read
+/// them: neither those its streams make nor those of its timers.
+#[test]
+fn the_types_a_program_reads_from_outside() {
+    let program = compile_timers(
+        "event Login:\n    ok: bool\n\
+         event Logout:\n    v: int\n\
+         event Transfer:\n    v: int\n\
+         event Gone:\n    v: int\n\
+         stream Tick = timer(1s)\n    .emit(at: timestamp)\n\
+         stream Fails = Login\n    .where(ok == false)\n\
+         stream Named = Logout\n    .emit as Gone(v: v)\n\
+         stream Then = Fails as f -> Gone as g -> Login as l\n    .emit(v: g.v)\n\
+         stream Both = merge(Transfer, Tick)\n    .emit(v: 1)\n",
+    );
+    assert_eq!(program.event_types(), ["Login", "Logout", "Transfer"]);
+}
+
 /// A payload that says no type is no event for `read_json`, which has none
 /// to give it, nor for a file; one that is not JSON is the error
 /// `feed_json` gives. Neither feeds anything.
@@ -526,4 +573,9 @@ fn a_text_in_quotes_is_read_as_a_program_reads_it() {
         refused += usize::from(read.is_none());
     }
     assert!((100..900).contains(&refused), "{refused}");
+}
+
+fn compile_timers(vpl: &str) -> Program {
+    let options = CompileOptions::new().timer_clock(TimerClock::Host);
+    Program::compile_with(vpl, &options).unwrap()
 }

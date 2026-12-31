@@ -279,7 +279,7 @@ pub fn run(vpl: &str, events: &str) -> Outcome {
     };
     // All the events first, so that a line that is none stops the run
     // before it gives anything.
-    let mut reader = StreamingEventReader::new(events.as_bytes());
+    let mut reader = StreamingEventReader::new(events.as_bytes()).for_types(program.event_types());
     let events = match reader.by_ref().collect::<Result<Vec<_>, _>>() {
         Ok(events) => events,
         Err(e) => {

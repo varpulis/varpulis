@@ -38,7 +38,10 @@
 //! host ([`EventDecoder`]). Its type is the text under `event_type`. Without
 //! one it is the text under `type`, or the name of a Windows event, which
 //! its `EventID` and `Channel` give: `SysmonProcessCreate`, `WinEvent4624`.
-//! These stay fields of the event.
+//! A reader that is told the types of its program
+//! ([`StreamingEventReader::for_types`]) names a Windows event by its log,
+//! `WindowsSecurity` or `WindowsSystem`, when the program reads that name and
+//! not the event's own. These stay fields of the event.
 //!
 //! # The clock
 //!
@@ -58,6 +61,7 @@
 //! outside the range of the engine's clocks ([`varpulis_core::time_range`]).
 
 mod scanner;
+mod windows;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -73,6 +77,7 @@ use varpulis_core::event_time::{
     event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
 };
 use varpulis_core::Value;
+use windows::{log_event_type, windows_event_type};
 
 use crate::event::Event;
 use crate::limits::MAX_LINE_LENGTH;
@@ -154,6 +159,8 @@ struct LineReader {
     /// The events of JSON lines that have no time field and were given the
     /// clock's time, unmarked.
     without_time: u64,
+    /// The types the program reads, when the reader is told them.
+    types: Vec<Box<str>>,
 }
 
 impl LineReader {
@@ -166,6 +173,7 @@ impl LineReader {
             batch: false,
             offset_ms: 0,
             without_time: 0,
+            types: Vec::new(),
         }
     }
 
@@ -250,8 +258,12 @@ impl LineReader {
     /// The event of a JSON line, as a host reads it, and where its time came
     /// from.
     fn json_event(&mut self, line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
+        let types = &self.types;
+        let reads = |name: &str| types.iter().any(|read| **read == *name);
         self.decoder
-            .decode_typed_by(line.as_bytes(), hint, other_event_type)
+            .decode_typed_by(line.as_bytes(), hint, |event| {
+                other_event_type(event, reads)
+            })
             .map_err(|e| format!("Invalid JSON: {e}"))?
             .ok_or_else(|| NO_EVENT_TYPE_ERROR.to_string())
     }
@@ -334,10 +346,12 @@ pub const NO_EVENT_TYPE_ERROR: &str =
     "Missing event_type field (or a text under 'type', or an 'EventID')";
 
 /// The type that the fields of a JSON event name without an `event_type`: the
-/// text under `type`, or that of a Windows event. `varpulis-engine` shares
-/// it: its `Program::read_json` types a payload as a file types a line.
+/// text under `type`, or that of a Windows event. `reads` says which types
+/// the program reads: a Windows event whose own name it does not read takes
+/// the name of its log, when it reads that one. `varpulis-engine` shares it:
+/// its `Program::read_json` types a payload as a file types a line.
 #[doc(hidden)]
-pub fn other_event_type(event: &Event) -> Option<Arc<str>> {
+pub fn other_event_type(event: &Event, reads: impl Fn(&str) -> bool) -> Option<Arc<str>> {
     if let Some(event_type) = event.get_str("type") {
         return Some(event_type.into());
     }
@@ -348,33 +362,13 @@ pub fn other_event_type(event: &Event) -> Option<Arc<str>> {
         _ => return None,
     };
     let channel = event.get_str("Channel").unwrap_or_default();
-    Some(windows_event_type(id, channel).into())
-}
-
-/// The type of a Windows event: the event `id` of the log `channel`.
-fn windows_event_type(id: i64, channel: &str) -> String {
-    if !channel.contains("Sysmon") {
-        return format!("WinEvent{id}");
+    let own = windows_event_type(id, channel);
+    if !reads(&own) {
+        if let Some(log) = log_event_type(channel, reads) {
+            return Some(log.into());
+        }
     }
-    let name = match id {
-        1 => "ProcessCreate",
-        2 => "FileCreateTime",
-        3 => "NetworkConnect",
-        5 => "ProcessTerminate",
-        7 => "ImageLoad",
-        8 => "CreateRemoteThread",
-        10 => "ProcessAccess",
-        11 => "FileCreate",
-        12 => "RegistryAddDel",
-        13 => "RegistryValueSet",
-        15 => "FileCreateStreamHash",
-        17 => "PipeCreated",
-        18 => "PipeConnected",
-        22 => "DnsQuery",
-        23 => "FileDelete",
-        _ => return format!("Sysmon{id}"),
-    };
-    format!("Sysmon{name}")
+    Some(own.into())
 }
 
 /// Reads an event file one event at a time, without holding the file.
@@ -405,6 +399,16 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
             lines: LineReader::new(),
             events_read: 0,
         }
+    }
+
+    /// The same reader, told the types its program reads: a JSON line of a
+    /// Windows event that names no type takes the name of its log
+    /// (`WindowsSecurity`) when `types` has that name and not the event's own
+    /// (`WinEvent5145`).
+    #[must_use]
+    pub fn for_types<T: AsRef<str>>(mut self, types: &[T]) -> Self {
+        self.lines.types = types.iter().map(|name| name.as_ref().into()).collect();
+        self
     }
 
     /// Get count of events read so far

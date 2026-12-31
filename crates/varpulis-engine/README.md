@@ -65,6 +65,9 @@ also tries a rule from a script, in any language.
   minute ahead counts in `losses().times_ahead`. An event with no time takes its
   arrival. Under an idle grace, silence is counted on the arrivals (see [A live
   host](#a-live-host)).
+- **`Program::event_types`**: the types the program reads from outside, in
+  the order its streams read them; those its own streams and timers make are
+  not there. A host compares them with what it feeds.
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
   together with `feed_batch`. It feeds nothing. The events that a program reads,

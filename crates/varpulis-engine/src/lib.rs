@@ -198,6 +198,8 @@ impl CompileOptions {
 pub struct Program {
     engine: Engine,
     streams: Vec<String>,
+    /// See [`Program::event_types`].
+    event_types: Vec<String>,
     connectors: Vec<Connector>,
     sources: Vec<SourceBinding>,
     sinks: Vec<SinkBinding>,
@@ -370,6 +372,7 @@ impl Program {
         let warnings = validation.format(vpl).lines().map(str::to_string).collect();
         let streams = program.statements.iter().filter_map(stream_name).collect();
         let connectors = program.statements.iter().filter_map(declared).collect();
+        let event_types = engine.types_from_outside();
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
@@ -380,6 +383,7 @@ impl Program {
         Ok(Self {
             engine,
             streams,
+            event_types,
             connectors,
             sources,
             sinks,
@@ -427,6 +431,31 @@ impl Program {
     /// The streams the program declares, in the order written.
     pub fn streams(&self) -> &[String] {
         &self.streams
+    }
+
+    /// The event types the program reads from outside, in the order its
+    /// streams read them: what a host has to feed it. The types its own
+    /// streams make are not there, nor those of its timers.
+    ///
+    /// ```
+    /// use varpulis_engine::Program;
+    ///
+    /// let program = Program::compile(
+    ///     "stream Failed = WindowsSecurity .where(EventID == 4625)\n\
+    ///      stream Then = Failed as f -> SysmonProcessCreate as p .within(1h)\n    .emit(image: p.Image)\n",
+    /// )
+    /// .unwrap();
+    /// assert_eq!(program.event_types(), ["WindowsSecurity", "SysmonProcessCreate"]);
+    /// ```
+    pub fn event_types(&self) -> &[String] {
+        &self.event_types
+    }
+
+    /// Whether a stream reads events of this type, one that the program also
+    /// makes included.
+    #[doc(hidden)]
+    pub fn reads_type(&self, event_type: &str) -> bool {
+        self.engine.reads_type(event_type)
     }
 
     /// The program as a graph, for a host that draws it: a node for the
@@ -843,7 +872,10 @@ impl Program {
     /// The type is the text under `event_type`. Without one it is the text
     /// under `type`, or the name of a Windows event, which its `EventID` and
     /// its `Channel` give, as in a line of an event file
-    /// ([`varpulis_runtime::event_file`]); these stay fields of the event. A
+    /// ([`varpulis_runtime::event_file`]): the event's own name,
+    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when
+    /// [`Program::event_types`] has that one and not the event's own. These
+    /// stay fields of the event. A
     /// payload that says none is an error, and so is one that is not a JSON
     /// object. The rest is read as [`Program::feed_json`] reads it, the
     /// event's time and the limits of an event included: one that a limit
@@ -867,9 +899,11 @@ impl Program {
     /// assert!(program.read_json(br#"{"user": "ana"}"#).is_err());
     /// ```
     pub fn read_json(&mut self, json: &[u8]) -> Result<Event, Error> {
+        let types = &self.event_types;
+        let reads = |name: &str| types.iter().any(|read| read == name);
         let read = self
             .decoder
-            .decode_typed_by(json, TimeHint::None, other_event_type)
+            .decode_typed_by(json, TimeHint::None, |event| other_event_type(event, reads))
             .map_err(|e| Error::Event(e.to_string()))?;
         let (event, taken) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
         Ok(self.stamped(event, taken))
@@ -905,6 +939,8 @@ impl Program {
         arrival: DateTime<Utc>,
     ) -> Result<Event, Error> {
         in_range(arrival, "clocks")?;
+        let types = &self.event_types;
+        let reads = |name: &str| types.iter().any(|read| read == name);
         let read = match default_event_type {
             Some(default) => self
                 .decoder
@@ -912,7 +948,9 @@ impl Program {
                 .map(Some),
             None => self
                 .decoder
-                .decode_typed_at(json, TimeHint::None, arrival, other_event_type),
+                .decode_typed_at(json, TimeHint::None, arrival, |event| {
+                    other_event_type(event, reads)
+                }),
         };
         let read = read.map_err(|e| Error::Event(e.to_string()))?;
         let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
