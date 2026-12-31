@@ -258,10 +258,11 @@ impl End<'_> {
         if past == 0 || last.is_none_or(|last| self.comes_after(count + past - 1, last)) {
             return None;
         }
+        let before = |known: &SharedEvent| self.comes_after(0, known);
         let had = |its: &WaitingEvent| its.had_taken.as_ref()?.past.clone();
         let known = match self.had {
-            Some(had) => had.past.clone(),
-            None => and_state.waiting.iter().filter_map(had).next_back(),
+            Some(had) => had.past.clone().filter(before),
+            None => and_state.waiting.iter().filter_map(had).rfind(before),
         };
         let most = past - 1;
         Some(Leaves {
@@ -269,7 +270,7 @@ impl End<'_> {
             still_past: self
                 .had
                 .map_or(most, |had| most.min(had.count.saturating_sub(count))),
-            last: known.filter(|known| self.comes_after(0, known)),
+            last: known,
         })
     }
 }

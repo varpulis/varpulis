@@ -942,7 +942,10 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         and_had_taken
             .iter()
             .all(|had| (1..all).contains(&had.count))
-            && past.all(|event| type_of(event) == type_of(&closure.events[0]))
+            && closure
+                .events
+                .first()
+                .is_some_and(|first| past.all(|event| type_of(event) == type_of(first)))
     };
     let had_fits = and_had_taken.len() <= and_waiting.len()
         && and_had_taken.is_sorted_by_key(|had| had.count)

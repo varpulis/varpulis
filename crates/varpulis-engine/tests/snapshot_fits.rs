@@ -1297,6 +1297,15 @@ stream S = P
             assert!(refusal(closure, &changed).contains(RUN), "{changed}");
         }
     }
+    // A closure that lists none of its events, though it counts some past its list.
+    let mut listless = held.clone();
+    let its = "/sase_states/S/active_runs/0/closures/0";
+    let its = listless.pointer_mut(its).unwrap();
+    assert_eq!(its["events"].as_array().unwrap().len(), 3);
+    its["events"] = json!([]);
+    its["truncated"] = json!(3);
+    *listless.pointer_mut(had).unwrap() = past("B");
+    assert!(refusal(closure, &listless).contains(RUN));
 
     let count =
         "stream W = A\n    .window(5, sliding: 2)\n    .aggregate(n: count())\n    .emit(n: n)\n";

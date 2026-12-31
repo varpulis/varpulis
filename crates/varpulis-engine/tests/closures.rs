@@ -540,17 +540,31 @@ fn an_event_of_the_closure_that_comes_late_counts_beside_the_and() {
     let both = ["b=2 d=6 @7", "b=5 d=6 @7"];
     let at_the_and = |b: &str| format!("A1 B2:1 D3:0 B5:1 {b} D6:2 E7:2");
     assert_eq!(late(&steps, &at_the_and("B4:1"), &both), 1);
-    // Before the D that waits too, as it was read after the closure's first.
+    // Before the D that waits too, as it was read after the closure's first, and before that.
     assert_eq!(late(&steps, &at_the_and("B2.5:1"), &both), 1);
+    assert_eq!(late(&steps, &at_the_and("B1.5:1"), &both), 1);
     assert_eq!(late(&steps, &at_the_and("B4:0"), &both), 0);
     // As in the closure.
     let in_it = |b: &str| format!("A1 B2:1 B5:1 {b} D6:2 E7:2");
     assert_eq!(late(&steps, &in_it("B4:1"), &both), 1);
+    assert_eq!(late(&steps, &in_it("B1.5:1"), &both), 1);
     assert_eq!(late(&steps, &in_it("B4:0"), &both), 0);
     // An operand of its type takes it at last.
     let of_the_type = "A as a -> all B where v > 0 as b -> (E as c and B where v == c.v as d)";
     let held = "A1 B2:1 B3:0 B5:1 B4:2 E7:2";
     assert_eq!(late(of_the_type, held, &["b=2 d=4 @7"]), 1);
+}
+
+/// An event of the closure whose time cannot be read has its place by when it was read: it stays
+/// before an operand read after it, whatever the time of that one.
+#[test]
+fn an_event_without_a_usable_time_stays_before_a_late_operand() {
+    let vpl = "pattern P = A as a -> all B as b -> (E as c and D where v == c.v as d) within 1m
+        stream S = P.longest().emit(b: collect(b.id), c: c.id, d: d.id)";
+    let no_time = r#"{"event_type": "B", "id": 99, "timestamp": "no time"}"#;
+    let (before, after) = (named("A1 B2 D3:0 D9:0"), named("E8:2 D10:2"));
+    let given = given(vpl, &format!("{before}{no_time}\n{after}"));
+    assert_eq!(given, ["@time_unreadable=true b=[2,99] c=8 d=10 @10"]);
 }
 
 /// Restored in a program whose closure takes the events of one value, an event taken on other
@@ -842,6 +856,14 @@ fn an_and_after_a_closure_among_other_steps() {
             ".longest()",
             "last: b.id, c: c.id, d: d.id, more: _kleene_truncated",
             &more_than_it_lists,
+            "c=23.5 d=27 last=22 more=2 @27",
+        ),
+        // The last known is one that it comes after, whatever has waited since.
+        (
+            &format!("all B as b -> {and}"),
+            ".longest()",
+            "last: b.id, c: c.id, d: d.id, more: _kleene_truncated",
+            &more_than_it_lists.replace("B25", "B25 D26:0"),
             "c=23.5 d=27 last=22 more=2 @27",
         ),
     ];
