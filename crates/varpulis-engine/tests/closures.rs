@@ -837,6 +837,54 @@ fn an_and_that_only_held_events_is_open_to_those_of_the_closure_to_come() {
     }
 }
 
+/// Where a `.not()` asked once for the run reads the closure, an event that waits in the `and`
+/// ends it. In an `or`, what comes after is for the other alternatives: that `and` is over with
+/// the run that the `.not()` ends, as it is without the `or`.
+#[test]
+fn an_and_that_ended_its_closure_does_not_begin_again() {
+    for steps in [
+        "(E as c and D where v == c.v as d)",
+        "((E as c and D where v == c.v as d) or F as f)",
+    ] {
+        let vpl = format!(
+            "pattern P = A as a -> all B as b -> {steps} within 1m
+            stream S = P.longest().not(X where v == b.v).emit(b: collect(b.id), c: c.id, d: d.id)"
+        );
+        let given = |text: &str| given(&vpl, &named(text));
+        assert_eq!(given("A1 B2:9 D3:2 B4:7 X5:9 D6:2 E7:2"), [""; 0], "{vpl}");
+        assert_eq!(
+            given("A1 B2:9 D3:2 B4:7 X5:7 D6:2 E7:2"),
+            ["b=[2] c=7 d=3 @7"],
+            "{vpl}"
+        );
+    }
+}
+
+/// What an absence asked of each event forbids to one of them it forbids to that one alone: in
+/// an `or` too, each of the others has a match of its own.
+#[test]
+fn each_event_of_a_closure_has_its_match_of_an_and_in_an_or() {
+    let steps = [
+        "(E as c and D where v == c.v as d)",
+        "((E as c and D where v == c.v as d) or G as g)",
+    ];
+    for log in [
+        "A1 B2:7 D3:1 B4:8 D5:1 X6:7 E7:1",
+        "A1 B2:7 B3:8 D4:1 X5:7 E6:1",
+        "A1 B2:7 D3:1 B4:8 X5:7 D6:1 E7:1",
+    ] {
+        let [alone, beside] = steps.map(|steps| {
+            let vpl = format!(
+                "pattern P = A as a -> all B as b -> NOT X where v == b.v -> {steps} within 1m
+                stream S = P.emit(b: b.id, c: c.id, d: d.id)"
+            );
+            given(&vpl, &named(log))
+        });
+        assert_eq!(alone.len(), 2, "{log}: {alone:?}");
+        assert_eq!(alone, beside, "{log}");
+    }
+}
+
 /// A snapshot taken as an event waits, nothing having come to the closure since, says nothing
 /// of the closure, as one of 0.12.0: the closure goes on from there. Once an event has come to
 /// the closure it does, and is of version 4: an engine that knows no closure beside an `and`

@@ -2274,8 +2274,9 @@ pub struct OrFamilyCheckpoint {
     /// a tie.
     #[serde(default)]
     pub rank: usize,
-    /// The number of the way that the run goes through the alternative, for a copy that a
-    /// step after `each` made there. Absent for the others, and from older checkpoints.
+    /// The number of the way that the run goes through the alternative, where it has one of
+    /// its own (`varpulis_sase::OrFamily::way`). Absent for the others, and from older
+    /// checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub way: Option<u64>,
 }

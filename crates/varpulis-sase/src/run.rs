@@ -178,9 +178,10 @@ pub struct OrFamily {
     /// alternative. Meaningless for the run before the `or`.
     pub rank: usize,
     /// Which way through its alternative this run goes: a number of its own for a copy
-    /// that a step after `each` made there, 0 for the run that started it. The runs that a
-    /// closure leaves to wait go the way of the run that they were cut from: of one way,
-    /// the first to leave the `or` ends the others.
+    /// that a step after `each` made there, and for the events of a closure that wait apart as
+    /// an absence forbids the one at hand to them; 0 for the run that started it. The other
+    /// runs that a closure leaves to wait go the way of the run that they were cut from: of
+    /// one way, the first to leave the `or` ends the others.
     pub way: u64,
 }
 

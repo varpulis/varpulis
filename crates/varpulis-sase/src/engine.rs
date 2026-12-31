@@ -624,11 +624,14 @@ fn release_evicted(nfa: &Nfa, runs: &mut [Run], victim: &Run) {
 }
 
 /// Give back the alternatives of the copies that a `.not()` has ended as their `and` only
-/// held events: they had taken nothing there. The run before the `or` takes the events of the
-/// closure to come, and the alternative again for them.
+/// held events beside its closure ([`State::closure`]): they had taken nothing there. The run
+/// before the `or` takes the events of the closure to come, and the alternative again for them.
+/// Where the first event that waits ends the closure, the alternative is over with its run.
 fn release_those_that_held(nfa: &Nfa, runs: &mut [Run]) {
     let mut released = Vec::new();
-    for run in runs.iter().filter(|run| run.invalidated && only_holds(run)) {
+    let beside = |run: &Run| nfa.states[run.current_state].closure.is_some();
+    let ended = |run: &&Run| run.invalidated && only_holds(run) && beside(run);
+    for run in runs.iter().filter(ended) {
         released_alternatives(nfa, run, &mut released);
     }
     reopen_alternatives(nfa, runs, &[], &released);

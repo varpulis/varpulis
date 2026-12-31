@@ -1032,39 +1032,7 @@ fn advance_inner(
 
     // AND-01: Handle AND states specially
     if in_and {
-        let closure = open_closure(nfa, run);
-        let offer = offer_to_and(&step(), run, run.current_state, closure);
-        let and_state = run.and_state.as_mut();
-        if inside_gap
-            && matches!(offer, AndOffer::NotTaken | AndOffer::Held)
-            && !and_state.is_some_and(|and| and.note_forbidden())
-        {
-            return RunAdvanceResult::Invalidate;
-        }
-        if of_each && matches!(offer, AndOffer::NotTaken | AndOffer::Held) {
-            if let Some(waited) = nfa.waited_in(run) {
-                let forbidden = forbidden_to(&step(), waited, run);
-                hold_apart(nfa, waited, run, &forbidden, effects);
-                if waited.is_over(nfa, run, limits.max_events) {
-                    return RunAdvanceResult::Invalidate;
-                }
-            }
-        }
-        return match offer {
-            AndOffer::Completed => finish_and(&step(), run, effects),
-            AndOffer::Taken => RunAdvanceResult::Continue,
-            AndOffer::Held => RunAdvanceResult::Held,
-            AndOffer::Refuted => RunAdvanceResult::Invalidate,
-            // An event stamped too long before those the run holds is hidden
-            // from it.
-            AndOffer::NotTaken if strict && fits_event_time(run, None, &event) => {
-                RunAdvanceResult::Invalidate
-            }
-            AndOffer::NotTaken => closure
-                .filter(|_| !inside_gap)
-                .and_then(|_| take_beside_the_and(&step(), run, effects))
-                .unwrap_or(RunAdvanceResult::NoMatch),
-        };
+        return advance_at_and(&step(), run, effects, inside_gap, of_each);
     }
 
     // NEG-01: a run at a negated step. A forbidden event has invalidated it
@@ -1123,6 +1091,52 @@ fn advance_inner(
     }
 
     not_taken(strict)
+}
+
+/// The event at hand is offered to the `and` where `run` waits, and then to the closure before
+/// it that goes on beside it. `inside_gap`: the absence that the run watches forbids it;
+/// `of_each`: one asked of each event of the closure may.
+#[inline(never)]
+fn advance_at_and(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    effects: &mut Effects,
+    inside_gap: bool,
+    of_each: bool,
+) -> RunAdvanceResult {
+    let closure = open_closure(ctx.nfa, run);
+    let offer = offer_to_and(ctx, run, run.current_state, closure);
+    let and_state = run.and_state.as_mut();
+    if inside_gap
+        && matches!(offer, AndOffer::NotTaken | AndOffer::Held)
+        && !and_state.is_some_and(|and| and.note_forbidden())
+    {
+        return RunAdvanceResult::Invalidate;
+    }
+    if of_each && matches!(offer, AndOffer::NotTaken | AndOffer::Held) {
+        if let Some(waited) = ctx.nfa.waited_in(run) {
+            let forbidden = forbidden_to(ctx, waited, run);
+            hold_apart(ctx.nfa, waited, run, &forbidden, effects);
+            if waited.is_over(ctx.nfa, run, ctx.limits.max_events) {
+                return RunAdvanceResult::Invalidate;
+            }
+        }
+    }
+    match offer {
+        AndOffer::Completed => finish_and(ctx, run, effects),
+        AndOffer::Taken => RunAdvanceResult::Continue,
+        AndOffer::Held => RunAdvanceResult::Held,
+        AndOffer::Refuted => RunAdvanceResult::Invalidate,
+        // An event stamped too long before those the run holds is hidden
+        // from it.
+        AndOffer::NotTaken if ctx.strict && fits_event_time(run, None, ctx.event) => {
+            RunAdvanceResult::Invalidate
+        }
+        AndOffer::NotTaken => closure
+            .filter(|_| !inside_gap)
+            .and_then(|_| take_beside_the_and(ctx, run, effects))
+            .unwrap_or(RunAdvanceResult::NoMatch),
+    }
 }
 
 /// What becomes of a run that did not take an event offered to the steps that it waits
@@ -1235,6 +1249,7 @@ fn hold_apart(nfa: &Nfa, waited: &Waited, run: &mut Run, places: &[u32], effects
         *run = theirs;
         return;
     }
+    go_its_own_way(&mut theirs);
     effects.forks.push(Fork {
         run: theirs,
         of: run.seq,
@@ -1351,12 +1366,14 @@ fn advance_in_closure(
 }
 
 /// Whether the event fits the condition of `closure`, which has taken its first.
+#[inline(always)]
 fn fits_closure(ctx: &Step<'_>, run: &Run, closure: &State) -> bool {
     let (evaluator, parts) = (ctx.evaluator, ctx.parts);
     step_matches(ctx.event, closure, &run.captured, evaluator, parts, true)
 }
 
 /// `closure` takes the event, which fits it.
+#[inline(always)]
 fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -> RunAdvanceResult {
     let event = Arc::clone(ctx.event);
     if !take_in_closure(ctx, run, closure) {
@@ -1373,6 +1390,7 @@ fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -
 /// The closure before the `and` where `run` is takes the event, which the `and` has not, when
 /// it goes on ([`open_closure`]) and the event is one of its own: `None` when it does not.
 /// The run is back in the closure where the event has left nothing that waits in the `and`.
+#[inline(never)]
 fn take_beside_the_and(
     ctx: &Step<'_>,
     run: &mut Run,
@@ -2368,10 +2386,7 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
     if goes_on {
         copy.seq = Run::next_seq();
     }
-    if !copy.or_families.is_empty() {
-        let way = OrFamily::next_id();
-        copy.or_families.iter_mut().for_each(|m| m.way = way);
-    }
+    go_its_own_way(&mut copy);
     move_past_or(nfa, &mut copy, &mut effects.left);
     if goes_on {
         effects.forks.push(Fork {
@@ -2382,6 +2397,15 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
         });
     }
     true
+}
+
+/// Within an `or`, the match of `copy` ends no other run that follows its alternative
+/// ([`OrFamily::way`]).
+fn go_its_own_way(copy: &mut Run) {
+    if !copy.or_families.is_empty() {
+        let way = OrFamily::next_id();
+        copy.or_families.iter_mut().for_each(|m| m.way = way);
+    }
 }
 
 /// Whether the step takes the event for one of the events of the closure that wait. True
