@@ -144,7 +144,8 @@ impl<'s> From<&'s Step<'_>> for Written<'s> {
             alias: step.alias,
             closure: step.takes.is_a_closure(),
             negated: step.takes == Takes::Nothing,
-            // Of a `.not()` alone, which is no step here.
+            // No step here is the end of a closure, nor a `.not()`.
+            until: false,
             ends_run: false,
             beside: &step.beside,
         }
@@ -371,7 +372,7 @@ impl<'p> Pattern<'p> {
                 named = Some(*expr);
                 key = key.or(declared(name)?.1);
                 of_a_pattern(expr, &compiled, None, false, &mut steps);
-                for (step, beside) in steps.iter_mut().zip(beside_each(expr)) {
+                for (step, beside) in steps.iter_mut().zip(beside_each(expr, |_| 1)) {
                     step.beside = beside;
                 }
             }

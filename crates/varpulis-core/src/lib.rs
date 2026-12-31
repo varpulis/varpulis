@@ -93,7 +93,7 @@ pub use value::Value;
 #[cfg(test)]
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows `constructible_struct_adds_field`, for the `all_strict` of
+    /// allows `constructible_struct_adds_field`, for the `until` of
     /// `FollowedByClause` and of `SasePatternItem`, and
     /// `enum_struct_variant_field_added`, for that of `StreamSource::AllWithAlias`.
     ///

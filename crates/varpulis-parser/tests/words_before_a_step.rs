@@ -471,6 +471,7 @@ fn a_source_has_strict_after_all() {
                 name: name.to_string(),
                 alias: alias.map(str::to_string),
                 all_strict,
+                until: None,
             };
             assert_eq!(source, &expected, "{vpl}");
         }

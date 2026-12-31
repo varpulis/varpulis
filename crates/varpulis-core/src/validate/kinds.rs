@@ -1728,8 +1728,8 @@ pub(super) fn leaves_out(v: &Validator, e: &Expr, given: bool) -> bool {
 /// that they decide. It gives nothing, and is written for another value of them.
 pub(super) fn turned_off(v: &Validator, source: &StreamSource, ops: &[StreamOp]) -> bool {
     let of_the_source = match source {
-        // Of a branch alone.
-        StreamSource::Merge(_) => Vec::new(),
+        // Of a branch alone, or of the event that ends a closure.
+        StreamSource::Merge(_) | StreamSource::AllWithAlias { .. } => Vec::new(),
         source => source.expressions(),
     };
     let of_the_ops = ops.iter().filter_map(|op| match op {

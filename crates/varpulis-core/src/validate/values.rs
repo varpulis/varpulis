@@ -151,13 +151,17 @@ fn statement<'p>(
             }
             // The events that the first operator gets: of a join, its matches.
             let matched = reads.gets.first().cloned().map(Reads::Event);
-            for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
+            for (i, op) in ops.iter().enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                let at = At::of(reads).left_out_when(is_off).over(&events);
-                let at = match op {
-                    StreamOp::Process(_) => at,
-                    _ => at.unheard(emitting),
+                let read_as = |reads| {
+                    let at = At::of(reads).left_out_when(is_off).over(&events);
+                    match op {
+                        StreamOp::Process(_) => at,
+                        _ => at.unheard(emitting),
+                    }
                 };
+                let (all, reads) = (&reads, reads.of(i));
+                let at = read_as(reads);
                 match op {
                     StreamOp::Select(items) => {
                         for item in items {
@@ -224,8 +228,10 @@ fn statement<'p>(
                     }
                     op => {
                         for e in op.expressions() {
+                            let reads = all.of_the(e, i);
+                            let at = read_as(reads);
                             match reads {
-                                // The `where` of a `->` or of a `.not()`.
+                                // The `where` of a `->`, of an `until` or of a `.not()`.
                                 Reads::Step(step) => {
                                     filter(v, clashes, e, at, &step.place(), op_span);
                                 }
