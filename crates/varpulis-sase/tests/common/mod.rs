@@ -79,23 +79,41 @@ pub fn given(engine: &mut SaseEngine, text: &str) -> Vec<String> {
     lines
 }
 
-/// The engines that `pattern` runs on: its index always on, never on, in its default, each
+/// Whether an engine has its index always or never, else its default, and its key.
+pub type Kind = (Option<bool>, Option<&'static str>);
+
+/// The engines that a pattern runs on: its index always on, never on, in its default, each
 /// without a key and with one that all events share.
-pub fn engines(pattern: &SasePattern) -> Vec<(String, SaseEngine)> {
-    let mut engines = Vec::new();
-    for index in [Some(true), Some(false), None] {
-        for key in [None, Some("p")] {
-            let mut engine = SaseEngine::new(pattern.clone()).with_event_time();
-            if let Some(index) = index {
-                engine = engine.with_predicate_index(index);
-            }
-            if let Some(key) = key {
-                engine = engine.with_partition_by(key.to_string());
-            }
-            engines.push((format!("index {index:?}, by {key:?}"), engine));
-        }
+pub const KINDS: [Kind; 6] = [
+    (Some(true), None),
+    (Some(true), Some("p")),
+    (Some(false), None),
+    (Some(false), Some("p")),
+    (None, None),
+    (None, Some("p")),
+];
+
+/// The engine of one of [`KINDS`] for `pattern`.
+pub fn engine(pattern: &SasePattern, (index, key): Kind) -> SaseEngine {
+    let mut engine = SaseEngine::new(pattern.clone()).with_event_time();
+    if let Some(index) = index {
+        engine = engine.with_predicate_index(index);
     }
-    engines
+    if let Some(key) = key {
+        engine = engine.with_partition_by(key.to_string());
+    }
+    engine
+}
+
+/// `pattern` on each of [`KINDS`].
+pub fn engines(pattern: &SasePattern) -> Vec<(String, SaseEngine)> {
+    let named = |kind: Kind| {
+        (
+            format!("index {:?}, by {:?}", kind.0, kind.1),
+            engine(pattern, kind),
+        )
+    };
+    KINDS.into_iter().map(named).collect()
 }
 
 /// `pattern`, set up by `set`, gives `expected` for `text` on each of [`engines`].

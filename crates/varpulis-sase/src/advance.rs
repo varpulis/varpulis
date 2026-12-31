@@ -917,7 +917,10 @@ pub(crate) fn advance_run_shared(
         effects.completed.truncate(completed);
         return RunAdvanceResult::Invalidate;
     }
-    if run.current_state != before {
+    // Out of the closure that the event ended ([`close`]), it is before the same `or`.
+    let at = &nfa.states[before];
+    let closed = || at.unbroken && nfa.after_closure(at) == Some(run.current_state);
+    if run.current_state != before && !closed() {
         move_past_or(nfa, run, &mut effects.left);
     }
     result
@@ -1244,6 +1247,9 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
 ///   another group, or one without the value the trend compares, leaves the
 ///   trend as it is.
 ///
+/// An event that the closure does not take, where the run goes on, ends the closure alone
+/// when each of its events comes right after the one before ([`State::unbroken`]).
+///
 /// Where `each` stands before the step after the closure, a copy of the run takes the
 /// event for it, and the run stays in the closure, which reads the event as if the step
 /// had not taken it: a later event of the step comes after all that the closure took by
@@ -1320,6 +1326,9 @@ fn advance_in_closure(
             Followed::Nothing => {}
         }
     }
+    if closure.unbroken && !strict && !close(nfa, run, closure) {
+        return RunAdvanceResult::Invalidate;
+    }
     if forked {
         return forked_result(strict, effects);
     }
@@ -1336,6 +1345,24 @@ fn advance_in_closure(
         }
         None => RunAdvanceResult::Invalidate,
     }
+}
+
+/// End `closure`, where the run is, at an event that it does not take: the run goes on without
+/// it, from where it waits for the next step ([`Nfa::after_closure`]). Whether something can
+/// come of it: where the events of the closure each wait for their own, one waits.
+///
+/// The run has taken nothing: it is before the `or` that follows, and its copies in there.
+fn close(nfa: &Nfa, run: &mut Run, closure: &State) -> bool {
+    if let Some(after) = nfa.after_closure(closure) {
+        run.current_state = after;
+    }
+    let Some(waited) = nfa.waited_in(run) else {
+        return true;
+    };
+    if waited.some_are_gone(run) {
+        waited.name_the_last(run);
+    }
+    waited.one_waits(run)
 }
 
 /// Offer the event to the steps after `closure`, where the run is.
