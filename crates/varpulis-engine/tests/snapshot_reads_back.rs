@@ -702,6 +702,83 @@ stream Rises = Rise
     matches_come_back(SOURCE, &events);
 }
 
+/// The second login of a user comes past the hour of the first, which is of its
+/// group no more and waits on for a reading: none has been read. The one read next,
+/// of another user, is stamped past that hour, and ends it. So the reading of the
+/// first user that comes after, stamped inside the hour, finds no login: in the
+/// program put back from a snapshot in between too, though nothing the pattern
+/// reads has said that the hour was over when it was taken.
+#[test]
+fn a_run_set_aside_from_its_group_comes_back_aside() {
+    let by_key = "within 1h partition by user";
+    let by_group = "within 1h";
+    for (of_the_user, ends) in [("", by_key), (" and user == l.user", by_group)] {
+        let source = format!(
+            "
+pattern Rise =
+    Login as l
+    -> all Reading where v > r.v{of_the_user} as r
+    -> NOT Logout
+    {ends}
+
+stream Rises = Rise
+    .emit(login: l.v, v: r.v)
+"
+        );
+        let events: Vec<Event> = [
+            ("Login", 0, "one", 1),
+            ("Login", 90, "one", 2),
+            ("Login", 91, "two", 3),
+            ("Reading", 95, "two", 4),
+            ("Reading", 30, "one", 5),
+            ("Logout", 200, "one", 0),
+            ("Logout", 201, "two", 0),
+        ]
+        .into_iter()
+        .map(|(of, minute, user, v)| {
+            let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+            let event = Event::new_at(of, start + TimeDelta::minutes(minute));
+            event.with_field("user", user).with_field("v", v)
+        })
+        .collect();
+        let given = outputs(&mut compile(&source), &events);
+        assert_eq!(given.concat().len(), 1, "the other user's: {given:?}");
+        matches_come_back(&source, &events);
+    }
+}
+
+/// A run of an `and` that is over is written as long as the pattern keeps it: what is
+/// held for an absence at the time of an event of its `and` stands beside that one.
+#[test]
+fn a_run_of_an_and_that_is_over_is_written_with_what_stands_beside_it() {
+    const SOURCE: &str = "
+pattern Taken =
+    (Logon as l and Virus as v) -> Upload as u -> NOT Ack
+    within 10m
+
+stream Out = Taken
+    .emit(logon: l.v, virus: v.v, upload: u.v)
+";
+    let events: Vec<Event> = [
+        ("Logon", 5, 1),
+        ("Ack", 5, 2),
+        ("Logon", 17, 3),
+        ("Virus", 17, 4),
+        ("Ack", 20, 5),
+        ("Upload", 21, 6),
+        ("Ack", 40, 7),
+    ]
+    .into_iter()
+    .map(|(of, minute, v)| {
+        let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+        Event::new_at(of, start + TimeDelta::minutes(minute)).with_field("v", v)
+    })
+    .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(given.concat().len(), 1, "the second logon's: {given:?}");
+    matches_come_back(SOURCE, &events);
+}
+
 /// A pattern's matches of events that hold a value 64 levels deep, passed
 /// on whole to a window, which reads the value of an event they took: the
 /// snapshot is written, and the program comes back from it.

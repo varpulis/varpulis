@@ -1704,19 +1704,9 @@ impl SaseEngine {
     /// The runs past their end that wait for a step whose events can still
     /// come ([`SaseEngine::follow_step_clocks`]), each with the key of its
     /// partition, in no particular order. A checkpoint must include them:
-    /// they are neither in `runs` nor in `partitioned_runs`, nor parked. But
-    /// for those that are over ([`Self::is_over`]).
+    /// they are neither in `runs` nor in `partitioned_runs`, nor parked.
     pub fn kept_runs(&self) -> impl Iterator<Item = (Option<&PartitionKey>, &Run)> {
         self.kept.runs()
-    }
-
-    /// Whether `run`, one of [`Self::kept_runs`], is over by `clocks`: it is
-    /// there until the engine next sorts them out, and finds nothing. A restore
-    /// would put it back among the open runs, where that of a trend is of its
-    /// group again and takes what comes too late for it.
-    pub fn is_over(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
-        let steps = self.steps.as_ref();
-        steps.is_some_and(|steps| steps.is_over(run, clocks))
     }
 
     /// IDX-02: drop the runs held by the run indexes, and those kept past
@@ -2997,8 +2987,12 @@ impl SaseEngine {
     }
 
     /// Put `back`, runs of the partition `key`, in the list an event visits,
-    /// in the order the engine created them.
-    fn list_again(&mut self, back: Vec<Run>, key: Option<PartitionKey>) {
+    /// in the order the engine created them. One that was aside is of its group
+    /// again.
+    fn list_again(&mut self, mut back: Vec<Run>, key: Option<PartitionKey>) {
+        for run in &mut back {
+            run.aside = false;
+        }
         let runs = match key {
             Some(key) => {
                 for run in &back {
@@ -3044,6 +3038,7 @@ impl SaseEngine {
         self.drop_refused_runs();
         self.restore_what_waits();
         self.rebuild_deadlines();
+        self.keep_those_aside();
         self.keep_the_passed(None, None, false);
         // Those that are over go before the others are counted against the cap.
         self.kept.sort_out_next();
@@ -3056,6 +3051,24 @@ impl SaseEngine {
         self.behind_from = self
             .earliest_deadline()
             .filter(|deadline| own.is_some_and(|own| *deadline < own));
+    }
+
+    /// Keep the restored runs that were aside ([`Run::aside`]): the pattern's
+    /// clock, by which the others are kept, can be behind the end of these.
+    fn keep_those_aside(&mut self) {
+        if self.steps.is_none() {
+            return;
+        }
+        let some_are = |runs: &[Run]| runs.iter().any(|run| run.aside);
+        if some_are(&self.runs) {
+            self.keep_aside(None, |run| run.aside);
+        }
+        let partitions = self.partitioned_runs.iter();
+        let keys = partitions.filter(|(_, partition)| some_are(&partition.runs));
+        let keys: Vec<PartitionKey> = keys.map(|(key, _)| key.clone()).collect();
+        for key in &keys {
+            self.keep_aside(Some(key), |run| run.aside);
+        }
     }
 
     /// Give each restored run the numbers that those cut from it take
@@ -4147,7 +4160,7 @@ impl SaseEngine {
         let trend = self.trends.any();
         let mut expired = 0;
         if !offered.aside.is_empty() {
-            self.keep_aside(key, &offered.aside);
+            self.keep_aside(key, |run| offered.aside.contains(&run.seq));
         }
         // What the runs noted of the event's group is the group of the run
         // it opens, and no other run arrived at a trend's site.
@@ -4416,7 +4429,7 @@ impl SaseEngine {
         }
         let opening_stays = opening.is_none_or(|run| !leaving.contains(&run.seq));
         if !aside.is_empty() {
-            self.keep_aside(key, &aside);
+            self.keep_aside(key, |run| aside.contains(&run.seq));
         }
         if !expired.is_empty() {
             let ending = Ending {
@@ -4475,15 +4488,16 @@ impl SaseEngine {
     }
 
     /// Keep the runs of the partition `key` (of all runs without one) that
-    /// are in `aside`: at a trend, or waiting for it, an event of their group
-    /// came past their `within`, and the step they wait for can still come.
-    fn keep_aside(&mut self, key: Option<&PartitionKey>, aside: &[u64]) {
+    /// `leaves` says are aside: at a trend, or waiting for it, an event of their
+    /// group came past their `within`, and the step they wait for can still come.
+    fn keep_aside(&mut self, key: Option<&PartitionKey>, leaves: impl Fn(&Run) -> bool) {
         self.plan_kept();
-        let leaves = |run: &mut Run| aside.contains(&run.seq);
+        let leaves = |run: &mut Run| leaves(run);
+        let aside = |run: Run| Run { aside: true, ..run };
         let Some(key) = key else {
             for run in self.runs.extract_if(.., leaves) {
                 self.listed_deadlines.release(&run);
-                self.kept.insert(run, None);
+                self.kept.insert(aside(run), None);
             }
             return;
         };
@@ -4492,7 +4506,7 @@ impl SaseEngine {
         };
         for run in partition.runs.extract_if(.., leaves) {
             self.partition_deadlines.release(&run, key);
-            self.kept.insert(run, Some(key.clone()));
+            self.kept.insert(aside(run), Some(key.clone()));
         }
         if partition.is_empty() {
             self.partitioned_runs.remove(key);

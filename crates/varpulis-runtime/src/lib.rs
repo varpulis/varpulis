@@ -100,11 +100,11 @@ pub use window::{
 #[cfg(test)]
 mod semver {
     /// The `[package.metadata.cargo-semver-checks.lints]` block in Cargo.toml
-    /// allows `constructible_struct_adds_field`, for the `way` of
-    /// `OrFamilyCheckpoint`. The exception covers every *other* public struct here
-    /// too, though the base that CI compares with holds the field once it is
-    /// merged. This test is the last reminder to remove it: it fails on the
-    /// release commit that bumps the version.
+    /// allows `constructible_struct_adds_field` and `struct_pub_field_missing`,
+    /// for the `in_a_trend` of `RunCheckpoint`. The exceptions cover every
+    /// *other* public struct here too, though the base that CI compares with
+    /// holds the field once it is merged. This test is the last reminder to
+    /// remove them: it fails on the release commit that bumps the version.
     #[test]
     fn semver_exceptions_expire_with_their_baseline() {
         let version = env!("CARGO_PKG_VERSION");

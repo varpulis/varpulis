@@ -97,9 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version does not hold that one has: its open runs go on as though none had.
 - A trend after two absences or more in a row, `B -> NOT Y -> NOT Z -> all C.increasing(v)`,
   starts from the last B before its first point, as it does after one.
-- A match that waits for a trend and is over stays over in a program put back from a
-  snapshot. An event that came too late for it could still go into it there, where the
-  program that never stopped gives no result.
+- A program put back from a snapshot gives no match of a trend that the program that
+  never stopped does not give, where an event comes too late for the login, say, that
+  waits for it.
 
 ## [0.12.0] - 2026-12-27
 

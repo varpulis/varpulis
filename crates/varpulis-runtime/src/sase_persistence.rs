@@ -194,7 +194,7 @@ impl RunCheckpointExt for Run {
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
-            base_stays: self.base_stays,
+            in_a_trend: persistence::TrendCheckpoint::of(self),
         }
     }
 
@@ -288,7 +288,8 @@ impl RunCheckpointExt for Run {
                 .as_ref()
                 .map(|sv| persistence::ser_to_value(sv.clone())),
             invalidated: rc.invalidated,
-            base_stays: rc.base_stays,
+            base_stays: rc.in_a_trend.is_some_and(|trend| trend.base_stays),
+            aside: rc.in_a_trend.is_some_and(|trend| trend.aside),
             pending_negations: Vec::new(),
             and_state: restore_and_state(rc, events),
             kleene_capture: (!taken.is_empty()).then(|| Box::new(taken)),
@@ -381,10 +382,10 @@ impl SaseCheckpointExt for SaseEngine {
         // count those that left before if their events come.
         //
         // Runs parked in the predicate index are active runs too, and so
-        // are those kept past their end, but for the ones that are over. They
-        // are written in creation order, which a restore keeps (`Run::seq`): it
-        // numbers the runs in the order written, and the clock sorts out those
-        // past their end again.
+        // are those kept past their end. They are written in creation order,
+        // which a restore keeps (`Run::seq`): it numbers the runs in the
+        // order written, and the clock sorts out those past their end again.
+        // One that its trend's group set aside says it (`Run::aside`).
         let mut in_creation_order = |mut runs: Vec<&'a Run>| {
             runs.sort_by_key(|r| r.seq);
             runs.into_iter().map(|r| r.checkpoint(list)).collect()
@@ -395,8 +396,7 @@ impl SaseCheckpointExt for SaseEngine {
             .iter()
             .map(|(k, partition)| (k.snapshot_text(), partition.all_runs().collect()))
             .collect();
-        let still_open = |(_, run): &(_, &Run)| !self.is_over(run, clocks);
-        for (key, run) in self.kept_runs().filter(still_open) {
+        for (key, run) in self.kept_runs() {
             match key {
                 Some(key) => partitions.entry(key.snapshot_text()).or_default().push(run),
                 None => runs.push(run),

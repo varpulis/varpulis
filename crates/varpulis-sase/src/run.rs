@@ -58,6 +58,10 @@ pub struct Run {
     /// that the absence forbids has come since the step before it. No later event completes
     /// the anchor step for the run, which keeps the anchor that it has.
     pub base_stays: bool,
+    /// At a trend, or waiting for one: an event of its group came past its `within`, and the
+    /// step that it waits for can still come. It is of its group no more, and among
+    /// [`crate::SaseEngine::kept_runs`], whatever the pattern's clock says.
+    pub aside: bool,
     /// NEG-01: Pending negation constraints that must be confirmed
     pub pending_negations: Vec<NegationConstraint>,
     /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
@@ -260,6 +264,7 @@ impl Default for Run {
             partition_key: None,
             invalidated: false,
             base_stays: false,
+            aside: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
@@ -304,6 +309,7 @@ impl Run {
             partition_key: None,
             invalidated: false,
             base_stays: false,
+            aside: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
