@@ -91,7 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
-  keeps the base that it has once a forbidden event has come.
+  keeps the base that it has once a forbidden event has come. A snapshot of an earlier
+  version does not hold that one has: its open runs go on as though none had.
 - A trend after two absences or more in a row, `B -> NOT Y -> NOT Z -> all C.increasing(v)`,
   starts from the last B before its first point, as it does after one.
 
