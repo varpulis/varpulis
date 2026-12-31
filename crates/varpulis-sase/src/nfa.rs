@@ -131,6 +131,9 @@ pub struct State {
     /// first, an event that it does not take ends it, and the run goes on without it
     /// ([`Nfa::after_closure`]).
     pub(crate) unbroken: bool,
+    /// For an `and`: the closure right before it, where that one goes on while the `and`
+    /// only holds events ([`Nfa::leave_closures_open`]).
+    pub(crate) closure: Option<usize>,
     /// What it asks of the events of the last closure, each of which waits for
     /// its own ([`Nfa::let_each_wait`]).
     pub(crate) asks: Asks,
@@ -457,6 +460,7 @@ impl State {
             each: false,
             strict: false,
             unbroken: false,
+            closure: None,
             asks: Asks::Nothing,
             gives: None,
             hold_the_base: Box::default(),

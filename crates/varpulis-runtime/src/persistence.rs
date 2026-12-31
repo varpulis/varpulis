@@ -1861,6 +1861,7 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         and_before_forbidden: _,
         late_ns: _,
         in_a_trend: _,
+        and_had_taken,
     } = run;
     let stacked = stack
         .iter()
@@ -1870,7 +1871,8 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         .chain(captured.values())
         .chain(kleene_events.iter().flatten())
         .chain(listed_by_closures)
-        .chain(and_waiting);
+        .chain(and_waiting)
+        .chain(and_had_taken.iter().filter_map(|had| had.past.as_ref()));
     listed.hold_each(name, held)?;
     partition_key.iter().try_for_each(value_within)
 }
@@ -2172,10 +2174,28 @@ pub struct RunCheckpoint {
     /// What a run at a trend, or that waits for one, holds beside its events and
     /// its times. Left out when it holds nothing, and absent from older
     /// checkpoints, whose runs go on as though they held nothing.
-    // A field that comes after this one has it written always: a positional
-    // array leaves out no place but the last.
+    // Written too where the field after it is: a positional array leaves out no
+    // place but the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_a_trend: Option<TrendCheckpoint>,
+    /// What the closure right before the `and`, which goes on while the `and` only holds
+    /// events, had taken as each event of `and_waiting` was read, in its order. Left out when
+    /// it has taken nothing since the last of them, and past one that no event of the closure
+    /// followed: it had taken all that it has. Absent from older checkpoints, whose runs
+    /// take the closure's next events from there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and_had_taken: Vec<HadTakenCheckpoint>,
+}
+
+/// What a closure had taken as an event was read, in a [`RunCheckpoint`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HadTakenCheckpoint {
+    /// How many events, those past its list among them.
+    pub count: u32,
+    /// The last of them, where it is past the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past: Option<HeldEvent>,
 }
 
 /// What a run at a trend, or that waits for one, holds in a [`RunCheckpoint`].
@@ -2193,13 +2213,13 @@ pub struct TrendCheckpoint {
 }
 
 impl TrendCheckpoint {
-    /// `None` when there is nothing to say.
-    pub(crate) fn of(run: &varpulis_sase::Run) -> Option<Self> {
+    /// `None` when there is nothing to say, unless it is `written` anyway.
+    pub(crate) fn of(run: &varpulis_sase::Run, written: bool) -> Option<Self> {
         let of = Self {
             base_stays: run.base_stays,
             aside: run.aside,
         };
-        (of != Self::default()).then_some(of)
+        (written || of != Self::default()).then_some(of)
     }
 }
 

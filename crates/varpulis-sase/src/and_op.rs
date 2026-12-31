@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{beside, Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
+use super::open_closure::HadTaken;
 use super::predicate::{are_equal, note_without_value};
 use super::run_index::{compared_with, CapturedRef, Earlier};
 use super::types::{CompareOp, Predicate, SharedEvent};
@@ -389,6 +390,10 @@ pub struct WaitingEvent {
     pub options: Vec<(usize, usize)>,
     /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
     pub place: u64,
+    /// What the closure right before the `and` had taken when it was read, where that one goes
+    /// on while the `and` only holds events. A run from a snapshot that does not say so had
+    /// taken nothing more: the engine says it as it resumes.
+    pub had_taken: Option<HadTaken>,
 }
 
 impl WaitingEvent {
@@ -410,7 +415,8 @@ pub struct AndState {
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
     /// matched, and is not taken until then. Bounded by the Kleene event cap;
-    /// past it the oldest leaves, but for the anchor.
+    /// past it the oldest leaves, but for the anchor. Those that have left the
+    /// closure before the `and` are among them.
     pub waiting: Vec<WaitingEvent>,
     /// The waiting event that opened this run, when an AND at the start of
     /// the pattern opened it with one (see `offer_to_and`). The oldest of
@@ -429,6 +435,10 @@ pub struct AndState {
     /// opens a run of its own. `None` where it holds nothing, and where that
     /// time was not read.
     pub after: Option<DateTime<Utc>>,
+    /// Whether the closure right before the `and`, which goes on while the `and` only holds
+    /// events ([`super::open_closure`]), is over for the run all the same: a run that waits
+    /// on for some of the closure's events takes no more of them.
+    pub(crate) closure_is_over: bool,
 }
 
 impl AndState {
@@ -441,6 +451,7 @@ impl AndState {
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 
@@ -463,6 +474,11 @@ impl AndState {
     pub(crate) fn matched(&self) -> u64 {
         let completed = self.completed.iter().enumerate();
         completed.fold(0, |all, (idx, &is)| all | u64::from(is) << idx)
+    }
+
+    /// How many branches have been completed.
+    pub(crate) fn how_many_matched(&self) -> usize {
+        self.completed.iter().filter(|is| **is).count()
     }
 
     /// Whether every sibling that `option` reads has matched.
@@ -497,6 +513,30 @@ impl AndState {
         *self.before_forbidden.get_or_insert(held) > 0
     }
 
+    /// The closure before the `and` had taken `event` after `count` others, and the `and` had
+    /// begun by then: the event waits for `options`, among those that wait at its place in the
+    /// order that they were read.
+    pub(crate) fn wait_since(
+        &mut self,
+        count: u32,
+        event: SharedEvent,
+        options: Vec<(usize, usize)>,
+    ) {
+        let had = |its: &WaitingEvent| its.had_taken.as_ref().map(|had| had.count);
+        let came_before = |its: &WaitingEvent| had(its).is_some_and(|had| had <= count);
+        let at = self.waiting.partition_point(came_before);
+        let before = at.checked_sub(1).map(|before| self.waiting[before].place);
+        let waiting = WaitingEvent {
+            event,
+            options,
+            place: before.unwrap_or_default(),
+            had_taken: Some(HadTaken { count, past: None }),
+        };
+        self.waiting.insert(at, waiting);
+        // The closure takes none past an event that the absence before the `and` forbids.
+        self.before_forbidden = self.before_forbidden.map(|before| before + 1);
+    }
+
     /// The waiting event at `at` leaves, `taken` by an operand or by none.
     pub(crate) fn leaves(&mut self, at: usize, taken: bool) -> SharedEvent {
         if let Some(before) = self.before_forbidden.filter(|&before| at < before) {
@@ -528,6 +568,7 @@ impl AndState {
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 

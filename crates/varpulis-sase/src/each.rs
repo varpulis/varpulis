@@ -34,6 +34,7 @@ use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
+use super::open_closure::open_closure;
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::Run;
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
@@ -207,16 +208,23 @@ impl Look {
 }
 
 thread_local! {
-    /// Set when a closure whose events are each asked takes the event being processed
-    /// on this thread past those that it lists. The engine reads and clears it once per
-    /// event (`SaseEngine::total_closure_events_unasked`).
-    static UNASKED: Cell<bool> = const { Cell::new(false) };
+    /// How many events that a closure had taken past those that it lists are asked nothing
+    /// for good, as of the event being processed on this thread: that one, where the closure's
+    /// events are each asked, or those that leave the closure for the `and` after it. The
+    /// engine reads and clears it once per event (`SaseEngine::total_closure_events_unasked`).
+    static UNASKED: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Whether a closure took the event past those that it asks since the last call, and
+/// How many events past the list of a closure have been noted since the last call, and
 /// clear it.
-pub(crate) fn take_unasked() -> bool {
-    UNASKED.with(|noted| noted.replace(false))
+pub(crate) fn take_unasked() -> u32 {
+    UNASKED.with(|noted| noted.replace(0))
+}
+
+/// A run has `events` that were past the list of a closure and are asked nothing. The runs
+/// that one event moves have most of theirs in common: the greatest number counts.
+pub(crate) fn note_unasked(events: u32) {
+    UNASKED.with(|noted| noted.set(noted.get().max(events)));
 }
 
 impl Nfa {
@@ -432,9 +440,15 @@ impl Waited {
     /// The closure `state` took the event at hand past those that it lists: it waits for
     /// nothing, and its match does not come.
     pub(crate) fn note_past_the_list(&self, state: usize) {
-        if self.asks_each && state == self.closure {
-            UNASKED.with(|noted| noted.set(true));
+        if self.counts_past_the_list(state) {
+            note_unasked(1);
         }
+    }
+
+    /// Whether each event that the closure `state` takes past those that it lists counts as
+    /// it comes.
+    pub(crate) fn counts_past_the_list(&self, state: usize) -> bool {
+        self.asks_each && state == self.closure
     }
 
     /// How many events the closure lists.
@@ -523,8 +537,15 @@ impl Waited {
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
     /// the closure is over, or lists no more than the `most` it has.
-    pub(crate) fn is_over(&self, run: &Run, most: u32) -> bool {
-        !self.one_waits(run) && (!self.is_open(run) || self.listed(run) >= most)
+    pub(crate) fn is_over(&self, nfa: &Nfa, run: &Run, most: u32) -> bool {
+        !self.one_waits(run) && (!self.takes_more(nfa, run) || self.listed(run) >= most)
+    }
+
+    /// Whether events to come can wait in `run`: it is in the closure, or can go back there
+    /// from the `and` after it, which only holds events ([`open_closure`]). A run in an
+    /// alternative of an `or` cannot: the run before the `or` stands for those events.
+    pub(crate) fn takes_more(&self, nfa: &Nfa, run: &Run) -> bool {
+        self.is_open(run) || (run.or_families.is_empty() && open_closure(nfa, run).is_some())
     }
 
     /// The events at `places` wait no more.
@@ -583,6 +604,9 @@ impl Waited {
         if self.is_open(&copy) {
             copy.current_state = self.after;
         }
+        if let Some(and) = copy.and_state.as_deref_mut() {
+            and.closure_is_over = true;
+        }
         self.let_go(&mut copy, places);
         // The run leaves with this event the `or`s that the closure ends.
         let state = copy.current_state;
@@ -591,7 +615,9 @@ impl Waited {
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
-    /// leave the others in `run`, when it can still give a match.
+    /// leave the others in `run`, when it can still give a match. At an `and` that only holds
+    /// events, `run` ends when no other waits: a snapshot does not tell it from the runs that
+    /// were set apart there, which take no more events of the closure.
     pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
         let taken = run.kleene_capture.as_deref();
         let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
