@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use closures::{listed, pattern, set, within, CASES};
 use common::{engines, events, name};
+use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_sase::{
     CompareOp, EmissionMode, PatternBuilder as P, Predicate, SaseEngine, SasePattern,
     SelectionStrategy,
@@ -76,6 +77,10 @@ const THEN: [&str; 20] = [
     " -> NOT D -> (C or (E -> C))",
     " -> NOT D -> (C and D=c)",
 ];
+
+/// Of these, those where the `and` holds an event that comes before the one that it reads: a C,
+/// and a D.
+const HOLDS: [&str; 2] = [" -> (D and C=d)", " -> NOT D -> (C and D=c)"];
 
 /// Numbers below the one asked, drawn from `state`.
 fn picker(mut state: u64) -> impl FnMut(usize) -> usize {
@@ -142,25 +147,46 @@ const BEFORE: [&str; 9] = [
     " -> all F until E -> NOT D",
 ];
 
-/// `text`, the events of a run that A0 opens, with another type for each B from the first
-/// event on that fits `end`, past the step `before` the closure `all B{condition}`: from the
-/// first event of that step on, or past the one that ended it where that step is a closure
-/// with an end of its own. Until then, a B that fits `end` is of neither.
-fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> String {
-    let fits = |k: &str, condition: &str, last: Option<&str>| match condition {
+/// Whether an event with `k` fits `condition`, in a run that A0 opened with 0 and whose closure
+/// took one with `last` as its last.
+fn fits(k: &str, condition: &str, last: Option<&str>) -> bool {
+    match condition {
         "" => true,
         "=a" => k == "0",
         "=b" => last == Some(k),
         more => k > more.trim_start_matches('>'),
-    };
+    }
+}
+
+/// The type of the event `word` of a log, and its `k`.
+fn read(word: &str) -> (&str, &str) {
+    let (_, k) = word.split_once(':').expect("a number");
+    (&word[..1], k)
+}
+
+/// `text`, the events of a run that A0 opens, with another type for each B from the first
+/// event on that fits `end`, past the step `before` the closure `all B{condition}`: from the
+/// first event of that step on, or past the one that ended it where that step is a closure
+/// with an end of its own. Until then, a B that fits `end` is of neither. And the places of the
+/// first event of the closure and of the one that ends it, where it took one by then.
+fn without_those_past(
+    text: &str,
+    before: &str,
+    condition: &str,
+    end: &str,
+) -> (String, Option<(usize, usize)>) {
     let (_, its_end) = before.split_once(" until ").unwrap_or_default();
     let (mut began, mut waits) = (!before.contains('F'), !before.contains('F'));
     let (mut last, mut ended) = (None, false);
-    let read = text.split_whitespace().map(|word| {
-        let (ty, (_, k)) = (&word[..1], word.split_once(':').expect("a number"));
+    let (mut from, mut to) = (None, None);
+    let words = text.split_whitespace().enumerate().map(|(place, word)| {
+        let (ty, k) = read(word);
         let is_an_end = *ty == end[..1] && fits(k, &end[1..], last);
         let taken = ty == "B" && began && !is_an_end && fits(k, condition, last);
-        ended |= waits && is_an_end;
+        if waits && is_an_end && !ended {
+            (ended, to) = (true, Some(place));
+        }
+        from = from.or(taken.then_some(place));
         began |= ty == "F";
         // The closure before is over at its end, or at the first event that this one takes.
         waits |= began && (its_end.is_empty() || its_end.starts_with(ty) || taken);
@@ -170,7 +196,8 @@ fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> S
         last = Some(k).filter(|_| taken).or(last);
         word.to_string()
     });
-    read.collect::<Vec<_>>().join(" ")
+    let words: Vec<String> = words.collect();
+    (words.join(" "), from.zip(to).filter(|(from, to)| from < to))
 }
 
 /// For one run, `all B until C` gives what `all B` gives on the events without the B's from
@@ -215,7 +242,7 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
             })
             .collect();
         let text = format!("A0:0 {}", words.join(" "));
-        let read = without_those_past(&text, before, condition, end);
+        let (read, _) = without_those_past(&text, before, condition, end);
         let without = format!("A{before} -> {first}all {others}B{condition}");
         let with_the_word = format!("{without} until {end}{then}");
         let plain = engines(&pattern(&format!("{without}{then}")));
@@ -240,6 +267,168 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
     let enough = |found: [usize; 2], least: [usize; 2]| found[0] > least[0] && found[1] > least[1];
     let seen = enough(matches, [1_000, 200]) && enough(changed, [1_500, 250]);
     assert!(seen, "{matches:?} {changed:?}");
+}
+
+/// An event that ends the closure and that is read late gives what it gives read in time, where
+/// the run has read by then events of the closure alone, or others that say nothing to what it
+/// waits for.
+#[test]
+fn an_end_read_late_gives_what_it_gives_in_time() {
+    let mut pick = picker(64_002);
+    // Lines of matches, and logs where some of the closure's events may leave it: in all, and
+    // where an event may wait in the `and` after it when the end is read.
+    let (mut matches, mut left, mut beside) = (0, 0, 0);
+    for round in 0..2_800 {
+        let then = match pick(4) {
+            0 => HOLDS[pick(2)],
+            _ => THEN[round % THEN.len()],
+        };
+        let before = BEFORE[pick(BEFORE.len())];
+        let (first, others) = (["", "strict "][pick(2)], ["", "", "strict "][pick(3)]);
+        let condition = ["", "=a"][pick(2)];
+        let end = ["E", "E>0", "E=a", "E=b", "C", "C>0", "D", "B>1"][pick(8)];
+        let mode = match pick(3) {
+            0 => EmissionMode::Longest,
+            1 => EmissionMode::Subsets,
+            // What the closure gives as it takes an event stays given.
+            _ if then.is_empty() => continue,
+            _ => EmissionMode::Each,
+        };
+        if then.contains("all strict C") && end.starts_with('C') {
+            // What leaves the closure is not read again after it, where it would end this one.
+            continue;
+        }
+        let strategy = match pick(3) {
+            0 => SelectionStrategy::SkipTillNextMatch,
+            _ => SelectionStrategy::SkipTillAnyMatch,
+        };
+        // An event of this type waits in the `and`, before any that it compares itself with. The
+        // D that an absence forbids comes before the C that ends it where it is read before.
+        let waits = match then {
+            _ if !others.is_empty() => "none",
+            _ if then == HOLDS[0] => "C",
+            _ if then == HOLDS[1] && !end.starts_with('C') => "D",
+            _ => "none",
+        };
+        // What the pattern reads, in its order, with events of the closure on each side of the end.
+        let of_before = ["F", "E", "X"]
+            .into_iter()
+            .filter(|ty| before.contains(*ty));
+        let of_it = ["B", "B", waits, &end[..1], "B", waits, "B"];
+        let shape = of_before.chain(of_it).chain(["C", "D", "E"]);
+        let mut words: Vec<String> = (1..)
+            .zip(shape)
+            .map(|(at, asked)| {
+                let drawn = ["B", "B", "C", "D", "E", "F", "X"][pick(7)];
+                let as_drawn = asked == "none" || pick(5) == 0;
+                format!("{}{at}:{}", if as_drawn { drawn } else { asked }, pick(3))
+            })
+            .collect();
+        words.insert(0, "A0:0".to_string());
+        let (_, at) = without_those_past(&words.join(" "), before, condition, end);
+        let Some((from, at)) = at else { continue };
+        let is_taken = |word: &String| {
+            let (ty, k) = read(word);
+            ty == "B" && fits(k, condition, None)
+        };
+        if !others.is_empty() && !words[from..at].iter().all(is_taken) {
+            // Another event had ended it by then.
+            continue;
+        }
+        // Any event says something where the run is to take the next one.
+        let strict = !others.is_empty() || then.contains("strict");
+        let says_nothing = |word: &String| {
+            let (ty, k) = read(word);
+            let of_the_closure = ty == "B" && (!strict || is_taken(word));
+            let is_an_end = *ty == end[..1] && fits(k, &end[1..], None);
+            (of_the_closure || ty == waits || (ty == "X" && !strict)) && !is_an_end
+        };
+        let may = words[at + 1..].iter().take_while(|word| says_nothing(word));
+        let may = may.count();
+        if may == 0 {
+            continue;
+        }
+        let behind = 1 + pick(may);
+        for (time, word) in words.iter_mut().enumerate() {
+            *word += &format!("@{}", time + 1);
+        }
+        let in_time = words.join(" ");
+        words[at..=at + behind].rotate_left(1);
+        let late = words.join(" ");
+
+        let text = format!("A{before} -> {first}all {others}B{condition} until {end}{then}");
+        let (read_in_time, read_late) = (engines(&pattern(&text)), engines(&pattern(&text)));
+        for ((which, engine), (_, other)) in read_late.into_iter().zip(read_in_time) {
+            // Whichever event completes them: the end can be what the step after waits for.
+            let found = |engine: SaseEngine, text: &str| {
+                let engine = engine.with_emission_mode(mode).with_strategy(strategy);
+                let lines = given(&mut { engine }, text).into_iter();
+                let matches =
+                    lines.map(|line| line.split_once(": ").expect("a name").1.to_string());
+                matches.collect::<Vec<_>>()
+            };
+            let expected = found(other, &in_time);
+            assert_eq!(
+                found(engine, &late),
+                expected,
+                "{text}, {mode:?}, {strategy:?}, {which}\n{late}"
+            );
+            matches += expected.len();
+        }
+        let before_it = || words[..at + behind].iter().map(|word| read(word).0);
+        if before_it().skip(at).any(|ty| ty == "B") {
+            left += 1;
+            beside += usize::from(before_it().any(|ty| ty == waits));
+        }
+    }
+    let seen = matches > 1_000 && left > 500 && beside > 100;
+    assert!(seen, "{matches} {left} {beside}");
+}
+
+/// An event whose time was not read came where it was read. It leaves the closure with one that
+/// was read before it, and does not say that the run had begun by the time of the end.
+#[test]
+fn an_event_without_a_time_leaves_with_those_read_before_it() {
+    for (text, without_a_time, expected) in [
+        ("A1@1 B1@2 B2@6 B3@7 C1@4 D1@8", "b3", "d1: a1b1d1"),
+        ("A1@1 B1@2 B2@3 B3@6 C1@4 D1@8", "b2", "d1: a1b1d1 a1b1b2d1"),
+        ("A1@5 B1@6 B2@7 C1@3 D1@8", "b1", "d1: a1b1d1 a1b1b2d1"),
+    ] {
+        for (which, mut engine) in engines(&pattern("A -> all B until C -> D")) {
+            let mut lines = Vec::new();
+            for mut event in events(text) {
+                if name(&event) == without_a_time {
+                    event = event.with_field(TIME_UNREADABLE_FIELD, true);
+                }
+                let found = engine.process_shared(Arc::new(event.clone()));
+                if !found.is_empty() {
+                    let found: Vec<String> = found.iter().map(listed).collect();
+                    lines.push(format!("{}: {}", name(&event), found.join(" ")));
+                }
+            }
+            assert_eq!(
+                lines,
+                [expected],
+                "{text}, {without_a_time} without a time, {which}"
+            );
+        }
+    }
+}
+
+/// The end of a closure is no step of the pattern: read late, it is not counted among the steps
+/// that came out of order, whether it ends a closure or none. An event of the closure is.
+#[test]
+fn an_end_read_late_is_no_step_out_of_order() {
+    for (text, count) in [
+        ("A1@1 B1@3 B2@6 C1@4", 0),
+        ("A1@1 B1@3 B2@6 C1@2", 0),
+        ("A1@1 B1@3 B2@6 B3@4", 1),
+    ] {
+        for (which, mut engine) in engines(&pattern("A -> all B until C -> D")) {
+            assert!(given(&mut engine, text).is_empty(), "{which}, {text}");
+            assert_eq!(engine.total_steps_out_of_order, count, "{which}, {text}");
+        }
+    }
 }
 
 /// Where each event of the closure waits for its own, the run ends with its closure once none

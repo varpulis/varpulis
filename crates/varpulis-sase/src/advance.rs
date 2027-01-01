@@ -16,7 +16,9 @@ use super::event_parts::{rest_holds, EventParts};
 use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
-use super::open_closure::{comes_too_late, end_closure_at, had_taken, open_closure, HadTaken};
+use super::open_closure::{
+    comes_too_late, end_closure_at, ends_late, had_taken, open_closure, HadTaken,
+};
 use super::predicate::{
     equals, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes, takes_after_base, WasCut,
@@ -1512,7 +1514,9 @@ fn take_beside_the_and(
     effects: &mut Effects,
 ) -> Option<RunAdvanceResult> {
     let closure = open_closure(ctx.nfa, run)?;
-    if comes_too_late(run, ctx.event) {
+    if comes_too_late(run, ctx.event)
+        && !ends_late(ctx.nfa, run, ctx.event, ctx.evaluator, ctx.parts)
+    {
         // As one in its closure, which hides the event.
         effects.hidden |= could_grow(run, ctx.event, closure, ctx.evaluator, ctx.parts);
         return None;

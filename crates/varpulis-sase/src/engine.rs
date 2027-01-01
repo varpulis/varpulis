@@ -34,7 +34,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
-use super::open_closure::resume_beside_the_closure;
+use super::open_closure::{ends_late, resume_beside_the_closure};
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
@@ -5363,7 +5363,10 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                if ordered
+                    && run.hides(event.timestamp)
+                    && !Ahead::hides_no_more(&self.ahead, run)
+                    && !ends_late(nfa, run, &event, evaluator, parts)
                 {
                     if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                         if !run.or_families.is_empty() {
@@ -6079,8 +6082,19 @@ impl SaseEngine {
             // after it in time. Hidden from the run, it neither extends nor
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
-            // group of a run at a trend, and may open one elsewhere.
-            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
+            // group of a run at a trend, and may open one elsewhere. One that
+            // ends the closure of the run does so at its time (`ends_late`).
+            if event_time
+                && run.hides(event.timestamp)
+                && !Ahead::hides_no_more(&self.ahead, run)
+                && !ends_late(
+                    &self.nfa,
+                    run,
+                    &event,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                )
+            {
                 if run.absence_ends_with(
                     &self.nfa,
                     &event,
