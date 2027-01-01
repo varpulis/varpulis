@@ -232,7 +232,7 @@ pub(crate) fn end_closure_at(
 pub(crate) struct Later {
     /// Those that it listed, in the order that it took them.
     events: Vec<StackEntry>,
-    /// The places of those that waited no more.
+    /// The places of those that waited no more, among these.
     gone: Vec<u32>,
     /// How many of those past its list.
     past: u32,
@@ -240,28 +240,33 @@ pub(crate) struct Later {
     named: Option<SharedEvent>,
     /// The time of the latest event that the run had taken.
     latest: Option<DateTime<Utc>>,
-    /// That of the latest before its `and` ([`AndState::after`]).
+    /// Whether the run was at the `and` after the closure.
+    at_the_and: bool,
+    /// The time of the latest before that `and` ([`AndState::after`]).
     before_the_and: Option<DateTime<Utc>>,
     /// Whether others can have come after the event too ([`Leaves::unsure`]).
-    unsure: bool,
+    pub(crate) unsure: bool,
 }
 
 impl Later {
-    /// `run` takes them back in `closure`: it is as it was before they left.
-    fn give_back(self, closure: &State, run: &mut Run) {
+    /// `run` takes them back in `closure`: it is as it was before they left. So is a copy made
+    /// of it since.
+    pub(crate) fn give_back(&self, closure: &State, run: &mut Run) {
         let alias = closure.alias.as_deref();
         if let Some(taken) = run.kleene_capture.as_deref_mut() {
+            let stay = alias.map_or(0, |alias| taken.len_of(alias));
             let events = self.events.iter().map(|entry| Arc::clone(&entry.event));
             taken.put_back(alias, events, self.past);
-            taken.put_back_gone(alias, &self.gone);
+            let gone: Vec<u32> = self.gone.iter().map(|place| stay + place).collect();
+            taken.put_back_gone(alias, &gone);
         }
-        run.stack.extend(self.events);
+        run.stack.extend_from_slice(&self.events);
         let named = alias.and_then(|alias| run.captured.get_mut(alias));
-        if let Some((named, was)) = named.zip(self.named) {
-            *named = was;
+        if let Some((named, was)) = named.zip(self.named.as_ref()) {
+            *named = Arc::clone(was);
         }
         run.latest_event_time = self.latest;
-        if let Some(and) = run.and_state.as_deref_mut() {
+        if let Some(and) = run.and_state.as_deref_mut().filter(|_| self.at_the_and) {
             and.after = self.before_the_and;
         }
     }
@@ -307,8 +312,9 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
         }
     };
     let stay = count - leaves.listed;
-    let gone = taken.gone(Some(alias)).iter().copied();
-    let gone = gone.filter(|&place| place as usize >= stay).collect();
+    let gone = taken.gone(Some(alias)).iter();
+    let gone = gone.filter_map(|place| place.checked_sub(stay as u32));
+    let gone = gone.collect();
     let last = leaves.last.unwrap_or_else(|| Arc::clone(&listed[stay - 1]));
 
     let taken = run.kleene_capture.as_deref_mut()?;
@@ -319,6 +325,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
     let latest = run.latest_event_time;
     run.read_its_latest_time();
     let and = run.and_state.as_deref_mut();
+    let at_the_and = and.is_some();
     let before_the_and = and.and_then(|and| {
         // The `and` takes what comes after the last that stays, and hides no more than that.
         let earlier = and.after.min(run.latest_event_time);
@@ -330,6 +337,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
         past: past - leaves.still_past,
         named,
         latest,
+        at_the_and,
         before_the_and,
         unsure: leaves.unsure,
     })

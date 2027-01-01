@@ -33,6 +33,7 @@ mod doc_examples;
 mod each_step;
 mod engine;
 mod gen;
+mod late_step;
 mod metamorphic;
 mod model;
 mod oracle;

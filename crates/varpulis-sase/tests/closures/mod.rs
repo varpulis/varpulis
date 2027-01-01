@@ -496,7 +496,7 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B until C=b -> D", "", "A1@1 B1:1@2 B2:2@6 C1:1@4 B3:3@7 D1@8", &["d1: a1b1d1"]),
             case("A -> all B until C=b -> D", "", "A1@1 B1:1@2 B2:2@6 C1:2@4 B3:3@7 D1@8", &["d1: a1b1d1 a1b1b2d1 a1b1b2b3d1"]),
             case("A -> all B until C=b -> D", "longest", "A1@1 B1:1@2 B2:2@6 C1:2@4 C2:2@7 B3:3@8 D1@9", &["d1: a1b1b2d1"]),
-            case("A -> all B until C=b -> D", "", "A1@1 B1:1@2 B2:2@6 C1:2@4 D1@5 D2@8", &["d2: a1b1d2 a1b1b2d2"]),
+            case("A -> all B until C=b -> D", "", "A1@1 B1:1@2 B2:2@6 C1:2@4 D1@5 D2@8", &["d1: a1b1d1"]),
             case("A -> all B until C>1 -> D", "", "A1@1 B1@2 B2@6 C1:1@4 B3@7 D1@8", &["d1: a1b1d1 a1b1b2d1 a1b1b2b3d1"]),
             // It can be of the closure's own type.
             case("A -> all B until B>5 -> D", "", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:3@7 D1@8", &["d1: a1b1d1"]),
@@ -533,7 +533,7 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B until C -> (E and D=e)", "", "A1@1 B1@3 D1:5@4 B2@6 C1@2 D2:1@8 E1:1@9", &["e1: a1b1e1d2 a1b1b2e1d2"]),
             case("A -> all B until C=b -> (E and D=e)", "", "A1@1 B1:1@2 D1:5@3 B2:2@6 C1:1@4 B3:3@7 D2:1@8 E1:1@9", &["e1: a1b1e1d2"]),
             case("A -> all B until C=b -> (E and D=e)", "", "A1@1 B1:1@2 D1:5@3 B2:2@6 C1:2@4 B3:3@7 D2:1@8 E1:1@9", &["e1: a1b1e1d2 a1b1b2e1d2 a1b1b2b3e1d2"]),
-            case("A -> all B until C=b -> (E and D=e)", "", "A1@1 B1:1@2 B2:2@6 D1:5@7 C1:2@4 D2:1@5 B3:3@8 D3:1@9 E1:1@10", &["e1: a1b1e1d3 a1b1b2e1d3 a1b1b2b3e1d3"]),
+            case("A -> all B until C=b -> (E and D=e)", "", "A1@1 B1:1@2 B2:2@6 D1:5@7 C1:2@4 D2:1@5 B3:3@8 D3:1@9 E1:1@10", &["e1: a1b1e1d2"]),
             case("A -> all B until D>5 -> (E and D=e)", "", "A1@1 B1@2 D1:5@3 B2@6 D2:9@4 B3@7 E1:9@8", &["e1: a1b1e1d2"]),
             case("A -> all B until D>5 -> (E and D=e)", "", "A1@1 B1@2 B2@6 D1:5@7 D2:9@4 B3@8 E1:9@9", &["e1: a1b1e1d2"]),
             case("A -> all B until E -> (E and D=e)", "", "A1@1 B1@2 D1:5@3 B2@6 E1:1@4 B3@7 D2:1@8", &["d2: a1b1e1d2"]),
@@ -562,6 +562,56 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("C -> all B until C -> D", "", "C1@1 B1@2 B2@6 C2@4 B3@7 D1@8", &["d1: c1b1d1 c2b3d1"]),
             case("C -> all B until C -> D", "stnm", "C1@1 B1@2 B2@6 C2@4 B3@7 D1@8", &["d1: c1b1d1 c2b3d1"]),
             case("C -> all B until C -> C:d", "stnm", "C1@1 B1@2 B2@6 C2@4 B3@7 C3@8", &["c2: c1b1c2"]),
+        ],
+    ),
+    (
+        "a step that is read late ends the closure at its time, and what came after it leaves",
+        &[
+            case("A -> all B -> C", "", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1"]),
+            case("A -> all B -> C", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1"]),
+            case("A -> all B -> C", "longest", "A1@1 B1@2 B2@3 B3@6 C1@4", &["c1: a1b1b2c1"]),
+            case("A -> all B -> C", "subsets", "A1@1 B1@2 B2@3 B3@6 C1@4", &["c1: a1b2c1 a1b1c1 a1b1b2c1"]),
+            case("A -> all B -> C", "latest", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
+            case("A -> all B -> C", "longest stnm", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
+            case("A -> all strict B -> C", "longest", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
+            // At one time, the two come as they were read.
+            case("A -> all B -> C", "longest", "A1@1 B1@2 B2@4 B3@6 C1@4", &["c1: a1b1b2c1"]),
+            // Each run has its own: for one that the C comes before, it is no step.
+            case("all B -> C", "longest", "B1@1 B2@6 C1@4 B3@7 C2@9", &["c1: b1c1", "c2: b2b3c2 b3c2"]),
+            case("A -> all B -> C", "longest", "A1@1 B1@4 B2@6 C1@3 B3@7 C2@9", &["c2: a1b1b2b3c2"]),
+            // One that the step refuses leaves the closure whole.
+            case("A -> all B -> C>1", "longest", "A1@1 B1@2 B2@6 C1:1@4 B3@7 C2:2@9", &["c2: a1b1b2b3c2"]),
+            case("A -> all B -> C>1", "longest", "A1@1 B1@2 B2@6 C1:1@4 C2:2@5", &["c2: a1b1c2"]),
+            // Asked of each event of the closure, those after it are not there.
+            case("A -> all B -> C=b", "", "A1@1 B1:1@2 B2:2@3 B3:1@6 C1:1@4 C2:2@5", &["c1: a1b1c1", "c2: a1b1b2c2"]),
+            case("A -> all B -> C=b", "", "A1@1 B1:1@2 B2:2@6 C1:2@4 B3:2@7 C2:2@9", &["c2: a1b1b2c2 a1b1b2b3c2"]),
+            case("A -> all B -> C=b", "longest", "A1@1 B1:1@2 B2:2@6 C1:1@4", &["c1: a1b1c1"]),
+            // What follows goes on from there.
+            case("A -> all B -> C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@5", &["d1: a1b1c1d1"]),
+            case("A -> all B -> all C -> D", "longest", "A1@1 B1@2 B2@6 C1@3 C2@5 D1@8", &["d1: a1b1c1c2d1"]),
+            case("A -> all B -> C -> NOT D", "longest within=10", "A1@1 B1@2 B2@6 C1@4 A2@20", &["a2: a1b1c1"]),
+            case("A -> all B -> C -> NOT D", "longest within=10", "A1@1 B1@2 B2@6 C1@4 D1@5 A2@20", &[]),
+            // After `each`, the run stays in its closure, which has the others still.
+            case("A -> all B -> each C", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1", "c2: a1b1b2b3c2"]),
+            case("A -> all B -> each C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@5 D1@8", &["d1: a1b1c1d1 a1b1c2d1"]),
+            // So has the run before an `or` that the event begins.
+            case("A -> all B -> (C or D)", "longest", "A1@1 B1@2 B2@6 C1@4 D1@8", &["c1: a1b1c1"]),
+            case("A -> all B -> ((C -> E) or D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 E1@8", &["e1: a1b1c1e1"]),
+            case("A -> all B -> ((C -> E) or D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@8", &["d1: a1b1b2b3d1"]),
+            // And the one whose `and` holds it, until an operand takes it.
+            case("A -> all B -> (C and D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@5", &["d1: a1b1c1d1"]),
+            case("A -> all B -> (D and C=d)", "longest", "A1@1 B1@2 B2@6 C1:1@4 B3@7 D1:1@5", &["d1: a1b1d1c1"]),
+            case("A -> all B -> (D>1 and C=d)", "longest", "A1@1 B1@2 B2@6 C1:2@4 B3@7 D1:1@5 D2:2@8", &["d2: a1b1d2c1"]),
+            // The absence between the two holds up to it.
+            case("A -> all B -> NOT X -> C", "longest", "A1@1 B1@2 B2@6 C1@4 X1@5", &["c1: a1b1c1"]),
+            case("A -> all B -> NOT X -> C", "longest", "A1@1 B1@2 B2@6 X1@3 C1@4", &[]),
+            case("A -> all B -> NOT C>1 -> C", "longest", "A1@1 B1@2 B2@6 C1:2@4", &["c1: a1b1c1"]),
+            // Past the end of the run, by the clock of the closure.
+            case("A -> all B -> C", "longest within=10 late=30", "A1@1 B1@2 B2@6 A2@20 C1@4", &["c1: a1b1c1"]),
+            // A step that is to take the next event hides it.
+            case("A -> all B -> strict C", "longest", "A1@1 B1@2 B2@6 C1@4 C2@9", &["c2: a1b1b2c2"]),
+            // So does a closure that is over.
+            case("A -> all strict B -> C", "longest", "A1@1 B1@2 B2@6 X1@7 C1@4 C2@9", &["c2: a1b1b2c2"]),
         ],
     ),
     (

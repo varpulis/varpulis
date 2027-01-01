@@ -2192,15 +2192,32 @@ pub(crate) fn could_take(
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
 ) -> bool {
-    let of_its_closure = |closure: &State| could_grow(run, event, closure, evaluator, parts);
+    let state = &nfa.states[run.current_state];
+    let closure = if state.self_loop {
+        Some(state)
+    } else {
+        open_closure(nfa, run)
+    };
+    closure.is_some_and(|closure| could_grow(run, event, closure, evaluator, parts))
+        || a_step_could_take(nfa, run, event, evaluator, parts)
+}
+
+/// Whether a step that `run` waits for would take `event`, which the run hides, its closure
+/// left aside. The check counts only its answer ([`could_take`]).
+pub(crate) fn a_step_could_take(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+) -> bool {
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
     quietly(|| {
         let state = &nfa.states[run.current_state];
         match state.state_type {
             StateType::Normal | StateType::Kleene => {
-                (state.self_loop && of_its_closure(state))
-                    || steps_from(nfa, run, event, run.current_state, evaluator, parts)
+                steps_from(nfa, run, event, run.current_state, evaluator, parts)
                     || state
                         .epsilon_transitions
                         .iter()
@@ -2208,7 +2225,6 @@ pub(crate) fn could_take(
             }
             StateType::And | StateType::Negation => {
                 could_enter(nfa, run, event, state, evaluator, parts)
-                    || open_closure(nfa, run).is_some_and(of_its_closure)
             }
             StateType::Start | StateType::Accept => false,
         }
