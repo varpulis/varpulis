@@ -213,7 +213,7 @@ pub(crate) struct PastTheList {
     /// Whether a closure whose events are each asked took the event there
     /// (`SaseEngine::total_closure_events_unasked`).
     pub unasked: bool,
-    /// How many runs the event, read late, had at a loss ([`note_cut`],
+    /// How many runs the event, read late, left at a loss ([`note_cut`],
     /// `SaseEngine::late_runs_cut`).
     pub cut: u32,
 }

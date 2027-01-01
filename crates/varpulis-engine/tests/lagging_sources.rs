@@ -2196,7 +2196,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    let rows: [(String, Read, Found, Found); 14] = [
+    let rows: [(String, Read, Found, Found); 15] = [
         (
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",
@@ -2265,6 +2265,23 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &[("A", 10, 1), ("B", 20, 1), ("A", 26, 1), ("C", 25, 1)],
             &[],
             &["Out b=1 d=26 @26"],
+        ),
+        // What leaves a closure for its `until`, read late, is not read again by a later step.
+        (
+            pattern(
+                "A as a -> all B as b until C -> A as d -> B as e",
+                "b: count(b), e: e.n",
+            ),
+            &[
+                ("A", 10, 1),
+                ("B", 20, 1),
+                ("B", 30, 1),
+                ("C", 25, 1),
+                ("A", 26, 1),
+                ("B", 40, 1),
+            ],
+            &["Out b=1 e=40 @40"],
+            &["Out b=1 e=30 @30"],
         ),
         (
             trend.clone(),

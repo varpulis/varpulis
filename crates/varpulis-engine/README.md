@@ -141,7 +141,8 @@ also tries a rule from a script, in any language.
   (`events_read_early`), events that a closure took past the twenty that it
   lists, where what comes after it asks each of its events
   (`closure_events_unasked`), runs of a sequence that came behind others and went
-  on, or ended, without all that was to come to them, for want of room
+  on, or ended, without all that was to come to them, for want of room or because an
+  event came late
   (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
   several times the first where the types are read one after another; at the
   maximum of open runs, one that waits past its deadline gives its match before what

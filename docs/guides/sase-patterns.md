@@ -1639,6 +1639,8 @@ the same events in time order:
 - A closure with an [`until`](#until-an-event-until) ends as the events are read. Where the
   Cs lag behind the Bs, a C read once the run has its D changes nothing, what `.each()` has
   given stays given, and a C stamped before the first B and read after it changes nothing.
+  The Bs that leave for a C read late are not read again: in
+  `A -> all B until C -> D -> B`, the last step takes a B read after the D.
   Where the Bs lag behind the Cs, a B stamped before the C and read after it is not taken.
 - An absence between two steps is judged as the events come. In
   `A -> NOT B -> C`, where the Cs lag behind the Bs, a B stamped after a C cancels
