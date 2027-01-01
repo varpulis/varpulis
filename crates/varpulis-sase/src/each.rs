@@ -34,6 +34,7 @@ use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
+use super::open_closure::open_closure;
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::{OrFamily, Run};
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
@@ -407,7 +408,8 @@ impl State {
     }
 
     /// The closure has just taken `event`, which gives a match only if it meets
-    /// [`State::gives`]: it waits no more when it does not. One past those that the
+    /// [`State::gives`]: it waits no more when it does not, and is the last that the closure
+    /// took all the same, for what ends it ([`State::end_reads_it`]). One past those that the
     /// closure lists does not wait.
     pub(crate) fn let_the_last_go(
         &self,
@@ -424,6 +426,9 @@ impl State {
         let place = taken.and_then(|taken| taken.place_of(self.alias.as_deref(), event));
         if let Some((waited, place)) = nfa.waited_in(run).zip(place) {
             waited.let_go(run, &[place]);
+            if self.end_reads_it() {
+                waited.name(run, Arc::clone(event));
+            }
         }
     }
 }
@@ -490,6 +495,12 @@ impl Waited {
         run.current_state == self.closure
     }
 
+    /// Whether the closure takes more events: `run` is in it, or at the `and` beside which it goes
+    /// on.
+    pub(crate) fn goes_on(&self, nfa: &Nfa, run: &Run) -> bool {
+        self.is_open(run) || open_closure(nfa, run).is_some()
+    }
+
     /// Whether an event that the closure lists waits no more.
     pub(crate) fn some_are_gone(&self, run: &Run) -> bool {
         let taken = run.kleene_capture.as_deref();
@@ -523,8 +534,8 @@ impl Waited {
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
     /// the closure is over, or lists no more than the `most` it has.
-    pub(crate) fn is_over(&self, run: &Run, most: u32) -> bool {
-        !self.one_waits(run) && (!self.is_open(run) || self.listed(run) >= most)
+    pub(crate) fn is_over(&self, nfa: &Nfa, run: &Run, most: u32) -> bool {
+        !self.one_waits(run) && (!self.goes_on(nfa, run) || self.listed(run) >= most)
     }
 
     /// The events at `places` wait no more.
@@ -616,13 +627,13 @@ impl Waited {
                 m.family = *of_its_own.or_insert_with(OrFamily::next_id);
             }
             if let Some(and) = copy.and_state.as_deref_mut() {
-                and.closure_is_over = true;
+                and.closure_is_over = nfa.states[copy.current_state].closure.is_some();
             }
             copy
         };
         let copies: Vec<Run> = places.iter().map(&mut alone).collect();
         self.let_go(&mut run, places);
-        let goes_on = self.is_open(&run) || self.one_waits(&run);
+        let goes_on = self.goes_on(nfa, &run) || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()
     }
 }

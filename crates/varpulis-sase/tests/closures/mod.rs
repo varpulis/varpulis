@@ -414,6 +414,52 @@ pub const CASES: &[(&str, &[Case])] = &[
         ],
     ),
     (
+        "`until`: the closure that goes on beside an `and` ends there too, and what waits in the `and` waits on",
+        &[
+            case("A -> all B until C -> (E and D=e)", "", "A1 B1 D1:5 C1 B2 D2:1 E1:1", &["e1: a1b1e1d2"]),
+            case("A -> all B until C -> (E and D=e)", "", "A1 B1 D1:5 B2 C1 B3 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all B until C -> (E and D=e)", "", "A1 B1 D1:1 B2 C1 B3 E1:1", &["e1: a1b1e1d1"]),
+            case("A -> all B until C -> (E and D=e)", "longest", "A1 B1 D1:5 B2 C1 B3 D2:1 E1:1", &["e1: a1b1b2e1d2"]),
+            case("A -> all B until C -> (E and D=e)", "subsets", "A1 B1 D1:5 B2 C1 B3 D2:1 E1:1", &["e1: a1b2e1d2 a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all B until C -> (E and D=e)", "stnm", "A1 B1 D1:5 C1 B2 A2 B3 D2:1 E1:1", &["e1: a1b1e1d2 a2b3e1d2"]),
+            case("A -> all B until C -> (E and D=e)", "latest", "A1 B1 D1:5 C1 A2 B2 C2 B3 D2:1 E1:1", &["e1: a2b2e1d2"]),
+            case("all B until C -> (E and D=e)", "", "B1 D1:5 C1 B2 D2:1 E1:1", &["e1: b1e1d2 b2e1d2"]),
+            case("A -> all B until C -> all D until C -> (F and E=f)", "", "A1 B1 C1 D1 E1:5 C2 D2 E2:1 F1:1", &["f1: a1b1d1f1e2"]),
+            // Its condition reads what it reads in the closure.
+            case("A -> all B until C>1 -> (E and D=e)", "", "A1 B1 D1:5 C1:1 B2 C2:2 B3 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all B until C=a -> (E and D=e)", "", "A1:3 B1 D1:5 C1:1 B2 C2:3 B3 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all B until C=b -> (E and D=e)", "", "A1 B1:1 D1:5 B2:2 C1:1 B3:3 C2:3 B4:4 D2:7 E1:7", &["e1: a1b1e1d2 a1b1b2e1d2 a1b1b2b3e1d2"]),
+            // The `and` is offered the C first, and holds it or takes it.
+            case("A -> all B until D -> (E and D=e)", "", "A1 B1 D1:5 B2 D2:1 E1:1", &["e1: a1b1e1d2"]),
+            case("A -> all B until D -> (E and D=e)", "", "A1 B1 D1:1 B2 E1:1", &["e1: a1b1e1d1"]),
+            case("A -> all B until D>5 -> (E and D=e)", "", "A1 B1 D1:5 B2 D2:9 B3 D3:1 E1:1", &["e1: a1b1e1d3 a1b1b2e1d3"]),
+            case("A -> all B until E -> (E and D=e)", "", "A1 B1 D1:5 B2 E1:1 B3 D2:1", &["d2: a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all B until E -> (E and D=e)", "", "A1 B1 D1:1 B2 E1:1", &["e1: a1b1e1d1"]),
+            case("A -> all B until B>5 -> (E and B=e:d)", "", "A1 B1:1 B2:9 B3:2 E1:9", &["e1: a1b1e1b2"]),
+            case("A -> all B until B>5 -> (E and D=e)", "", "A1 B1:1 D1:5 B2:2 B3:9 B4:1 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            // So does one that an absence forbids before it, which the `and` ends if it takes it.
+            case("A -> all B until D>3 -> NOT D>3 -> (E and D=e)", "", "A1 B1 D1:5 B2 E1:5", &["e1: a1b1e1d1"]),
+            case("A -> all B until D>3 -> NOT D>3 -> (E and D=e)", "", "A1 B1 D1:5 B2 D2:1 E1:1", &[]),
+            case("A -> all B until C -> NOT X -> (E and D=e)", "", "A1 B1 D1:1 B2 C1 X1 B3 E1:1", &["e1: a1b1e1d1"]),
+            case("A -> all B until C -> NOT X -> (E and D=e)", "", "A1 B1 D1:5 C1 B2 X1 D2:1 E1:1", &[]),
+            // Out of the closure, and then at the `and`.
+            case("A -> all B until C -> (E and D=e)", "", "A1 B1 B2 C1 D1:5 B3 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            case("A -> all strict B until C -> (E and D=e)", "", "A1 B1 B2 D1:5 B3 C1 D2:1 E1:1", &["e1: a1b1e1d2 a1b1b2e1d2"]),
+            // In an alternative of an `or`, and beside it.
+            case("A -> all B until C -> ((E and D=e) or F)", "", "A1 B1 D1:5 C1 B2 D2:1 E1:1 F1", &["e1: a1b1e1d2"]),
+            case("A -> all B until C -> ((E and D=e) or F)", "", "A1 B1 D1:5 B2 C1 B3 F1", &["f1: a1b1f1 a1b1b2f1"]),
+            case("A -> all B until D -> ((E and D=e) or F)", "", "A1 B1 D1:5 B2 D2:1 E1:1", &["e1: a1b1e1d2"]),
+            case("A -> all B until D -> ((E and D=e) or F)", "", "A1 B1 D1:5 B2 F1", &["f1: a1b1f1"]),
+            // It lists 20 events, and takes those that come after.
+            case(
+                "A -> all B until C=b -> (E and D=e)",
+                "longest",
+                "A1 B1 B2 B3 B4 B5 B6 B7 B8 B9 B10 B11 B12 B13 B14 B15 B16 B17 B18 B19 B20 D1:5 B21 B22:3 C1 B23:4 C2:4 B24 D2:1 E1:1",
+                &["e1: a1b1b2b3b4b5b6b7b8b9b10b11b12b13b14b15b16b17b18b19b20e1d2+3"],
+            ),
+        ],
+    ),
+    (
         "`until` beside the other words",
         &[
             case("A -> strict all B until C -> D", "", "A1 B1 X1 B2 C1 B3 D1", &["d1: a1b1d1 a1b1b2d1"]),

@@ -434,10 +434,10 @@ pub struct AndState {
     /// opens a run of its own. `None` where it holds nothing, and where that
     /// time was not read.
     pub after: Option<DateTime<Utc>>,
-    /// The closure right before the `and` does not go on beside it: the run came from past
-    /// that closure, as one that a restore sets apart, which it does again at each. Not in a
-    /// snapshot.
-    pub(crate) closure_is_over: bool,
+    /// The closure right before the `and`, which could go on beside it, does not: the run came
+    /// from past that closure, or an event has ended it there, or the run is one that a restore
+    /// has set apart.
+    pub closure_is_over: bool,
 }
 
 impl AndState {

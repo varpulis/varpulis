@@ -858,6 +858,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         and_waits_for,
         and_before_forbidden,
         and_had_taken,
+        and_closure_is_over,
         or_families,
         // Says where it is (`stacked`).
         and_completed: _,
@@ -934,6 +935,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         });
     // Of the first events that wait, in their order: how many a closure had taken by then, not
     // all, and one of its events.
+    let and_had_taken = and_had_taken.as_deref().unwrap_or_default();
     let of_a_closure = |closure: &ClosureCheckpoint| {
         let all = closure
             .truncated
@@ -950,6 +952,13 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
     let had_fits = and_had_taken.len() <= and_waiting.len()
         && and_had_taken.is_sorted_by_key(|had| had.count)
         && (and_had_taken.is_empty() || closures.iter().any(of_a_closure));
+    // The closure is the last that it took an event in: no operand has one.
+    let is_the_last = |closure: &ClosureCheckpoint| {
+        let last = stack.last().map(|entry| &entry.alias);
+        last == Some(&closure.alias)
+    };
+    let over_fits =
+        !and_closure_is_over || (!and_waiting.is_empty() && closures.iter().any(is_the_last));
 
     let families_fit = or_families.iter().all(|membership| {
         let OrFamilyCheckpoint {
@@ -964,5 +973,5 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             && way.is_none_or(numbered)
             && paths.has_alternatives(*group, forked, *rank)
     });
-    captured_fits && closures_fit && waiting_fits && had_fits && families_fit
+    captured_fits && closures_fit && waiting_fits && had_fits && over_fits && families_fit
 }

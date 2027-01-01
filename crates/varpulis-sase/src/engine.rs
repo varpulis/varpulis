@@ -3129,7 +3129,7 @@ impl SaseEngine {
                         !holds(&it.condition, event.unwrap_or(taken), captured)
                     });
                     waited.let_go(run, &answers.yes);
-                    return !waited.is_over(run, most);
+                    return !waited.is_over(nfa, run, most);
                 }
                 let event = match &it.alias {
                     Some(alias) => run.captured.get(alias),
@@ -3479,8 +3479,8 @@ impl SaseEngine {
     /// takes next where the condition holds a field equal in them all
     /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
     /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event, or the one that ends it, with the one
-    /// before.
+    /// goes on in a closure that compares each event with the one before. What ends the
+    /// closure is compared with the last event that it took, but for those set apart.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3490,9 +3490,8 @@ impl SaseEngine {
         let nfa = &self.nfa;
         let closure = &nfa.states[waited.closure];
         let own = closure.predicate.as_ref();
-        let compares_its_own = own
-            .is_some_and(|own| predicate_references_alias(own, &waited.alias))
-            || (closure.until.as_ref()).is_some_and(|until| until.reads_the_closure);
+        let compares_its_own =
+            own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
         let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
@@ -3514,8 +3513,9 @@ impl SaseEngine {
                         continue;
                     }
                     some_are_gone = true;
-                    let goes_on = waited.is_open(run) && compares_its_own;
-                    if !goes_on && waited.has_the_alias(run) {
+                    let is_compared = (compares_its_own && waited.is_open(run))
+                        || (apart.is_empty() && closure.end_reads_it() && waited.goes_on(nfa, run));
+                    if !is_compared && waited.has_the_alias(run) {
                         waited.name_the_last(run);
                     }
                 }
@@ -6902,7 +6902,7 @@ impl SaseEngine {
                     Some(waited) => {
                         let look = waited.before_clause(clause);
                         judge_not_of_each(
-                            waited, look, run, rest, event, ordered, limits, evaluator,
+                            nfa, waited, look, run, rest, event, ordered, limits, evaluator,
                         );
                     }
                 }
@@ -7053,6 +7053,7 @@ fn judge_not(
 /// `look`, read first, says of most runs that the clause fits none of their events.
 #[allow(clippy::too_many_arguments)]
 fn judge_not_of_each(
+    nfa: &Nfa,
     waited: &Waited,
     look: Option<&Look>,
     run: &mut Run,
@@ -7085,7 +7086,7 @@ fn judge_not_of_each(
         });
         waited.let_go(run, &answers.yes);
     }
-    if waited.is_over(run, limits.max_events) {
+    if waited.is_over(nfa, run, limits.max_events) {
         run.invalidated = true;
     }
 }

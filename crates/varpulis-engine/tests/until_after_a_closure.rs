@@ -75,6 +75,51 @@ fn a_closure_ends_at_the_first_event_that_it_names() {
     }
 }
 
+/// A D that waits for the A that its condition reads leaves the closure open, which the C then
+/// ends: the D goes on waiting, and the closure takes no more. So does a D that is the event that
+/// ends it, as it begins to wait. The last event of the closure is the last that it took, also
+/// where the condition of the stream gives no match for that one, which it took beside the D or
+/// before.
+#[test]
+fn a_closure_ends_beside_an_and_too() {
+    let and = "(A as e and D where k == e.k as d)";
+    let all = "b: collect(b.x), d: d.x, e: e.x";
+    for (end, ops, emit, text, expected) in [
+        (
+            "C",
+            "longest()",
+            all,
+            "A1 B1 D1v B2 C1 B3 D2 A2",
+            &["b[1,2] d2 e2 @8"][..],
+        ),
+        (
+            "D",
+            "longest()",
+            all,
+            "A1 B1 D1v B2 D2 A2",
+            &["b[1] d2 e2 @6"],
+        ),
+        (
+            "C where k == b.k",
+            "where(b.x > 5)",
+            "b: b.x, d: d.x",
+            "A1 B6 D1v B2w C1 B7w B3v C2w C3v B8 D2 A2",
+            &["b6 d2 @12", "b7 d2 @12"],
+        ),
+        (
+            "C where k == b.k",
+            "where(b.x > 5)",
+            "b: b.x, d: d.x",
+            "A1 B6 B2w D1v C1 B7w C2w B8 D2 A2",
+            &["b6 d2 @10", "b7 d2 @10"],
+        ),
+    ] {
+        let steps = format!("A as a -> all B as b until {end} -> {and} within 1m");
+        let program = pattern(&steps, &format!("    .{ops}\n"), emit);
+        assert_eq!(given(&program, text), expected, "{program}{text}");
+    }
+}
+
 /// A pattern that ends with the closure loads without a bound in time: under `.longest()` and
 /// `.subsets()` it gives its match at the C, and under `.each()` one at each B up to it.
 #[test]

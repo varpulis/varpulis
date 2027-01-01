@@ -441,7 +441,7 @@ impl Run {
         });
         self.pending_negations = watched;
         waited.let_go(self, &answers.yes);
-        waited.is_over(self, limits.max_events)
+        waited.is_over(nfa, self, limits.max_events)
     }
 
     /// Whether the earliest event the run has taken whose time was read is

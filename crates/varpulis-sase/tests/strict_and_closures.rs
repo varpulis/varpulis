@@ -53,7 +53,7 @@ fn without_the_later(text: &str, fits: impl Fn(&str) -> bool) -> String {
 }
 
 /// What follows the closure in the patterns drawn.
-const THEN: [&str; 17] = [
+const THEN: [&str; 20] = [
     // Under `.each()` alone: in the other modes, the end of the closure gives its match.
     "",
     " -> C",
@@ -62,6 +62,8 @@ const THEN: [&str; 17] = [
     " -> NOT D -> C",
     " -> C -> D",
     " -> (C and D)",
+    " -> (D and C=d)",
+    " -> ((D and C=d) or (E -> C))",
     " -> (C or (D -> E))",
     " -> C=b",
     " -> C>b -> D",
@@ -72,6 +74,7 @@ const THEN: [&str; 17] = [
     " -> all C>c -> D",
     " -> NOT D -> strict all C -> E",
     " -> NOT D -> (C or (E -> C))",
+    " -> NOT D -> (C and D=c)",
 ];
 
 /// Numbers below the one asked, drawn from `state`.
@@ -162,7 +165,7 @@ fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> S
         // The closure before is over at its end, or at the first event that this one takes.
         waits |= began && (its_end.is_empty() || its_end.starts_with(ty) || taken);
         if ty == "B" && (ended || (is_an_end && began)) {
-            return word.replacen('B', "X", 1);
+            return word.replacen('B', "Y", 1);
         }
         last = Some(k).filter(|_| taken).or(last);
         word.to_string()
@@ -178,14 +181,14 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
     // Lines of matches, and logs read with another type for some of their B's: where the step
     // before has no end of its own, and where it has one.
     let (mut matches, mut changed) = ([0, 0], [0, 0]);
-    let then: Vec<&str> = THEN.into_iter().filter(|t| !t.contains(" and ")).collect();
     for round in 0..1_600 {
-        let then = then[round % then.len()];
-        let before = BEFORE[pick(BEFORE.len())];
+        let then = THEN[round % THEN.len()];
+        let beside = then.contains(" and ");
+        let before = BEFORE[pick(BEFORE.len()) * usize::from(!beside || pick(3) == 0)];
         let mut strict = || ["", "", "strict "][pick(3)];
         let (first, others) = (strict(), strict());
         let condition = ["", "=a"][pick(2)];
-        let end = ["E", "E>0", "E=a", "E=b", "C", "C>0", "B>1", "B=b"][pick(8)];
+        let end = ["E", "E>0", "E=a", "E=b", "C", "C>0", "D", "B>1", "B=b"][pick(9)];
         let mode = match pick(3) {
             0 if !then.is_empty() => EmissionMode::Longest,
             1 if !then.is_empty() => EmissionMode::Subsets,
@@ -195,10 +198,20 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
             0 => SelectionStrategy::SkipTillNextMatch,
             _ => SelectionStrategy::SkipTillAnyMatch,
         };
-        let words: Vec<String> = (1..=5 + pick(9))
+        // Where the closure ends beside an `and` is seen once two events wait there, one on each
+        // side of the end.
+        let shape = ["B", "C", &end[..1], "B", "C", "D"];
+        let long = 5 + pick(9);
+        let words: Vec<String> = (0..long)
             .map(|at| {
-                let ty = ["B", "B", "B", "B", "C", "C", "D", "E", "F", "X"][pick(10)];
-                format!("{ty}{at}:{}", pick(3))
+                let drawn = ["B", "B", "B", "B", "C", "C", "D", "E", "F", "X"][pick(10)];
+                let as_drawn = !beside || pick(5) == 0;
+                let ty = if as_drawn {
+                    drawn
+                } else {
+                    shape[at * shape.len() / long]
+                };
+                format!("{ty}{}:{}", at + 1, pick(3))
             })
             .collect();
         let text = format!("A0:0 {}", words.join(" "));
@@ -225,7 +238,7 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
         }
     }
     let enough = |found: [usize; 2], least: [usize; 2]| found[0] > least[0] && found[1] > least[1];
-    let seen = enough(matches, [1_000, 300]) && enough(changed, [1_500, 300]);
+    let seen = enough(matches, [1_000, 200]) && enough(changed, [1_500, 250]);
     assert!(seen, "{matches:?} {changed:?}");
 }
 

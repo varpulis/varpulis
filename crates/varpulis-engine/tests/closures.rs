@@ -572,13 +572,25 @@ fn an_event_without_a_usable_time_stays_before_a_late_operand() {
 /// What the program `after` gives for the events of `rest`, restored from what `before` holds
 /// after those of `taken` ([`named`]), and with a restart after each event of `rest`: sorted.
 fn restored(before: &str, taken: &str, after: &str, rest: &str) -> Vec<String> {
-    let restarted = |program: &Program| {
+    restored_through(&[before, after], taken, rest)
+}
+
+/// As [`restored`], from the first of `programs` through those between to the last.
+fn restored_through(programs: &[&str], taken: &str, rest: &str) -> Vec<String> {
+    let restored = |program: &Program, after: &str| {
         let mut again = compile(after);
         again.restore(&program.snapshot().unwrap()).unwrap();
         again
     };
+    let [before, between @ .., after] = programs else {
+        panic!("two programs at the least");
+    };
+    let restarted = |program: &Program| restored(program, after);
     let mut program = compile(before);
     program.feed_batch(events(&named(taken))).unwrap();
+    for vpl in between {
+        program = restored(&program, vpl);
+    }
     let (mut whole, mut again) = (restarted(&program), restarted(&program));
     let (mut given, mut after_restarts) = (Vec::new(), Vec::new());
     for event in events(&named(rest)) {
@@ -594,8 +606,8 @@ fn restored(before: &str, taken: &str, after: &str, rest: &str) -> Vec<String> {
 
 /// Restored in a program whose closure takes the events of one value, an event taken on other
 /// terms waits by itself, and takes no more beside it: each B to come gives one match, in the
-/// run that it leaves. At an `and` that holds a D, that run ends when no other waits. The same
-/// where the `and` is an alternative of an `or`: the B to come go on to the other alternative.
+/// run that it leaves, whether or not another waits there. The same at an `and` that holds a D,
+/// also where it is an alternative of an `or`, and when the program is then again as it was.
 #[test]
 fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
     let and = "(E as c and D where v == c.v as d)";
@@ -612,19 +624,64 @@ fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
         ("A1:7 B2:0 B3:7", of(&[2, 3, 5, 7])),
         ("A1:7 B2:0 B3:7 D4:1", of(&[2, 3, 5, 7])),
         ("A1:7 B2:0", of(&[2, 5, 7])),
-        ("A1:7 B2:0 D4:1", of(&[2])),
+        ("A1:7 B2:0 D4:1", of(&[2, 5, 7])),
     ] {
-        let given = |and: &str| {
-            let (before, after) = (vpl("", and), vpl("where v == a.v", and));
-            restored(&before, taken, &after, "B5:7 D6:1 B7:7 D8:2 E9:2 G10")
-        };
-        assert_eq!(given(and), expected, "{taken}");
-        let mut in_an_or = expected;
-        if in_an_or.len() == 1 {
-            in_an_or.extend(["b=5 @10", "b=7 @10"].map(String::from));
+        for and in [and.to_string(), format!("({and} or G as g)")] {
+            let (before, after) = (vpl("", &and), vpl("where v == a.v", &and));
+            let rest = "B5:7 D6:1 B7:7 D8:2 E9:2 G10";
+            let given = |programs: &[&str]| restored_through(programs, taken, rest);
+            assert_eq!(given(&[&before, &after]), expected, "{taken}\n{after}");
+            let again = given(&[&before, &after, &before]);
+            assert_eq!(again, expected, "{taken}\n{after}, and as it was");
         }
-        let or = format!("({and} or G as g)");
-        assert_eq!(given(&or), in_an_or, "{taken}, in an `or`");
+    }
+}
+
+/// A run from which a restore sets events apart goes on at the `and` while none of its own
+/// waits there, also when the next one gives no match. What ends its closure is then compared
+/// with the last event that waits in it, as the operands are, and with the last that it took once
+/// it has taken one.
+#[test]
+fn a_run_whose_events_are_set_apart_goes_on_beside_the_and() {
+    let vpl = |own: &str, end: &str, and: &str, ops: &str| {
+        let steps = format!("A as a -> all B {own} as b {end} -> {and}");
+        let emit = "b: b.id, c: c.id, d: d.id";
+        format!("pattern P = {steps} within 1m\nstream S = P{ops}.emit({emit})")
+    };
+    let and = "(E as c and D where w == c.w as d)";
+    let reads_b = "(E as c and D where v == b.v and w == c.w as d)";
+    let (any, tied) = ("", "where v == a.v");
+    let end = "until C where w == b.w";
+    for (end, and, ops, taken, rest, expected) in [
+        (
+            any,
+            and,
+            ".where(b.id != 4)",
+            "A1:7 B2:0 D3:7/1",
+            "B4:7 B5:7 D6:7/2 E7:0/2",
+            &["b=2 c=7 d=6 @7", "b=5 c=7 d=6 @7"][..],
+        ),
+        // B3 waits apart: the C is compared with B2.
+        (
+            end,
+            and,
+            any,
+            "A1:7 B2:7/1 B3:0/2 D4:0/9",
+            "C5:0/1 B6:7/1 D7:0/5 E8:0/5",
+            &["b=2 c=8 d=7 @8", "b=3 c=8 d=7 @8"],
+        ),
+        (
+            end,
+            reads_b,
+            any,
+            "A1:7 B2:7/1 B3:0/2",
+            "D4:7/5 C5:0/2 B6:7/3 C7:0/3 B8:7/1 D9:7/6 E10:0/6",
+            &["b=2 c=10 d=9 @10", "b=6 c=10 d=9 @10"],
+        ),
+    ] {
+        let (before, after) = (vpl(any, end, and, ops), vpl(tied, end, and, ops));
+        let given = restored(&before, taken, &after, rest);
+        assert_eq!(given, expected, "{taken} | {rest}\n{after}");
     }
 }
 
@@ -1109,7 +1166,7 @@ fn a_run_of_0_12_0_at_the_and_goes_on_in_its_closure() {
     let written: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
     let runs = written.sase_states.values();
     let mut runs = runs.flat_map(|sase| &sase.active_runs);
-    assert!(runs.all(|run| run.and_had_taken.is_empty() && run.and_waiting.len() == 1));
+    assert!(runs.all(|run| run.and_had_taken.is_none() && run.and_waiting.len() == 1));
     let mut program = compile(vpl);
     let again = codec::serialize(&written, format).unwrap();
     program.restore(&again).unwrap();

@@ -1263,7 +1263,7 @@ fn forbid_each(
         Followed::Forked | Followed::Stays | Followed::Nothing => {
             *stays = matches!(followed, Followed::Stays);
             waited.let_go(run, &forbidden);
-            let over = waited.is_over(run, ctx.limits.max_events);
+            let over = waited.is_over(ctx.nfa, run, ctx.limits.max_events);
             over.then_some(RunAdvanceResult::Invalidate)
         }
     }
@@ -1346,9 +1346,12 @@ fn advance_in_closure(
         nfa, event, strict, ..
     } = ctx;
     let closure = &nfa.states[run.current_state];
+    if closure.until.is_some()
+        && closure.ends_at(event, &run.captured, ctx.evaluator, ctx.parts, true)
+    {
+        return leave_at_its_end(ctx, run, closure, effects, stays);
+    }
     let ends_pattern = closure.has_epsilon_to_accept;
-    let is_its_end = closure.until.is_some()
-        && closure.ends_at(event, &run.captured, ctx.evaluator, ctx.parts, true);
     let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
     let mut forked = false;
@@ -1370,13 +1373,12 @@ fn advance_in_closure(
             .is_none_or(|a| run.captured.contains_key(a)),
         "a run at a closure's self-loop has captured the closure's alias"
     );
-    if !is_its_end && fits_closure(ctx, run, closure) {
+    if fits_closure(ctx, run, closure) {
         return grow(ctx, run, closure, effects);
     }
 
     if ends_pattern {
         let ends = strict
-            || is_its_end
             || (closure.is_greedy
                 && !other_type(closure, event)
                 && of_the_group(closure, run, event, ctx.evaluator)
@@ -1396,7 +1398,7 @@ fn advance_in_closure(
             Followed::Nothing => {}
         }
     }
-    if (closure.unbroken || is_its_end) && !strict && !close(nfa, run, closure) {
+    if closure.unbroken && !strict && !close(nfa, run, closure) {
         return RunAdvanceResult::Invalidate;
     }
     if forked {
@@ -1408,12 +1410,52 @@ fn advance_in_closure(
     if !strict {
         return RunAdvanceResult::NoMatch;
     }
+    wait_out(nfa, run, closure)
+}
+
+/// The event ends `closure`, where `run` is, for a run that was to take it and does not: the run
+/// waits for the deadline of the absence that follows the closure to the end of the pattern, out
+/// of the closure, or it is over.
+fn wait_out(nfa: &Nfa, run: &mut Run, closure: &State) -> RunAdvanceResult {
     match absence_after_closure(nfa, closure) {
         Some(absence) => {
             run.current_state = absence;
             RunAdvanceResult::NoMatch
         }
         None => RunAdvanceResult::Invalidate,
+    }
+}
+
+/// Advance a run at a closure, at the event that the closure has for its end
+/// ([`State::until`]): one that ends the pattern gives its match. Otherwise the run is out of
+/// the closure, and the event is offered to the steps after it from there: an `and` that holds
+/// it goes on without the closure. `stays` as for [`advance_in_closure`].
+#[inline(never)]
+fn leave_at_its_end(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    closure: &State,
+    effects: &mut Effects,
+    stays: bool,
+) -> RunAdvanceResult {
+    if closure.has_epsilon_to_accept {
+        complete(ctx, run, effects);
+        return RunAdvanceResult::Broken;
+    }
+    if !close(ctx.nfa, run, closure) {
+        return RunAdvanceResult::Invalidate;
+    }
+    let followed = if stays {
+        Followed::Stays
+    } else {
+        leave_closure(ctx, run, closure, effects)
+    };
+    match followed {
+        Followed::Moved(result) => result,
+        Followed::Forked => forked_result(ctx.strict, effects),
+        Followed::Stays => RunAdvanceResult::Stays,
+        Followed::Nothing if ctx.strict => wait_out(ctx.nfa, run, closure),
+        Followed::Nothing => RunAdvanceResult::NoMatch,
     }
 }
 
@@ -1461,7 +1503,8 @@ fn grow(ctx: &Step<'_>, run: &mut Run, closure: &State, effects: &mut Effects) -
 /// The closure before the `and` where `run` is takes the event, which no operand has, when it
 /// goes on ([`open_closure`]) and the event is one of its own: `None` when it does not.
 /// The event leaves the closure if an operand takes one that waits: as one that waits, it can
-/// open a run of its own.
+/// open a run of its own. One that the closure has for its end ([`State::until`]) ends it there,
+/// and what waits in the `and` goes on waiting, the event too where an operand holds it.
 #[inline(never)]
 fn take_beside_the_and(
     ctx: &Step<'_>,
@@ -1472,6 +1515,14 @@ fn take_beside_the_and(
     if comes_too_late(run, ctx.event) {
         // As one in its closure, which hides the event.
         effects.hidden |= could_grow(run, ctx.event, closure, ctx.evaluator, ctx.parts);
+        return None;
+    }
+    if closure.until.is_some()
+        && closure.ends_at(ctx.event, &run.captured, ctx.evaluator, ctx.parts, true)
+    {
+        if let Some(and) = run.and_state.as_deref_mut() {
+            and.closure_is_over = true;
+        }
         return None;
     }
     if !fits_closure(ctx, run, closure) {
@@ -1547,7 +1598,7 @@ fn grown(
         if closure.gives.is_some() {
             closure.let_the_last_go(run, ctx.nfa, ctx.event, ctx.evaluator);
             let waited = ctx.nfa.waited_in(run);
-            if waited.is_some_and(|waited| waited.is_over(run, ctx.limits.max_events)) {
+            if waited.is_some_and(|waited| waited.is_over(ctx.nfa, run, ctx.limits.max_events)) {
                 return RunAdvanceResult::Drained;
             }
         }
@@ -1886,9 +1937,13 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
     match state.state_type {
         StateType::And => {
             options_waiting(state, matched_in(run), event_type, wait);
-            let closure = open_closure(nfa, run);
-            if let Some(closure) = closure.filter(|own| !other_type_named(own, event_type)) {
-                wait(Waiting::Step(closure.id));
+            if let Some(closure) = open_closure(nfa, run) {
+                if !other_type_named(closure, event_type) {
+                    wait(Waiting::Step(closure.id));
+                }
+                if closure.ends_at_type(event_type) {
+                    wait(Waiting::Until(closure.id));
+                }
             }
         }
         StateType::Negation => {
@@ -1906,7 +1961,7 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
             if closure && !other_type_named(state, event_type) {
                 wait(Waiting::Step(run.current_state));
             }
-            if (state.until.as_ref()).is_some_and(|until| until.event_type == event_type) {
+            if state.ends_at_type(event_type) {
                 wait(Waiting::Until(run.current_state));
             }
             // A closure that ends the pattern reads nothing else.
@@ -2056,7 +2111,9 @@ pub(crate) fn passes_over(nfa: &Nfa, run: &Run, event: &SharedEvent) -> bool {
         StateType::And => {
             !lacks_an_operand_for(state, run, event)
                 && (state.closure.is_none()
-                    || open_closure(nfa, run).is_none_or(|closure| other_type(closure, event)))
+                    || open_closure(nfa, run).is_none_or(|closure| {
+                        other_type(closure, event) && !closure.ends_at_type(&event.event_type)
+                    }))
         }
         _ => false,
     }
@@ -2523,10 +2580,12 @@ fn enter_for_each(
         if !waited.some_are_gone(run) {
             return enter_whole(ctx, run, next_id, effects);
         }
-        // Put back when the closure goes on: it takes more events after its last.
+        // Put back when the closure goes on: it takes more events after its last, or what ends
+        // it beside an `and` is compared with that one.
         let last = waited.name_the_last(run)?;
         let entered = enter_whole(ctx, run, next_id, effects);
-        if entered.is_none() {
+        let goes_on = |run| open_closure(nfa, run).is_some_and(State::end_reads_it);
+        if entered.is_none() || goes_on(&*run) {
             waited.name(run, last);
         }
         return entered;
@@ -2726,7 +2785,7 @@ pub(crate) fn offer_to_and(
     // Entering the `and`: its branches come after the run's latest event.
     let mut and_state = run.and_state.take().unwrap_or_else(|| {
         let mut entered = AndState::after(run.latest_event_time);
-        entered.closure_is_over = closure.is_none();
+        entered.closure_is_over = closure.is_none() && operands.beside.is_some();
         Box::new(entered)
     });
 

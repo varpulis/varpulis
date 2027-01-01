@@ -492,6 +492,16 @@ impl State {
         self.unbroken || self.until.is_some()
     }
 
+    /// Whether the event that ends this closure ([`Self::until`]) is of type `ty`.
+    pub(crate) fn ends_at_type(&self, ty: &str) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.event_type == ty)
+    }
+
+    /// Whether the condition of the event that ends this closure reads the last that it took.
+    pub(crate) fn end_reads_it(&self) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.reads_the_closure)
+    }
+
     /// Whether `event` ends this closure ([`Until`]) in a run that captured `captured`, the
     /// parts of the condition that read the event alone being those that the engine read once
     /// for the event ([`EventParts`]). `checked`: it read them before the runs. Out of line: a

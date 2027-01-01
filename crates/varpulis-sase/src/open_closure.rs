@@ -142,19 +142,34 @@ pub(crate) fn had_taken(closure: &State, run: &Run) -> Option<HadTaken> {
 }
 
 impl Run {
+    /// How many events the closure right before its `and` has taken: none where the run took
+    /// the last before the `and` in another step.
+    fn taken_right_before(&self) -> u32 {
+        let and = self.and_state.as_deref();
+        let before = and.and_then(|and| self.stack.iter().rev().nth(and.how_many_matched()));
+        let alias = before.and_then(|entry| entry.alias.as_deref());
+        let taken = self.kleene_capture.as_deref().zip(alias);
+        taken.map_or(0, |(taken, alias)| taken.len_of(alias) + taken.past(alias))
+    }
+
     /// What the closure right before its `and` had taken as each event that waits there was
     /// read, for the first of them, those that others of the closure came after: it had taken
     /// all that it has as the rest were.
     #[doc(hidden)]
     pub fn had_taken(&self) -> impl Iterator<Item = &HadTaken> {
-        let and = self.and_state.as_deref();
-        let before = and.and_then(|and| self.stack.iter().rev().nth(and.how_many_matched()));
-        let alias = before.and_then(|entry| entry.alias.as_deref());
-        let taken = self.kleene_capture.as_deref().zip(alias);
-        let all = taken.map_or(0, |(taken, alias)| taken.len_of(alias) + taken.past(alias));
-        let waiting = and.into_iter().flat_map(|and| &and.waiting);
+        let all = self.taken_right_before();
+        let waiting = self.and_state.iter().flat_map(|and| &and.waiting);
         let had = waiting.map_while(|waiting| waiting.had_taken.as_ref());
         had.take_while(move |had| had.count < all)
+    }
+
+    /// Whether the closure right before its `and` is over while the `and` only holds events
+    /// ([`AndState::closure_is_over`]).
+    #[doc(hidden)]
+    pub fn closure_is_over(&self) -> bool {
+        let and = self.and_state.as_deref();
+        and.is_some_and(|and| and.closure_is_over && and.only_holds())
+            && self.taken_right_before() > 0
     }
 }
 
