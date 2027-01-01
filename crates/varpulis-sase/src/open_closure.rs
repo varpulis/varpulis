@@ -240,17 +240,14 @@ pub(crate) struct Later {
     named: Option<SharedEvent>,
     /// The time of the latest event that the run had taken.
     latest: Option<DateTime<Utc>>,
-    /// Whether the run was at the `and` after the closure.
-    at_the_and: bool,
-    /// The time of the latest before that `and` ([`AndState::after`]).
-    before_the_and: Option<DateTime<Utc>>,
     /// Whether others can have come after the event too ([`Leaves::unsure`]).
     pub(crate) unsure: bool,
 }
 
 impl Later {
     /// `run` takes them back in `closure`: it is as it was before they left. So is a copy made
-    /// of it since.
+    /// of it since. Its `and` still takes what comes before them, which ends the closure there
+    /// ([`end_closure_at`]).
     pub(crate) fn give_back(&self, closure: &State, run: &mut Run) {
         let alias = closure.alias.as_deref();
         if let Some(taken) = run.kleene_capture.as_deref_mut() {
@@ -266,9 +263,6 @@ impl Later {
             *named = Arc::clone(was);
         }
         run.latest_event_time = self.latest;
-        if let Some(and) = run.and_state.as_deref_mut().filter(|_| self.at_the_and) {
-            and.after = self.before_the_and;
-        }
     }
 }
 
@@ -324,21 +318,16 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
     let events = run.stack.split_off(run.stack.len() - leaves.listed);
     let latest = run.latest_event_time;
     run.read_its_latest_time();
-    let and = run.and_state.as_deref_mut();
-    let at_the_and = and.is_some();
-    let before_the_and = and.and_then(|and| {
+    if let Some(and) = run.and_state.as_deref_mut() {
         // The `and` takes what comes after the last that stays, and hides no more than that.
-        let earlier = and.after.min(run.latest_event_time);
-        std::mem::replace(&mut and.after, earlier)
-    });
+        and.after = and.after.min(run.latest_event_time);
+    }
     Some(Later {
         events,
         gone,
         past: past - leaves.still_past,
         named,
         latest,
-        at_the_and,
-        before_the_and,
         unsure: leaves.unsure,
     })
 }

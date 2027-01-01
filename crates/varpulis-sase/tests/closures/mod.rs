@@ -602,6 +602,13 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> (C and D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@5", &["d1: a1b1c1d1"]),
             case("A -> all B -> (D and C=d)", "longest", "A1@1 B1@2 B2@6 C1:1@4 B3@7 D1:1@5", &["d1: a1b1d1c1"]),
             case("A -> all B -> (D>1 and C=d)", "longest", "A1@1 B1@2 B2@6 C1:2@4 B3@7 D1:1@5 D2:2@8", &["d2: a1b1d2c1"]),
+            // Until then the closure goes on beside it, with the others, in a copy of the run too.
+            case("A -> all B -> (C and D=c)", "longest", "A1@1 B1@2 B2@6 D1:2@4 C1:1@8 D2:1@9", &["d2: a1b1b2c1d2"]),
+            case("A -> all B -> ((C and D=c) or E)", "longest", "A1@1 B1@2 B2@6 D1:2@4 C1:1@8 D2:1@9", &["d2: a1b1b2c1d2"]),
+            case("A -> all B -> (C and D=c)", "longest", "A1@1 B1@2 B2@8 D1:2@9 C1:1@5 D2:1@6", &["d2: a1b1c1d2"]),
+            case("A -> all B -> (C and D=c)", "longest", "A1@1 B1@2 B2@8 D1:2@9 D2:1@6 C1:1@5", &["c1: a1b1c1d2"]),
+            // The event that it holds comes after the closure's first, and so do the operands.
+            case("A -> all B -> (C and D=c)", "longest", "A1@1 B1@4 B2@8 D1:1@6 C1:1@3 C2:1@9", &["c2: a1b1c2d1"]),
             // The absence between the two holds up to it.
             case("A -> all B -> NOT X -> C", "longest", "A1@1 B1@2 B2@6 C1@4 X1@5", &["c1: a1b1c1"]),
             case("A -> all B -> NOT X -> C", "longest", "A1@1 B1@2 B2@6 X1@3 C1@4", &[]),
@@ -610,8 +617,13 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> C", "longest within=10 late=30", "A1@1 B1@2 B2@6 A2@20 C1@4", &["c1: a1b1c1"]),
             // A step that is to take the next event hides it.
             case("A -> all B -> strict C", "longest", "A1@1 B1@2 B2@6 C1@4 C2@9", &["c2: a1b1b2c2"]),
-            // So does a closure that is over.
+            // So does a closure that is over, and so does a trend.
             case("A -> all strict B -> C", "longest", "A1@1 B1@2 B2@6 X1@7 C1@4 C2@9", &["c2: a1b1b2c2"]),
+            case("A -> all B>b -> C", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:3@7 C2@9", &["c2: a1b1b2b3c2"]),
+            // It can be of the closure's own type, and so can what the gap before it forbids.
+            case("A -> all B -> B>5:c", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@7", &["b3: a1b1b3"]),
+            case("A -> all B -> (C or B>5:d)", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:9@7", &["c1: a1b1c1"]),
+            case("A -> all B -> NOT B>5 -> C", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 C2@9", &["c1: a1b1c1"]),
         ],
     ),
     (
