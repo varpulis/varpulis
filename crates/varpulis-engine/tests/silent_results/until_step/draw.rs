@@ -165,7 +165,12 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
     };
     let first = rng.chance(18);
     let mut before = if first { "" } else { *rng.pick(&BEFORE) };
-    let (mut after, mut waits) = *rng.pick(&AFTER);
+    // Beside an `and` the end has the most to decide.
+    let beside = rng.chance(25);
+    let follows = AFTER
+        .iter()
+        .filter(|(_, waits)| !beside || !waits.is_empty());
+    let (mut after, mut waits) = **rng.pick(&follows.collect::<Vec<_>>());
     if stnm && after.contains("each ") {
         (after, waits) = ("D? as d", "");
     }
@@ -300,11 +305,16 @@ fn events(rng: &mut Rng, case: &mut Case, waits: &str, one_opens: bool) {
     read.extend(case.not.iter().map(|_| "N".to_string()));
     read.sort();
     read.dedup();
-    let count = match case.emission {
-        Emission::Subsets => rng.range(7, 12),
-        _ => rng.range(9, 20),
-    } as usize;
-    let mut walk: Vec<String> = Vec::new();
+    // Runs so many that the engine files them by what they wait for.
+    let many =
+        !one_opens && case.first().is_none() && case.emission != Emission::Subsets && rng.chance(8);
+    let ahead = if many { 70 } else { 0 };
+    let count = ahead
+        + match case.emission {
+            Emission::Subsets => rng.range(7, 12),
+            _ => rng.range(9, 20),
+        } as usize;
+    let mut walk: Vec<String> = vec!["A".to_string(); ahead];
     while walk.len() < count {
         for (i, piece) in case.pieces.iter().enumerate() {
             let mut of: Vec<String> = Vec::new();
@@ -357,12 +367,21 @@ fn events(rng: &mut Rng, case: &mut Case, waits: &str, one_opens: bool) {
     walk.truncate(count);
     let mut ts = T0;
     let mut events = Vec::new();
-    for ty in walk {
-        ts += *rng.pick(&[0, 1000, 1000, 2000, 3000]);
-        let key = (*rng.pick(&["u", "u", "u", "v"])).to_string();
+    for (i, ty) in walk.into_iter().enumerate() {
+        let is_ahead = i < ahead;
+        if !is_ahead {
+            ts += *rng.pick(&[0, 1000, 1000, 2000, 3000]);
+        }
+        let keys = if is_ahead {
+            &["u"][..]
+        } else {
+            &["u", "u", "u", "v"]
+        };
+        let key = (*rng.pick(keys)).to_string();
+        let most = if is_ahead { 7 } else { 1 };
         let fields = BTreeMap::from([
             ("x".to_string(), Val::Int(rng.range(0, 2))),
-            ("w".to_string(), Val::Int(rng.range(0, 1))),
+            ("w".to_string(), Val::Int(rng.range(0, most))),
             ("k".to_string(), Val::Str(key)),
             ("o".to_string(), Val::Int(i64::from(rng.chance(85)))),
         ]);
