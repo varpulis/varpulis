@@ -143,9 +143,11 @@ also tries a rule from a script, in any language.
   (`closure_events_unasked`), runs of a sequence that came behind others and went
   on, or ended, without all that was to come to them, for want of room
   (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
-  several times the first where the types are read one after another; and at the
+  several times the first where the types are read one after another; at the
   maximum of open runs, one that waits past its deadline gives its match before what
-  could still forbid it, or go into its closure), Windows events that streams read by
+  could still forbid it, or go into its closure; and past the twenty events that it
+  lists, a closure that a late event ends can keep some that came after that one),
+  Windows events that streams read by
   two names and that took one (`events_by_one_name`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
@@ -275,7 +277,7 @@ Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, which goes on with the first B;
 `A -> each B` goes on with every B, and `A -> strict B` takes a B that is the
 very next event, or the match is over; `A -> all strict B` takes Bs that follow
-each other. An absence is `A -> NOT B`, with
+each other; `A -> all B until C` takes no B once a C has come. An absence is `A -> NOT B`, with
 `within 5s` on the line below, in a `pattern` declaration, where `A and B`
 (both, in either order) and `A or B` (either) combine steps too.
 

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use tracing::warn;
-use varpulis_core::ast::{Expr, FollowedByClause, StreamSource};
+use varpulis_core::ast::{Expr, FollowedByClause, StreamSource, UntilClause};
 use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
@@ -340,6 +340,12 @@ impl Names<'_> {
         }
     }
 
+    /// The event that ends a closure, `until`, which has no alias. Its condition reads the
+    /// closure's last event by the closure's alias.
+    fn end(&self, until: &UntilClause) -> SasePattern {
+        self.event(&until.event_type, until.filter.as_ref(), None, None)
+    }
+
     /// The event of a step that names `name`, with its own `where`, its trend
     /// if it is one, and its alias.
     fn event(
@@ -413,10 +419,12 @@ pub(crate) fn compile_sequence(
             name,
             alias,
             all_strict,
+            until,
         } => {
             // match_all -> Kleene+
             let event = names.event(name, None, None, alias.as_deref());
-            vec![closure_of(event, false, *all_strict)]
+            let end = until.as_deref().map(|until| names.end(until));
+            vec![closure_of(event, (false, *all_strict), end)]
         }
         _ => return None,
     };
@@ -431,7 +439,8 @@ pub(crate) fn compile_sequence(
         );
         // Handle match_all (or monotonic which implies match_all)
         steps.push(if clause.match_all || clause.monotonic.is_some() {
-            closure_of(event, clause.strict, clause.all_strict)
+            let end = clause.until.as_deref().map(|until| names.end(until));
+            closure_of(event, (clause.strict, clause.all_strict), end)
         } else if clause.each {
             SasePattern::Each(Box::new(event))
         } else if clause.strict {
@@ -461,24 +470,34 @@ pub(crate) fn compile_sequence(
 }
 
 /// The closure that takes `event`: `all B`. `strict` before it is said of its first event
-/// (`strict all B`), and after its `all` of those past that one (`all strict B`).
-fn closure_of(event: SasePattern, strict: bool, all_strict: bool) -> SasePattern {
+/// (`strict all B`), and after its `all` of those past that one (`all strict B`). `end`: the
+/// event that ends it (`all B until C`).
+fn closure_of(
+    event: SasePattern,
+    (strict, all_strict): (bool, bool),
+    end: Option<SasePattern>,
+) -> SasePattern {
     let taken = if all_strict {
         SasePattern::Strict(Box::new(event))
     } else {
         event
     };
     let closure = SasePattern::KleenePlus(Box::new(taken));
-    if strict {
+    let closure = if strict {
         SasePattern::Strict(Box::new(closure))
     } else {
         closure
+    };
+    match end {
+        Some(end) => SasePattern::Until(Box::new(closure), Box::new(end)),
+        None => closure,
     }
 }
 
 /// `pattern` with `condition` added to its first step's, for an `all` first
 /// step whose `.where()` the syntax tree has no place for
-/// (`all A as a .where(x > 5) -> B`).
+/// (`all A as a .where(x > 5) -> B`). After an `until`, the checker refuses
+/// that `.where()`.
 pub(crate) fn with_first_step_condition(pattern: SasePattern, condition: Predicate) -> SasePattern {
     match pattern {
         SasePattern::Within(inner, bound) => SasePattern::Within(
@@ -898,7 +917,10 @@ fn compile_sase_pattern_item(
     }
 
     match &item.kleene {
-        Some(varpulis_core::ast::KleeneOp::Plus) => closure_of(base, item.strict, item.all_strict),
+        Some(varpulis_core::ast::KleeneOp::Plus) => {
+            let end = item.until.as_deref().map(|until| names.end(until));
+            closure_of(base, (item.strict, item.all_strict), end)
+        }
         Some(varpulis_core::ast::KleeneOp::Star) => SasePattern::KleeneStar(Box::new(base)),
         Some(varpulis_core::ast::KleeneOp::Optional) => {
             // Optional is equivalent to Or(base, empty match) — use KleeneStar for now
@@ -914,15 +936,15 @@ fn compile_sase_pattern_item(
 pub fn extract_event_types_from_pattern_expr(
     expr: &varpulis_core::ast::SasePatternExpr,
 ) -> Vec<String> {
-    let mut types = Vec::new();
+    let mut types: Vec<String> = Vec::new();
     for item in expr.items() {
         // Strip the "!" prefix that NOT items use
-        let name = item
-            .event_type
-            .strip_prefix('!')
-            .unwrap_or(&item.event_type);
-        if !types.iter().any(|t: &String| t == name) {
-            types.push(name.to_string());
+        let name = item.event_type.trim_start_matches('!');
+        let end = item.until.as_deref().map(|end| end.event_type.as_str());
+        for name in [Some(name), end].into_iter().flatten() {
+            if !types.iter().any(|t| t == name) {
+                types.push(name.to_string());
+            }
         }
     }
     types

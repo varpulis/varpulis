@@ -148,12 +148,12 @@ pub(super) struct Worded<'a> {
     /// The type of its event.
     pub(super) name: &'a str,
     /// Whether it is the absence of one, `NOT name`.
-    absent: bool,
+    pub(super) absent: bool,
     /// Whether it is a closure: `all name`, or a trend operator with `all` or without it.
-    all: bool,
+    pub(super) all: bool,
     /// Whether it has a trend operator, `name.increasing(…)`.
     monotonic: bool,
-    each: bool,
+    pub(super) each: bool,
     strict: bool,
     /// `strict` after `all`.
     all_strict: bool,
@@ -361,7 +361,7 @@ fn another(name: &str) -> &'static str {
 
 /// Where a trend stands in its pattern.
 #[derive(Clone, Copy)]
-enum Trend {
+pub(super) enum Trend {
     /// The pattern ends on it.
     Last,
     /// Something follows it.
@@ -369,7 +369,7 @@ enum Trend {
 }
 
 /// Where `closure` stands in `pattern`, if it is a trend.
-fn trend(pattern: &Compiled<'_>, closure: Closure<'_>) -> Option<Trend> {
+pub(super) fn trend(pattern: &Compiled<'_>, closure: Closure<'_>) -> Option<Trend> {
     pattern.is_trend(closure).then(|| {
         if pattern.ends_on(closure) {
             Trend::Last

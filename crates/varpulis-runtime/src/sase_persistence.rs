@@ -151,6 +151,9 @@ impl RunCheckpointExt for Run {
             past: had.past.as_ref().map(&mut held),
         });
         let and_had_taken: Vec<_> = had_taken.collect();
+        let and_closure_is_over = self.closure_is_over();
+        let and_had_taken =
+            (and_closure_is_over || !and_had_taken.is_empty()).then_some(and_had_taken);
 
         persistence::RunCheckpoint {
             current_state: self.current_state,
@@ -200,8 +203,9 @@ impl RunCheckpointExt for Run {
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
-            in_a_trend: persistence::TrendCheckpoint::of(self, !and_had_taken.is_empty()),
+            in_a_trend: persistence::TrendCheckpoint::of(self, and_had_taken.is_some()),
             and_had_taken,
+            and_closure_is_over,
         }
     }
 
@@ -344,6 +348,7 @@ fn restore_and_state(
     }
     let mut and_state = AndState::from_completed(rc.and_completed.clone().unwrap_or_default());
     let waits_for = |at: usize| rc.and_waits_for.get(at).cloned().unwrap_or_default();
+    let had_taken = rc.and_had_taken.as_deref().unwrap_or_default();
     let waiting = rc.and_waiting.iter().enumerate();
     and_state.waiting = waiting
         .map(|(at, held)| WaitingEvent {
@@ -352,7 +357,7 @@ fn restore_and_state(
             // `SaseEngine::restore_read_ahead` says it, once every run is back.
             place: 0,
             // Or `SaseEngine::resume_after_restore`, where the run does not.
-            had_taken: rc.and_had_taken.get(at).map(|had| HadTaken {
+            had_taken: had_taken.get(at).map(|had| HadTaken {
                 count: had.count,
                 past: had.past.as_ref().map(|event| event.of(events)),
             }),
@@ -363,6 +368,7 @@ fn restore_and_state(
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
     and_state.before_forbidden = rc.and_before_forbidden;
+    and_state.closure_is_over = rc.and_closure_is_over;
     Some(Box::new(and_state))
 }
 

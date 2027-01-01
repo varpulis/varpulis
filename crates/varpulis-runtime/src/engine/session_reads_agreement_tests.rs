@@ -49,9 +49,9 @@ const MODES: [&str; 4] = ["", "\n    .each()", "\n    .longest()", "\n    .subse
 /// a field of the event, alone or as an argument, and `b.x` written as one
 /// name on the left of a comparison, which names a field; the engine counts
 /// that name in a condition that calls a function, which it keeps whole.
-/// Then the trend operators, with and without an alias, and closures with
-/// no alias.
-const CLOSURES: [&str; 26] = [
+/// Then the trend operators, with and without an alias, closures with
+/// no alias, and closures that an event ends.
+const CLOSURES: [&str; 28] = [
     "all Visits where x > b.x as b",
     "all Visits where b.x < x as b",
     "all Visits where x > b?.x as b",
@@ -78,6 +78,8 @@ const CLOSURES: [&str; 26] = [
     "all Visits where b > 3",
     "all Visits where x > 3",
     "all Visits",
+    "all Visits as b until Visits where x > 5",
+    "all Visits where x > 1 as b until Visits where x > b.x",
 ];
 
 /// Steps that are not closures: a negated step, which time completes, and

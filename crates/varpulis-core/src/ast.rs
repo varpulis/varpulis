@@ -54,8 +54,8 @@ impl Program {
                     partition_by,
                     ..
                 } => {
-                    let filters = expr.items().into_iter().filter_map(|i| i.filter.as_ref());
-                    for e in filters.chain(within).chain(partition_by) {
+                    let held = expr.items().into_iter().flat_map(|i| i.expressions());
+                    for e in held.chain(within).chain(partition_by) {
                         each(e, *span);
                     }
                 }
@@ -91,9 +91,9 @@ impl Program {
                     partition_by,
                     ..
                 } => {
-                    let filters = expr.items_mut().into_iter();
-                    let filters = filters.filter_map(|i| i.filter.as_mut());
-                    let all = filters.chain(within.as_mut()).chain(partition_by);
+                    let items = expr.items_mut().into_iter();
+                    let held = items.flat_map(|i| i.expressions_mut());
+                    let all = held.chain(within.as_mut()).chain(partition_by);
                     all.for_each(&mut each);
                 }
                 _ => node.each_expr_mut(&mut each),
@@ -455,9 +455,9 @@ impl SasePatternExpr {
 }
 
 impl StreamSource {
-    /// The expressions the source holds: a filter, the steps' filters and
-    /// bounds, a timer's period and delay, the branches' filters and the
-    /// joins' conditions.
+    /// The expressions the source holds: a filter, that of the event that ends
+    /// a closure, the steps' filters and bounds, a timer's period and delay, the
+    /// branches' filters and the joins' conditions.
     pub fn expressions(&self) -> Vec<&Expr> {
         match self {
             Self::IdentWithFilterAndAlias { filter, .. } => vec![filter],
@@ -476,10 +476,11 @@ impl StreamSource {
             }
             Self::Merge(decls) => decls.iter().filter_map(|d| d.filter.as_ref()).collect(),
             Self::Join(clauses) => clauses.iter().filter_map(|c| c.on.as_ref()).collect(),
-            Self::Ident(_)
-            | Self::IdentWithAlias { .. }
-            | Self::AllWithAlias { .. }
-            | Self::FromConnector { .. } => Vec::new(),
+            Self::AllWithAlias { until, .. } => {
+                let end = until.as_deref().and_then(|end| end.filter.as_ref());
+                end.into_iter().collect()
+            }
+            Self::Ident(_) | Self::IdentWithAlias { .. } | Self::FromConnector { .. } => Vec::new(),
         }
     }
 
@@ -505,10 +506,11 @@ impl StreamSource {
                 filters.collect()
             }
             Self::Join(clauses) => clauses.iter_mut().filter_map(|c| c.on.as_mut()).collect(),
-            Self::Ident(_)
-            | Self::IdentWithAlias { .. }
-            | Self::AllWithAlias { .. }
-            | Self::FromConnector { .. } => Vec::new(),
+            Self::AllWithAlias { until, .. } => {
+                let end = until.as_deref_mut().and_then(|end| end.filter.as_mut());
+                end.into_iter().collect()
+            }
+            Self::Ident(_) | Self::IdentWithAlias { .. } | Self::FromConnector { .. } => Vec::new(),
         }
     }
 }
@@ -562,7 +564,7 @@ impl StreamOp {
             Self::Emit { fields, .. } => named(fields),
             Self::Print(exprs) => exprs.iter().collect(),
             Self::Pattern(def) => vec![&def.matcher],
-            Self::FollowedBy(clause) | Self::Not(clause) => clause.filter.iter().collect(),
+            Self::FollowedBy(clause) | Self::Not(clause) => clause.expressions().collect(),
             Self::Fork(paths) => paths
                 .iter()
                 .flat_map(|path| path.ops.iter().flat_map(Self::expressions))
@@ -647,7 +649,7 @@ impl StreamOp {
             Self::Emit { fields, .. } => named(fields),
             Self::Print(exprs) => exprs.iter_mut().collect(),
             Self::Pattern(def) => vec![&mut def.matcher],
-            Self::FollowedBy(clause) | Self::Not(clause) => clause.filter.iter_mut().collect(),
+            Self::FollowedBy(clause) | Self::Not(clause) => clause.expressions_mut().collect(),
             Self::Fork(paths) => paths
                 .iter_mut()
                 .flat_map(|path| path.ops.iter_mut().flat_map(Self::expressions_mut))
@@ -714,6 +716,41 @@ pub struct SasePatternItem {
     /// past its first comes right after the one before it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all_strict: bool,
+    /// `until` after a closure, `all B until C`: the event that ends it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Box<UntilClause>>,
+}
+
+impl SasePatternItem {
+    /// The expressions that the item holds: its condition, then that of the event that
+    /// ends its closure.
+    #[doc(hidden)]
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let end = self.until.as_deref().and_then(|end| end.filter.as_ref());
+        self.filter.iter().chain(end)
+    }
+
+    /// [`SasePatternItem::expressions`], to change them.
+    #[doc(hidden)]
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let end = self
+            .until
+            .as_deref_mut()
+            .and_then(|end| end.filter.as_mut());
+        self.filter.iter_mut().chain(end)
+    }
+}
+
+/// The event that ends a closure, `until C` after it: `all B until C where ...`.
+///
+/// From the first such event past the step before it, the closure takes no other. That event is
+/// not in the match, and has no alias.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UntilClause {
+    /// Event type, or stream, to end at
+    pub event_type: String,
+    /// Optional filter condition
+    pub filter: Option<Expr>,
 }
 
 /// Kleene operators for SASE+ patterns
@@ -801,6 +838,9 @@ pub enum StreamSource {
         /// past its first comes right after the one before it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all_strict: bool,
+        /// `until` after it, `all EventType until C`: the event that ends the closure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Box<UntilClause>>,
     },
     /// From connector: `EventType.from(Connector, topic: "...", qos: 1)`
     FromConnector {
@@ -1111,6 +1151,29 @@ pub struct FollowedByClause {
     /// past its first comes right after the one before it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all_strict: bool,
+    /// `until` after a closure (`A -> all B until C`): the event that ends it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Box<UntilClause>>,
+}
+
+impl FollowedByClause {
+    /// The expressions that the step holds: its condition, then that of the event that
+    /// ends its closure.
+    #[doc(hidden)]
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let end = self.until.as_deref().and_then(|end| end.filter.as_ref());
+        self.filter.iter().chain(end)
+    }
+
+    /// [`FollowedByClause::expressions`], to change them.
+    #[doc(hidden)]
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let end = self
+            .until
+            .as_deref_mut()
+            .and_then(|end| end.filter.as_mut());
+        self.filter.iter_mut().chain(end)
+    }
 }
 
 /// Select item in projection

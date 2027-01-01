@@ -268,12 +268,12 @@ impl<'n> Paths<'n> {
 
     /// A run arrives at `state`: it is there, or at the negated step right
     /// after it, which it enters at once, or past the closure it is at, which
-    /// an event ended ([`State::unbroken`]) or some of whose events wait there
+    /// an event ended ([`State::can_close`]) or some of whose events wait there
     /// ([`super::each`]): whatever the pattern asks of them, and in every mode,
     /// for it may have asked another thing when the run was taken.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
-        let closed = Some(&self.nfa.states[state]).filter(|closure| closure.unbroken);
+        let closed = Some(&self.nfa.states[state]).filter(|closure| closure.can_close());
         if let Some(past) = closed.and_then(|closure| self.nfa.after_closure(closure)) {
             put(Place::At(past), after);
         }
@@ -460,6 +460,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             each: _,
             strict: _,
             unbroken,
+            until,
             // A condition, and what the conditions make of it.
             asks: _,
             gives: _,
@@ -511,6 +512,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             continue_state,
             ends_pattern: _,
             asks_each: _,
+            ends_the_closure: _,
         }) = negation_info
         {
             let _ = write!(
@@ -518,6 +520,10 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
                 " no {} then {continue_state}",
                 name(Some(forbidden_type))
             );
+        }
+        // No event of this type has ended it for a run that is in it.
+        if let Some(until) = until {
+            let _ = write!(text, " until {}", name(Some(&until.event_type)));
         }
         text.push('\n');
     }

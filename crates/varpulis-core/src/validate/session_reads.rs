@@ -43,7 +43,7 @@ use super::step_words::{Word, Worded};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, JoinType, Program, SasePatternExpr,
-    SasePatternItem, Stmt, StreamOp, StreamSource, UnaryOp, WindowArgs,
+    SasePatternItem, Stmt, StreamOp, StreamSource, UnaryOp, UntilClause, WindowArgs,
 };
 use crate::event::every_event_has;
 use crate::span::Span;
@@ -434,7 +434,9 @@ fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
 /// Whether time completes some of a stream's matches, as the pattern engine
 /// decides on the pattern it compiles of the stream (`completes_on_time`):
 /// a negated step, or a closure that ends the pattern under `.longest()` or
-/// `.subsets()` ([`Compiled::emits_at_end`]).
+/// `.subsets()` ([`Compiled::emits_at_end`]). Before a closure that ends at an event,
+/// `A -> all B until C`, the engine waits for either of the two, in a step that is negated:
+/// it has none where the pattern starts with the closure.
 fn time_completes(
     patterns: &BTreeMap<&str, &SasePatternExpr>,
     source: &StreamSource,
@@ -445,13 +447,13 @@ fn time_completes(
     };
     // No step written in a stream is negated: a `.not()` cancels a run, and
     // time completes none.
-    let negated = match &pattern {
-        Compiled::Written { .. } => false,
-        Compiled::Named { expr, .. } => expr
-            .items()
-            .iter()
-            .any(|item| item.event_type.starts_with('!')),
-    };
+    let negated =
+        match &pattern {
+            Compiled::Written { clauses, .. } => clauses.iter().any(|step| step.until.is_some()),
+            Compiled::Named { expr, .. } => expr.items().iter().enumerate().any(|(i, item)| {
+                item.event_type.starts_with('!') || (i > 0 && item.until.is_some())
+            }),
+        };
     negated || (pattern.ends_on_closure(&|_| true).is_some() && pattern.emits_at_end(ops))
 }
 
@@ -485,6 +487,8 @@ pub(super) struct Closure<'a> {
     pub(super) monotonic: bool,
     /// Whether `strict` comes after its `all`: it ends at the first event that it refuses.
     pub(super) all_strict: bool,
+    /// The event that ends it, `until C`.
+    pub(super) until: Option<&'a UntilClause>,
 }
 
 impl Closure<'_> {
@@ -508,6 +512,7 @@ impl<'a> From<&'a FollowedByClause> for Closure<'a> {
             filter: clause.filter.as_ref(),
             monotonic: clause.monotonic.is_some(),
             all_strict: clause.all_strict,
+            until: clause.until.as_deref(),
         }
     }
 }
@@ -520,6 +525,7 @@ impl<'a> From<&'a SasePatternItem> for Closure<'a> {
             filter: item.filter.as_ref(),
             monotonic: item.monotonic.is_some(),
             all_strict: item.all_strict,
+            until: item.until.as_deref(),
         }
     }
 }
@@ -576,6 +582,7 @@ impl<'a> Compiled<'a> {
                         name,
                         alias,
                         all_strict,
+                        until,
                     },
                 ..
             } => Some(Closure {
@@ -584,6 +591,7 @@ impl<'a> Compiled<'a> {
                 filter: None,
                 monotonic: false,
                 all_strict: *all_strict,
+                until: until.as_deref(),
             }),
             Self::Written { .. } => None,
             Self::Named { expr, .. } => starts_on_closure(expr),
@@ -645,7 +653,7 @@ impl<'a> Compiled<'a> {
     /// is a closure for `all`, and never a trend: no condition of the
     /// source's own reads its alias, and a `.where()` before the first `->`
     /// that does is refused (E022).
-    fn closures(&self) -> Vec<Closure<'a>> {
+    pub(super) fn closures(&self) -> Vec<Closure<'a>> {
         match self {
             Self::Written { clauses, .. } => clauses
                 .iter()

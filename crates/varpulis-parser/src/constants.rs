@@ -310,8 +310,8 @@ impl Constants {
             Stmt::PatternDecl { expr, within, .. } => {
                 let bound = self.bound(of_the_steps(expr));
                 let steps = expr.items_mut().into_iter();
-                let filters = steps.filter_map(|step| step.filter.as_mut());
-                for e in filters.chain(within) {
+                let held = steps.flat_map(|step| step.expressions_mut());
+                for e in held.chain(within) {
                     self.put(e, &bound);
                 }
             }

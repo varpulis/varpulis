@@ -59,6 +59,10 @@ impl EventTypeIndex {
                     }
                 }
                 _ => {
+                    if let Some(until) = &state.until {
+                        let ended = index.state_index.entry(until.event_type.clone());
+                        ended.or_default().push(state.id);
+                    }
                     if let Some(ref event_type) = state.event_type {
                         index
                             .state_index

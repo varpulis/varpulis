@@ -43,6 +43,7 @@ fn shape(p: &SasePattern) -> String {
         SasePattern::KleeneStar(inner) => format!("star({})", shape(inner)),
         SasePattern::Each(inner) => format!("each({})", shape(inner)),
         SasePattern::Strict(inner) => format!("strict({})", shape(inner)),
+        SasePattern::Until(closure, end) => format!("until({}, {})", shape(closure), shape(end)),
         SasePattern::Within(inner, d) => format!("within({}, {}s)", shape(inner), d.as_secs()),
     }
 }

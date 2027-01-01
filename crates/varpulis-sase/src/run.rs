@@ -104,7 +104,9 @@ pub struct Run {
     /// ([`Run::pending_negations`]): its latest event's time when it began
     /// to watch them, the first event of the closure for an absence after a
     /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
-    /// hides is inside them when stamped at or after it.
+    /// hides is inside them when stamped at or after it. Where it watches
+    /// what ends the closure to come alone, after a closure with an end of
+    /// its own, the time of the event that ended that one.
     pub absences_from: Option<DateTime<Utc>>,
     /// At a trend, or waiting for it: the fingerprint of the run's group,
     /// once an event has asked for it. A checkpoint does not keep it.
@@ -421,9 +423,13 @@ impl Run {
         let waited = nfa.waited_in(self).filter(|_| asked);
         let forbids =
             |n: &NegationConstraint, captured: &_| n.violated_in(event, captured, evaluator, parts);
+        // What ends the closure to come is watched from the end of the one before, where that one
+        // has an end of its own: nothing that the run hides comes after it.
+        let watched =
+            |n: &NegationConstraint| !n.ends_the_closure || nfa.closure_with_an_end(self).is_none();
         let of_the_run = |n: &&NegationConstraint| waited.is_none() || !n.asks_each;
         let mut of_the_run = self.pending_negations.iter().filter(of_the_run);
-        if of_the_run.any(|n| forbids(n, &self.captured))
+        if of_the_run.any(|n| forbids(n, &self.captured) && watched(n))
             && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
         {
             return true;
@@ -438,7 +444,25 @@ impl Run {
         });
         self.pending_negations = watched;
         waited.let_go(self, &answers.yes);
-        waited.is_over(self, limits.max_events)
+        waited.is_over(nfa, self, limits.max_events)
+    }
+
+    /// `event` has ended the closure before the one to come, which has an end of its own: what
+    /// ends that one is watched from here on, where the run watches nothing else.
+    pub(crate) fn watch_the_end_from(&mut self, event: &varpulis_core::Event) {
+        let mut watched = self.pending_negations.iter();
+        let in_time = self.event_time_started_at.is_some() && !event.time_unreadable();
+        if in_time && !self.pending_negations.is_empty() && watched.all(|n| n.ends_the_closure) {
+            self.absences_from = Some(event.timestamp);
+        }
+    }
+
+    /// Whether `event` is stamped before the time from which the run watches its absences
+    /// ([`Run::absences_from`]), under event time.
+    pub(crate) fn watches_from_after(&self, event: &varpulis_core::Event) -> bool {
+        self.event_time_started_at.is_some()
+            && !event.time_unreadable()
+            && (self.absences_from).is_some_and(|from| event.timestamp < from)
     }
 
     /// Whether the earliest event the run has taken whose time was read is
@@ -872,6 +896,7 @@ mod tests {
                 next_state: 8,
                 until_next: true,
                 asks_each: false,
+                ends_the_closure: false,
             }],
             and_state: Some(Box::new(AndState::new())),
             kleene_capture: Some(Box::new(KleeneCapture::new())),

@@ -16,10 +16,11 @@ use super::filters::Filters;
 use super::session_reads::{all_of, Closure, Compiled};
 use super::shapes::Shapes;
 use super::step_words::Word;
+use super::until::{self, ends};
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
-    AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SelectionMode, Stmt, StreamOp, StreamSource,
-    WindowArgs,
+    AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
+    StreamOp, StreamSource, WindowArgs,
 };
 use crate::span::Span;
 
@@ -166,20 +167,25 @@ pub(super) fn check_stream<'p>(
         name,
         alias,
         all_strict,
+        until,
     } = source
     {
         if !ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
             let a = alias.as_deref().unwrap_or("a");
             let all = all_of(name, *all_strict);
+            let end = until
+                .as_ref()
+                .map(|end| format!(" until {}", end.event_type));
+            let end = end.unwrap_or_default();
             v.emit_with_hint(
                 Severity::Error,
                 span,
                 NO_SEQUENCE,
-                format!("`{all}` on a stream with no `->` has no meaning"),
+                format!("`{all}{end}` on a stream with no `->` has no meaning"),
                 format!(
-                    "a closure on its own is a named pattern: `pattern P = {all} as {a} \
+                    "a closure on its own is a named pattern: `pattern P = {all} as {a}{end} \
                      within 1m`, then `stream T = P`. In a stream it is a step of a sequence: \
-                     `X as x -> {all} as {a}`. To read each `{name}`, write `{name} as {a}`"
+                     `X as x -> {all} as {a}{end}`. To read each `{name}`, write `{name} as {a}`"
                 ),
             );
         }
@@ -347,7 +353,8 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// `strict` after its `all`, refuses no event when it has no condition and the
 /// pattern reads no type but its own, in its steps, its absences and its
 /// `.not()`s. A step, or a `.not()`, that names a stream which only filters reads
-/// that stream's source, through its conditions ([`Filters`]).
+/// that stream's source, through its conditions ([`Filters`]). One with an `until` ends at
+/// that event.
 ///
 /// An absence that ends a named pattern (`A -> NOT B`) is a match once the
 /// `within` has passed with no `B`: with none, the stream never emits (E045),
@@ -443,11 +450,11 @@ pub(super) fn check_closure_end<'p>(
                     .iter()
                     .map(|clause| Some(resolved(&clause.event_type))),
             );
+            read.extend(ends(source, ops).map(|(end, _)| Some(resolved(&end.event_type))));
         }
         Compiled::Named { expr, .. } => {
-            // The type of an absence is written `!X` there.
-            let types = expr.items().into_iter();
-            read.extend(types.map(|item| Some(resolved(item.event_type.trim_start_matches('!')))));
+            let types = expr.items().into_iter().flat_map(types_of);
+            read.extend(types.map(|name| Some(resolved(name))));
         }
     }
     let selection = ops
@@ -468,7 +475,9 @@ pub(super) fn check_closure_end<'p>(
             && read.iter().all(|t| *t == Some(event_type))
     };
     let Some(closure) = pattern.ends_on_closure(&|closure| {
-        !pattern.is_trend(closure) && (!ends_at_another(closure) || refuses_none(closure))
+        closure.until.is_none()
+            && !pattern.is_trend(closure)
+            && (!ends_at_another(closure) || refuses_none(closure))
     }) else {
         if strict.is_none() {
             no_bound(v, &pattern, ops, op_spans, span);
@@ -639,8 +648,8 @@ fn takes_several(expr: &SasePatternExpr) -> bool {
 
 /// W045 on a `pattern` with no bound in time. A start waits for its next step
 /// as long as the engine runs, and the engine holds so many: past that number,
-/// the program sees no new start. A trend is held once per group, whatever the
-/// events that start it.
+/// the program sees no new start. So does one whose last closure waits for the event
+/// that ends it. A trend is held once per group, whatever the events that start it.
 fn no_bound(
     v: &mut Validator,
     pattern: &Compiled<'_>,
@@ -661,18 +670,23 @@ fn no_bound(
             format!("add `within 5m` to `pattern {name} = ...`"),
         ),
     };
-    if !several || pattern.has_a_trend() || pattern.is_strict_at_each_step() {
+    // One with `strict` after its `all` ends at the first event that it refuses.
+    let last = pattern.ends_on_closure(&|closure| !closure.all_strict);
+    let end = last.and_then(|closure| closure.until);
+    let waits = several && !pattern.is_strict_at_each_step();
+    if !waits && end.is_none() || pattern.has_a_trend() {
         return;
     }
     let last_arrow = ops
         .iter()
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
-    let kept = match pattern.step_after(Word::Each) {
-        Some(step) => {
+    let kept = match (pattern.step_after(Word::Each), end) {
+        (Some(step), _) => {
             let step = step.name;
             format!("a start waits for each `{step}` that comes, and is kept")
         }
-        None => "a start that no later step completes is kept".to_string(),
+        (None, Some(end)) => format!("a start that no `{}` ends is kept", end.event_type),
+        (None, None) => "a start that no later step completes is kept".to_string(),
     };
     v.emit_with_hint(
         Severity::Warning,
@@ -695,7 +709,8 @@ fn no_bound(
 /// own alias or a later one is refused: the step is judged before its own
 /// event is bound to its alias, and before a later step's event is bound.
 /// So is one after a source that is not a step taking a condition
-/// (`merge(...)`, `sequence(...)`).
+/// (`merge(...)`, `sequence(...)`), and one after the `until` of a closure,
+/// which two conditions can precede.
 fn where_before_arrow(
     v: &mut Validator,
     source: &StreamSource,
@@ -704,6 +719,10 @@ fn where_before_arrow(
     condition: &Expr,
     span: Span,
 ) {
+    if let Some((message, hint)) = until::a_where(source, ops, i) {
+        v.emit_with_hint(Severity::Error, span, until::ENDS_NOTHING, message, hint);
+        return;
+    }
     // The steps in order, by event type and alias; the source is step 0.
     let source_step: Option<(&str, Option<&str>)> = match source {
         StreamSource::Ident(name) => Some((name.as_str(), None)),
@@ -1172,13 +1191,13 @@ fn lateness_on_events(
             steps.push(clause.event_type.trim_start_matches('!'));
         }
     }
+    steps.extend(ends(source, ops).map(|(end, _)| end.event_type.as_str()));
     // The steps of a named pattern the stream reads.
     if let StreamSource::Ident(name) = source {
         for s in &program.statements {
             if let Stmt::PatternDecl { name: n, expr, .. } = &s.node {
                 if n == name {
-                    let items = expr.items().into_iter();
-                    steps.extend(items.map(|item| item.event_type.trim_start_matches('!')));
+                    steps.extend(expr.items().into_iter().flat_map(types_of));
                 }
             }
         }
@@ -1586,11 +1605,10 @@ pub(super) fn check_unread_streams(v: &mut Validator, program: &crate::ast::Prog
                         read.push(&clause.event_type);
                     }
                 }
+                read.extend(ends(source, ops).map(|(end, _)| end.event_type.as_str()));
             }
             Stmt::PatternDecl { expr, .. } => {
-                for item in expr.items() {
-                    read.push(item.event_type.trim_start_matches('!'));
-                }
+                read.extend(expr.items().into_iter().flat_map(types_of));
             }
             _ => {}
         }
@@ -1706,6 +1724,13 @@ fn partition_field(key: &Expr) -> String {
         Expr::Member { expr, member } if matches!(expr.as_ref(), Expr::Ident(_)) => member.clone(),
         other => args::render(other),
     }
+}
+
+/// The types that an item of a named pattern reads, or the streams: that of its event, which is
+/// written `!X` for an absence, and that of the event that ends its closure.
+fn types_of(item: &SasePatternItem) -> impl Iterator<Item = &str> {
+    let end = item.until.as_deref().map(|end| end.event_type.as_str());
+    std::iter::once(item.event_type.trim_start_matches('!')).chain(end)
 }
 
 /// The names a stream source reads.

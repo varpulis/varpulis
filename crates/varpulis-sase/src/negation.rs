@@ -35,6 +35,8 @@ pub struct NegationConstraint {
     pub until_next: bool,
     /// [`super::and_op::NegationInfo::asks_each`].
     pub(crate) asks_each: bool,
+    /// [`super::and_op::NegationInfo::ends_the_closure`].
+    pub(crate) ends_the_closure: bool,
 }
 
 impl NegationInfo {

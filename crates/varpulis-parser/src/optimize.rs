@@ -47,7 +47,7 @@ fn fold_stmt(stmt: &mut Stmt) {
         }
         Stmt::PatternDecl { expr, within, .. } => {
             let steps = expr.items_mut().into_iter();
-            steps.filter_map(|step| step.filter.as_mut()).for_each(fold);
+            steps.flat_map(|step| step.expressions_mut()).for_each(fold);
             within.iter_mut().for_each(fold_at_load);
         }
         stmt => stmt.each_expr_mut(&mut fold),

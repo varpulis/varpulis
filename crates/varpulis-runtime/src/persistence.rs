@@ -1253,7 +1253,8 @@ pub enum StoreError {
 /// A checkpoint is written in the first version, from 2 on, that has a place for
 /// all it holds: 3 for an event, in [`EngineCheckpoint::events`], or an
 /// [`EngineCheckpoint::waiting`], and 4 for a run that says what its closure had
-/// taken as an event was read ([`RunCheckpoint::and_had_taken`]).
+/// taken as an event was read ([`RunCheckpoint::and_had_taken`]), or that it is over
+/// ([`RunCheckpoint::and_closure_is_over`]).
 pub const CHECKPOINT_VERSION: u32 = 4;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1473,7 +1474,7 @@ impl EngineCheckpoint {
     pub(crate) fn version_needed(&self) -> u32 {
         let waiting = self.waiting.as_ref();
         let of_version_3 = waiting.is_some_and(WaitingCheckpoint::is_of_version_3);
-        if self.runs().any(|run| !run.and_had_taken.is_empty()) {
+        if self.runs().any(|run| run.and_had_taken.is_some()) {
             4
         } else if self.events.is_empty() && !of_version_3 {
             2
@@ -1875,6 +1876,7 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         late_ns: _,
         in_a_trend: _,
         and_had_taken,
+        and_closure_is_over: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1885,7 +1887,7 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         .chain(kleene_events.iter().flatten())
         .chain(listed_by_closures)
         .chain(and_waiting)
-        .chain(and_had_taken.iter().filter_map(|had| had.past.as_ref()));
+        .chain((and_had_taken.iter().flatten()).filter_map(|had| had.past.as_ref()));
     listed.hold_each(name, held)?;
     partition_key.iter().try_for_each(value_within)
 }
@@ -2196,8 +2198,14 @@ pub struct RunCheckpoint {
     /// it has taken nothing since the last of them, and past one that no event of the closure
     /// followed: it had taken all that it has. Absent from older checkpoints, whose runs
     /// take the closure's next events from there.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub and_had_taken: Vec<HadTakenCheckpoint>,
+    // Written too where the field after it is, as `in_a_trend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub and_had_taken: Option<Vec<HadTakenCheckpoint>>,
+    /// Whether that closure is over while the `and` still only holds events: an event has
+    /// ended it, or the run came to the `and` from past it. Left out when it goes on, and where
+    /// no closure would. Absent from older checkpoints, whose runs take its next events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub and_closure_is_over: bool,
 }
 
 /// What a closure had taken as an event was read, in a [`RunCheckpoint`].

@@ -35,6 +35,8 @@ mod shapes;
 pub mod step_words;
 mod suggest;
 pub mod support;
+#[doc(hidden)]
+pub mod until;
 mod values;
 
 use std::collections::HashMap;
@@ -631,6 +633,7 @@ mod tests {
                         each: false,
                         strict: false,
                         all_strict: false,
+                        until: None,
                     }),
                     StreamOp::Within(Expr::Str("bad".into())),
                 ],

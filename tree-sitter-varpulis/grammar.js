@@ -256,7 +256,15 @@ module.exports = grammar({
             optional('strict'),
             field('name', $.identifier),
             optional(seq('as', field('alias', $.identifier))),
+            optional($.until_clause),
         ),
+
+        // The event that ends a closure.
+        until_clause: $ => prec.right(seq(
+            'until',
+            field('event_type', $.identifier),
+            optional(seq('where', field('filter', $._expression))),
+        )),
 
         aliased_source: $ => seq(
             field('name', $.identifier),
@@ -379,6 +387,7 @@ module.exports = grammar({
             field('event_type', $.identifier),
             optional(seq('where', field('filter', $._expression))),
             optional(seq('as', field('alias', $.identifier))),
+            optional($.until_clause),
         )),
 
         select_item: $ => choice(

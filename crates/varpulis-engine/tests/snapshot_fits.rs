@@ -1208,6 +1208,15 @@ stream S = P
         assert!(refused.contains(RUN), "{path}: {refused}");
     }
 
+    // What one closure took is there once.
+    let mut twice = taken(CLOSURE, 4);
+    let runs = &mut twice["sase_states"]["S"]["active_runs"];
+    let run = runs.as_array_mut().unwrap().last_mut().unwrap();
+    let closures = run["closures"].as_array_mut().unwrap();
+    closures.push(closures[0].clone());
+    let refused = refusal(CLOSURE, &twice);
+    assert!(refused.contains(RUN), "{refused}");
+
     let mut listed_twice = taken(CLOSURE, 4);
     let runs = &mut listed_twice["sase_states"]["S"]["active_runs"];
     let run = runs.as_array_mut().unwrap().last_mut().unwrap();
@@ -1306,6 +1315,46 @@ stream S = P
     its["truncated"] = json!(3);
     *listless.pointer_mut(had).unwrap() = past("B");
     assert!(refusal(closure, &listless).contains(RUN));
+
+    // Whether that closure is over, of a run alone that only holds events at the `and` right after
+    // it. A run that says nothing of it writes nothing.
+    let ends = "pattern P = A as a -> all B as b until X
+            -> (E as c and F as f and D where n == c.n as d) within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let between = "pattern P = A as a -> all B as b -> X as x
+            -> (E as c and F as f and D where n == c.n as d) within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let [a, b, d, x] = [("A", 0, 0), ("B", 1, 1), ("D", 2, 9), ("X", 3, 3)];
+    let of_the_run = |held: &mut Value| held["sase_states"]["S"]["active_runs"][0].take();
+    let held = taken_after(ends, &[a, b, d, x]);
+    let run = of_the_run(&mut held.clone());
+    assert_eq!(run["and_closure_is_over"], true);
+    assert_eq!(run["and_had_taken"], json!([]));
+    assert_eq!(held["version"], 4);
+    let rest = [("B", 4, 2), ("F", 5, 5), ("E", 6, 9)];
+    let given = feed_each(&mut restored(ends, &held), &rest);
+    let [only] = &given[..] else {
+        panic!("one match: {given:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(only).unwrap()["b"],
+        json!([1])
+    );
+    for (vpl, events) in [
+        (ends, &[a, b][..]),
+        (ends, &[a, b, d, ("F", 3, 3)]),
+        (between, &[a, b, x, ("D", 4, 9)]),
+        (absence, &[a, ("C", 1, 5)]),
+    ] {
+        let mut held = taken_after(vpl, events);
+        let run = of_the_run(&mut held.clone());
+        let written = run.as_object().unwrap();
+        assert!(!written.contains_key("and_closure_is_over"), "{events:?}");
+        assert!(!written.contains_key("and_had_taken"), "{events:?}");
+        restored(vpl, &held);
+        held["sase_states"]["S"]["active_runs"][0]["and_closure_is_over"] = json!(true);
+        assert!(refusal(vpl, &held).contains(RUN), "{events:?}");
+    }
 
     let count =
         "stream W = A\n    .window(5, sliding: 2)\n    .aggregate(n: count())\n    .emit(n: n)\n";

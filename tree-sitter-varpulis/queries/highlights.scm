@@ -46,6 +46,7 @@
   "all"
   "each"
   "strict"
+  "until"
   "within"
   "sequence"
 ] @keyword

@@ -337,12 +337,13 @@ takes the next event that fits it (skip-till-next-match).
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
 | `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
-### Words before a step
+### Words of a step
 
 | Word | Description | Example |
 |------|-------------|---------|
 | `each` | Before a step: [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself, where `A -> B` goes on with the first | `stream X = A -> each B .within(5m).emit(...)` |
 | `strict` | Before a step: the event [right after the one just taken](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over. Beside the `all` of a closure, it says [which of its events come without a gap](../guides/sase-patterns.md#in-a-closure) | `stream X = A -> strict B .within(5m).emit(...)` |
+| `until` | After a closure: [the event that ends it](../guides/sase-patterns.md#until-an-event-until). The closure takes no more, and the run goes on | `stream X = A -> all B until C -> D .within(5m).emit(...)` |
 
 `each` is not `.each()`, which says what the events of a closure give. `strict` is said of one
 step or closure, and `.strict()` of the whole pattern.
@@ -386,9 +387,10 @@ A count that stops rising is not left unsaid:
   it directly. A closure that ends the pattern under `.each()` (the default)
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
-- Of the events past its list, a closure knows the last alone. An operand of the
-  `and` after it that comes late, stamped before some of them, leaves that one out:
-  `_kleene_truncated` is then the most that it can be.
+- Of the events past its list, a closure knows the last alone. The event of its `until`
+  that comes late, stamped before some of them, leaves that one out, and so does an
+  operand of the `and` after it: `_kleene_truncated` is then the most that it can be, and
+  the run counts in [`late_runs_cut`](syntax.md#conditions-without-a-value).
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first

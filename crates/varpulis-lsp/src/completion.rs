@@ -616,6 +616,13 @@ fn get_pattern_completions() -> Vec<CompletionItem> {
             Some("-> strict EventType"),
         ),
         completion_item(
+            "until",
+            CompletionItemKind::KEYWORD,
+            "A closure that an event ends",
+            "all ${1:EventType} until ${2:EndType}",
+            Some("-> all EventType until EndType"),
+        ),
+        completion_item(
             "NOT",
             CompletionItemKind::KEYWORD,
             "Event must not occur",
@@ -1288,6 +1295,7 @@ mod tests {
         assert!(labels.contains(&"all"));
         assert!(labels.contains(&"each"));
         assert!(labels.contains(&"strict"));
+        assert!(labels.contains(&"until"));
         assert!(labels.contains(&"NOT"));
     }
 

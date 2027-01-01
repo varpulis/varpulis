@@ -440,7 +440,9 @@ that was answered. It counts in `late_runs_cut`. So does a run that waits past i
 deadline, for an absence or in a closure that ends the pattern, because its events came
 behind others of their type, and that ends at the pattern's maximum of open runs: it
 gives its match though an event still to come could forbid it. See [Timeout
-Handling](../guides/sase-patterns.md#timeout-handling).
+Handling](../guides/sase-patterns.md#timeout-handling). And so does a run whose closure ends
+at an event that comes late, past the [twenty events](operators.md#the-kleene-event-cap) that
+it lists: of the others it knows the last alone, and can hold more that came after that event.
 
 A statement of a function body that decides on a value it lacks counts in
 `statements_without_value`: an `if`, an `elif` or a `while` whose condition

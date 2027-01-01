@@ -434,10 +434,10 @@ pub struct AndState {
     /// opens a run of its own. `None` where it holds nothing, and where that
     /// time was not read.
     pub after: Option<DateTime<Utc>>,
-    /// The closure right before the `and` does not go on beside it: the run came from past
-    /// that closure, as one that a restore sets apart, which it does again at each. Not in a
-    /// snapshot.
-    pub(crate) closure_is_over: bool,
+    /// The closure right before the `and`, which could go on beside it, does not: the run came
+    /// from past that closure, or an event has ended it there, or the run is one that a restore
+    /// has set apart.
+    pub closure_is_over: bool,
 }
 
 impl AndState {
@@ -571,4 +571,8 @@ pub struct NegationInfo {
     /// ([`super::nfa::Nfa::let_each_wait`]): it ends the wait of those that it
     /// fits, and the run once none waits.
     pub(crate) asks_each: bool,
+    /// The step after it is a closure that such an event ends ([`super::nfa::Until`]): one that
+    /// it forbids is for no step. Where the step before is a closure with an end of its own, it
+    /// forbids nothing before that one is over ([`super::nfa::Nfa::closure_with_an_end`]).
+    pub(crate) ends_the_closure: bool,
 }
