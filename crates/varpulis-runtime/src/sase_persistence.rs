@@ -146,9 +146,9 @@ impl RunCheckpointExt for Run {
 
         let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
         let had_taken = self.had_taken();
-        let had_taken = had_taken.map(|had| persistence::HadTakenCheckpoint {
-            count: had.count,
-            past: had.past.as_ref().map(&mut held),
+        let had_taken = had_taken.map(|(count, past)| persistence::HadTakenCheckpoint {
+            count,
+            past: past.map(&mut held),
         });
         let and_had_taken: Vec<_> = had_taken.collect();
         let and_closure_is_over = self.closure_is_over();

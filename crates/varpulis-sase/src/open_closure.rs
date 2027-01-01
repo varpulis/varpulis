@@ -171,14 +171,22 @@ impl Run {
     }
 
     /// What the closure right before its `and` had taken as each event that waits there was
-    /// read, for the first of them, those that others of the closure came after: it had taken
-    /// all that it has as the rest were.
+    /// read, or by the time of one read late: for the first of them, up to the last that others
+    /// of the closure came after. It had taken all that it has as the rest were read, and as
+    /// those of the first that it ended before. Each is a [`HadTaken`], its event lent.
     #[doc(hidden)]
-    pub fn had_taken(&self) -> impl Iterator<Item = &HadTaken> {
+    pub fn had_taken(&self) -> impl Iterator<Item = (u32, Option<&SharedEvent>)> {
         let all = self.taken_right_before();
         let waiting = self.and_state.iter().flat_map(|and| &and.waiting);
         let had = waiting.map_while(|waiting| waiting.had_taken.as_ref());
-        had.take_while(move |had| had.count < all)
+        let had: Vec<&HadTaken> = had.collect();
+        // One read late had seen less than those that waited before it.
+        let last = had.iter().rposition(|had| had.count < all);
+        let first = had.into_iter().take(last.map_or(0, |last| last + 1));
+        first.map(move |had| {
+            let past = had.past.as_ref();
+            (had.count.min(all), past.filter(|_| had.count <= all))
+        })
     }
 
     /// Whether the closure right before its `and` is over while the `and` only holds events

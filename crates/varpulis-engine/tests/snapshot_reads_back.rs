@@ -713,6 +713,62 @@ stream S = P
     }
 }
 
+/// An event read late waits in the `and` too, and the closure had taken less by its time than as
+/// those that waited before it were read: it had all its events as the first was, or not. One
+/// of them without a usable time came after the late one, as it was read.
+#[test]
+fn what_a_closure_had_taken_by_the_time_of_an_event_read_late_comes_back() {
+    const SOURCE: &str = "
+pattern P =
+    A as a
+    -> all B as b
+    -> (E as c and D where v == c.v as d)
+    within 1h
+
+stream S = P
+    .longest()
+    .emit(n: count(b), last: b.seq, d: d.seq)
+";
+    let event = |of: &str, minute: u32, seq: i64, v: i64| {
+        let at = Utc.with_ymd_and_hms(2026, 12, 31, 7, minute, 0).unwrap();
+        let event = Event::new_at(of, at);
+        event.with_field("seq", seq).with_field("v", v)
+    };
+    let b = |minute: u32| event("B", minute, i64::from(minute), 0);
+    for (last, timed, more) in [
+        (5, true, true),
+        (5, true, false),
+        (5, false, true),
+        (5, false, false),
+        (28, true, true),
+        (28, true, false),
+    ] {
+        let mut events = vec![event("A", 1, 1, 0)];
+        events.extend((2..last).map(b));
+        events.push(if timed {
+            b(last)
+        } else {
+            b(last).with_field("@time_unreadable", true)
+        });
+        events.push(event("D", last, 101, 8));
+        // Right after the third from the last that the closure took.
+        events.push(event("D", last - 2, 102, 7));
+        if more {
+            events.push(b(last + 1));
+        }
+        events.push(event("E", last + 2, 103, 7));
+        let given = outputs(&mut compile(SOURCE), &events).concat();
+        assert_eq!(given.len(), 1, "{last} {timed} {more}: {given:?}");
+        let given: serde_json::Value = serde_json::from_str(&given[0].1).unwrap();
+        assert_eq!(given["d"], 102);
+        // Past its list of twenty the closure knows its last event alone.
+        if last < 20 {
+            assert_eq!((&given["n"], &given["last"]), (&2.into(), &3.into()));
+        }
+        matches_come_back(SOURCE, &events);
+    }
+}
+
 /// The second login comes past the hour of the first, which waits on for a
 /// reading: none has been read. The one read next is stamped past that hour and
 /// ends it. So the reading that comes after, stamped inside the hour, finds no

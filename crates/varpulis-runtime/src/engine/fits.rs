@@ -939,7 +939,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             paths.wait(*current_state, type_of(event), operands)
         });
     // Of the first events that wait, in their order: how many a closure had taken by then, not
-    // all, and one of its events.
+    // all for the last of these, and one of its events.
     let and_had_taken = and_had_taken.as_deref().unwrap_or_default();
     let of_a_closure = |closure: &ClosureCheckpoint| {
         let all = closure
@@ -948,14 +948,14 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         let mut past = and_had_taken.iter().filter_map(|had| had.past.as_ref());
         and_had_taken
             .iter()
-            .all(|had| (1..all).contains(&had.count))
+            .all(|had| (1..=all).contains(&had.count))
+            && and_had_taken.last().is_some_and(|had| had.count < all)
             && closure
                 .events
                 .first()
                 .is_some_and(|first| past.all(|event| type_of(event) == type_of(first)))
     };
     let had_fits = and_had_taken.len() <= and_waiting.len()
-        && and_had_taken.is_sorted_by_key(|had| had.count)
         && (and_had_taken.is_empty() || closures.iter().any(of_a_closure));
     // The closure is the last that it took an event in: no operand has one.
     let is_the_last = |closure: &ClosureCheckpoint| {
