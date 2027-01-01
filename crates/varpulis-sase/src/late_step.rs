@@ -121,9 +121,8 @@ impl Nfa {
         let takes_them =
             |state: &State| state.takes().any(|ty| ty == own) && !(for_one && state.id == first);
 
-        let asks_each = (self.waited.as_ref()).is_some_and(|waited| waited.closure == at);
         let reads_the_last = |condition: Option<&Predicate>, each: bool| {
-            !(each && asks_each) && condition.is_some_and(|read| !reads_only(read, alias, tied))
+            !each && condition.is_some_and(|read| !reads_only(read, alias, tied))
         };
         let mut absences = (before.iter()).filter_map(|state| state.negation_info.as_ref());
         let reads_past = |condition: &Predicate| {
@@ -202,7 +201,7 @@ pub(crate) fn back_to_its_time<'n>(
     let trend = asks(|step| step.is_greedy);
     let again = trend || asks(|step| step.asks == Asks::Each);
     let unsure = leaves.unsure;
-    let last = leaves.last_for_a_step(nfa, closure, run);
+    let last = leaves.last_for_a_step(closure, run);
     let may_take = last.is_some_and(|last| trend || ask_with(closure, run, last, could_take));
     let later = may_take.then(|| take_out(closure, run, leaves)).flatten();
     let takes = later.is_some() && (!again || could_take(run));

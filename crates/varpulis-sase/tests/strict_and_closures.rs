@@ -431,6 +431,40 @@ fn an_end_read_late_is_no_step_out_of_order() {
     }
 }
 
+/// A step read late that takes the event at its time is no loss, nor is one that refuses it there,
+/// whatever it says of what the closure took since. It is one where it stays hidden and the step
+/// would have taken it then, and where the closure would have taken it.
+#[test]
+fn what_a_step_read_late_is_counted_as() {
+    for (steps, text, count) in [
+        ("A -> all B -> C", "C1@4", 0),
+        ("A -> all B -> C", "C1@1", 1),
+        ("A -> all B -> C=b", "C1:1@4", 0),
+        ("A -> all B -> C=b", "C1:2@4", 0),
+        ("A -> all B -> all C>c -> D", "C1:1@4", 0),
+        ("A -> all B -> C>5:c -> B:d", "C1:1@4", 0),
+        // Hidden, for what may come between the step and the absence, or the next B.
+        ("A -> all B -> C=b -> NOT X -> D", "C1:1@4", 1),
+        ("A -> all B -> C=b -> NOT X -> D", "C1:2@4", 0),
+        ("A -> all B -> (C=b or D) -> NOT X -> E", "C1:2@4", 0),
+        ("A -> all B -> all C>c -> NOT X -> D", "C1:2@4", 1),
+        ("A -> all B -> all C>c -> NOT X -> D", "C1:1@4", 0),
+        ("A -> all B -> C -> B:d", "C1@4", 1),
+        // The closure would have taken this one.
+        ("A -> all B -> B>5:c -> D", "B3:1@4", 1),
+        ("A -> all B -> B>5:c -> D", "B3:9@4", 0),
+    ] {
+        for how in ["", "longest"] {
+            for (which, engine) in engines(&pattern(steps)) {
+                let mut engine = set(engine, how);
+                given(&mut engine, &format!("A1:1@1 B1:1@2 B2:2@6 {text}"));
+                let counted = engine.total_steps_out_of_order;
+                assert_eq!(counted, count, "{which}, {how}, {steps}, {text}");
+            }
+        }
+    }
+}
+
 /// Of the events past its list, a closure knows the last alone. One that ends it at a time before
 /// that of the last can leave others there that came after it: the run is counted. It is not where
 /// none can have.
@@ -536,6 +570,23 @@ fn a_step_that_asks_each_event_counts_no_run_it_refuses() {
             let found = given(&mut engine, &format!("A1@1 {listed} C1:5@43"));
             assert!(found.is_empty(), "{which}, {steps}: {found:?}");
             assert_eq!(engine.late_runs_cut(), count, "{which}, {steps}");
+        }
+    }
+}
+
+/// Nor is one past the list among those that wait under `.each()`: an operand after the closure
+/// reads the last that waits, listed as it is.
+#[test]
+fn a_step_read_late_reads_the_last_event_that_waits() {
+    // X1 has answered B5. Past the list, B21 and B22 come before C1, and B23 after it.
+    let listed = (1..=22).map(|n| format!("B{n}:{n}@{}", 2 * n));
+    let listed = listed.collect::<Vec<_>>().join(" ");
+    let steps = "A -> all B -> NOT X=b -> (C=b or D)";
+    for (k, takes) in [(20, true), (22, false), (23, false)] {
+        let text = format!("A1@1 {listed} X1:5@45 B23:23@50 C1:{k}@47");
+        for (which, mut engine) in engines(&pattern(steps)) {
+            let found = given(&mut engine, &text);
+            assert_eq!(!found.is_empty(), takes, "{which}, {k}: {found:?}");
         }
     }
 }

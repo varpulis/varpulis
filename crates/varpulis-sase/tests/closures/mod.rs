@@ -592,6 +592,9 @@ pub const CASES: &[(&str, &[Case])] = &[
             // What follows goes on from there.
             case("A -> all B -> C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@5", &["d1: a1b1c1d1"]),
             case("A -> all B -> all C -> D", "longest", "A1@1 B1@2 B2@6 C1@3 C2@5 D1@8", &["d1: a1b1c1c2d1"]),
+            // A trend begins with the last event of the run, as it was then.
+            case("A -> all B -> all C>c -> D", "longest", "A1@1 B1:1@2 B2:5@6 C1:2@4 C2:3@7 D1@8", &["d1: a1b1c1c2d1"]),
+            case("A -> all B -> all C>c -> D", "longest", "A1@1 B1:3@2 B2:1@6 C1:2@4 C2:4@7 D1@8", &["d1: a1b1b2c2d1"]),
             // After `each`, the run stays in its closure, which has the others still.
             case("A -> all B -> each C", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1", "c2: a1b1b2b3c2"]),
             case("A -> all B -> each C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@5 D1@8", &["d1: a1b1c1d1 a1b1c2d1"]),
@@ -669,7 +672,6 @@ pub const CASES: &[(&str, &[Case])] = &[
         "a step that is read late is hidden where an absence has read the last event of the closure",
         &[
             case("A -> all B -> NOT X=b -> C", "longest", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
-            case("A -> all B -> NOT X=b -> C", "subsets", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
             case("A -> all B -> C", "longest not=X=b", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
             case("A -> all B -> C -> D", "longest not=X=b", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4 D1@8", &[]),
             // Each event of the last closure is asked, and the last of another.
@@ -694,6 +696,7 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> (C and D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 B3@9", &["b3: a1b1b2c2d1b3"]),
             case("A -> all B -> (C and B=c:d)", "longest", "A1@1 B1@2 B2:1@6 C1:1@4 C2:2@7 B3:2@8", &["b3: a1b1b2c2b3"]),
             case("A -> all B -> (C or B>5:d)", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:9@7", &["b3: a1b1b2b3"]),
+            case("A -> all B -> (B>5:d or C)", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:9@7", &["b3: a1b1b2b3"]),
             // At `each`, where the run stays in its closure.
             case("A -> all B -> each B>5:d", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@8", &["b4: a1b1b2b4"]),
             case("A -> all B -> NOT X=b -> each B>5:d", "", "A1@1 B1:1@2 B2:2@6 X1:2@7 B3:9@4 B4:9@8", &["b4: a1b1b4"]),

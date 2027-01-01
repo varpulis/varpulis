@@ -441,24 +441,17 @@ pub(crate) struct Leaves {
 
 impl Leaves {
     /// The event of `closure` that a step after it reads in `run` once they have left, for an
-    /// event read late: the last that stays or, where some of these wait no more, the last that
-    /// waits ([`Waited::name_the_last`]). `None` where none does.
+    /// event read late: the last that stays or, where some of these wait no more, the last listed
+    /// that waits ([`Waited::name_the_last`]). `None` where none does.
     ///
     /// [`Waited::name_the_last`]: super::each::Waited::name_the_last
-    pub(crate) fn last_for_a_step(
-        &self,
-        nfa: &Nfa,
-        closure: &State,
-        run: &Run,
-    ) -> Option<SharedEvent> {
+    pub(crate) fn last_for_a_step(&self, closure: &State, run: &Run) -> Option<SharedEvent> {
         let alias = closure.alias.as_deref()?;
         let taken = run.kleene_capture.as_deref()?;
         let listed = taken.listed(alias);
         let stay = listed.len() - self.listed;
         let gone = taken.gone(Some(alias));
-        // Under `.each()`, one past the list waits for nothing.
-        let past = self.still_past > 0 && nfa.waited.as_ref().is_none_or(|waited| !waited.each);
-        if past || gone.iter().all(|&place| place as usize >= stay) {
+        if gone.iter().all(|&place| place as usize >= stay) {
             return self.last.clone();
         }
         let waits = |place: &usize| !gone.contains(&(*place as u32));
