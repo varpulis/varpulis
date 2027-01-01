@@ -144,9 +144,12 @@ pub(crate) fn taken_on_other_terms(
     let past = (captured.remove(alias)).filter(|_| taken.past(alias) > 0);
     let mut is_taken = |event: &SharedEvent| {
         let is_taken = own.is_none_or(|own| {
-            quietly(|| match captured.contains_key(alias) {
-                true => takes(own, event, &captured, evaluator),
-                false => takes_on_first_entry(own, event, &captured, alias, evaluator),
+            quietly(|| {
+                if captured.contains_key(alias) {
+                    takes(own, event, &captured, evaluator)
+                } else {
+                    takes_on_first_entry(own, event, &captured, alias, evaluator)
+                }
             })
         });
         if is_taken {
