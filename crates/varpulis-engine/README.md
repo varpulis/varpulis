@@ -275,7 +275,7 @@ Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, which goes on with the first B;
 `A -> each B` goes on with every B, and `A -> strict B` takes a B that is the
 very next event, or the match is over; `A -> all strict B` takes Bs that follow
-each other. An absence is `A -> NOT B`, with
+each other; `A -> all B until C` takes no B once a C has come. An absence is `A -> NOT B`, with
 `within 5s` on the line below, in a `pattern` declaration, where `A and B`
 (both, in either order) and `A or B` (either) combine steps too.
 
