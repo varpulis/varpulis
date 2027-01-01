@@ -284,6 +284,11 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
     if case.marked && !first {
         case.pieces[0] = Piece::Steps("A where o == 1 as a".to_string());
     }
+    if case.first().is_some() && case.pieces.len() == 1 && case.gives_at_its_end() {
+        // Its `within` is counted from each of its events, and a stretch of them has several:
+        // left out, so the end alone gives the match.
+        case.within = None;
+    }
     events(rng, &mut case, waits, stnm && count("A") > 1);
     case
 }
