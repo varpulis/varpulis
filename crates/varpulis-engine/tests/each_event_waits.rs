@@ -1736,6 +1736,33 @@ fn a_run_taken_up_by_another_condition_goes_on_for_what_fits() {
     }
 }
 
+/// X4 takes B1 out of the alternative that has not begun, F, which ends the other for B2 alone.
+/// So it does where the program is put back after the X with an absence that asks the run, and
+/// not each of its Bs: B1 goes on for its E.
+#[test]
+fn an_event_let_go_before_a_restart_goes_on_in_its_alternative() {
+    let program = |of: &str| {
+        format!(
+            "pattern P = A as a -> all B as b -> NOT X where v == {of}.v
+                -> ((D as d -> E as e) or F as f) within 1h
+            stream S = P.each().emit(b: b.n, e: e.n ?? 0, f: f.n ?? 0)"
+        )
+    };
+    let before =
+        "@0s A { v: 9 }; @1s B { n: 1, v: 7 }; @2s B { n: 2, v: 8 }; @3s D { }; @4s X { v: 7 }";
+    let mut former = compile(&program("b"));
+    for event in events(before) {
+        assert!(former.feed(event).unwrap().is_empty());
+    }
+    for of in ["a", "b"] {
+        let mut program = restarted(&former, &program(of));
+        let results = events("@5s F { n: 5 }; @6s E { n: 6 }").into_iter();
+        let results = results.flat_map(|event| program.feed(event).unwrap());
+        let results = shown(&results.collect::<Vec<_>>());
+        assert_eq!(results, ["b=2 e=0 f=5 @5", "b=1 e=6 f=0 @6"], "{of}.v");
+    }
+}
+
 /// A snapshot says which events of a closure wait no more, by their places in the
 /// list of the closure.
 #[test]

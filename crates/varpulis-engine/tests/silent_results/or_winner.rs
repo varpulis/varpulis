@@ -5,9 +5,11 @@
 //! among them. An alternative that completes ends the others for the Bs that it holds, and a B
 //! that it had let go has its match through another.
 //!
-//! Every B is read before the first alternative begins: the closure of a run that has begun one
-//! takes no more, where a B alone would still open it. Left out too: a step of an alternative
-//! that reads `b`, as it reads the last of the Bs that wait.
+//! Every B is read before an alternative begins, or its `and` holds an event: the closure of the
+//! run that follows it takes no more, where a B alone would open it later. To a B that is read
+//! after, the alternative opens once no run follows it, for the events to come: the one that ends
+//! the last of these runs could begin it for a B alone, and does not among the others. Left out
+//! too: a step of an alternative that reads `b`, as it reads the last of the Bs that wait.
 
 use std::fmt::Write as _;
 
