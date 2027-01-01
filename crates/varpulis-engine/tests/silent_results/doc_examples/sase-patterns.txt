@@ -2405,6 +2405,110 @@ events:
 expect: nothing
 losses: none
 
+statement: the step after a closure, read behind it
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "In `A -> all B -> C`, where the Cs lag behind the Bs, a C ends the
+  closure at its own time: the Bs stamped after it leave, and the match is that of time order."
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
+statement: the same, where the pattern reads the closure's type again
+program:
+pattern P = A as a -> all B as b -> C as c -> B
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "But the C stays hidden, and counts in `sequence_steps_out_of_order`
+  [...] where the pattern reads the Bs again past it, as `A -> all B -> C -> B` [...]"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+@7s B { }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: the same, where the pattern begins with the closure, under .stnm()
+program:
+pattern P = all B as b -> C as c
+    within 1m
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "But the C stays hidden, and counts in `sequence_steps_out_of_order`
+  [...] under `.stnm()` where the pattern begins with a B, as `all B -> C` does."
+events:
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: an absence after the closure that begins the pattern, read late, under .stnm()
+program:
+pattern P = all B as b -> NOT X
+    within 20s
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b))
+says: Timeout Handling: "In `all B -> NOT X`, an X read late ends the run, and the Bs stamped
+  after it are in no run. No counter tells of either."
+events:
+@1s B { }
+@6s B { }
+@4s X { }
+@90s X { }
+@91s B { }
+@92s X { }
+expect: nothing
+losses: none
+
+statement: a step read before the late one that it follows, after a closure
+program:
+pattern P = A as a -> all B as b -> C as c -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: d.n)
+says: Timeout Handling: "a D read before the C that it follows is passed over. No counter
+  tells of these two."
+events:
+@0s A { }
+@1s B { }
+@4s B { }
+@3s D { n: 1 }
+@2s C { }
+@6s D { n: 2 }
+expect:
+S { n: 1, at: 2 }
+losses: none
+
 example: stream RisingTemp = TempReading
 says: Rising & Monotonic Patterns: "`.increasing()` / `.decreasing()`
   automatically use `.longest()` mode — one alert when the trend ends";
@@ -3563,7 +3667,7 @@ stream S = P
     .stnm()
     .longest()
     .emit(n: count(b))
-says: Until an event: "The Bs that leave open no run of their own where a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure."
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
 events:
 @1s B { }
 @3s B { }
@@ -3572,6 +3676,7 @@ events:
 @6s D { }
 expect:
 S { n: 1 }
+losses: late_runs_cut 1
 
 statement: the Bs that leave, in a pattern of one closure
 program:
@@ -3581,7 +3686,7 @@ pattern P = all B as b until C
 stream S = P
     .longest()
     .emit(n: count(b))
-says: Until an event: "The Bs that leave open no run of their own where a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure."
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
 events:
 @1s B { }
 @3s B { }
@@ -3590,6 +3695,7 @@ events:
 @9s C { }
 expect:
 S { n: 1 }
+losses: late_runs_cut 1
 
 statement: a C read late, past the twentieth B
 program:

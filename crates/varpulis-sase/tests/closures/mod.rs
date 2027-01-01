@@ -594,6 +594,9 @@ pub const CASES: &[(&str, &[Case])] = &[
             // After `each`, the run stays in its closure, which has the others still.
             case("A -> all B -> each C", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1", "c2: a1b1b2b3c2"]),
             case("A -> all B -> each C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@5 D1@8", &["d1: a1b1c1d1 a1b1c2d1"]),
+            // It takes one of its own type too, before them. X1 has answered B2.
+            case("A -> all B -> each B>5:d", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@8", &["b3: a1b1b3", "b4: a1b1b3b2b4"]),
+            case("A -> all B -> NOT X=b -> each B>5:d", "", "A1@1 B1:1@2 B2:2@6 X1:2@7 B3:9@4 B4:9@8", &["b3: a1b1b3", "b4: a1b1b4 a1b1b3b4"]),
             // So has the run before an `or` that the event begins.
             case("A -> all B -> (C or D)", "longest", "A1@1 B1@2 B2@6 C1@4 D1@8", &["c1: a1b1c1"]),
             case("A -> all B -> ((C -> E) or D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 E1@8", &["e1: a1b1c1e1"]),

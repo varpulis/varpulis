@@ -60,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the run goes on. It keeps out of a closure what comes after an event that closes it, as
   in `all FileRead as read until ScreenLocked`.
   [Until an Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#until-an-event-until).
+- The step after a closure ends it at its own time. In `A -> all B -> C`, where the log of the
+  Cs is read behind that of the Bs, the Bs stamped after a C leave the match, as they do for an
+  `until`. The C stays hidden, and counts in `sequence_steps_out_of_order`, after a trend, where it
+  is written `strict`, where the pattern reads the Bs again past it, and under `.stnm()` where the
+  pattern begins with a B. `late_runs_cut` counts a run that cannot tell which events leave, past the
+  twenty that a closure lists, and one where those that leave for an `until` are in no run.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to

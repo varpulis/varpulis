@@ -145,8 +145,9 @@ also tries a rule from a script, in any language.
   (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
   several times the first where the types are read one after another; at the
   maximum of open runs, one that waits past its deadline gives its match before what
-  could still forbid it, or go into its closure; and past the twenty events that it
-  lists, a closure that a late event ends can keep some that came after that one),
+  could still forbid it, or go into its closure; past the twenty events that it
+  lists, a closure that a late event ends can keep some that came after that one; and
+  what leaves a closure for a late `until` can be in no run),
   Windows events that streams read by
   two names and that took one (`events_by_one_name`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
