@@ -701,7 +701,9 @@ pattern Paid =
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows
   all of them at once: the first to complete ends the others, the leftmost
-  when several complete on one event. Past the first step of an alternative,
+  when several complete on one event. After a closure, an event that it had let go
+  [goes on in them](../guides/sase-patterns.md#either-or). Past the first step of an
+  alternative,
   [`each`](../guides/sase-patterns.md#every-event-that-follows-each) goes on with every
   event of its step. Only the one
   that matched binds its aliases; a shared alias (`p`) names whichever came.

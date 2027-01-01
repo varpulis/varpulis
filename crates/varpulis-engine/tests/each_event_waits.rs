@@ -1619,6 +1619,151 @@ fn an_event_taken_under_another_condition_waits_by_itself() {
     }
 }
 
+/// A program put back with another condition on its closure. The key of the partition is one
+/// in all the events of a run, whatever the condition was: they stay together. Where the
+/// condition holds a field equal in them, those that it would not take wait for their own
+/// matches, and a run that began with one of them takes no more events in the closure: the
+/// next one opens a run. A run that a step before the closure opened goes on.
+#[test]
+fn a_run_taken_up_by_another_condition_goes_on_for_what_fits() {
+    let program = |first: &str, own: &str| {
+        format!(
+            "pattern P = {first}all Fail {own} as f -> NOT Stop where risk == f.risk -> Ok as o
+                within 1h partition by user
+            stream S = P.each().emit(f: f.n, fails: count(f))"
+        )
+    };
+    // `F1x9`: at 1 s, a Fail on the host `x`, of risk 9. `S2x0`: a Stop. `O3`: an Ok.
+    let event = |word: &str| {
+        let [what, n, rest @ ..] = word.as_bytes() else {
+            panic!("{word}");
+        };
+        let what = match what {
+            b'L' => "Login",
+            b'F' => "Fail",
+            b'S' => "Stop",
+            _ => "Ok",
+        };
+        let n = char::from(*n);
+        let host = rest.first().map_or('-', |host| char::from(*host));
+        let risk = rest.get(1).map_or('0', |risk| char::from(*risk));
+        format!("@{n}s {what} {{ user: \"a\", n: {n}, host: \"{host}\", risk: {risk} }}\n")
+    };
+    let given = |first: &str, before: &str, after: &str, words: &str| {
+        let (taken, rest) = words.split_once(" | ").unwrap();
+        let read = |words: &str| events(&words.split(' ').map(event).collect::<String>());
+        let mut former = compile(&program(first, before));
+        for event in read(taken) {
+            former.feed(event).unwrap();
+        }
+        let mut program = restarted(&former, &program(first, after));
+        let results = read(rest).into_iter();
+        let results = results.flat_map(|event| program.feed(event).unwrap());
+        shown(&results.collect::<Vec<_>>()).join(", ")
+    };
+
+    let login = "Login as l -> ";
+    let (any, risky) = ("", "where risk > 5");
+    let (on_x, on_y) = ("where host == \"x\"", "where host == \"y\"");
+    let (rises, rises_by_two) = (
+        "where host == \"x\" and risk > f.risk",
+        "where host == \"x\" and risk >= f.risk + 2",
+    );
+    for (first, before, after, words, wanted) in [
+        (
+            "",
+            any,
+            risky,
+            "F1x0 | O2 F3x9 O4",
+            "f=1 fails=1 @2, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            any,
+            risky,
+            "F1x0 | F3x9 O4",
+            "f=1 fails=1 @4, f=3 fails=2 @4, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            on_x,
+            on_y,
+            "F1x0 | O2 F3y0 O4",
+            "f=1 fails=1 @2, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            on_x,
+            on_y,
+            "F1x0 | F3y0 O4",
+            "f=1 fails=1 @4, f=3 fails=1 @4",
+        ),
+        // The event that the run began with waits no more.
+        ("", on_x, on_y, "F1x0 S2x0 | F3y0 O4", "f=3 fails=1 @4"),
+        // One that it took next fits: it waits on in the run, and in its own.
+        (
+            "",
+            any,
+            on_y,
+            "F1x0 F2y0 | F3y0 O4",
+            "f=2 fails=2 @4, f=1 fails=1 @4, f=2 fails=1 @4, f=3 fails=2 @4, f=3 fails=1 @4",
+        ),
+        // The first of them would open a run still: it waits on in it, and what comes next is
+        // compared with it.
+        (
+            "",
+            rises,
+            rises_by_two,
+            "F1x1 F2x2 | F3x5 O4",
+            "f=1 fails=1 @4, f=3 fails=3 @4, f=2 fails=2 @4",
+        ),
+        (
+            login,
+            on_x,
+            on_y,
+            "L0 F1x0 | F3y0 O4",
+            "f=3 fails=2 @4, f=1 fails=1 @4",
+        ),
+        (
+            login,
+            on_x,
+            on_y,
+            "L0 F1x0 S2x0 | F3y0 O4",
+            "f=3 fails=2 @4",
+        ),
+    ] {
+        let given = given(first, before, after, words);
+        assert_eq!(given, wanted, "{before} > {after}, {words}");
+    }
+}
+
+/// X4 takes B1 out of the alternative that has not begun, F, which ends the other for B2 alone.
+/// So it does where the program is put back after the X with an absence that asks the run, and
+/// not each of its Bs: B1 goes on for its E.
+#[test]
+fn an_event_let_go_before_a_restart_goes_on_in_its_alternative() {
+    let program = |of: &str| {
+        format!(
+            "pattern P = A as a -> all B as b -> NOT X where v == {of}.v
+                -> ((D as d -> E as e) or F as f) within 1h
+            stream S = P.each().emit(b: b.n, e: e.n ?? 0, f: f.n ?? 0)"
+        )
+    };
+    let before =
+        "@0s A { v: 9 }; @1s B { n: 1, v: 7 }; @2s B { n: 2, v: 8 }; @3s D { }; @4s X { v: 7 }";
+    let mut former = compile(&program("b"));
+    for event in events(before) {
+        assert!(former.feed(event).unwrap().is_empty());
+    }
+    for of in ["a", "b"] {
+        let mut program = restarted(&former, &program(of));
+        let results = events("@5s F { n: 5 }; @6s E { n: 6 }").into_iter();
+        let results = results.flat_map(|event| program.feed(event).unwrap());
+        let results = shown(&results.collect::<Vec<_>>());
+        assert_eq!(results, ["b=2 e=0 f=5 @5", "b=1 e=6 f=0 @6"], "{of}.v");
+    }
+}
+
 /// A snapshot says which events of a closure wait no more, by their places in the
 /// list of the closure.
 #[test]

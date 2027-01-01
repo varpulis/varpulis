@@ -114,6 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `and` goes on when every event that it held is set apart, and after a second restore no
   event gives its match twice. A snapshot that holds such a run has one field more; what is
   written of any other is the same.
+- After a restore in a program whose condition on a closure has changed, a run goes on with
+  the events that the new condition takes, in a pattern with `partition by` as in one without.
+  In one without, where the condition holds a field equal in them, as `where host == "web1"`
+  does, a run that began with an event that it would not take now takes no more: the next one
+  opens a run. What is asked of the last event of the closure, by the next event, an absence or
+  an `until`, is asked of the last that the new condition takes.
 - A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
   that came before the first event that the `and` takes. A D that waits for its C ends
   nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
@@ -124,9 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An absence that reads each event of a closure forbids its event to those that it names
   alone, in the alternatives of an `or` as elsewhere: in `A -> all B as b -> NOT X where
   v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
-  the one that it names too, its match with that D. The first alternative to be complete
-  ends the others, as before. After a restart with a rule whose closure asks something more of
-  its events, each of those that it took before has at most one match through an `or`.
+  the one that it names too, its match with that D. An alternative that is complete ends the
+  run before the `or`, and the others: an event that it had let go goes on in those that have
+  begun, until their `within` passes.
+  After a restart with a rule whose closure asks something more of its events, each of those
+  that it took before has at most one match through an `or`.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
   keeps the base that it has once a forbidden event has come. A snapshot of an earlier
   version does not hold that one has: its open runs go on as though none had.
