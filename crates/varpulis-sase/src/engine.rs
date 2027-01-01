@@ -3485,9 +3485,10 @@ impl SaseEngine {
     /// An event that the closure's condition would not take now can differ from those it
     /// takes next where the condition holds a field equal in them all
     /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
-    /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event with the one before. What ends the
-    /// closure is compared with the last event that it took, but for those set apart.
+    /// do not all wait, the alias of the closure names the last that does. In a run that goes
+    /// on in the closure, and holds none set apart, it names the last that the closure took,
+    /// as in a program that never stopped: where each event gives its match, where the closure
+    /// compares each event with the one before, and for what ends the closure.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3520,9 +3521,11 @@ impl SaseEngine {
                         continue;
                     }
                     some_are_gone = true;
-                    let is_compared = (compares_its_own && waited.is_open(run))
-                        || (apart.is_empty() && closure.end_reads_it() && waited.goes_on(nfa, run));
-                    if !is_compared && waited.has_the_alias(run) {
+                    let is_whole = apart.is_empty();
+                    let names_the_last_taken = (waited.is_open(run)
+                        && (compares_its_own || (waited.each && is_whole)))
+                        || (is_whole && closure.end_reads_it() && waited.goes_on(nfa, run));
+                    if !names_the_last_taken && waited.has_the_alias(run) {
                         waited.name_the_last(run);
                     }
                 }

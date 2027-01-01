@@ -1404,6 +1404,36 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
     assert_eq!(given, ["c=26 k=26 @33"]);
 }
 
+/// Past its list a closure knows the last event that it took, and after a restart too, where
+/// some of those listed wait no more: a step read late that comes before it finds the closure
+/// as it was then.
+#[test]
+fn a_step_read_late_finds_a_closure_put_back_past_its_list() {
+    let taken = |k: u32| format!("@{}s B {{ k: {k} }}", 2 * k);
+    let taken: Vec<String> = (1..=21).map(taken).collect();
+    let lines = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let given = |step: &str, ops: &str, late: &str| {
+        let vpl = format!(
+            "stream S = A as a -> all B as b -> C {step} as c
+                .within(1h) {ops} .emit(k: b.k)"
+        );
+        given(&vpl, &format!("{lines}; {late}"))
+    };
+    let all_but = |gone: u32| -> Vec<String> {
+        let wait = (1..=20).filter(|k| *k != gone);
+        wait.map(|k| format!("k={k} @41")).collect()
+    };
+    let late = "@41s C { k: 5 }";
+    assert_eq!(given("", ".where(b.k != 3)", late), all_but(3));
+    let forbidden = ".not(M where k == b.k)";
+    let after_an_m = format!("@42s M {{ k: 2 }}; {late}");
+    assert_eq!(given("", forbidden, &after_an_m), all_but(2));
+    assert_eq!(
+        given("where k == b.k", ".where(b.k != 3)", late),
+        ["k=5 @41"]
+    );
+}
+
 /// A program can change between a snapshot and its restore ([`Program::restore`]). An
 /// event that waits no more gives no match under the new one, whatever it asks and
 /// whatever its mode. The others go on by its rules.
