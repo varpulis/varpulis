@@ -364,8 +364,15 @@ fn differs(case: &Case, seen: &mut Seen) -> Option<String> {
         // type of the end as long as the match can come, where the run has done with it: the match
         // and its time are compared, and not the event that gives it.
         let at_an_absence = matches!(case.pieces.last(), Some(Piece::Not(_)));
-        let whole =
-            way == Some(Way::InBatches) || at_an_absence || case.at_the_deadline() && !case.marked;
+        let whole = way == Some(Way::InBatches)
+            || at_an_absence
+            || case.at_the_deadline()
+                && (!case.marked
+                    || case
+                        .closures()
+                        .filter(|(_, all)| all.until.is_some())
+                        .count()
+                        > 1);
         let (got, want) = (lines(played, whole), lines(want, whole));
         if got != want {
             let told = law.told();
