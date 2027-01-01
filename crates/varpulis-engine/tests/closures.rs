@@ -1075,6 +1075,12 @@ fn an_alternative_ends_the_others_for_the_events_that_it_holds() {
          -> ((E as e and D where w == e.w as d) or F as f)";
     let log = "A1 B2:7 B3:8 D4:0/1 B5:9 X4.5:7 D6:0/2 E7:0/2 F8 B9 F10";
     assert_eq!(for_each_b(steps, "def", log), ["b=3 d=6 e=7 @7"]);
+    // And with a B that a `.not()` forbids to the alternative alone, by its D.
+    let vpl = "pattern P = A as a -> all B as b -> ((D as d -> E as e) or F as f) within 1m
+        stream S = P .each() .not(X where v == b.v and w == d.w)
+        .emit(b: b.id, d: d.id, e: e.id, f: f.id)";
+    let log = "A1 B2:7 B3:8 D4:0/1 X5:7/1 E6 F7";
+    assert_eq!(given(vpl, &named(log)), ["b=3 d=4 e=6 @6"]);
 }
 
 /// Where each event of the closure before the `or` has no match of its own, a run ends whole:

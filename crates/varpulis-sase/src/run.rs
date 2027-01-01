@@ -217,12 +217,10 @@ impl OrFamily {
 
     /// Whether this `or` is over for the member, by those that have `left` it: all but
     /// one that went another way through the alternative that the member follows. The run
-    /// before the `or`, which has forked into some, follows none: the first to leave ends it
-    /// whole.
+    /// before the `or`, which has forked into some, follows none: any that left ends it.
     ///
     /// For one `event` of its closure, by those that held it.
     pub(crate) fn is_left(&self, left: &OrsLeft, event: Option<&SharedEvent>) -> bool {
-        let event = event.filter(|_| self.forked.is_empty());
         let left = left.of_the_or(self.family, self.group, event);
         if self.forked.is_empty() {
             self.left_by(0).is_over(left)
@@ -244,9 +242,9 @@ impl Run {
 
     /// Other members of the run's families left the `or`s of `left`. The run
     /// ends if it is in one of them, or goes on for the events of its closure that they
-    /// had let go. Before an `or` whose alternative starts
-    /// with one, it starts no more alternatives of that one, and ends once
-    /// none is open to it.
+    /// had let go. Before an `or`, it starts no more alternatives of it, nor of one that
+    /// an alternative starts with, and ends once none is open to it, whatever they had
+    /// let go.
     pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &OrsLeft) {
         let is_left = |m: &OrFamily| !left.of_the_or(m.family, m.group, None).is_empty();
         if left.one_had_let_go() && self.or_families.iter().any(is_left) {
