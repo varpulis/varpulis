@@ -443,6 +443,11 @@ gives its match though an event still to come could forbid it. See [Timeout
 Handling](../guides/sase-patterns.md#timeout-handling). And so does a run whose closure ends
 at an event that comes late, past the [twenty events](operators.md#the-kleene-event-cap) that
 it lists: of the others it knows the last alone, and can hold more that came after that event.
+So does one where the condition of that event reads the last event of the closure and does not
+hold. So does a run whose closure ends at the event of an
+[`until`](../guides/sase-patterns.md#until-an-event-until) that comes late, where what leaves the
+closure is in no run: under `.stnm()` where the pattern begins with an event of the closure's type,
+and in a pattern that is one closure.
 
 A statement of a function body that decides on a value it lacks counts in
 `statements_without_value`: an `if`, an `elif` or a `while` whose condition

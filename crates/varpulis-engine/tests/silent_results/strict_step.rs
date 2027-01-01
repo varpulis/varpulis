@@ -7,6 +7,8 @@
 //!
 //! - "An event stamped earlier is hidden from the run": it does not end it. No more does one
 //!   stamped past the `within` of the run.
+//! - "The step after a closure is not hidden by what the closure took after it", with the
+//!   exceptions that the page gives.
 //! - A type is named by a step, by an absence, in the middle or at the end, or by a `.not()`. An
 //!   event that the filter of a named stream refuses is still one of its type.
 //! - After an `and`, the step is offered what comes right after the event that completes it.
@@ -503,6 +505,15 @@ impl Case {
         }
     }
 
+    fn is_the_last(&self, all: &All) -> bool {
+        self.closure().is_some_and(|last| last.alias == all.alias)
+    }
+
+    /// Each event of `all` gives a match of its own.
+    fn gives_each(&self, all: &All) -> bool {
+        self.emission == Emission::Each && !self.ends_open() && self.is_the_last(all)
+    }
+
     /// The closure that `run` is in takes `event`, where it fits it.
     fn grows(&self, run: &mut Run, event: usize) -> bool {
         let Some(all) = self.open(run) else {
@@ -514,11 +525,10 @@ impl Case {
         run.held |= 1 << event;
         let mut way = run.took.clone();
         way.insert(all.alias.clone(), (event, run.held));
-        let the_last = self.closure().is_some_and(|last| last.alias == all.alias);
-        if self.emission != Emission::Each || self.ends_open() || !the_last {
+        if !self.gives_each(all) {
             run.ways.clear();
         }
-        if !the_last {
+        if !self.is_the_last(all) {
             run.took = way.clone();
         }
         run.ways.push(way);
@@ -555,6 +565,97 @@ impl Case {
 
     /// What `event` makes of `run`, and whether the run took it.
     fn offered(&self, run: &Run, event: usize) -> (Vec<Then>, bool) {
+        if let Some(then) = self.ends_late(run, event) {
+            return (then, true);
+        }
+        let (then, step, closure) = self.reads(run, event);
+        (then, step || closure)
+    }
+
+    /// What `event` makes of `run`, which hides it, where the step after its closure takes it at
+    /// its own time. What the closure took later leaves it, but for a run that stays in it.
+    fn ends_late(&self, run: &Run, event: usize) -> Option<Vec<Then>> {
+        let all = self.open(run)?;
+        let (was, later) = self.at_the_time_of(run, all, event)?;
+        let (mut then, taken, _) = self.reads(&was, event);
+        if !taken {
+            return None;
+        }
+        let of = |way: &Took| way[&all.alias].0;
+        for Then { run: on, .. } in &mut then {
+            if on.at != run.at || !on.grows {
+                continue;
+            }
+            for &its in &later {
+                assert!(self.grows(on, its), "it has taken it before");
+            }
+            // One that waited no more still does not.
+            let waited = |way: &Took| run.ways.iter().any(|was| of(was) == of(way));
+            on.ways
+                .retain(|way| !later.contains(&of(way)) || waited(way));
+        }
+        Some(then)
+    }
+
+    /// `run` as it was at the time of `event`, which it hides, and what its closure `all` has
+    /// taken since. `None` where it had not come to the closure by then, or hides the event all
+    /// the same.
+    fn at_the_time_of(&self, run: &Run, all: &All, event: usize) -> Option<(Run, Vec<usize>)> {
+        let ts = self.ts(event);
+        let hidden = ts < run.latest && self.of_one_key(run.opened, event);
+        if !hidden || run.at == self.parts.len() || self.hides(all, run.at) {
+            return None;
+        }
+        let by_time = |e: &usize| (self.ts(*e), *e);
+        let held = (0..self.events.len()).filter(|e| run.held & (1 << e) != 0);
+        let (stay, mut later): (Vec<usize>, Vec<usize>) = held.partition(|e| self.ts(*e) <= ts);
+        later.sort_by_key(by_time);
+        let last = stay.iter().copied().max_by_key(by_time)?;
+        let mut was = run.clone();
+        let held = stay.iter().map(|e| 1 << e).sum();
+        (was.held, was.latest) = (held, self.ts(last));
+        if self.gives_each(all) {
+            was.ways.retain(|way| stay.contains(&way[&all.alias].0));
+        } else {
+            for took in was.ways.iter_mut().chain([&mut was.took]) {
+                if let Some(taken) = took.get_mut(&all.alias) {
+                    *taken = (last, held);
+                }
+            }
+        }
+        Some((was, later))
+    }
+
+    /// Whether the part `at`, which follows `all`, stays hidden where it is read late: the
+    /// pattern makes something of what was read since. `all strict`, or a part from there on that
+    /// is to take the next event, ends the run at an event that it does not take; past the part
+    /// stands an absence; or one past it takes events of the type of the closure, as it does
+    /// itself for more than one. And under `.stnm()` any, where an event of that type opens a run.
+    fn hides(&self, all: &All, at: usize) -> bool {
+        let own = |filter: &Filter| filter.ty == all.takes.ty;
+        let next = |part: &Part| match part {
+            Part::One(step) => step.word == Word::Strict,
+            Part::All(all) => all.first || all.next,
+            Part::Either(_, alternatives) => {
+                (alternatives.iter().flatten()).any(|step| step.word == Word::Strict)
+            }
+            Part::Both(..) => false,
+        };
+        let (part, past) = (&self.parts[at], &self.parts[at + 1..]);
+        let held = all.next || self.parts[at..].iter().any(next);
+        let watched = self.last.is_some() || past.iter().any(|part| part.absence().is_some());
+        let for_one = matches!(part, Part::One(step) if step.word != Word::Each);
+        let past_it = past.iter().flat_map(Part::takes).any(own);
+        let takes_them = past_it || !for_one && part.takes().into_iter().any(own);
+        let opens = match &self.parts[0] {
+            Part::Either(_, alternatives) => alternatives.iter().any(|s| own(&s[0].takes)),
+            first => first.takes().into_iter().any(own),
+        };
+        self.strict || held || watched || takes_them || self.stnm && opens
+    }
+
+    /// What `event` makes of `run` as it is, and whether a step took it, or its closure.
+    fn reads(&self, run: &Run, event: usize) -> (Vec<Then>, bool, bool) {
         let was_in = run.inside.map_or(usize::MAX, |(a, _)| a);
         let same = |run: Run, place| Then {
             place,
@@ -563,13 +664,13 @@ impl Case {
             run,
         };
         if !self.of_one_key(run.opened, event) {
-            return (vec![same(run.clone(), Place::Here)], false);
+            return (vec![same(run.clone(), Place::Here)], false, false);
         }
         let ts = self.ts(event);
         let in_time = ts <= run.from + self.within;
         if let Some(not) = &self.not {
             if in_time && ts >= run.from && self.fits(not, event, &run.took) {
-                return (vec![], false);
+                return (vec![], false, false);
             }
         }
         let hidden = ts < run.latest;
@@ -644,12 +745,12 @@ impl Case {
                 if let Some(i) = (0..2).find(fits) {
                     let on = self.operand(run, two, i, event);
                     out.push(self.then(run, was_in, on, Place::Here));
-                    return (out, true);
+                    return (out, true, false);
                 }
             }
             Some(Part::All(all)) => {
                 if seen && self.fits(&all.takes, event, &run.took) {
-                    return (self.enters(run, event), true);
+                    return (self.enters(run, event), true, false);
                 }
                 strict |= all.first;
                 no = all.no.as_ref();
@@ -690,7 +791,7 @@ impl Case {
             }
             out.push(same(run, place));
         }
-        (out, taken || grew)
+        (out, taken, grew)
     }
 
     /// The operand `i` of an `and` takes `event`.

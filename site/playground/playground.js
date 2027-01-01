@@ -60,7 +60,7 @@ const LOSSES = [
   ["sequence_steps_out_of_order", "Sequence steps out of order"],
   ["events_read_early", "Events read before what was due before them"],
   ["closure_events_unasked", "Events past the twenty that a closure lists, which wait for nothing"],
-  ["late_runs_cut", "Late pattern runs cut short for want of room"],
+  ["late_runs_cut", "Late pattern runs cut short: a match may be missing"],
   ["inputs_cut", "Events cut to the limits of an input"],
   ["events_by_one_name", "Windows events that streams read by two names, which came under one"],
 ];

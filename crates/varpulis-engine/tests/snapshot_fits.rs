@@ -1268,8 +1268,8 @@ stream S = P
     }
 
     // Of the events that wait in the `and` after a closure, how many of its events it had
-    // taken as each was read: not all of them, in order, and the last of them where it is past
-    // its list.
+    // taken as each was read, up to the last that it had not taken all of them for, and the last
+    // of them where it is past its list. One read late had seen less than one before it.
     let closure = "pattern P = A as a -> all B as b -> (E as c and D where n == c.n as d)
             within 60s
         stream S = P.longest().emit(b: collect(b.n), c: c.n)";
@@ -1291,11 +1291,13 @@ stream S = P
         (counts(&[1, 2]), true),
         (counts(&[1]), true),
         (counts(&[2, 2]), true),
+        (counts(&[2, 1]), true),
+        (counts(&[3, 1]), true),
         (past("B"), true),
         (past("A"), false),
         (counts(&[0, 2]), false),
         (counts(&[1, 3]), false),
-        (counts(&[2, 1]), false),
+        (counts(&[4, 1]), false),
         (counts(&[1, 1, 1]), false),
     ] {
         let mut changed = held.clone();

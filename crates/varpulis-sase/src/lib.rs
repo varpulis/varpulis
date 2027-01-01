@@ -42,6 +42,7 @@ mod fits;
 mod interval_tree;
 mod kept;
 mod kleene;
+mod late_step;
 mod metrics;
 mod negation;
 mod nfa;

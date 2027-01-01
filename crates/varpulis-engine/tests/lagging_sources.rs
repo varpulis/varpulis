@@ -2196,7 +2196,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    let rows: [(String, Read, Found, Found); 9] = [
+    let rows: [(String, Read, Found, Found); 15] = [
         (
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",
@@ -2206,14 +2206,82 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &[],
             &["Out c=20 @20"],
         ),
+        // The step after a closure ends it at its own time: the `B` of 30 leaves.
         (
             pattern(
                 "A as a -> all B where k == a.k as b -> C where k == a.k as c",
                 "b: count(b), c: c.n",
             ),
             &[("A", 10, 1), ("B", 20, 1), ("B", 30, 1), ("C", 25, 1)],
+            &["Out b=1 c=25 @25"],
+            &["Out b=1 c=25 @25"],
+        ),
+        // It stays hidden where it is to take the next event, where the pattern reads the `B`s
+        // again past it, and under `.stnm()` where the pattern begins with one.
+        (
+            pattern(
+                "A as a -> all B as b -> strict C as c",
+                "b: count(b), c: c.n",
+            ),
+            &[("A", 10, 1), ("B", 20, 1), ("B", 30, 1), ("C", 25, 1)],
             &[],
             &["Out b=1 c=25 @25"],
+        ),
+        (
+            pattern(
+                "A as a -> all B as b -> C as c -> B as d",
+                "b: count(b), d: d.n",
+            ),
+            &[
+                ("A", 10, 1),
+                ("B", 20, 1),
+                ("B", 30, 1),
+                ("C", 25, 1),
+                ("B", 40, 1),
+            ],
+            &[],
+            &["Out b=1 d=30 @30"],
+        ),
+        (
+            pattern("all B as b -> C as c", "b: count(b), c: c.n")
+                .replace(" P\n", " P\n    .stnm()\n"),
+            &[("B", 20, 1), ("B", 30, 1), ("C", 25, 1)],
+            &[],
+            &["Out b=1 c=25 @25"],
+        ),
+        // A `B` read after the `C` that it precedes is not taken, and an event read before the
+        // `C` that it follows is passed over.
+        (
+            pattern("A as a -> all B as b -> C as c", "b: count(b), c: c.n"),
+            &[("A", 10, 1), ("B", 20, 1), ("C", 25, 1), ("B", 22, 1)],
+            &["Out b=1 c=25 @25"],
+            &["Out b=1 c=25 @25", "Out b=2 c=25 @25"],
+        ),
+        (
+            pattern(
+                "A as a -> all B as b -> C as c -> A as d",
+                "b: count(b), d: d.n",
+            ),
+            &[("A", 10, 1), ("B", 20, 1), ("A", 26, 1), ("C", 25, 1)],
+            &[],
+            &["Out b=1 d=26 @26"],
+        ),
+        // What leaves a closure for its `until`, read late, is not read again by a later step.
+        (
+            pattern(
+                "A as a -> all B as b until C -> A as d -> B as e",
+                "b: count(b), e: e.n",
+            ),
+            &[
+                ("A", 10, 1),
+                ("B", 20, 1),
+                ("B", 30, 1),
+                ("C", 25, 1),
+                ("A", 26, 1),
+                ("B", 40, 1),
+            ],
+            &["Out b=1 e=40 @40"],
+            &["Out b=1 e=30 @30"],
         ),
         (
             trend.clone(),

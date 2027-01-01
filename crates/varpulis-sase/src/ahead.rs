@@ -273,17 +273,19 @@ impl LateRunsCut {
         }
     }
 
-    /// Count `runs` whose closure an event read late has ended, past the events that it
-    /// lists. The log says the first.
+    /// Count `runs` whose closure an event read late has ended, or can have: past the events
+    /// that it lists, or where what it took after that event is in no run any more. The log
+    /// says the first.
     #[cold]
-    pub(crate) fn note_past_a_list(&self, runs: u64) {
+    pub(crate) fn note_a_late_end(&self, runs: u64) {
         if self.0.fetch_add(runs, Ordering::Relaxed) == 0 {
             tracing::warn!(
                 listed = MAX_KLEENE_EVENTS,
-                "an event read late ends a closure that has taken more events than it lists. Of \
-                 those past its list it knows the last alone, which leaves it, and the others stay \
-                 though they may come after that event: the run counts in `late_runs_cut`, and its \
-                 match may say too many of them"
+                "an event read late comes before some that a closure has taken, and ends it \
+                 there. Of those past its list the closure knows the last alone, so its match may \
+                 say too many of them, or be missing. And where an event that a run has taken opens \
+                 no run, those that leave the closure are in none. The run counts in \
+                 `late_runs_cut`"
             );
         }
     }

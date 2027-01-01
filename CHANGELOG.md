@@ -73,6 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The step after a closure ends it at its own time. In `A -> all B -> C`, where the log of the
+  Cs is read behind that of the Bs, the Bs stamped after a C leave the match, as they do for an
+  `until`. The C stays hidden, and counts in `sequence_steps_out_of_order`, where the pattern makes
+  something of what was read meanwhile, as `all strict B` does, and an absence, a `strict` or another
+  step that takes Bs past the C. `late_runs_cut` counts a run that cannot tell which events leave,
+  past the twenty that a closure lists, and one where those that leave for an `until` are in no run.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - A pattern with an `and` gives the matches of time order whichever of its sources is
   read behind the others, as a sequence of steps does: alone, after a step, before one,
   or before an absence at the end. In `A and B`, an event read late finds the first

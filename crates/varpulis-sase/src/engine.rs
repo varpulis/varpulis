@@ -9,7 +9,7 @@ use varpulis_core::validate::match_conditions::{Judged, Tied};
 use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
-    absence_follows_closure, complete_at_deadline, complete_run, could_take,
+    absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, OrsLeft, RunAdvanceResult, Step,
@@ -31,6 +31,7 @@ use super::fits::{Held, Paths, Stands};
 use super::interval_tree::Slot;
 use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, RoomFor, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
+use super::late_step::{back_to_its_time, AtItsTime};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
@@ -1980,6 +1981,8 @@ impl SaseEngine {
             &mut self.global_negations,
         );
         (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
+        let once = !self.opens_after(true);
+        (self.nfa).let_steps_end_late(once, &key, &tied, &self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2215,8 +2218,10 @@ impl SaseEngine {
     /// left its place to another run, or was one too many past their deadline over all
     /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
     /// one that forbids its match. One whose closure ends at a late event, past the events
-    /// that it lists, goes on without knowing which of these came before it. Not in a
-    /// snapshot.
+    /// that it lists, goes on without knowing which of these came before it, and so does one
+    /// that a step refuses there by the last of them. And where an event that a run has taken
+    /// opens none, what leaves a closure for the late event that ends it is in no run. Not in
+    /// a snapshot.
     pub fn late_runs_cut(&self) -> u64 {
         self.late_runs_cut.runs()
     }
@@ -3480,9 +3485,10 @@ impl SaseEngine {
     /// An event that the closure's condition would not take now can differ from those it
     /// takes next where the condition holds a field equal in them all
     /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
-    /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event with the one before. What ends the
-    /// closure is compared with the last event that it took, but for those set apart.
+    /// do not all wait, the alias of the closure names the last that does. In a run that goes
+    /// on in the closure, and holds none set apart, it names the last that the closure took,
+    /// as in a program that never stopped: where each event gives its match, where the closure
+    /// compares each event with the one before, and for what ends the closure.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3515,9 +3521,11 @@ impl SaseEngine {
                         continue;
                     }
                     some_are_gone = true;
-                    let is_compared = (compares_its_own && waited.is_open(run))
-                        || (apart.is_empty() && closure.end_reads_it() && waited.goes_on(nfa, run));
-                    if !is_compared && waited.has_the_alias(run) {
+                    let is_whole = apart.is_empty();
+                    let names_the_last_taken = (waited.is_open(run)
+                        && (compares_its_own || (waited.each && is_whole)))
+                        || (is_whole && closure.end_reads_it() && waited.goes_on(nfa, run));
+                    if !names_the_last_taken && waited.has_the_alias(run) {
                         waited.name_the_last(run);
                     }
                 }
@@ -3681,8 +3689,8 @@ impl SaseEngine {
             self.nfa.wait_for_the_next(|_, _| true);
             let trend_of = |at| self.trends.site(at).map(|site| site.trend);
             self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
-            self.let_each_wait();
         }
+        self.let_each_wait();
         self
     }
 
@@ -4028,7 +4036,7 @@ impl SaseEngine {
     /// [`Self::total_events_without_value`] when a step's condition could
     /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
     /// waiting one, in [`Self::total_closure_events_unasked`], and in
-    /// [`Self::late_runs_cut`] the runs that it ended a closure of past its list.
+    /// [`Self::late_runs_cut`] the runs whose closure it ended late at a loss ([`note_cut`]).
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
@@ -4038,8 +4046,7 @@ impl SaseEngine {
         let past_the_list = take_past_the_list();
         self.total_closure_events_unasked += u64::from(past_the_list.unasked);
         if past_the_list.cut > 0 {
-            self.late_runs_cut
-                .note_past_a_list(past_the_list.cut.into());
+            self.late_runs_cut.note_a_late_end(past_the_list.cut.into());
         }
         self.total_and_events_evicted += u64::from(take_evicted());
         result
@@ -5371,26 +5378,36 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered
+                let visit = if ordered
                     && run.hides(event.timestamp)
                     && !Ahead::hides_no_more(&self.ahead, run)
                     && !ends_late(nfa, run, &event, evaluator, parts)
                 {
-                    if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
-                        if !run.or_families.is_empty() {
-                            pass.release(nfa, run.current_state, run);
+                    let then = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
+                    let AtItsTime::Takes(after) = then else {
+                        if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
+                            if !run.or_families.is_empty() {
+                                pass.release(nfa, run.current_state, run);
+                            }
+                            leaving.end(i);
+                            continue;
                         }
-                        leaving.end(i);
+                        if trend {
+                            offered.hidden(trends, nfa, run, &event, evaluator, parts);
+                        }
+                        hidden = hidden
+                            || matches!(then, AtItsTime::NotAsked)
+                                && could_take(nfa, run, &event, evaluator, parts);
                         continue;
-                    }
-                    if trend {
-                        offered.hidden(trends, nfa, run, &event, evaluator, parts);
-                    }
-                    hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
-                    continue;
-                }
-
-                if advance(run, &mut pass, Some(deadlines), &mut offered) == Visit::Ended {
+                    };
+                    let copies = pass.forks.len();
+                    let visit = advance(run, &mut pass, Some(deadlines), &mut offered);
+                    after.goes_on(nfa, run, &mut pass.forks[copies..]);
+                    visit
+                } else {
+                    advance(run, &mut pass, Some(deadlines), &mut offered)
+                };
+                if visit == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -6091,8 +6108,11 @@ impl SaseEngine {
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere. One that
-            // ends the closure of the run does so at its time (`ends_late`).
-            if event_time
+            // ends the closure of the run does so at its time (`ends_late`),
+            // and so does one that a step after it takes (`back_to_its_time`).
+            let seq = run.seq;
+            let was = run.held();
+            let advanced = if event_time
                 && run.hides(event.timestamp)
                 && !Ahead::hides_no_more(&self.ahead, run)
                 && !ends_late(
@@ -6101,57 +6121,79 @@ impl SaseEngine {
                     &event,
                     self.evaluator.as_deref(),
                     &self.parts,
-                )
-            {
-                if run.absence_ends_with(
+                ) {
+                let then = back_to_its_time(
                     &self.nfa,
+                    run,
                     &event,
-                    limits,
                     self.evaluator.as_deref(),
                     &self.parts,
-                ) {
-                    if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run.current_state, run);
+                    &mut hidden,
+                );
+                let AtItsTime::Takes(after) = then else {
+                    if run.absence_ends_with(
+                        &self.nfa,
+                        &event,
+                        limits,
+                        self.evaluator.as_deref(),
+                        &self.parts,
+                    ) {
+                        if !run.or_families.is_empty() {
+                            pass.release(&self.nfa, run.current_state, run);
+                        }
+                        leaving.end(i);
+                        continue;
                     }
-                    leaving.end(i);
+                    if trend {
+                        offered.hidden(
+                            &self.trends,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    }
+                    hidden = hidden
+                        || matches!(then, AtItsTime::NotAsked)
+                            && could_take(
+                                &self.nfa,
+                                run,
+                                &event,
+                                self.evaluator.as_deref(),
+                                &self.parts,
+                            );
                     continue;
-                }
-                if trend {
-                    offered.hidden(
-                        &self.trends,
-                        &self.nfa,
-                        run,
-                        &event,
-                        self.evaluator.as_deref(),
-                        &self.parts,
-                    );
-                }
-                hidden = hidden
-                    || could_take(
-                        &self.nfa,
-                        run,
-                        &event,
-                        self.evaluator.as_deref(),
-                        &self.parts,
-                    );
-                continue;
-            }
-
-            let seq = run.seq;
-            let was = run.held();
-            let advanced = offer(
-                &self.nfa,
-                run,
-                Arc::clone(&event),
-                limits,
-                &arrival,
-                self.evaluator.as_deref(),
-                &self.parts,
-                mode,
-                &mut effects,
-                ahead,
-                None,
-            );
+                };
+                // A pattern with a closure holds nothing ahead.
+                let advanced = advance_run_shared(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                );
+                after.goes_on(&self.nfa, run, &mut effects.forks);
+                advanced
+            } else {
+                offer(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                    ahead,
+                    None,
+                )
+            };
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);

@@ -605,6 +605,9 @@ than it, but it opens no run in the group of a run at a trend or waiting
 for its first point, when that run's latest event is later (see
 [One run per trend](#one-run-per-trend)). A closure takes its events in time order too, and the operands
 of an `and` come in any order, all at or after the step before the `and`.
+The step after a closure is not hidden by what the closure took after it. It ends the closure
+at its own time, and those events leave the run. [Timeout Handling](#timeout-handling) has the
+exceptions.
 An absence after a closure is watched from the closure's first event, and
 a `.not()` from the run's earliest event: a forbidden event stamped inside
 the run cancels it, even when it arrives after a later step. One stamped
@@ -1006,8 +1009,9 @@ uploads. The result has `files: 2`. Without the `until`, it has 3.
 - **An event read late ends the closure at its own time**: the Bs stamped after it leave, and
   the run goes on from there. What `.each()` has given by then stays given. A B stamped
   before the C and read after it is not taken, and a C stamped before the first B, or read
-  once the closure is over, changes nothing. The Bs that leave open no run of their own where
-  a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure.
+  once the closure is over, changes nothing. Under `.stnm()` where the pattern begins with a
+  B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
   [Past its twentieth B](../language/operators.md#the-kleene-event-cap) a closure knows the
   last alone, and that one leaves.
 
@@ -1635,13 +1639,33 @@ the same events in time order:
 - A closure with an [`until`](#until-an-event-until) ends as the events are read. Where the
   Cs lag behind the Bs, a C read once the run has its D changes nothing, what `.each()` has
   given stays given, and a C stamped before the first B and read after it changes nothing.
+  The Bs that leave for a C read late are not read again: in
+  `A -> all B until C -> D -> B`, the last step takes a B read after the D.
   Where the Bs lag behind the Cs, a B stamped before the C and read after it is not taken.
 - An absence between two steps is judged as the events come. In
   `A -> NOT B -> C`, where the Cs lag behind the Bs, a B stamped after a C cancels
   the run when it is read before that C.
-- A closure or a trend that has taken an event stamped after the step that
-  follows it hides that step, which counts in `sequence_steps_out_of_order`; that
-  count also takes an event that came behind where no match is lost for it.
+- A closure ends at the step after it as the events are read. In `A -> all B -> C`,
+  where the Cs lag behind the Bs, a C ends the closure at its own time: the Bs
+  stamped after it leave, and the match is that of time order. What was read
+  meanwhile is not read again. So the C stays hidden, and counts in
+  `sequence_steps_out_of_order`, where the pattern makes something of those events:
+  - past the C stands an absence, the event of an `until`, or a step that takes Bs
+    again, as in `A -> all B -> C -> NOT X -> D` and `A -> all B -> C -> B`;
+  - the closure is `all strict`, or the C or a step past it is to take the next event, by
+    `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;
+  - the step is for more than one event and takes Bs itself, as `each B` and `(C or B)`;
+  - an absence before the C, or a `.not()`, reads the last B. Under `.each()`, one that
+    asks each B of the last closure has asked those that stay, and hides nothing;
+  - a `.not()` reads the C, or an event past it.
+
+  It stays hidden too after a trend; under `.stnm()` where the pattern begins with a B,
+  as `all B -> C` does; and once the closure is over, by the event of its `until`, or by
+  another operand where the C is one of an `and`.
+  That count also takes an event that came behind where no match is lost for it.
+  Where the Bs lag behind the Cs, a B stamped before the C and read after it is not
+  taken. In `A -> all B -> C -> D`, where the Cs lag behind the Ds too, a D read
+  before the C that it follows is passed over. No counter tells of these two.
 - A trend after a step rises from the last event of that step read before its
   first point ([One run per trend](#one-run-per-trend)). Where the step's log is
   ahead, that event can be stamped after the trend's first points, and hides
@@ -1654,7 +1678,9 @@ the same events in time order:
 - Under `.stnm()`, a pattern that starts with a closure holds one run at a time,
   and beside it, with `all strict`, those whose closure has ended. An event of the
   closure that lags behind others of its own type, read once the run it belongs to
-  takes no more, opens the next one, sooner than in time order.
+  takes no more, opens the next one, sooner than in time order. In `all B -> NOT X`,
+  an X read late ends the run, and the Bs stamped after it are in no run. No counter
+  tells of either.
 
 Two runs are matches when their `within` passes:
 

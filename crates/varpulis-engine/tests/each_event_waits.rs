@@ -1318,23 +1318,31 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         let lines = format!("@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; {lines}");
         assert_eq!(open_runs(&vpl, &lines), runs, "{lines}\n{vpl}");
     }
-    // An event that comes late for a step counts when it fits one that waits.
-    for fits in ["k == b.k", "k + 0 == b.k"] {
+    // An event that comes late for the step after the closure is taken when it fits one that
+    // waits. Where that step stays hidden, for the pattern reads another `B` past it, it counts.
+    for (fits, then, hidden) in [
+        ("k == b.k", "", false),
+        ("k + 0 == b.k", "", false),
+        ("k == b.k", " -> B as d", true),
+        ("k + 0 == b.k", " -> B as d", true),
+    ] {
         let vpl = format!(
-            "stream S = A as a -> all B as b -> C where {fits} as c
+            "stream S = A as a -> all B as b -> C where {fits} as c{then}
                 .within(1h).not(M where k == b.k).emit(k: b.k)"
         );
-        for (k, counted) in [(1, 1), (2, 0), (9, 0)] {
-            let mut program = compile(&vpl);
+        for (k, waits) in [(1, true), (2, false), (9, false)] {
             let lines = format!(
                 "@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; @5s B {{ k: 3 }}; \
                  @6s M {{ k: 2 }}; @4s C {{ k: {k} }}"
             );
+            let wanted: &[&str] = if waits && !hidden { &["k=1 @4"] } else { &[] };
+            assert_eq!(given(&vpl, &lines), wanted, "{fits}{then}, {k}");
+            let mut program = compile(&vpl);
             for event in events(&lines) {
                 program.feed(event).unwrap();
             }
             let late = program.losses().sequence_steps_out_of_order;
-            assert_eq!(late, counted, "{fits}, {k}");
+            assert_eq!(late, u64::from(waits && hidden), "{fits}{then}, {k}");
         }
     }
 }
@@ -1394,6 +1402,36 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
     let given = events(later).into_iter().map(|event| after.feed(event));
     let given: Vec<String> = given.flat_map(|results| shown(&results.unwrap())).collect();
     assert_eq!(given, ["c=26 k=26 @33"]);
+}
+
+/// Past its list a closure knows the last event that it took, and after a restart too, where
+/// some of those listed wait no more: a step read late that comes before it finds the closure
+/// as it was then.
+#[test]
+fn a_step_read_late_finds_a_closure_put_back_past_its_list() {
+    let taken = |k: u32| format!("@{}s B {{ k: {k} }}", 2 * k);
+    let taken: Vec<String> = (1..=21).map(taken).collect();
+    let lines = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let given = |step: &str, ops: &str, late: &str| {
+        let vpl = format!(
+            "stream S = A as a -> all B as b -> C {step} as c
+                .within(1h) {ops} .emit(k: b.k)"
+        );
+        given(&vpl, &format!("{lines}; {late}"))
+    };
+    let all_but = |gone: u32| -> Vec<String> {
+        let wait = (1..=20).filter(|k| *k != gone);
+        wait.map(|k| format!("k={k} @41")).collect()
+    };
+    let late = "@41s C { k: 5 }";
+    assert_eq!(given("", ".where(b.k != 3)", late), all_but(3));
+    let forbidden = ".not(M where k == b.k)";
+    let after_an_m = format!("@42s M {{ k: 2 }}; {late}");
+    assert_eq!(given("", forbidden, &after_an_m), all_but(2));
+    assert_eq!(
+        given("where k == b.k", ".where(b.k != 3)", late),
+        ["k=5 @41"]
+    );
 }
 
 /// A program can change between a snapshot and its restore ([`Program::restore`]). An

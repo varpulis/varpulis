@@ -547,7 +547,8 @@ impl Program {
     /// were waiting (`events_read_early`, see
     /// [`Program::set_max_waiting`]), runs of a sequence that came behind
     /// others and went on, or ended, without all that was to come to them,
-    /// for want of room (`late_runs_cut`), Windows events that streams read by
+    /// for want of room or because an event came late (`late_runs_cut`),
+    /// Windows events that streams read by
     /// two names and that took one (`events_by_one_name`, see
     /// [`Program::read_json`]), and payloads that a limit of an input cut
     /// (`inputs_cut`, see [`Program::feed_json`]).
