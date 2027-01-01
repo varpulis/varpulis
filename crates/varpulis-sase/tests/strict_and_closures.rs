@@ -645,6 +645,20 @@ fn a_step_read_late_is_counted_where_it_is_hidden() {
         ("B:x -> all B -> C=b", "stnm", 1),
         ("A -> all B -> (D and C=b) -> B:d", "", 1),
         ("A -> all B -> C>2 -> B:d", "", 0),
+        // What was read meanwhile would have had something to say.
+        ("A -> all B -> C -> strict D", "", 1),
+        ("A -> all B -> all strict C -> D", "", 1),
+        ("A -> all B -> C -> NOT D -> E", "", 1),
+        ("A -> all B -> all C until D -> E", "", 1),
+        ("A -> all B -> C -> D", "not=X=c", 1),
+        ("A -> all B -> C>2 -> NOT D -> E", "", 0),
+        // Or has said it of the last event of the closure.
+        ("A -> all B -> NOT X=b -> C", "longest", 1),
+        ("A -> all B -> NOT X=b -> C", "", 0),
+        ("A -> all B -> C", "longest not=X=b", 1),
+        ("A -> all B -> C", "not=X=b", 0),
+        // For B3 it would have been one: it is not for it.
+        ("A -> all B -> C>b", "", 0),
         // An absence that forbids it ends the run all the same.
         ("A -> all B -> NOT C -> C -> B:d", "", 1),
         ("A -> all B -> NOT C -> D", "", 0),

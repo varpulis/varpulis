@@ -31,7 +31,7 @@ use super::fits::{Held, Paths, Stands};
 use super::interval_tree::Slot;
 use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, RoomFor, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
-use super::late_step::back_to_its_time;
+use super::late_step::{back_to_its_time, AtItsTime};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
@@ -1981,7 +1981,8 @@ impl SaseEngine {
             &mut self.global_negations,
         );
         (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
-        self.nfa.let_steps_end_late(!self.opens_after(true));
+        let once = !self.opens_after(true);
+        (self.nfa).let_steps_end_late(once, &key, &tied, &self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -5379,8 +5380,8 @@ impl SaseEngine {
                     && !Ahead::hides_no_more(&self.ahead, run)
                     && !ends_late(nfa, run, &event, evaluator, parts)
                 {
-                    let after = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
-                    let Some(after) = after else {
+                    let then = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
+                    let AtItsTime::Takes(after) = then else {
                         if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                             if !run.or_families.is_empty() {
                                 pass.release(nfa, run.current_state, run);
@@ -5391,7 +5392,9 @@ impl SaseEngine {
                         if trend {
                             offered.hidden(trends, nfa, run, &event, evaluator, parts);
                         }
-                        hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
+                        hidden = hidden
+                            || matches!(then, AtItsTime::NotAsked)
+                                && could_take(nfa, run, &event, evaluator, parts);
                         continue;
                     };
                     let copies = pass.forks.len();
@@ -6116,7 +6119,7 @@ impl SaseEngine {
                     self.evaluator.as_deref(),
                     &self.parts,
                 ) {
-                let after = back_to_its_time(
+                let then = back_to_its_time(
                     &self.nfa,
                     run,
                     &event,
@@ -6124,7 +6127,7 @@ impl SaseEngine {
                     &self.parts,
                     &mut hidden,
                 );
-                let Some(after) = after else {
+                let AtItsTime::Takes(after) = then else {
                     if run.absence_ends_with(
                         &self.nfa,
                         &event,
@@ -6149,13 +6152,14 @@ impl SaseEngine {
                         );
                     }
                     hidden = hidden
-                        || could_take(
-                            &self.nfa,
-                            run,
-                            &event,
-                            self.evaluator.as_deref(),
-                            &self.parts,
-                        );
+                        || matches!(then, AtItsTime::NotAsked)
+                            && could_take(
+                                &self.nfa,
+                                run,
+                                &event,
+                                self.evaluator.as_deref(),
+                                &self.parts,
+                            );
                     continue;
                 };
                 // A pattern with a closure holds nothing ahead.

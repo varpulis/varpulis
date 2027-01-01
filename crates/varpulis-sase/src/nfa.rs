@@ -173,6 +173,8 @@ pub(crate) struct Until {
 /// some that the closure has taken.
 #[derive(Debug, Clone)]
 pub(crate) struct LateStep {
+    /// The state of the step.
+    pub at: usize,
     pub event_type: String,
     /// One that it takes ends the closure at its own time. Otherwise it is hidden, and counted.
     pub ends_it: bool,
@@ -503,6 +505,11 @@ impl State {
         }
     }
 
+    /// Whether the run stays here for the events that it takes.
+    pub(crate) fn is_closure(&self) -> bool {
+        self.state_type == StateType::Kleene && self.self_loop
+    }
+
     /// Whether an event can end this closure alone, the run going on without it
     /// ([`Self::unbroken`], [`Self::until`]).
     #[inline]
@@ -571,12 +578,6 @@ impl State {
         let confirmed = self.negation_info.as_ref().map(|info| info.continue_state);
         let joined = self.and_config.as_ref().map(|config| config.join_state);
         along.copied().chain(confirmed).chain(joined)
-    }
-
-    /// Whether its step takes events of type `ty`, or it forbids them.
-    pub(crate) fn reads_type(&self, ty: &str) -> bool {
-        let forbids = (self.negation_info.as_ref()).is_some_and(|info| info.forbidden_type == ty);
-        forbids || self.takes().any(|taken| taken == ty)
     }
 
     /// The type of the events that it reads, where that is one, and their

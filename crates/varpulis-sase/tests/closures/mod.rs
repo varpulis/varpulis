@@ -586,17 +586,18 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> C=b", "", "A1@1 B1:1@2 B2:2@3 B3:1@6 C1:1@4 C2:2@5", &["c1: a1b1c1", "c2: a1b1b2c2"]),
             case("A -> all B -> C=b", "", "A1@1 B1:1@2 B2:2@6 C1:2@4 B3:2@7 C2:2@9", &["c2: a1b1b2c2 a1b1b2b3c2"]),
             case("A -> all B -> C=b", "longest", "A1@1 B1:1@2 B2:2@6 C1:1@4", &["c1: a1b1c1"]),
+            // In an `or`, of the last that waits: X1 has answered B2.
+            case("A -> all B -> (C=b or D)", "not=X=b", "A1@1 B1:1@2 B2:2@3 X1:2@3 B3:3@6 C1:1@4", &["c1: a1b1c1"]),
+            case("A -> all B -> (C=b or D)", "not=X=b", "A1@1 B1:1@2 B2:2@3 X1:2@3 B3:2@6 C1:2@4 D1@8", &["d1: a1b1d1 a1b1b2b3d1"]),
+            case("A -> all B -> (C or D)", "not=X=b", "A1@1 B1:1@2 X1:1@3 B2:2@6 C1@4 D1@8", &["d1: a1b1b2d1"]),
             // What follows goes on from there.
             case("A -> all B -> C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 D1@5", &["d1: a1b1c1d1"]),
             case("A -> all B -> all C -> D", "longest", "A1@1 B1@2 B2@6 C1@3 C2@5 D1@8", &["d1: a1b1c1c2d1"]),
-            case("A -> all B -> C -> NOT D", "longest within=10", "A1@1 B1@2 B2@6 C1@4 A2@20", &["a2: a1b1c1"]),
-            case("A -> all B -> C -> NOT D", "longest within=10", "A1@1 B1@2 B2@6 C1@4 D1@5 A2@20", &[]),
             // After `each`, the run stays in its closure, which has the others still.
             case("A -> all B -> each C", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1", "c2: a1b1b2b3c2"]),
             case("A -> all B -> each C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@5 D1@8", &["d1: a1b1c1d1 a1b1c2d1"]),
-            // It takes one of its own type too, before them. X1 has answered B2.
-            case("A -> all B -> each B>5:d", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@8", &["b3: a1b1b3", "b4: a1b1b3b2b4"]),
-            case("A -> all B -> NOT X=b -> each B>5:d", "", "A1@1 B1:1@2 B2:2@6 X1:2@7 B3:9@4 B4:9@8", &["b3: a1b1b3", "b4: a1b1b4 a1b1b3b4"]),
+            // And its events wait as they did: X1 has answered B2.
+            case("A -> all B -> NOT X=b -> each C", "", "A1@1 B1:1@2 B2:2@6 X1:2@7 C1@4 C2@9", &["c1: a1b1c1", "c2: a1b1c2"]),
             // So has the run before an `or` that the event begins.
             case("A -> all B -> (C or D)", "longest", "A1@1 B1@2 B2@6 C1@4 D1@8", &["c1: a1b1c1"]),
             case("A -> all B -> ((C -> E) or D)", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 E1@8", &["e1: a1b1c1e1"]),
@@ -625,8 +626,53 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B>b -> C", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:3@7 C2@9", &["c2: a1b1b2b3c2"]),
             // It can be of the closure's own type, and so can what the gap before it forbids.
             case("A -> all B -> B>5:c", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@7", &["b3: a1b1b3"]),
-            case("A -> all B -> (C or B>5:d)", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:9@7", &["c1: a1b1c1"]),
             case("A -> all B -> NOT B>5 -> C", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 C2@9", &["c1: a1b1c1"]),
+            // What stands before the closure is over by then.
+            case("A -> NOT X -> all B -> C", "longest", "A1@1 B1@2 B2@6 X1@7 C1@4", &["c1: a1b1c1"]),
+            case("A -> strict all B -> C", "longest", "A1@1 B1@2 B2@6 X1@7 C1@4", &["c1: a1b1c1"]),
+            // An absence that asks each event of the closure asks those that stay. One that reads the
+            // key alone says one thing of them all.
+            case("A -> all B -> NOT X=b -> C", "", "A1@1 B1:1@2 B2:2@5 X1:2@3 C1@4", &["c1: a1b1c1"]),
+            case("A -> all B -> NOT X=b -> C", "", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
+            case("A -> all B -> C", "not=X=b", "A1@1 B1:1@2 B2:2@5 X1:2@3 C1@4", &["c1: a1b1c1"]),
+            case("A -> all B -> NOT X=b -> C", "longest by=k", "A1:1@1 B1:1@2 B2:1@6 C1:1@4", &["c1: a1b1c1"]),
+            case("A -> all B -> C", "longest not=X=a", "A1:1@1 B1:1@2 B2:2@6 X1:2@7 C1@4", &["c1: a1b1c1"]),
+        ],
+    ),
+    (
+        "a step that is read late is hidden where what was read meanwhile was to say something past it",
+        &[
+            // To break what is to come next.
+            case("A -> all B -> C -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 D1@7 C2@8 D2@9", &["d2: a1b1b2c2d2"]),
+            case("A -> all B -> each C -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 D1@7 C2@8 D2@9", &["d2: a1b1b2c2d2"]),
+            case("A -> all B -> (C and E) -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 E1@7 D1@8 C2@9 D2@10", &["d2: a1b1b2e1c2d2"]),
+            case("A -> all B -> C -> E -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 E1@7 D1@8", &[]),
+            case("A -> all B -> all strict C -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8", &["d1: a1b1b2c2d1"]),
+            case("A -> all B -> C -> all strict E -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 E1@8 D1@9", &["d1: a1b1b2c2e1d1"]),
+            // To forbid what follows, or to end a closure there.
+            case("A -> all B -> C -> NOT X -> D", "longest", "A1@1 B1@2 B2@6 X1@7 C1@4 D1@8", &[]),
+            case("A -> all B -> C -> NOT X -> D", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8", &["d1: a1b1b2c2d1"]),
+            case("A -> all B -> C -> NOT X", "longest within=10", "A1@1 B1@2 B2@6 X1@7 C1@4 A2@20", &[]),
+            case("A -> all B -> C -> NOT X", "longest within=10", "A1@1 B1@2 B2@6 C1@4 C2@7 A2@20", &["a2: a1b1b2c2"]),
+            case("A -> all B -> (C or D) -> NOT X", "longest within=10", "A1@1 B1@2 B2@6 C1@4 D1@7 A2@20", &["a2: a1b1b2d1"]),
+            case("A -> all B -> all C until X=c -> D", "longest", "A1@1 B1@2 B2@6 X1:5@7 C1:5@4 C2:5@8 D1@9", &["d1: a1b1b2c2d1"]),
+            case("A -> all B -> C -> all D until X -> E", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 E1@9", &["e1: a1b1b2c2d1e1"]),
+            // A `.not()` reads what the step takes, or one past it.
+            case("A -> all B -> C -> D", "longest not=X=c", "A1@1 B1@2 B2@6 X1:5@7 C1:5@4 D1@8", &[]),
+            case("A -> all B -> C -> D -> E", "longest not=X=d", "A1@1 B1@2 B2@6 X1:5@7 C1@4 D1:5@5 E1@8", &[]),
+            case("A -> all B -> (C:x and D) -> E", "longest not=X=x", "A1@1 B1@2 B2@6 X1:5@7 C1:5@4 D1@5 E1@8", &[]),
+        ],
+    ),
+    (
+        "a step that is read late is hidden where an absence has read the last event of the closure",
+        &[
+            case("A -> all B -> NOT X=b -> C", "longest", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
+            case("A -> all B -> NOT X=b -> C", "subsets", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
+            case("A -> all B -> C", "longest not=X=b", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
+            case("A -> all B -> C -> D", "longest not=X=b", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4 D1@8", &[]),
+            // Each event of the last closure is asked, and the last of another.
+            case("A -> all B -> NOT X=b -> all C", "", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4", &[]),
+            case("A -> all B -> all C -> D", "not=X=b", "A1@1 B1:1@2 B2:2@5 X1:1@3 C1@4 D1@8", &[]),
         ],
     ),
     (
@@ -645,6 +691,10 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> (C or D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 D1@8 B3@9", &["b3: a1b1b2d1b3"]),
             case("A -> all B -> (C and D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 B3@9", &["b3: a1b1b2c2d1b3"]),
             case("A -> all B -> (C and B=c:d)", "longest", "A1@1 B1@2 B2:1@6 C1:1@4 C2:2@7 B3:2@8", &["b3: a1b1b2c2b3"]),
+            case("A -> all B -> (C or B>5:d)", "longest", "A1@1 B1:1@2 B2:2@6 C1@4 B3:9@7", &["b3: a1b1b2b3"]),
+            // At `each`, where the run stays in its closure.
+            case("A -> all B -> each B>5:d", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@8", &["b4: a1b1b2b4"]),
+            case("A -> all B -> NOT X=b -> each B>5:d", "", "A1@1 B1:1@2 B2:2@6 X1:2@7 B3:9@4 B4:9@8", &["b4: a1b1b4"]),
             case("A -> all B -> C -> (B:d and E)", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 E1@8 B3@9", &["b3: a1b1b2c2e1b3"]),
             // One that is not taken changes nothing for the next one.
             case("A -> all B -> (C and D=c) -> B:e", "longest", "A1@1 B1:1@2 B2:2@6 D1:1@7 C1:1@4 C2:1@5 B3:3@8", &[]),

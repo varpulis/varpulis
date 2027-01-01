@@ -66,6 +66,19 @@ const AFTER: [&str; 44] = [
     "until C? -> all D? as d -> E? as e",
 ];
 
+/// What comes after it where its step takes events of the closure's own type.
+const OF_ITS_TYPE: [&str; 9] = [
+    "B where x > 1 as c",
+    "B where x > 1 as c",
+    "B where x > 1 as c",
+    "B where x > 1 as c -> D? as d",
+    "NOT X? -> B where x > 1 as c",
+    "B where x > 1 as c -> B where x > 1 as d",
+    "each B where x > 1 as c",
+    "(B where x > 1 as c or D? as d)",
+    "(B where x > 1 as c and D? as d)",
+];
+
 /// A condition of `steps` in the place of each `?`: on its own event, or on what the run took
 /// by then. `closure` is the last it can read of the steps before.
 fn conditions(rng: &mut Rng, steps: &str, read: &[&str]) -> String {
@@ -87,7 +100,12 @@ fn conditions(rng: &mut Rng, steps: &str, read: &[&str]) -> String {
 
 pub(super) fn gen(rng: &mut Rng) -> Case {
     let before = *rng.pick(&BEFORE);
-    let after = *rng.pick(&AFTER);
+    let of_its_type = rng.chance(12);
+    let after = *rng.pick(if of_its_type {
+        &OF_ITS_TYPE[..]
+    } else {
+        &AFTER
+    });
     let ends_the_pattern = after == "until C?";
     // The aliases that each match has an event under.
     let read = ["a", "f"].into_iter();
@@ -98,6 +116,11 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
         "all B as b"
     } else {
         "all B? as b"
+    };
+    let closure = if of_its_type {
+        "all B where x < 2 as b"
+    } else {
+        closure
     };
     let emission = match rng.below(10) {
         0..=3 => Emission::Longest,
@@ -139,9 +162,21 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
         || last.contains("NOT X where")
             && !last.rsplit("NOT X").next().unwrap_or("").contains("->")
         || last.contains("NOT Y") && !last.rsplit("NOT Y").next().unwrap_or("").contains("->");
-    let within = (ends_open || rng.chance(60)).then(|| *rng.pick(&[4_000, 9_000, 20_000, 60_000]));
+    // The clock of a log read out of order is that of its latest event: no deadline is near.
+    let limits = [4_000, 9_000, 20_000, 60_000];
+    let limits = &limits[if of_its_type { 3 } else { 0 }..];
+    let within = (ends_open || rng.chance(60)).then(|| *rng.pick(limits));
     // One run a key under `.latest()`: another that opens takes the place of the one that waits.
     let latest = !before.is_empty() && !stnm && rng.chance(15);
+    // A `.not()` that reads the closure asks each event of it under `.each()`, where no other
+    // closure follows. One that reads the last is left out, as an absence is.
+    let mut of_not = of_all[..read.len()].to_vec();
+    if emission == Emission::Each && !after.contains("all ") && !until {
+        of_not.push("b");
+    }
+    if after.starts_with("C? as c") {
+        of_not.push("c");
+    }
     let mut case = Case {
         steps,
         emission,
@@ -150,8 +185,9 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
         keyed: rng.chance(25),
         inline: !steps_of_a_pattern && rng.chance(25),
         within,
-        not: (!for_good && rng.chance(8)).then(|| conditions(rng, "N?", &of_all[..read.len()])),
+        not: (!for_good && rng.chance(12)).then(|| conditions(rng, "N?", &of_not)),
         lag: *rng.pick(&[1_550, 3_050, 6_050, 30_050, 100_050]),
+        of_its_type,
         events: Vec::new(),
     };
     log(&mut case, rng);

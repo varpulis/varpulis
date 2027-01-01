@@ -4,18 +4,25 @@
 //! them, all lag behind the others by one constant, and the program gives what it gives for the
 //! same events in time order.
 //!
-//! Where an event of the closure that a run has taken opens none of its own, those that leave
-//! the closure would be in no run: under `.stnm()` with the closure first, and in a pattern that
-//! is one closure. There the program gives the same, or counts a late event or a run. Such a
-//! program is drawn without an absence: one that is read late ends the run, with what the closure
-//! took after it.
+//! In some programs the step stays hidden instead, and there the program gives the same, or counts
+//! a late event or a run:
+//! - where something past the step would have had to say what it makes of the events read before
+//!   it: an absence, an `until`, a `.not()` that reads what the step takes, a step that takes
+//!   events of the closure's own type;
+//! - where an event of the closure that a run has taken opens none of its own, those that leave
+//!   the closure would be in no run: under `.stnm()` with the closure first, and in a pattern that
+//!   is one closure. Such a program is drawn without an absence: one that is read late ends the
+//!   run, with what the closure took after it.
+//!
+//! A step that takes events of the closure's own type is read late as another log would be: those
+//! that the closure refuses lag, and the step takes no other.
 //!
 //! The closure of a run has then taken events stamped after the step that ends it, as that step
 //! is read. Left out, as the guide says: a step after `strict`, every step under `.strict()`, and
 //! two sources after the closure that lag each by its own. So is what depends on when an event
-//! is read: an event of the `until` stamped before the closure's first, an absence right after the
-//! closure that reads the closure's last event, and what a closure that ends the pattern has given
-//! under `.each()` by the time of its end.
+//! is read: an event of the `until` stamped before the closure's first, an absence after the
+//! closure or a `.not()` that reads the closure's last event, and what a closure that ends the
+//! pattern has given under `.each()` by the time of its end.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -51,6 +58,9 @@ struct Case {
     not: Option<String>,
     /// By how much the later types are read behind the others, in milliseconds.
     lag: i64,
+    /// The step after the closure takes events of the closure's type, those with `x` above 1,
+    /// which lag too. The closure takes none of them.
+    of_its_type: bool,
     /// In time order.
     events: Vec<Ev>,
 }
@@ -153,10 +163,49 @@ impl Case {
         self.steps.starts_with("all B") && (self.stnm || !self.steps.contains("->"))
     }
 
+    /// Whether the step after the closure stays hidden once the closure has gone past it.
+    fn hides_the_step(&self) -> bool {
+        let Some((_, closure)) = self.steps.split_once("all B") else {
+            return false;
+        };
+        let Some((_, mut step)) = closure.split_once(" -> ") else {
+            return false;
+        };
+        while step.starts_with("NOT ") {
+            let Some((_, next)) = step.split_once(" -> ") else {
+                return false;
+            };
+            step = next;
+        }
+        let past = if step.starts_with('(') {
+            let mut open = 0;
+            let close = step.find(|c: char| {
+                open += i32::from(c == '(') - i32::from(c == ')');
+                open == 0
+            });
+            &step[close.unwrap_or(0)..]
+        } else {
+            step.split_once(" -> ").map_or("", |(_, past)| past)
+        };
+        let is_for_one = !step.starts_with('(') && !step.starts_with("each");
+        let takes_its_type = if is_for_one { past } else { step };
+        let reads_a_step = |not: &String| not.contains("c.");
+        step.contains("until")
+            || past.contains("NOT")
+            || takes_its_type.contains('B')
+            || self.not.as_ref().is_some_and(reads_a_step)
+    }
+
+    /// Whether `ev` is read behind the others.
+    fn lags(&self, ev: &Ev) -> bool {
+        let for_the_step = || ev.ty == "B" && matches!(ev.fields["x"], Val::Int(x) if x > 1);
+        is_late(&ev.ty) || self.of_its_type && for_the_step()
+    }
+
     /// The log in the order in which the sources are read.
     fn as_read(&self) -> Vec<Ev> {
         let mut events = self.events.clone();
-        events.sort_by_key(|ev| ev.ts + if is_late(&ev.ty) { self.lag } else { 0 });
+        events.sort_by_key(|ev| ev.ts + if self.lags(ev) { self.lag } else { 0 });
         events
     }
 }
@@ -207,7 +256,8 @@ fn differs(case: &Case, seen: &mut Seen) -> Option<String> {
     let mut differ = |restored: bool| {
         let late = given(&vpl, &as_read, restored);
         let (late, counted) = late.unwrap_or_else(|why| (vec![why], 0));
-        let is_told = late != in_time && counted > 0 && case.takes_for_good();
+        let may_tell = case.takes_for_good() || case.hides_the_step();
+        let is_told = late != in_time && counted > 0 && may_tell;
         seen.told += u64::from(is_told && !restored);
         (late != in_time && !is_told).then(|| {
             let list = |lines: &[String]| lines.join("\n  ");
@@ -232,11 +282,7 @@ fn differs(case: &Case, seen: &mut Seen) -> Option<String> {
                 |b: &&Ev| b.ty == "B" && b.ts < end && b.ts > late.ts && read_before(b, late);
             case.events.iter().any(|b| taken(&b))
         };
-        seen.passed += u64::from(
-            case.events
-                .iter()
-                .any(|ev| is_late(&ev.ty) && is_passed(ev)),
-        );
+        seen.passed += u64::from(case.events.iter().any(|ev| case.lags(ev) && is_passed(ev)));
     }
     why
 }
