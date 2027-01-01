@@ -1032,8 +1032,13 @@ fn advance_inner(
         } else if neg.violated_in(&event, &run.captured, evaluator, parts) {
             // The event that ends the closure right after is none of its own. That absence is
             // the last of those that the run watches.
-            if neg.ends_the_closure && !inside_gap && current_state.until.is_some() {
-                return read_in_its_closure(&step(), run, effects);
+            if neg.ends_the_closure && !inside_gap {
+                if current_state.until.is_some() {
+                    return read_in_its_closure(&step(), run, effects);
+                }
+                if comes_before_the_phase(nfa, run, &event, evaluator, parts) {
+                    return RunAdvanceResult::NoMatch;
+                }
             }
             if !neg.until_next || neg.ends_the_closure {
                 return RunAdvanceResult::Invalidate;
@@ -1400,8 +1405,13 @@ fn advance_in_closure(
             Followed::Nothing => {}
         }
     }
-    if closure.unbroken && !strict && !close(nfa, run, closure) {
-        return RunAdvanceResult::Invalidate;
+    if closure.unbroken && !strict {
+        if !close(nfa, run, closure) {
+            return RunAdvanceResult::Invalidate;
+        }
+        if closure.until.is_some() {
+            run.watch_the_end_from(event);
+        }
     }
     if forked {
         return forked_result(strict, effects);
@@ -1447,6 +1457,7 @@ fn leave_at_its_end(
     if !close(ctx.nfa, run, closure) {
         return RunAdvanceResult::Invalidate;
     }
+    run.watch_the_end_from(ctx.event);
     let followed = if stays {
         Followed::Stays
     } else {
@@ -1459,6 +1470,23 @@ fn leave_at_its_end(
         Followed::Nothing if ctx.strict => wait_out(ctx.nfa, run, closure),
         Followed::Nothing => RunAdvanceResult::NoMatch,
     }
+}
+
+/// Whether `event`, which ends the closure to come, is read late, once an event has ended the
+/// closure before, which has an end of its own, and is stamped before that one: it is for
+/// neither. One that ends the closure before too could be the event that did.
+#[inline(never)]
+fn comes_before_the_phase(
+    nfa: &Nfa,
+    run: &Run,
+    event: &SharedEvent,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+) -> bool {
+    run.watches_from_after(event)
+        && nfa
+            .closure_with_an_end(run)
+            .is_some_and(|before| !before.ends_at(event, &run.captured, evaluator, parts, false))
 }
 
 /// Advance a run at a closure with an end of its own, at an event that ends the closure after it
@@ -1474,6 +1502,9 @@ fn read_in_its_closure(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> 
     }
     if (closure.unbroken || is_its_end) && !ctx.strict && !close(ctx.nfa, run, closure) {
         return RunAdvanceResult::Invalidate;
+    }
+    if is_its_end {
+        run.watch_the_end_from(ctx.event);
     }
     not_taken(ctx.strict)
 }

@@ -903,11 +903,11 @@ impl Nfa {
         })
     }
 
-    /// Whether the last events of `run` are those of a closure with an end of its own
-    /// ([`State::until`]), which it is in, or which an event has ended.
-    pub(crate) fn is_from_an_end(&self, run: &Run) -> bool {
+    /// The closure with an end of its own ([`State::until`]) that took the last events of `run`:
+    /// the run is in it, or an event has ended it.
+    pub(crate) fn closure_with_an_end(&self, run: &Run) -> Option<&State> {
         let last = run.stack.last().and_then(|entry| entry.alias.as_ref());
-        self.states.iter().any(|closure| {
+        self.states.iter().find(|closure| {
             let is_there = || {
                 closure.id == run.current_state
                     || self.after_closure(closure) == Some(run.current_state)

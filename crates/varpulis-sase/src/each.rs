@@ -207,17 +207,38 @@ impl Look {
     }
 }
 
-thread_local! {
-    /// Set when a closure whose events are each asked takes the event being processed
-    /// on this thread past those that it lists. The engine reads and clears it once per
-    /// event (`SaseEngine::total_closure_events_unasked`).
-    static UNASKED: Cell<bool> = const { Cell::new(false) };
+/// What is noted, while an event is processed, of the closures past the events that they list.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PastTheList {
+    /// Whether a closure whose events are each asked took the event there
+    /// (`SaseEngine::total_closure_events_unasked`).
+    pub unasked: bool,
+    /// How many runs had a closure ended by the event, read late, without all of those past the
+    /// list that came after it having left (`SaseEngine::late_runs_cut`).
+    pub cut: u32,
 }
 
-/// Whether a closure took the event past those that it asks since the last call, and
-/// clear it.
-pub(crate) fn take_unasked() -> bool {
-    UNASKED.with(|noted| noted.replace(false))
+thread_local! {
+    /// Of the event being processed on this thread. The engine reads and clears it once per
+    /// event.
+    static PAST_THE_LIST: Cell<PastTheList> = const {
+        Cell::new(PastTheList {
+            unasked: false,
+            cut: 0,
+        })
+    };
+}
+
+/// What has been noted since the last call, and clear it.
+pub(crate) fn take_past_the_list() -> PastTheList {
+    PAST_THE_LIST.take()
+}
+
+/// The event ended a closure of a run without all that came after it having left.
+pub(crate) fn note_cut() {
+    let noted = PAST_THE_LIST.get();
+    let cut = noted.cut.saturating_add(1);
+    PAST_THE_LIST.set(PastTheList { cut, ..noted });
 }
 
 impl Nfa {
@@ -438,7 +459,11 @@ impl Waited {
     /// nothing, and its match does not come.
     pub(crate) fn note_past_the_list(&self, state: usize) {
         if self.asks_each && state == self.closure {
-            UNASKED.with(|noted| noted.set(true));
+            let noted = PAST_THE_LIST.get();
+            PAST_THE_LIST.set(PastTheList {
+                unasked: true,
+                ..noted
+            });
         }
     }
 

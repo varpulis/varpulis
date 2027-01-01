@@ -20,6 +20,7 @@ use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::Event;
 
 use super::and_op::{AndState, WaitingEvent};
+use super::each::note_cut;
 use super::event_parts::EventParts;
 use super::nfa::{Nfa, State, StateType};
 use super::run::Run;
@@ -214,6 +215,9 @@ pub(crate) fn end_closure_at(
         return;
     };
     taken.leave_out(alias, leaves.listed, leaves.still_past);
+    if leaves.unsure {
+        note_cut();
+    }
     let last = leaves.last.or_else(|| taken.last_waiting(alias).cloned());
     let named = run.captured.get_mut(alias).filter(|_| is_named);
     if let Some((named, last)) = named.zip(last) {
@@ -238,6 +242,8 @@ pub(crate) struct Later {
     latest: Option<DateTime<Utc>>,
     /// That of the latest before its `and` ([`AndState::after`]).
     before_the_and: Option<DateTime<Utc>>,
+    /// Whether others can have come after the event too ([`Leaves::unsure`]).
+    unsure: bool,
 }
 
 impl Later {
@@ -279,7 +285,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
     }
     let (listed, past) = (taken.listed(alias), taken.past(alias));
     let count = listed.len();
-    let mut before = run.stack[..run.stack.len() - count].iter();
+    let mut before = run.stack.iter().take(run.stack.len().checked_sub(count)?);
     if !before.all(|entry| end.comes_after(0, &entry.event)) {
         return None;
     }
@@ -292,6 +298,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
             listed: count - stay,
             still_past: 0,
             last: None,
+            unsure: false,
         },
         None => {
             let and = run.and_state.as_deref();
@@ -324,6 +331,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
         named,
         latest,
         before_the_and,
+        unsure: leaves.unsure,
     })
 }
 
@@ -354,6 +362,10 @@ pub(crate) fn ends_late(
         return false;
     };
     let ends = closure.ends_at(event, &run.captured, evaluator, parts, true);
+    // What its condition read of the closure was the last event that is known.
+    if later.unsure && (ends || closure.end_reads_it()) {
+        note_cut();
+    }
     if !ends {
         later.give_back(closure, run);
     }
@@ -374,10 +386,13 @@ struct End<'a> {
 struct Leaves {
     /// How many of the events that it lists, the last ones.
     listed: usize,
-    /// How many it still has past its list.
+    /// How many it still has past its list, at the most where `unsure`.
     still_past: u32,
     /// The last of these, where it is known.
     last: Option<SharedEvent>,
+    /// Whether others of them can have come after the event: of those past its list a closure
+    /// knows the last alone, and none here says which was the last before it.
+    unsure: bool,
 }
 
 impl End<'_> {
@@ -413,6 +428,7 @@ impl End<'_> {
                 listed: after,
                 still_past: 0,
                 last: None,
+                unsure: false,
             });
         }
         self.leaves_past(count, past, last, &and_state.waiting)
@@ -437,12 +453,14 @@ impl End<'_> {
         });
         let known = known.max_by_key(|had| had.count);
         let most = past - 1;
+        let still_past = self
+            .had
+            .map_or(most, |had| most.min(had.count.saturating_sub(count)));
         Some(Leaves {
             listed: 0,
-            still_past: self
-                .had
-                .map_or(most, |had| most.min(had.count.saturating_sub(count))),
+            still_past,
             last: known.and_then(|had| had.past.clone()),
+            unsure: still_past > 0 && known.is_none_or(|had| had.count < count + still_past),
         })
     }
 }

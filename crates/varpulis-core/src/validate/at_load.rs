@@ -16,7 +16,7 @@ use super::filters::Filters;
 use super::session_reads::{all_of, Closure, Compiled};
 use super::shapes::Shapes;
 use super::step_words::Word;
-use super::until::ends;
+use super::until::{self, ends};
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
@@ -709,7 +709,8 @@ fn no_bound(
 /// own alias or a later one is refused: the step is judged before its own
 /// event is bound to its alias, and before a later step's event is bound.
 /// So is one after a source that is not a step taking a condition
-/// (`merge(...)`, `sequence(...)`).
+/// (`merge(...)`, `sequence(...)`), and one after the `until` of a closure,
+/// which two conditions can precede.
 fn where_before_arrow(
     v: &mut Validator,
     source: &StreamSource,
@@ -718,6 +719,10 @@ fn where_before_arrow(
     condition: &Expr,
     span: Span,
 ) {
+    if let Some((message, hint)) = until::a_where(source, ops, i) {
+        v.emit_with_hint(Severity::Error, span, until::ENDS_NOTHING, message, hint);
+        return;
+    }
     // The steps in order, by event type and alias; the source is step 0.
     let source_step: Option<(&str, Option<&str>)> = match source {
         StreamSource::Ident(name) => Some((name.as_str(), None)),

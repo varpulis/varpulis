@@ -3139,6 +3139,27 @@ events:
 expect:
 Warm { readings: 2, last: 100 }
 
+statement: an until that reads the closure, before its first event
+program:
+pattern P = A as a -> all B as b until C where k == b.k -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "One that reads the closure is asked once it holds an event: what comes before the first B ends nothing then."
+events:
+@0s A { }
+@1s C { k: 1 }
+@2s B { k: 1 }
+@3s C { k: 2 }
+@4s B { k: 1 }
+@5s C { k: 1 }
+@6s B { k: 1 }
+@7s D { }
+expect:
+S { n: 2 }
+
 statement: the event of an until, written as the next step too
 program:
 pattern P = A as a -> all B as b until C -> C as c
@@ -3230,6 +3251,24 @@ events:
 => S { n: 2 }
 end
 
+statement: until at the end, the Cs behind the Bs
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "The `within` has passed once the Bs and the Cs are both read past it: a C that lags behind the Bs still ends the closure."
+events:
+@0s A { }
+@1s B { }
+@20s B { }
+@120s B { }
+@10s C { }
+=> S { n: 1 }
+end
+
 statement: until at the end, no within
 program:
 pattern P = A as a -> all B as b until C
@@ -3254,8 +3293,7 @@ pattern P = A as a -> all B as b until C -> NOT D
 stream S = P
     .longest()
     .emit(n: count(b))
-says: Until an event: "a run whose closure is over waits for the deadline." The pattern
-  reads A, B, C and D, so the deadline has passed once B, C and D have been read past it.
+says: Until an event: "a run whose closure is over waits for the deadline. It has passed once the Bs, the Cs and the Ds are all read past it."
 events:
 @0s A { }
 @1s B { }
@@ -3286,6 +3324,30 @@ events:
 @6s G { }
 @7s E { }
 @8s G { }
+expect:
+S { p: 2, q: 2 }
+
+statement: two closures, the end of the second while the first lasts
+program:
+pattern P = A as a -> all F as p until E -> all G as q until T -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(p: count(p), q: count(q))
+says: Until an event: "a T says nothing while the first lasts, and neither does one stamped before the S that is read later."
+events:
+@0s A { }
+@1s F { }
+@2s T { }
+@3s F { }
+@5s E { }
+@4s T { }
+@6s G { }
+@7s G { }
+@8s T { }
+@9s G { }
+@10s D { }
 expect:
 S { p: 2, q: 2 }
 
@@ -3528,6 +3590,27 @@ events:
 @9s C { }
 expect:
 S { n: 1 }
+
+statement: a C read late, past the twentieth B
+program:
+pattern P = A as a -> all B as b until C -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), unlisted: _kleene_truncated)
+says: Until an event: "Past its twentieth B a closure knows the last alone, and that one leaves."
+events:
+@0s A { }
+@1s B { } x20
+@2s B { }
+@3s B { }
+@5s B { }
+@4s C { }
+@6s D { }
+expect:
+S { n: 20, unlisted: 2 }
+losses: late_runs_cut 1
 
 statement: until a stream of two events
 program:

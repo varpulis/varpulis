@@ -2,7 +2,8 @@
 //! takes no B from the first C past the A, and that C is not in the match.
 //!
 //! What is no closure has nothing for `until` to end, and some closures end by themselves: a
-//! trend, and each one of a pattern under `.strict()`.
+//! trend, and each one of a pattern under `.strict()`. One that every event of its own would end
+//! holds none that a closure is for.
 
 use std::cell::LazyCell;
 
@@ -14,8 +15,8 @@ use crate::ast::{
 };
 use crate::span::Span;
 
-/// An `until` after a step whose end it does not say.
-const ENDS_NOTHING: &str = "E096";
+/// An `until` after a step whose end it does not say, or that says it in two ways.
+pub(super) const ENDS_NOTHING: &str = "E096";
 
 /// How to end a closure at the first of several events.
 pub(super) const EITHER: &str = "To end it at whichever of several events comes first, name a \
@@ -48,7 +49,7 @@ pub(super) fn check_pattern(v: &mut Validator, expr: &SasePatternExpr, span: Spa
             continue;
         };
         let trend = is_closure(item).then(|| trend(&pattern, Closure::from(item)));
-        let refused = refusal(Worded::from(item), &end.event_type, trend.flatten());
+        let refused = refusal(Worded::from(item), end, trend.flatten());
         if let Some((message, hint)) = refused {
             v.emit_with_hint(Severity::Error, span, ENDS_NOTHING, message, hint);
         }
@@ -74,12 +75,21 @@ pub(super) fn check_stream(
         })
     };
     let pattern = LazyCell::new(|| Compiled::of(source, ops, &declared));
+    let first = match source {
+        StreamSource::AllWithAlias { until, .. } => until.as_deref(),
+        _ => None,
+    };
+    let refused = first.zip(Worded::source(source));
+    let refused = refused.and_then(|(end, step)| refusal(step, end, None));
+    if let Some((message, hint)) = refused {
+        v.emit_with_hint(Severity::Error, span, ENDS_NOTHING, message, hint);
+    }
     for (i, op) in ops.iter().enumerate() {
         let refused = match op {
             StreamOp::FollowedBy(step) => step.until.as_deref().and_then(|end| {
                 let pattern = pattern.as_ref().filter(|_| is_step_closure(step));
                 let trend = pattern.and_then(|pattern| trend(pattern, Closure::from(step)));
-                refusal(Worded::from(step), &end.event_type, trend)
+                refusal(Worded::from(step), end, trend)
             }),
             StreamOp::Not(clause) => clause.until.as_deref().map(|end| {
                 let end = &end.event_type;
@@ -110,6 +120,40 @@ pub(super) fn check_stream(
     }
 }
 
+/// What is refused of the `.where()` at `ops[i]`, before a `->`, where the step that it follows
+/// is a closure with an `until`: it can be read as the condition of either.
+pub(super) fn a_where(source: &StreamSource, ops: &[StreamOp], i: usize) -> Option<Refusal> {
+    let step = ops[..i].iter().rev().find_map(|op| match op {
+        StreamOp::FollowedBy(step) => Some(step),
+        _ => None,
+    });
+    let closure = match step {
+        Some(step) => is_step_closure(step).then(|| Closure::from(step)),
+        None => Compiled::of(source, ops, &|_| None)?.starts_on_closure(),
+    }?;
+    let end = &closure.until?.event_type;
+    let alias = closure.alias.map(|alias| format!(" as {alias}"));
+    let written = format!(
+        "{} where …{} until {end}",
+        closure.written(),
+        alias.unwrap_or_default()
+    );
+    let place = match step {
+        Some(_) => format!("write `{written}`"),
+        // That of a stream has none.
+        None => {
+            format!("name the pattern, where it has a place: `pattern P = {written} -> …`")
+        }
+    };
+    Some((
+        format!(
+            "`.where(…)` after `until {end}` can be read as the condition of the closure or as \
+             that of its end"
+        ),
+        format!("for its end, write `until {end} where …`. For the closure, {place}"),
+    ))
+}
+
 /// The first closure of `pattern` that ends at an event, as it is written, and that event.
 fn first_with_an_end(pattern: &Compiled<'_>) -> Option<(String, String)> {
     let mut closures = pattern
@@ -121,8 +165,12 @@ fn first_with_an_end(pattern: &Compiled<'_>) -> Option<(String, String)> {
 
 /// What is refused of `until end` after `step`: why, and what to write. `trend`: where the step
 /// stands, if it is one. Of `each all B`, the two words are refused already (E095).
-fn refusal(step: Worded<'_>, end: &str, trend: Option<Trend>) -> Option<Refusal> {
+fn refusal(step: Worded<'_>, end: &UntilClause, trend: Option<Trend>) -> Option<Refusal> {
     let name = step.name;
+    let UntilClause {
+        event_type: end,
+        filter,
+    } = end;
     if step.absent {
         return Some((
             format!("`until {end}` on `NOT {name}`"),
@@ -144,7 +192,15 @@ fn refusal(step: Worded<'_>, end: &str, trend: Option<Trend>) -> Option<Refusal>
         ));
     }
     if step.all {
-        return None;
+        return (name == end && filter.is_none()).then(|| {
+            (
+                format!("every `{name}` ends `all {name} until {end}`"),
+                format!(
+                    "say which of them does, `all {name} until {end} where …`; for one `{name}`, \
+                     write `{name}`"
+                ),
+            )
+        });
     }
     if step.each {
         return Some((
@@ -198,6 +254,14 @@ pub fn with_an_alias(end: &str, alias: &str) -> Refusal {
             "remove it, and write the step to have the event: `until {end} -> {end} as {alias}`. \
              An alias of the closure comes before `until`"
         ),
+    )
+}
+
+/// `until word name`, `word` being one that stands before a step: `until NOT C`.
+pub fn before_a_word(word: &str, name: &str) -> Refusal {
+    (
+        format!("`until` stands before the event that ends the closure, without `{word}`"),
+        format!("write `until {name}`, with its condition after it: `until {name} where …`"),
     )
 }
 

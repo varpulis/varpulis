@@ -419,7 +419,8 @@ pub struct LossCounters {
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
     /// Runs of a sequence that went on, or ended, without all that was to come to them,
-    /// for want of room: their match can be missing, or be one that an event forbids.
+    /// for want of room: their match can be missing, be one that an event forbids, or have
+    /// other events than it should.
     ///
     /// A sequence whose steps each take one event, or are an `and` of such steps,
     /// keeps what it reads for a later step, or that an absence at its end forbids,
@@ -441,6 +442,10 @@ pub struct LossCounters {
     /// than that maximum wait on. A run that ends so gives the match of its deadline
     /// then, though an event still to come could have forbidden it, or have been for its
     /// closure. It counts once.
+    ///
+    /// Past the events that it lists, a closure knows the last alone. Where one that comes
+    /// late ends it, that last one leaves, and others that came after the late one can stay:
+    /// its run counts at each such event.
     pub late_runs_cut: u64,
     /// Events that streams of the program read by another name than the one they took.
     ///

@@ -1208,6 +1208,15 @@ stream S = P
         assert!(refused.contains(RUN), "{path}: {refused}");
     }
 
+    // What one closure took is there once.
+    let mut twice = taken(CLOSURE, 4);
+    let runs = &mut twice["sase_states"]["S"]["active_runs"];
+    let run = runs.as_array_mut().unwrap().last_mut().unwrap();
+    let closures = run["closures"].as_array_mut().unwrap();
+    closures.push(closures[0].clone());
+    let refused = refusal(CLOSURE, &twice);
+    assert!(refused.contains(RUN), "{refused}");
+
     let mut listed_twice = taken(CLOSURE, 4);
     let runs = &mut listed_twice["sase_states"]["S"]["active_runs"];
     let run = runs.as_array_mut().unwrap().last_mut().unwrap();

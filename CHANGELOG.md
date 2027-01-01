@@ -89,7 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `late_runs_cut` counts a run that gives its match before its time at the maximum of open
   runs: one that waits past its deadline for an absence, or in a closure that ends the
   pattern, because its events came behind others of their type. An event read later could
-  have forbidden that match.
+  have forbidden that match. It counts a run too whose closure, past the twenty events that
+  it lists, ends at an operand of the `and` after it that comes late, or at the event of its
+  `until`: of the others the closure knows the last alone.
   [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
 - At the maximum of open runs, an event that many open runs take into an alternative of
   an `or` is read in less time. The matches, their order and the counters are the same.

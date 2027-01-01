@@ -923,8 +923,13 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
                 .iter()
                 .all(|event| of_it.any(|place| place == event.place()))
     });
+    // Each is there once, whatever its alias.
+    let once = (1..closures.len()).all(|at| {
+        let before = &closures[..at];
+        before.iter().all(|one| one.alias != closures[at].alias)
+    });
     // An older snapshot does not say whose its events are, and has them alone.
-    let closures_fit = closures_fit && (closures.is_empty() || kleene_events.is_none());
+    let closures_fit = closures_fit && once && (closures.is_empty() || kleene_events.is_none());
 
     let waiting_fits = and_waits_for.len() <= and_waiting.len()
         && (!*and_anchored || !and_waiting.is_empty())

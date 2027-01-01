@@ -55,6 +55,10 @@ fn an_until_is_refused_where_it_ends_nothing() {
         "with `each B` the match goes on from each `B` by itself: write `all B until C`, or, in a \
          named pattern, `NOT C -> each B` for each `B` before the first `C`",
     );
+    let at_each = (
+        "every `B` ends `all B until B`",
+        "say which of them does, `all B until B where …`; for one `B`, write `B`",
+    );
     let strict = "under `.strict()` a closure ends at the first event that it does not take: \
                   remove one of the two";
     for (steps, then, (message, hint)) in [
@@ -96,6 +100,9 @@ fn an_until_is_refused_where_it_ends_nothing() {
             "\n    .strict()",
             ("`.strict()` on a sequence with `all A until C`", strict),
         ),
+        ("A as a -> all B as b until B", "", at_each),
+        ("A as a -> all strict B as b until B -> D", "", at_each),
+        ("all B as b until B -> D", "", at_each),
     ] {
         for vpl in both(steps, then) {
             let said = said(&vpl);
@@ -166,6 +173,26 @@ fn an_until_goes_with_any_closure_but_a_trend() {
             for vpl in both(steps, &then) {
                 assert_eq!(said(&vpl), [], "{vpl}");
             }
+        }
+    }
+}
+
+/// Under `.subsets()` a match has any of the events of a closure, and the end of a later one can
+/// read none of them (E056). What ends a closure reads the last event of its own.
+#[test]
+fn under_subsets_an_end_reads_no_closure_but_its_own() {
+    let steps = "A as a -> all B as b until C -> all D as d until C where v > b.v and v > d.v";
+    for vpl in both(steps, "\n    .subsets()") {
+        let said = said(&vpl);
+        let [("E056", message, _)] = &said[..] else {
+            panic!("{said:#?}\n{vpl}");
+        };
+        let says = "the `where` of `until C` reads `b.v`, and under `.subsets()` a match has any";
+        assert!(message.starts_with(says), "{message}\n{vpl}");
+    }
+    for mode in ["each", "longest"] {
+        for vpl in both(steps, &format!("\n    .{mode}()")) {
+            assert_eq!(said(&vpl), [], "{vpl}");
         }
     }
 }
@@ -333,29 +360,66 @@ fn the_event_that_ends_a_closure_is_checked_as_that_of_an_absence() {
     );
 }
 
-/// A `.where()` after a closure that starts the sequence is the condition of that closure, and
-/// one after another step that of the step.
+/// A `.where()` before a `->` is the condition of the step that it follows. After the `until` of
+/// a closure, a reader can take it for that of either, and it is refused, with where each of the
+/// two is written. What is written there loads, and so does a `.where()` of the match.
 #[test]
-fn a_where_after_an_until_is_of_the_step() {
-    for steps in [
-        "all A as a until C where v > 1",
-        "D as d0 -> all A as a until C where v > 1",
-        "D as d0 -> all D as d1 until C -> all A as a until C",
+fn a_where_after_an_until_is_refused() {
+    let stream =
+        |steps: &str| format!("stream S = {steps} -> D as d\n    .within(5m)\n    .emit(x: 1)\n");
+    let why = "`.where(…)` after `until C` can be read as the condition of the closure or as that \
+               of its end";
+    for (before, closure, after) in [
+        ("", "all A{} as a until C", ""),
+        (
+            "",
+            "all strict A{} until C where v > 1",
+            "\n    .partition_by(k)",
+        ),
+        ("D as d0 -> ", "all A{} as a until C", ""),
+        ("D as d0 -> ", "all strict A{} until C where v > 1", ""),
+        (
+            "D as d0 -> all D as d1 until C -> ",
+            "all A{} as a until C",
+            "",
+        ),
     ] {
-        let with = |condition: &str| {
-            format!(
-                "stream S = {steps}\n    .where({condition})\n    -> D as d\n    .within(5m)\n    \
-                 .emit(x: 1)\n"
-            )
-        };
-        // An `A` alone has the field.
-        assert_eq!(said(&with("own > 1")), [], "{steps}");
-        let its_own = said(&with("a.own > 1"));
-        let [("E022", message, _)] = &its_own[..] else {
-            panic!("{its_own:#?}\n{steps}");
-        };
-        assert!(message.contains("filters step 'A'"), "{message}");
+        let alone = closure.replace("{}", "");
+        // An `A` alone has the field. What a step reads of its own alias is not said as well.
+        let named = closure.contains(" as a").then_some("a.own > 1");
+        for condition in std::iter::once("own > 1").chain(named) {
+            let vpl = stream(&format!(
+                "{before}{alone}{after}\n    .where({condition})\n   "
+            ));
+            let said = said(&vpl);
+            let [("E096", message, hint)] = &said[..] else {
+                panic!("{said:#?}\n{vpl}");
+            };
+            assert_eq!(message, why, "{vpl}");
+            let (written, _) = closure.split_once(" C").expect("an end");
+            let written = format!("{} C", written.replace("{}", " where …"));
+            let place = match before {
+                "" => {
+                    format!("name the pattern, where it has a place: `pattern P = {written} -> …`")
+                }
+                _ => format!("write `{written}`"),
+            };
+            let says = format!("for its end, write `until C where …`. For the closure, {place}");
+            assert_eq!(hint, &says, "{vpl}");
+        }
+        // As the hint writes it.
+        let filtered = closure.replace("{}", " where own > 1");
+        if before.is_empty() {
+            let named = format!("pattern P = {filtered} -> D as d within 5m\n");
+            assert_eq!(said(&named), [], "{named}");
+        } else {
+            let vpl = stream(&format!("{before}{filtered}"));
+            assert_eq!(said(&vpl), [], "{vpl}");
+        }
     }
+    let of_the_match = "stream S = A as a -> all B as b until C\n    .where(b.v > 1)\n    \
+                        .within(5m)\n    .emit(x: 1)\n";
+    assert_eq!(said(of_the_match), [], "{of_the_match}");
 }
 
 /// To end a closure at one of several events, a stream names them: the grammar takes the word

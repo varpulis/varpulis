@@ -982,16 +982,22 @@ uploads. The result has `files: 2`. Without the `until`, it has 3.
 - **When it comes before the first B, there is no match**: a closure holds one event at least.
 - **Its condition** reads the steps before the closure, and the closure's own event:
   `until Reading where celsius < hot.celsius - 20` reads the last one that the closure took.
+  One that reads the closure is asked once it holds an event: what comes before the first B
+  ends nothing then.
   The event of an `until` has no name of its own; to use its fields, write it as the next
   step: `-> C as c`.
 - **At the end of a pattern**, `A -> all B until C` gives a match at each B under `.each()`,
   the default. Under `.longest()` and `.subsets()` it gives its match at the C, or when the
-  `within` passes, whichever comes first. It needs no `within`.
+  `within` passes, whichever comes first. It needs no `within`. The `within` has passed once
+  the Bs and the Cs are both read past it: a C that lags behind the Bs still ends the closure.
 - **Before an absence that ends the pattern**, `A -> all B until C -> NOT D`, a run whose
-  closure is over waits for the deadline.
+  closure is over waits for the deadline. It has passed once the Bs, the Cs and the Ds are all
+  read past it.
 - **Two closures, each with its end, are two phases**: `A -> all P until S -> all Q until S`
   gives the Ps up to the first S and the Qs between it and the second. Nothing between the
-  first S and the first Q may end the second phase: an S there ends the run.
+  first S and the first Q may end the second phase: an S there ends the run. Where the second
+  phase has another end, `all P until S -> all Q until T`, a T says nothing while the first
+  lasts, and neither does one stamped before the S that is read later.
 - **Before an `and`**, the event ends the closure while an operand waits for its sibling too,
   and what waits goes on waiting.
 - **Beside `strict`**: `strict all B until C` asks that the first B come right after the A.
@@ -1002,10 +1008,16 @@ uploads. The result has `files: 2`. Without the `until`, it has 3.
   before the C and read after it is not taken, and a C stamped before the first B, or read
   once the closure is over, changes nothing. The Bs that leave open no run of their own where
   a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure.
+  [Past its twentieth B](../language/operators.md#the-kleene-event-cap) a closure knows the
+  last alone, and that one leaves.
 
 `until` is refused (E096, or by the parser) on a step that is no closure, on an absence, on a
 trend, beside `each`, under `.strict()`, in a `.not()`, in `sequence(…)`, after a group, and
-twice on one closure. It stands before one event: to end a closure at whichever of several
+twice on one closure. So is `all B until B`, which every B ends, without a condition that says
+which of them does. Each condition stands after its event, `all B where … until C where …`: a
+`.where()` after the `until` and before the next step could be that of either, and is refused
+too. Under `.subsets()` the condition of an `until` can read the closure that it ends, and no
+other (E056). `until` stands before one event: to end a closure at whichever of several
 comes first, name a stream of them, `stream End = merge(C, D)`, and write `until End`. An
 event type, a field or an alias called `until` is still one.
 

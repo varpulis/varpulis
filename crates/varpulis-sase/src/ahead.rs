@@ -50,7 +50,7 @@ use super::nfa::{aliases_before, Nfa, Place};
 use super::run::{Arrival, Run};
 use super::run_index::{step_or_and, Equal, Lookup};
 use super::steps::{position, StepClocks};
-use super::types::{EmissionMode, SharedEvent};
+use super::types::{EmissionMode, SharedEvent, MAX_KLEENE_EVENTS};
 use crate::ExprEvaluator;
 
 /// How many events a pattern holds for one step, at most: past that, the
@@ -269,6 +269,21 @@ impl LateRunsCut {
                  runs as its maximum. Past them the earliest leave: such a run counts in \
                  `late_runs_cut`, and may miss its match, or give one that an event still to \
                  come would have forbidden"
+            );
+        }
+    }
+
+    /// Count `runs` whose closure an event read late has ended, past the events that it
+    /// lists. The log says the first.
+    #[cold]
+    pub(crate) fn note_past_a_list(&self, runs: u64) {
+        if self.0.fetch_add(runs, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                listed = MAX_KLEENE_EVENTS,
+                "an event read late ends a closure that has taken more events than it lists. Of \
+                 those past its list it knows the last alone, which leaves it, and the others stay \
+                 though they may come after that event: the run counts in `late_runs_cut`, and its \
+                 match may say too many of them"
             );
         }
     }

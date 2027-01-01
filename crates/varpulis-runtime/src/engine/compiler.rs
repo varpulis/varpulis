@@ -496,7 +496,8 @@ fn closure_of(
 
 /// `pattern` with `condition` added to its first step's, for an `all` first
 /// step whose `.where()` the syntax tree has no place for
-/// (`all A as a .where(x > 5) -> B`).
+/// (`all A as a .where(x > 5) -> B`). After an `until`, the checker refuses
+/// that `.where()`.
 pub(crate) fn with_first_step_condition(pattern: SasePattern, condition: Predicate) -> SasePattern {
     match pattern {
         SasePattern::Within(inner, bound) => SasePattern::Within(
@@ -513,11 +514,6 @@ pub(crate) fn with_first_step_condition(pattern: SasePattern, condition: Predica
         SasePattern::KleenePlus(inner) => {
             SasePattern::KleenePlus(Box::new(with_first_step_condition(*inner, condition)))
         }
-        // `all A as a until C .where(x > 5) -> B`: the condition is the closure's.
-        SasePattern::Until(closure, end) => SasePattern::Until(
-            Box::new(with_first_step_condition(*closure, condition)),
-            end,
-        ),
         // `all strict A as a .where(x > 5) -> B`.
         SasePattern::Strict(inner) => {
             SasePattern::Strict(Box::new(with_first_step_condition(*inner, condition)))

@@ -1106,6 +1106,8 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
             {
                 let (message, hint) = until::before_a_group();
                 (message, Some(hint))
+            } else if let Some((message, hint)) = after_until(text, position) {
+                (message, Some(hint))
             } else if is_stream_op_error(positives) {
                 // All positives are stream operations — produce a concise error
                 (
@@ -1351,6 +1353,32 @@ fn is_top_level_for(positives: &[Rule], rest: &str) -> bool {
         && positives
             .iter()
             .any(|rule| matches!(rule, Rule::program | Rule::top_level_statement))
+}
+
+/// What is wrong, and what to write, where the text stops in what follows an `until`, which is
+/// one event and its condition: `until NOT C`, `until C or D`, `until C as c where v > 1`.
+fn after_until(text: &str, position: usize) -> Option<(String, String)> {
+    let (before, rest) = text.split_at(position);
+    let before = code_only(before);
+    let mut words = before.split_whitespace().rev();
+    let (last, one_before) = (words.next()?, words.next()?);
+    let rest = rest.trim_start();
+    let name: String = (rest.chars())
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    // An event type can be called `until`.
+    let is_a_type = |before: Option<&str>| before.is_none_or(|word| ["->", "="].contains(&word));
+    if one_before == "until" && !is_a_type(words.next()) {
+        return if ["NOT", "not", "all", "each", "strict"].contains(&last) && !name.is_empty() {
+            Some(until::before_a_word(last, &name))
+        } else {
+            let of_several = ["or", "and"].contains(&&*name) || rest.starts_with(',');
+            of_several.then(until::before_a_group)
+        };
+    }
+    let end = words.next().filter(|_| one_before == "as")?;
+    let is_its_alias = words.next() == Some("until") && name == "where";
+    is_its_alias.then(|| until::with_an_alias(end, last))
 }
 
 /// What is wrong, and what to write, where an operator that takes the name of

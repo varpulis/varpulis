@@ -387,9 +387,10 @@ A count that stops rising is not left unsaid:
   it directly. A closure that ends the pattern under `.each()` (the default)
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
-- Of the events past its list, a closure knows the last alone. An operand of the
-  `and` after it that comes late, stamped before some of them, leaves that one out:
-  `_kleene_truncated` is then the most that it can be.
+- Of the events past its list, a closure knows the last alone. The event of its `until`
+  that comes late, stamped before some of them, leaves that one out, and so does an
+  operand of the `and` after it: `_kleene_truncated` is then the most that it can be, and
+  the run counts in [`late_runs_cut`](syntax.md#conditions-without-a-value).
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first

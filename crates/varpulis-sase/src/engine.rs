@@ -22,7 +22,7 @@ use super::backpressure::{
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
-use super::each::{take_unasked, Asks, Look, Waited};
+use super::each::{take_past_the_list, Asks, Look, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -2214,7 +2214,9 @@ impl SaseEngine {
     /// time has ended at its deadline, before the events that were still to come to it: it
     /// left its place to another run, or was one too many past their deadline over all
     /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
-    /// one that forbids its match. Not in a snapshot.
+    /// one that forbids its match. One whose closure ends at a late event, past the events
+    /// that it lists, goes on without knowing which of these came before it. Not in a
+    /// snapshot.
     pub fn late_runs_cut(&self) -> u64 {
         self.late_runs_cut.runs()
     }
@@ -4025,14 +4027,20 @@ impl SaseEngine {
     /// Run `process` for one event, and count the event in
     /// [`Self::total_events_without_value`] when a step's condition could
     /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
-    /// waiting one, and in [`Self::total_closure_events_unasked`].
+    /// waiting one, in [`Self::total_closure_events_unasked`], and in
+    /// [`Self::late_runs_cut`] the runs that it ended a closure of past its list.
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
-        take_unasked();
+        take_past_the_list();
         let result = process(self);
         self.total_events_without_value += u64::from(take_without_value());
-        self.total_closure_events_unasked += u64::from(take_unasked());
+        let past_the_list = take_past_the_list();
+        self.total_closure_events_unasked += u64::from(past_the_list.unasked);
+        if past_the_list.cut > 0 {
+            self.late_runs_cut
+                .note_past_a_list(past_the_list.cut.into());
+        }
         self.total_and_events_evicted += u64::from(take_evicted());
         result
     }

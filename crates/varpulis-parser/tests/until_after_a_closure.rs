@@ -400,6 +400,12 @@ fn it_is_refused_where_it_ends_no_closure() {
          merge(C, D)`, and write `until End`"
             .to_string(),
     );
+    let without = |word: &str| {
+        (
+            format!("`until` stands before the event that ends the closure, without `{word}`"),
+            "write `until C`, with its condition after it: `until C where …`".to_string(),
+        )
+    };
     let in_a_call = (
         "`until` is not read in `sequence(…)`".to_string(),
         "write the steps with `->`: `A as a -> all B as b until C`".to_string(),
@@ -440,7 +446,7 @@ fn it_is_refused_where_it_ends_no_closure() {
         ),
         (
             "pattern P = A -> all B until C where x > 1 as ^c -> D",
-            with_an_alias,
+            with_an_alias.clone(),
         ),
         (
             "pattern P = (A -> all B) ^until C -> D",
@@ -455,7 +461,38 @@ fn it_is_refused_where_it_ends_no_closure() {
             "stream S = all A until # one of them\n    ^(C)",
             before_a_group.clone(),
         ),
-        ("pattern P = A -> all B until^(C or D) -> E", before_a_group),
+        (
+            "pattern P = A -> all B until^(C or D) -> E",
+            before_a_group.clone(),
+        ),
+        // What stands between two events of a group, and not before one.
+        (
+            "stream S = A -> all B until C ^or D",
+            before_a_group.clone(),
+        ),
+        (
+            "stream S = A -> all B until C ^and D -> E",
+            before_a_group.clone(),
+        ),
+        ("stream S = all A until C ^, D -> B", before_a_group),
+        ("stream S = A -> all B until NOT ^C", without("NOT")),
+        ("stream S = A -> all B until not ^C -> D", without("not")),
+        ("stream S = all A until all ^C -> B", without("all")),
+        (
+            "stream S = A -> all B until # the first\n    each ^C",
+            without("each"),
+        ),
+        ("pattern P = A -> all B until NOT ^C -> D", without("NOT")),
+        ("pattern P = A -> all B until strict ^C", without("strict")),
+        // A condition after the alias that it does not have.
+        (
+            "stream S = A -> all B until C as c ^where x > 1 -> D",
+            with_an_alias.clone(),
+        ),
+        (
+            "pattern P = A -> all B until C as c ^where x > 1 -> D",
+            with_an_alias,
+        ),
         (
             "stream S = sequence(a: A, b: B ^until C)",
             in_a_call.clone(),

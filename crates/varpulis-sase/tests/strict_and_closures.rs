@@ -431,6 +431,64 @@ fn an_end_read_late_is_no_step_out_of_order() {
     }
 }
 
+/// Of the events past its list, a closure knows the last alone. One that ends it at a time before
+/// that of the last can leave others there that came after it: the run is counted. It is not where
+/// none can have.
+#[test]
+fn a_closure_cut_past_its_list_is_counted() {
+    // The list is full, from 2 s to 21 s.
+    let listed = (1..=20).map(|n| format!("B{n}@{}", n + 1));
+    let listed = listed.collect::<Vec<_>>().join(" ");
+    let names = (1..=20).map(|n| format!("b{n}"));
+    let names = names.collect::<Vec<_>>().concat();
+    for (steps, text, gives, count) in [
+        (
+            "A -> all B until C -> D",
+            "B21@22 B22@23 C1@24 D1@30",
+            "d1+2",
+            0,
+        ),
+        (
+            "A -> all B until C -> D",
+            "B21@22 B22@25 C1@24 D1@30",
+            "d1+1",
+            1,
+        ),
+        ("A -> all B until C -> D", "B21@25 C1@24 D1@30", "d1", 0),
+        // What its condition reads of the closure is the last that is known: counted whatever
+        // it says.
+        (
+            "A -> all B until C>5 -> D",
+            "B21@22 B22@25 C1@24 D1@30",
+            "d1+2",
+            0,
+        ),
+        (
+            "A -> all B until C=b -> D",
+            "B21@22 B22@25 C1:5@24 D1@30",
+            "d1+2",
+            1,
+        ),
+        // An operand of the `and` after it ends it too: D2 was read after B23.
+        (
+            "A -> all B until C -> (E and D=e)",
+            "B21@22 D1:1@23 B22@24 B23@27 D2:2@26 E1:2@30",
+            "e1d2+2",
+            1,
+        ),
+    ] {
+        for (which, engine) in engines(&pattern(steps)) {
+            let mut engine = set(engine, "longest");
+            let found = given(&mut engine, &format!("A1@1 {listed} {text}"));
+            let last = text.split_whitespace().last().expect("an event");
+            let last = last.split([':', '@']).next().expect("a name");
+            let expected = format!("{}: a1{names}{gives}", last.to_lowercase());
+            assert_eq!(found, [expected], "{which}, {steps}, {text}");
+            assert_eq!(engine.late_runs_cut(), count, "{which}, {steps}, {text}");
+        }
+    }
+}
+
 /// Where each event of the closure waits for its own, the run ends with its closure once none
 /// of them waits any more: it is no longer among the open runs.
 #[test]

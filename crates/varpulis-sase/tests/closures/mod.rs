@@ -356,6 +356,17 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B until C -> NOT X -> all D until E -> F", "", "A1@1 B1@3 B2@6 C1@7 E1@4 D1@8 F1@9", &["f1: a1b1b2d1f1"]),
             case("A -> all B -> all D until E -> F", "", "A1@1 B1@3 B2@6 E1@4 D1@8 F1@9", &[]),
             case("A -> all strict B -> all D until E -> F", "", "A1@1 B1@3 B2@6 X1@7 E1@4 D1@8 F1@9", &[]),
+            // Nor does one after the last that the first took, up to its end.
+            case("A -> all B until C -> all D until E -> F", "", "A1@1 B1@3 C1@7 E1@6 D1@8 F1@9", &["f1: a1b1d1f1"]),
+            case("A -> all B until C -> all D until E -> F", "", "A1@1 B1@3 B2@6 C1@5 E1@4 D1@8 F1@9", &["f1: a1b1d1f1"]),
+            case("A -> all B until C -> all D until E -> F", "", "A1@1 B1@3 C1@7 E1@7 D1@8 F1@9", &[]),
+            case("A -> all strict B until C -> all D until E -> F", "", "A1@1 B1@3 X1@7 E1@6 D1@8 F1@9", &["f1: a1b1d1f1"]),
+            case("A -> all strict B until C -> all D until E -> F", "", "A1@1 B1@3 E2@7 E1@6 D1@8 F1@9", &[]),
+            case("A -> all B until C -> all D until E -> F", "", "A1@1 B1@3 C1@7 E1@6 E2@8 D1@9 F1@10", &[]),
+            case("A -> all B until C -> all D until D>5 -> F", "", "A1@1 B1@3 C1@7 D1:9@6 D2@8 F1@9", &["f1: a1b1d2f1"]),
+            case("A -> all B until C -> all D until B>5 -> F", "", "A1@1 B1@3 C1@7 B2:9@6 D1@8 F1@9", &["f1: a1b1d1f1"]),
+            // One that ends the first too came before the second: the other is for the second.
+            case("A -> all B until C -> all D until C -> F", "", "A1@1 B1@3 C1@7 C2@6 D1@8 F1@9", &[]),
         ],
     ),
     (
