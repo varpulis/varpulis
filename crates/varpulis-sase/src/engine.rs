@@ -12,8 +12,8 @@ use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
-    takes_on_first_entry, AndOffer, Effects, Fork, Listed, OrLeft, OrsLeft, RunAdvanceResult, Step,
-    Uncounted,
+    takes_on_first_entry, AndOffer, Effects, Fork, Listed, OnOtherTerms, OrLeft, OrsLeft,
+    RunAdvanceResult, Step, Uncounted,
 };
 use super::ahead::{apart, offer, Ahead, HeldAhead, LateRunsCut, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
@@ -3583,7 +3583,8 @@ impl SaseEngine {
     ///
     /// An event that the closure's condition would not take now can differ from those it
     /// takes next where the condition holds a field equal in them all
-    /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
+    /// ([`Self::with_fields_tied`]): it waits in a run of its own. The key of the partition
+    /// is one in them whatever the condition was. In a run whose events
     /// do not all wait, the alias of the closure names the last that does. In a run that goes
     /// on in the closure, and holds none set apart, it names the last that the closure took,
     /// as in a program that never stopped: where each event gives its match, where the closure
@@ -3599,21 +3600,27 @@ impl SaseEngine {
         let own = closure.predicate.as_ref();
         let compares_its_own =
             own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
-        let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
+        let key = self.partition_by.as_ref();
+        let tied_fields = self.tied.fields.iter().filter(|&field| Some(field) != key);
+        let is_tied = tied_fields.count() > 0 || !self.tied.times.is_empty();
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
         let mut some_are_gone = false;
         let mut families = FxHashMap::default();
         let mut settle = |runs: &mut Vec<Run>| {
             for run in std::mem::take(runs) {
-                let apart = own.map_or_else(Vec::new, |own| {
+                let OnOtherTerms {
+                    waiting: apart,
+                    first: first_apart,
+                } = own.map_or_else(OnOtherTerms::default, |own| {
                     taken_on_other_terms(own, &waited.alias, &run, evaluator)
                 });
                 let first = runs.len();
-                if apart.is_empty() {
+                let ends = first_apart && waited.opened(&run);
+                if apart.is_empty() && !ends {
                     runs.push(run);
                 } else {
-                    runs.extend(waited.set_apart(nfa, run, &apart, &mut families));
+                    runs.extend(waited.set_apart(nfa, run, &apart, ends, &mut families));
                 }
                 for run in &mut runs[first..] {
                     if !waited.some_are_gone(run) {

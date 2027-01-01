@@ -113,17 +113,26 @@ pub(crate) fn holds_whatever_is_taken(
     truth == Some(true) && !cut.get()
 }
 
-/// The places, in the list of the closure `alias`, of the events that wait in `run` and
-/// that its condition `own` would not take next: it changed since it took them. None where
-/// it takes each of the list after the one before. Nothing is counted.
+/// What a run holds of a closure that the closure's condition would not take now: it changed
+/// since it took them.
+#[derive(Default)]
+pub(crate) struct OnOtherTerms {
+    /// The places, in the list of the closure, of those that wait.
+    pub(crate) waiting: Vec<u32>,
+    /// Whether the first of the list is one, whether it waits or not.
+    pub(crate) first: bool,
+}
+
+/// What `run` holds of the closure `alias` that its condition `own` would not take next.
+/// Nothing where it takes each of the list after the one before. Nothing is counted.
 pub(crate) fn taken_on_other_terms(
     own: &Predicate,
     alias: &str,
     run: &Run,
     evaluator: Option<&dyn ExprEvaluator>,
-) -> Vec<u32> {
+) -> OnOtherTerms {
     let Some(taken) = run.kleene_capture.as_deref() else {
-        return Vec::new();
+        return OnOtherTerms::default();
     };
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
@@ -140,13 +149,15 @@ pub(crate) fn taken_on_other_terms(
         fits
     };
     let mut listed = taken.listed(alias).iter();
-    if quietly(|| listed.all(&mut fits_after_the_one_before)) {
-        return Vec::new();
+    let first = quietly(|| !listed.next().is_none_or(&mut fits_after_the_one_before));
+    if !first && quietly(|| listed.all(&mut fits_after_the_one_before)) {
+        return OnOtherTerms::default();
     }
     let fits = |event: &SharedEvent| takes(own, event, &held, evaluator);
     let waiting = taken.waiting(alias);
     let left = waiting.filter(|(_, event)| !quietly(|| fits(event)));
-    left.map(|(place, _)| place).collect()
+    let waiting = left.map(|(place, _)| place).collect();
+    OnOtherTerms { waiting, first }
 }
 
 /// What `run` held under each alias once its closure `alias` had taken the last event that it
@@ -841,10 +852,8 @@ impl OrsLeft {
             let or = |of: &OrLeft| (of.family, of.group);
             let for_one = &self.for_one;
             let from = for_one.partition_point(|(of, ..)| or(of) < (family, group));
-            let mut own = for_one[from..].iter();
-            let mut own = own
-                .by_ref()
-                .take_while(|(of, ..)| or(of) == (family, group));
+            let own = for_one[from..].iter();
+            let mut own = own.take_while(|(of, ..)| or(of) == (family, group));
             if let Some((.., left)) = own.find(|(_, of, _)| Arc::ptr_eq(of, event)) {
                 return left;
             }

@@ -532,6 +532,14 @@ impl Waited {
         self.is_open(run) || open_closure(nfa, run).is_some()
     }
 
+    /// Whether `run` began with the first event of the closure.
+    pub(crate) fn opened(&self, run: &Run) -> bool {
+        let taken = run.kleene_capture.as_deref();
+        let of_it = taken.and_then(|taken| taken.listed(&self.alias).first());
+        let first = run.stack.first().map(|entry| &entry.event);
+        matches!((first, of_it), (Some(first), Some(of_it)) if Arc::ptr_eq(first, of_it))
+    }
+
     /// Whether an event that the closure lists waits no more.
     pub(crate) fn some_are_gone(&self, run: &Run) -> bool {
         let taken = run.kleene_capture.as_deref();
@@ -656,7 +664,9 @@ impl Waited {
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
-    /// leave the others in `run`, when it can still give a match.
+    /// leave the others in `run`, when it can still give a match. Where `ends`, it takes no
+    /// more events in the closure: it began with one that would open no run now, and the next
+    /// one opens a run.
     ///
     /// In an `or`, the members of a family that hold an event are a family of its own from
     /// then on: the first to leave the `or` ends the others for that event alone. An
@@ -667,6 +677,7 @@ impl Waited {
         nfa: &Nfa,
         mut run: Run,
         places: &[u32],
+        ends: bool,
         families: &mut FxHashMap<(u64, u32), u64>,
     ) -> Vec<Run> {
         let waiting: Vec<u32> = self.waiting(&run).map(|(place, _)| place).collect();
@@ -677,15 +688,27 @@ impl Waited {
                 let of_its_own = families.entry((m.family, place));
                 m.family = *of_its_own.or_insert_with(OrFamily::next_id);
             }
-            if let Some(and) = copy.and_state.as_deref_mut() {
-                and.closure_is_over = nfa.states[copy.current_state].closure.is_some();
-            }
+            Self::end_beside_the_and(nfa, &mut copy);
             copy
         };
         let copies: Vec<Run> = places.iter().map(&mut alone).collect();
-        self.let_go(&mut run, places);
+        if ends {
+            let seq = run.seq;
+            run = self.for_the_others(nfa, &run, places);
+            run.seq = seq;
+            Self::end_beside_the_and(nfa, &mut run);
+        } else {
+            self.let_go(&mut run, places);
+        }
         let goes_on = self.goes_on(nfa, &run) || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()
+    }
+
+    /// The closure that goes on beside the `and` of `run` takes no more events.
+    fn end_beside_the_and(nfa: &Nfa, run: &mut Run) {
+        if let Some(and) = run.and_state.as_deref_mut() {
+            and.closure_is_over = nfa.states[run.current_state].closure.is_some();
+        }
     }
 }
 

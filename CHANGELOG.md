@@ -114,6 +114,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `and` goes on when every event that it held is set apart, and after a second restore no
   event gives its match twice. A snapshot that holds such a run has one field more; what is
   written of any other is the same.
+- After a restore in a program whose condition on a closure has changed, a run goes on with
+  the events that the new condition takes, in a pattern with `partition by` as in one without.
+  Where the condition holds a field equal in them, as `where host == "web1"` does, a run that
+  began with an event that it would not take now takes no more: the next one opens a run.
 - A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
   that came before the first event that the `and` takes. A D that waits for its C ends
   nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
