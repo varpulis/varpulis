@@ -268,9 +268,6 @@ impl Completed {
                 later.gives = stays();
                 self.left -= usize::from(!later.gives);
             }
-            // One after the last that gives is in no match.
-            let after = later.iter().take_while(|later| !later.gives).count();
-            later.drain(..after);
         }
         first || self.advance()
     }

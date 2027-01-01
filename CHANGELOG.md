@@ -118,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the events that the new condition takes, in a pattern with `partition by` as in one without.
   In one without, where the condition holds a field equal in them, as `where host == "web1"`
   does, a run that began with an event that it would not take now takes no more: the next one
-  opens a run.
+  opens a run. What is asked of the last event of the closure, by the next event, an absence or
+  an `until`, is asked of the last that the new condition takes.
 - A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
   that came before the first event that the `and` takes. A D that waits for its C ends
   nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
