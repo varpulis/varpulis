@@ -627,6 +627,30 @@ pub const CASES: &[(&str, &[Case])] = &[
         ],
     ),
     (
+        "a step that is read late is hidden where the pattern reads the closure's type again past it",
+        &[
+            case("A -> all B -> C -> B:d", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@8 B4@9", &["b4: a1b1b2b3c2b4"]),
+            case("A -> all B -> C -> B:d", "", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@8 B4@9", &["b4: a1b1c2b4 a1b1b2c2b4 a1b1b2b3c2b4"]),
+            case("A -> all B -> C -> D -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 B3@9", &["b3: a1b1b2c2d1b3"]),
+            case("A -> all B -> NOT X -> C -> B:d", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@8 B4@9", &["b4: a1b1b2b3c2b4"]),
+            case("A -> all B -> each C -> B:d", "longest", "A1@1 B1@2 B2@6 C1@4 C2@8 B3@9", &["b3: a1b1b2c2b3"]),
+            case("A -> all B -> C -> all B:d -> E", "longest", "A1@1 B1@2 B2@6 C1@4 C2@8 B3@9 E1@10", &["e1: a1b1b2c2b3e1"]),
+            case("A -> all B -> all B>5:c -> E", "longest", "A1@1 B1:1@2 B2:2@6 B3:9@4 B4:9@8 E1@10", &["e1: a1b1b2b4e1"]),
+            // In an alternative of an `or`, past it, or in an `and`.
+            case("A -> all B -> ((C -> B:d) or E)", "longest", "A1@1 B1@2 B2@6 C1@4 C2@8 B3@9", &["b3: a1b1b2c2b3"]),
+            case("A -> all B -> ((C -> B:d) or E)", "longest", "A1@1 B1@2 B2@6 E1@4 E2@8", &["e2: a1b1b2e2"]),
+            case("A -> all B -> (C or D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 D1@8 B3@9", &["b3: a1b1b2d1b3"]),
+            case("A -> all B -> (C and D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 B3@9", &["b3: a1b1b2c2d1b3"]),
+            case("A -> all B -> (C and B=c:d)", "longest", "A1@1 B1@2 B2:1@6 C1:1@4 C2:2@7 B3:2@8", &["b3: a1b1b2c2b3"]),
+            case("A -> all B -> C -> (B:d and E)", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 E1@8 B3@9", &["b3: a1b1b2c2e1b3"]),
+            // To forbid it, or to end another closure.
+            case("A -> all B -> C -> NOT B -> D", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@8 D1@9", &["d1: a1b1b2b3c2d1"]),
+            case("A -> all B -> C -> NOT B", "longest within=20", "A1@1 B1@2 B2@6 C1@4 C2@8 A2@30", &["a2: a1b1b2c2"]),
+            case("A -> all B -> C -> all D until B -> E", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 E1@9", &["e1: a1b1b2c2d1e1"]),
+            case("A -> all B -> all C until B=c -> D", "longest", "A1@1 B1@2 B2:5@6 C1:5@4 C2@7 D1@9", &["d1: a1b1b2c2d1"]),
+        ],
+    ),
+    (
         "`until` beside the other words",
         &[
             case("A -> strict all B until C -> D", "", "A1 B1 X1 B2 C1 B3 D1", &["d1: a1b1d1 a1b1b2d1"]),

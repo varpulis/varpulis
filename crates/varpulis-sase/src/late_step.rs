@@ -6,10 +6,9 @@
 //! ends the closure there, as where the events are read in time order. A run that stays in its
 //! closure, or a copy of it that does, has them back ([`TakenAfter::goes_on`]).
 //!
-//! A step that is to take the next event hides it still: none knows what was read between the
-//! last event that stays and it. So does a closure that is over, and so does a trend.
+//! Not every step does ([`Nfa::let_steps_end_late`]), and a closure that is over hides it still.
 
-use super::advance::{a_step_could_take, waits_at, Fork, Waiting};
+use super::advance::{a_step_could_take, Fork};
 use super::each::note_cut;
 use super::event_parts::EventParts;
 use super::nfa::{Nfa, State};
@@ -17,6 +16,56 @@ use super::open_closure::{open_closure, take_out_after, Later};
 use super::run::Run;
 use super::types::SharedEvent;
 use crate::ExprEvaluator;
+
+impl Nfa {
+    /// Say what ends each closure at its own time where it is read late ([`State::late_ends`]).
+    pub(crate) fn let_steps_end_late(&mut self) {
+        for at in 0..self.states.len() {
+            self.states[at].late_ends = self.late_ends_of(at).unwrap_or_default();
+        }
+    }
+
+    /// The types of the steps right after the closure at `at`, whose events end it late.
+    ///
+    /// None do at a trend. Nor do they before a step that is to take the next event: none knows
+    /// what was read between the last event that stays and it. Nor where the pattern reads the
+    /// type of the closure again past these steps, to take it, to forbid it or to end another
+    /// closure: the events that leave would be for it, and they are not read again.
+    fn late_ends_of(&self, at: usize) -> Option<Box<[String]>> {
+        let closure = &self.states[at];
+        let own = closure.event_type.as_deref()?;
+        if !closure.self_loop || closure.is_greedy || closure.strict {
+            return None;
+        }
+        let steps = self.steps_after(at);
+        if self.reads_past(&steps, own) {
+            return None;
+        }
+        let types = steps.iter().flat_map(|&step| self.states[step].takes());
+        Some(types.map(str::to_string).collect())
+    }
+
+    /// Whether the pattern reads events of type `ty` once one of `steps` has taken its first:
+    /// in another operand, where that step is an `and`.
+    fn reads_past(&self, steps: &[usize], ty: &str) -> bool {
+        let mut from = steps.to_vec();
+        let mut past = Vec::new();
+        while let Some(at) = from.pop() {
+            for next in self.states[at].leads_to() {
+                if !past.contains(&next) {
+                    past.push(next);
+                    from.push(next);
+                }
+            }
+        }
+        let reads = |&at: &usize| {
+            let state = &self.states[at];
+            let another = past.contains(&at) || state.and_config.is_some();
+            state.ends_at_type(ty) || (another && state.reads_type(ty))
+        };
+        steps.iter().chain(&past).any(reads)
+    }
+}
 
 /// What a closure took after an event read late, which a step after it takes.
 pub(crate) struct TakenAfter<'n> {
@@ -42,7 +91,7 @@ pub(crate) fn back_to_its_time<'n>(
     } else {
         open_closure(nfa, run)?
     };
-    if closure.is_greedy || at.strict || !a_step_awaits(nfa, run, closure, event) {
+    if !closure.late_ends.iter().any(|ty| *ty == *event.event_type) {
         return None;
     }
     let later = take_out_after(closure, run, event)?;
@@ -54,20 +103,6 @@ pub(crate) fn back_to_its_time<'n>(
         note_cut();
     }
     Some(TakenAfter { closure, later })
-}
-
-/// Whether a step after `closure` is for the type of `event`, for `run`, which has taken none of
-/// them yet.
-fn a_step_awaits(nfa: &Nfa, run: &Run, closure: &State, event: &SharedEvent) -> bool {
-    let mut awaits = false;
-    waits_at(nfa, run, &event.event_type, &mut |waiting| {
-        awaits |= match waiting {
-            Waiting::Step(step) => step != closure.id,
-            Waiting::Option(..) => true,
-            Waiting::Absence(_) | Waiting::Until(_) => false,
-        };
-    });
-    awaits
 }
 
 impl TakenAfter<'_> {

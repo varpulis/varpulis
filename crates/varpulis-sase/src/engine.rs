@@ -1981,6 +1981,7 @@ impl SaseEngine {
             &mut self.global_negations,
         );
         (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
+        self.nfa.let_steps_end_late();
     }
 
     /// Whether time alone completes some of this pattern's matches: an
