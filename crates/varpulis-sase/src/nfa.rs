@@ -137,9 +137,9 @@ pub struct State {
     pub(crate) unbroken: bool,
     /// For a closure with an end of its own (`all B until C`): the event that ends it.
     pub(crate) until: Option<Box<Until>>,
-    /// For a closure: the types of the events that end it at their own time where they are
-    /// read late, those of the steps after it ([`Nfa::let_steps_end_late`]).
-    pub(crate) late_ends: Box<[String]>,
+    /// For a closure: what the steps after it do with an event of theirs that is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub(crate) late_steps: Box<[LateStep]>,
     /// For an `and`: the closure right before it, where that one goes on while the `and`
     /// only holds events ([`Nfa::leave_closures_open`]).
     pub(crate) closure: Option<usize>,
@@ -164,6 +164,20 @@ pub(crate) struct Until {
     pub predicate: Option<Predicate>,
     /// Its condition reads an event of the closure: it fits none before there is one.
     pub reads_the_closure: bool,
+    /// What the closure took after it is in no run, where it is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub loses_the_later: bool,
+}
+
+/// What a step after a closure does with the events of a type that are read late, stamped before
+/// some that the closure has taken.
+#[derive(Debug, Clone)]
+pub(crate) struct LateStep {
+    pub event_type: String,
+    /// One that it takes ends the closure at its own time. Otherwise it is hidden, and counted.
+    pub ends_it: bool,
+    /// Its condition reads the last event of the closure.
+    pub reads_it: bool,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -481,7 +495,7 @@ impl State {
             strict: false,
             unbroken: false,
             until: None,
-            late_ends: Box::default(),
+            late_steps: Box::default(),
             closure: None,
             asks: Asks::Nothing,
             gives: None,
@@ -504,6 +518,11 @@ impl State {
     /// Whether the condition of the event that ends this closure reads the last that it took.
     pub(crate) fn end_reads_it(&self) -> bool {
         (self.until.as_deref()).is_some_and(|until| until.reads_the_closure)
+    }
+
+    /// Whether what leaves this closure for the event that ends it, read late, is in no run.
+    pub(crate) fn end_loses_the_later(&self) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.loses_the_later)
     }
 
     /// Whether `event` ends this closure ([`Until`]) in a run that captured `captured`, the
@@ -532,10 +551,16 @@ impl State {
     /// The types of the events it takes: its own, or those of the operands of
     /// its `and`.
     pub(crate) fn takes(&self) -> impl Iterator<Item = &str> {
+        self.takes_where().map(|(ty, _)| ty)
+    }
+
+    /// The same, each with the condition that it has to meet.
+    pub(crate) fn takes_where(&self) -> impl Iterator<Item = (&str, Option<&Predicate>)> {
         let operands = self.and_config.iter().flat_map(|and| &and.branches);
         let options = operands.flat_map(|operand| &operand.options);
         let own = self.event_type.as_deref().into_iter();
-        own.chain(options.map(|option| option.event_type.as_str()))
+        own.map(|ty| (ty, self.predicate.as_ref()))
+            .chain(options.map(|option| (option.event_type.as_str(), option.predicate.as_ref())))
     }
 
     /// The states that a run goes to from here: along the transitions and the epsilon
@@ -1318,6 +1343,7 @@ impl NfaCompiler {
                     event_type: event_type.unwrap_or_default(),
                     predicate,
                     reads_the_closure,
+                    loses_the_later: false,
                 }));
                 let Some(gap) = gap else {
                     return frag;

@@ -9,40 +9,63 @@
 //! Not every step does ([`Nfa::let_steps_end_late`]), and a closure that is over hides it still.
 
 use super::advance::{a_step_could_take, Fork};
-use super::each::note_cut;
+use super::each::{note_cut, Asks};
 use super::event_parts::EventParts;
-use super::nfa::{Nfa, State};
+use super::nfa::{LateStep, Nfa, State};
 use super::open_closure::{open_closure, take_out_after, Later};
+use super::predicate::predicate_references_alias;
 use super::run::Run;
 use super::types::SharedEvent;
 use crate::ExprEvaluator;
 
 impl Nfa {
-    /// Say what ends each closure at its own time where it is read late ([`State::late_ends`]).
-    pub(crate) fn let_steps_end_late(&mut self) {
+    /// Say what an event of each step after a closure does where it is read late
+    /// ([`State::late_steps`]).
+    ///
+    /// `once`: an event that a run has taken opens none, as under `.stnm()`. Where one of the
+    /// closure's type could, what leaves the closure is in no run: no step ends it late, and the
+    /// event of its `until` counts where it does ([`State::end_loses_the_later`]).
+    pub(crate) fn let_steps_end_late(&mut self, once: bool) {
         for at in 0..self.states.len() {
-            self.states[at].late_ends = self.late_ends_of(at).unwrap_or_default();
+            let own = self.states[at].event_type.as_deref();
+            let opens = own.is_some_and(|own| self.opens_on(own));
+            let loses = opens && (once || self.is_kleene_final_from_start());
+            let steps = self.late_steps_of(at, loses);
+            let closure = &mut self.states[at];
+            closure.late_steps = steps.unwrap_or_default();
+            if let Some(until) = closure.until.as_deref_mut() {
+                until.loses_the_later = loses;
+            }
         }
     }
 
-    /// The types of the steps right after the closure at `at`, whose events end it late.
+    /// The events of the steps right after the closure at `at`.
     ///
-    /// None do at a trend. Nor do they before a step that is to take the next event: none knows
-    /// what was read between the last event that stays and it. Nor where the pattern reads the
-    /// type of the closure again past these steps, to take it, to forbid it or to end another
-    /// closure: the events that leave would be for it, and they are not read again.
-    fn late_ends_of(&self, at: usize) -> Option<Box<[String]>> {
+    /// None ends a trend, nor a closure that loses what leaves it (`loses`). Nor does that of a
+    /// step that is to take the next event: none knows what was read between the last event that
+    /// stays and it. Nor where the pattern reads the type of the closure again past these steps,
+    /// to take it, to forbid it or to end another closure: the events that leave would be for
+    /// it, and they are not read again.
+    fn late_steps_of(&self, at: usize, loses: bool) -> Option<Box<[LateStep]>> {
         let closure = &self.states[at];
-        let own = closure.event_type.as_deref()?;
-        if !closure.self_loop || closure.is_greedy || closure.strict {
-            return None;
-        }
-        let steps = self.steps_after(at);
-        if self.reads_past(&steps, own) {
-            return None;
-        }
-        let types = steps.iter().flat_map(|&step| self.states[step].takes());
-        Some(types.map(str::to_string).collect())
+        let own = closure
+            .event_type
+            .as_deref()
+            .filter(|_| closure.self_loop)?;
+        let alias = closure.alias.as_deref()?;
+        let after = self.steps_after(at);
+        let hides = loses || closure.is_greedy || closure.strict || self.reads_past(&after, own);
+        let steps = after.iter().flat_map(|&step| {
+            let step = &self.states[step];
+            // One that asks each event of the closure reads those that it lists.
+            let reads = |of: &_| step.asks != Asks::Each && predicate_references_alias(of, alias);
+            step.takes_where().map(move |(ty, condition)| LateStep {
+                event_type: ty.to_string(),
+                ends_it: !hides,
+                reads_it: condition.is_some_and(reads),
+            })
+        });
+        Some(steps.collect())
     }
 
     /// Whether the pattern reads events of type `ty` once one of `steps` has taken its first:
@@ -76,7 +99,8 @@ pub(crate) struct TakenAfter<'n> {
 /// Have `run`, which hides `event` ([`Run::hides`]), as it was at the time of `event`, where a
 /// step after its closure takes it then: what the closure took later has left, and the run hides
 /// the event no more. The closure is the one where the run is, or that goes on beside its `and`.
-/// `None`, and the run is as it was, where no step takes the event.
+/// `None`, and the run is as it was, where no step takes the event, or where it stays hidden
+/// ([`LateStep::ends_it`]): `hidden` then says whether one would have taken it.
 #[inline(never)]
 pub(crate) fn back_to_its_time<'n>(
     nfa: &'n Nfa,
@@ -84,6 +108,7 @@ pub(crate) fn back_to_its_time<'n>(
     event: &SharedEvent,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
+    hidden: &mut bool,
 ) -> Option<TakenAfter<'n>> {
     let at = &nfa.states[run.current_state];
     let closure = if at.self_loop {
@@ -91,18 +116,26 @@ pub(crate) fn back_to_its_time<'n>(
     } else {
         open_closure(nfa, run)?
     };
-    if !closure.late_ends.iter().any(|ty| *ty == *event.event_type) {
+    let steps = closure.late_steps.iter();
+    let mut steps = steps.filter(|step| *step.event_type == *event.event_type);
+    let step = steps.next()?;
+    if !step.ends_it && *hidden {
         return None;
     }
     let later = take_out_after(closure, run, event)?;
-    if !a_step_could_take(nfa, run, event, evaluator, parts) {
-        later.give_back(closure, run);
-        return None;
-    }
-    if later.unsure {
+    let takes = a_step_could_take(nfa, run, event, evaluator, parts);
+    // What a step read of the closure was the last event that is known.
+    let unsure = later.unsure && (takes || step.reads_it || steps.any(|step| step.reads_it));
+    if !step.ends_it {
+        *hidden = takes || unsure;
+    } else if unsure {
         note_cut();
     }
-    Some(TakenAfter { closure, later })
+    if takes && step.ends_it {
+        return Some(TakenAfter { closure, later });
+    }
+    later.undo(closure, run);
+    None
 }
 
 impl TakenAfter<'_> {

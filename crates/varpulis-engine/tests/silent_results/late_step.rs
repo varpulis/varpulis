@@ -4,17 +4,23 @@
 //! them, all lag behind the others by one constant, and the program gives what it gives for the
 //! same events in time order.
 //!
+//! Where an event of the closure that a run has taken opens none of its own, those that leave
+//! the closure would be in no run: under `.stnm()` with the closure first, and in a pattern that
+//! is one closure. There the program gives the same, or counts a late event or a run. Such a
+//! program is drawn without an absence: one that is read late ends the run, with what the closure
+//! took after it.
+//!
 //! The closure of a run has then taken events stamped after the step that ends it, as that step
 //! is read. Left out, as the guide says: a step after `strict`, every step under `.strict()`, and
 //! two sources after the closure that lag each by its own. So is what depends on when an event
-//! is read: an event of the `until` stamped before the closure's first, an absence between the
-//! closure and the step that reads the closure's last event, and what a closure that ends the
-//! pattern has given under `.each()` by the time of its end.
+//! is read: an event of the `until` stamped before the closure's first, an absence right after the
+//! closure that reads the closure's last event, and what a closure that ends the pattern has given
+//! under `.each()` by the time of its end.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use varpulis_engine::{Emit, Program};
+use varpulis_engine::{Emit, LossCounters, Program};
 
 use crate::differential::{evt_text, reduce};
 use crate::engine::record;
@@ -142,6 +148,11 @@ impl Case {
         })
     }
 
+    /// Whether an event of the closure that a run has taken opens none of its own.
+    fn takes_for_good(&self) -> bool {
+        self.steps.starts_with("all B") && (self.stnm || !self.steps.contains("->"))
+    }
+
     /// The log in the order in which the sources are read.
     fn as_read(&self) -> Vec<Ev> {
         let mut events = self.events.clone();
@@ -150,12 +161,14 @@ impl Case {
     }
 }
 
-/// What the program gives for `events`, each match with its time, sorted. `restored`: after each
-/// event the program goes on from its snapshot.
-fn given(vpl: &str, events: &[Ev], restored: bool) -> Result<Vec<String>, String> {
+/// What the program gives for `events`, each match with its time, sorted, and how many late
+/// events and runs it counts. `restored`: after each event the program goes on from its snapshot.
+fn given(vpl: &str, events: &[Ev], restored: bool) -> Result<(Vec<String>, u64), String> {
     let compile = || Program::compile(vpl).map_err(|e| e.to_string());
+    let late = |lost: LossCounters| lost.sequence_steps_out_of_order + lost.late_runs_cut;
     let mut program = compile()?;
     let mut lines = Vec::new();
+    let mut counted = 0;
     let mut push = |emits: Vec<Emit>| {
         for (rec, time) in emits.iter().map(record) {
             lines.push(format!("{} @{}", rec.canon(), time - T0));
@@ -165,14 +178,16 @@ fn given(vpl: &str, events: &[Ev], restored: bool) -> Result<Vec<String>, String
         let read = program.feed_json(&ev.ty, ev.json().as_bytes());
         push(read.map_err(|e| e.to_string())?);
         if restored {
+            counted += late(program.losses());
             let snapshot = program.snapshot().map_err(|e| e.to_string())?;
             program = compile()?;
             program.restore(&snapshot).map_err(|e| e.to_string())?;
         }
     }
     push(program.end_of_input().map_err(|e| e.to_string())?);
+    counted += late(program.losses());
     lines.sort();
-    Ok(lines)
+    Ok((lines, counted))
 }
 
 /// What `case` gives that the law does not say, or the other way.
@@ -181,18 +196,20 @@ fn differs(case: &Case, seen: &mut Seen) -> Option<String> {
         return None;
     }
     let vpl = case.vpl();
-    let in_time = match given(&vpl, &case.events, false) {
-        Ok(lines) => lines,
+    let (in_time, _) = match given(&vpl, &case.events, false) {
+        Ok(given) => given,
         Err(why) => {
             seen.refused += 1;
             return why.contains("parse").then_some(why);
         }
     };
     let as_read = case.as_read();
-    let differ = |restored: bool| {
+    let mut differ = |restored: bool| {
         let late = given(&vpl, &as_read, restored);
-        let late = late.unwrap_or_else(|why| vec![why]);
-        (late != in_time).then(|| {
+        let (late, counted) = late.unwrap_or_else(|why| (vec![why], 0));
+        let is_told = late != in_time && counted > 0 && case.takes_for_good();
+        seen.told += u64::from(is_told && !restored);
+        (late != in_time && !is_told).then(|| {
             let list = |lines: &[String]| lines.join("\n  ");
             let how = if restored { ", restored" } else { "" };
             format!(
@@ -233,6 +250,8 @@ struct Seen {
     /// Of these, those where an event of the closure is read before a late one that it follows
     /// in time.
     passed: u64,
+    /// Those that give something else, and count it.
+    told: u64,
 }
 
 #[test]

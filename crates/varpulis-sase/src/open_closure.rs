@@ -240,13 +240,23 @@ pub(crate) struct Later {
     named: Option<SharedEvent>,
     /// The time of the latest event that the run had taken.
     latest: Option<DateTime<Utc>>,
+    /// The bound of its `and` ([`AndState::after`]).
+    bound: Option<DateTime<Utc>>,
     /// Whether others can have come after the event too ([`Leaves::unsure`]).
     pub(crate) unsure: bool,
 }
 
 impl Later {
-    /// `run` takes them back in `closure`: it is as it was before they left. So is a copy made
-    /// of it since. Its `and` still takes what comes before them, which ends the closure there
+    /// `run` has not taken the event: it is as it was before they left `closure`.
+    pub(crate) fn undo(&self, closure: &State, run: &mut Run) {
+        self.give_back(closure, run);
+        if let Some(and) = run.and_state.as_deref_mut() {
+            and.after = self.bound;
+        }
+    }
+
+    /// `run` has them back in `closure`, which goes on past the event. So has a copy made of it
+    /// since. Its `and` still takes what comes before them, which ends the closure there
     /// ([`end_closure_at`]).
     pub(crate) fn give_back(&self, closure: &State, run: &mut Run) {
         let alias = closure.alias.as_deref();
@@ -318,9 +328,10 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
     let events = run.stack.split_off(run.stack.len() - leaves.listed);
     let latest = run.latest_event_time;
     run.read_its_latest_time();
+    let bound = run.and_state.as_deref().and_then(|and| and.after);
     if let Some(and) = run.and_state.as_deref_mut() {
         // The `and` takes what comes after the last that stays, and hides no more than that.
-        and.after = and.after.min(run.latest_event_time);
+        and.after = bound.min(run.latest_event_time);
     }
     Some(Later {
         events,
@@ -328,6 +339,7 @@ pub(crate) fn take_out_after(closure: &State, run: &mut Run, event: &SharedEvent
         past: past - leaves.still_past,
         named,
         latest,
+        bound,
         unsure: leaves.unsure,
     })
 }
@@ -359,12 +371,14 @@ pub(crate) fn ends_late(
         return false;
     };
     let ends = closure.ends_at(event, &run.captured, evaluator, parts, true);
-    // What its condition read of the closure was the last event that is known.
-    if later.unsure && (ends || closure.end_reads_it()) {
+    // What its condition read of the closure was the last event that is known. And what has left
+    // can be in no run.
+    let unsure = later.unsure && (ends || closure.end_reads_it());
+    if unsure || (ends && closure.end_loses_the_later()) {
         note_cut();
     }
     if !ends {
-        later.give_back(closure, run);
+        later.undo(closure, run);
     }
     ends
 }

@@ -643,11 +643,28 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> (C and D) -> B:e", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 B3@9", &["b3: a1b1b2c2d1b3"]),
             case("A -> all B -> (C and B=c:d)", "longest", "A1@1 B1@2 B2:1@6 C1:1@4 C2:2@7 B3:2@8", &["b3: a1b1b2c2b3"]),
             case("A -> all B -> C -> (B:d and E)", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 E1@8 B3@9", &["b3: a1b1b2c2e1b3"]),
+            // One that is not taken changes nothing for the next one.
+            case("A -> all B -> (C and D=c) -> B:e", "longest", "A1@1 B1:1@2 B2:2@6 D1:1@7 C1:1@4 C2:1@5 B3:3@8", &[]),
+            case("A -> all B until E>8 -> (C and D=c) -> B:e", "longest", "A1@1 B1:1@2 B2:2@6 D1:1@7 E1:5@4 C1:1@5 B3:3@8", &[]),
             // To forbid it, or to end another closure.
             case("A -> all B -> C -> NOT B -> D", "longest", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@8 D1@9", &["d1: a1b1b2b3c2d1"]),
             case("A -> all B -> C -> NOT B", "longest within=20", "A1@1 B1@2 B2@6 C1@4 C2@8 A2@30", &["a2: a1b1b2c2"]),
             case("A -> all B -> C -> all D until B -> E", "longest", "A1@1 B1@2 B2@6 C1@4 C2@7 D1@8 E1@9", &["e1: a1b1b2c2d1e1"]),
             case("A -> all B -> all C until B=c -> D", "longest", "A1@1 B1@2 B2:5@6 C1:5@4 C2@7 D1@9", &["d1: a1b1b2c2d1"]),
+        ],
+    ),
+    (
+        "a step that is read late is hidden where an event that leaves the closure would be in no run",
+        &[
+            case("all B -> C", "longest stnm", "B1@1 B2@6 C1@4 B3@7 C2@9", &["c2: b1b2b3c2"]),
+            case("all B -> C", "longest", "B1@1 B2@6 C1@4 B3@7 C2@9", &["c1: b1c1", "c2: b2b3c2 b3c2"]),
+            case("all B -> C", "stnm", "B1@1 B2@6 C1@4 B3@7 C2@9", &["c2: b1c2 b1b2c2 b1b2b3c2"]),
+            case("all B -> C", "longest stnm by=k", "B1:1@1 B2:2@2 B3:1@6 C1:1@4 C2:2@7 C3:1@9", &["c2: b2c2", "c3: b1b3c3"]),
+            case("all B -> (C and D)", "longest stnm", "B1@1 B2@6 C1@4 D1@5 C2@8 D2@9", &["d2: b1b2c2d2"]),
+            case("B:x -> all B -> C", "longest stnm", "B1@1 B2@2 B3@6 C1@4 B4@7 C2@9", &["c2: b1b2b3b4c2"]),
+            case("(A or B:x) -> all B -> C", "longest stnm", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c2: a1b1b2b3c2"]),
+            // Elsewhere a B that no run has taken opens none.
+            case("A -> all B -> C", "longest stnm", "A1@1 B1@2 B2@6 C1@4 B3@7 C2@9", &["c1: a1b1c1"]),
         ],
     ),
     (

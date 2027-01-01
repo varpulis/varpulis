@@ -476,6 +476,41 @@ fn a_closure_cut_past_its_list_is_counted() {
             "e1d2+2",
             1,
         ),
+        // So does a step after the closure.
+        ("A -> all B -> C", "B21@22 B22@23 C1@24", "c1+2", 0),
+        ("A -> all B -> C", "B21@22 B22@25 C1@24", "c1+1", 1),
+        // One refused by what it reads of the closure is counted: B21 may be what it is compared
+        // with. One refused by itself is not.
+        (
+            "A -> all B -> C=b",
+            "B21@22 B22@25 C1:5@24 C2@30",
+            "c2+2",
+            1,
+        ),
+        (
+            "A -> all B -> C>5",
+            "B21@22 B22@25 C1:5@24 C2:6@30",
+            "c2+2",
+            0,
+        ),
+        (
+            "A -> all B -> (C>5 or D=b)",
+            "B21@22 B22@25 C1:5@24 D1@30",
+            "d1+2",
+            0,
+        ),
+        (
+            "A -> all B -> (C>5 or C=b:d)",
+            "B21@22 B22@25 C1:5@24 C2:6@30",
+            "c2+2",
+            1,
+        ),
+        (
+            "A -> all B -> (D=b and E)",
+            "B21@22 B22@25 D1:5@24 D2@30 E1@31",
+            "d2e1+2",
+            1,
+        ),
     ] {
         for (which, engine) in engines(&pattern(steps)) {
             let mut engine = set(engine, "longest");
@@ -485,6 +520,160 @@ fn a_closure_cut_past_its_list_is_counted() {
             let expected = format!("{}: a1{names}{gives}", last.to_lowercase());
             assert_eq!(found, [expected], "{which}, {steps}, {text}");
             assert_eq!(engine.late_runs_cut(), count, "{which}, {steps}, {text}");
+        }
+    }
+}
+
+/// Under `.each()` a step that compares itself with the closure asks each event that it lists:
+/// which of the others came before one read late changes nothing to what it says.
+#[test]
+fn a_step_that_asks_each_event_counts_no_run_it_refuses() {
+    // B22 alone comes after C1.
+    let listed = (1..=22).map(|n| format!("B{n}@{}", 2 * n));
+    let listed = listed.collect::<Vec<_>>().join(" ");
+    for (steps, count) in [("A -> all B -> C=b", 0), ("A -> all B -> (C=b or D)", 1)] {
+        for (which, mut engine) in engines(&pattern(steps)) {
+            let found = given(&mut engine, &format!("A1@1 {listed} C1:5@43"));
+            assert!(found.is_empty(), "{which}, {steps}: {found:?}");
+            assert_eq!(engine.late_runs_cut(), count, "{which}, {steps}");
+        }
+    }
+}
+
+/// What an `until` read late has leave a closure is in the runs of its own that these events
+/// have opened. Where an event that a run has taken opens none it is in no run, and the run that
+/// it leaves is counted.
+#[test]
+fn a_closure_whose_later_events_are_in_no_run_is_counted() {
+    for (steps, how, text, gives, count) in [
+        (
+            "all B until C -> D",
+            "longest",
+            "B1@1 B2@6 C1@4 B3@7 D1@9",
+            "d1: b1d1 b2b3d1 b3d1",
+            0,
+        ),
+        (
+            "all B until C -> D",
+            "longest stnm",
+            "B1@1 B2@6 C1@4 B3@7 D1@9",
+            "d1: b1d1 b3d1",
+            1,
+        ),
+        // Nothing leaves it.
+        (
+            "all B until C -> D",
+            "longest stnm",
+            "B1@1 B2@2 C1@4 B3@7 D1@9",
+            "d1: b1b2d1 b3d1",
+            0,
+        ),
+        // Nor is one that ends nothing counted.
+        (
+            "all B until C=b -> D",
+            "longest stnm",
+            "B1@1 B2@6 C1:5@4 B3@7 D1@9",
+            "d1: b1b2b3d1",
+            0,
+        ),
+        // A B that leaves would open no run.
+        (
+            "A -> all B until C -> D",
+            "longest stnm",
+            "A1@1 B1@2 B2@6 C1@4 D1@9",
+            "d1: a1b1d1",
+            0,
+        ),
+        (
+            "B:x -> all B until C -> D",
+            "longest stnm",
+            "B1@1 B2@2 B3@6 C1@4 D1@9",
+            "d1: b1b2d1",
+            1,
+        ),
+        (
+            "(A and B:x) -> all B until C -> D",
+            "longest stnm",
+            "A1@1 B1@2 B2@3 B3@6 C1@4 D1@9",
+            "d1: a1b1b2d1",
+            1,
+        ),
+        // A pattern that is one closure holds one run at a time.
+        (
+            "all B until C",
+            "longest",
+            "B1@1 B2@6 B3@7 C1@4",
+            "c1: b1",
+            1,
+        ),
+        ("all B until C", "longest", "B1@1 B2@2 C1@4", "c1: b1b2", 0),
+    ] {
+        for (which, engine) in engines(&pattern(steps)) {
+            let mut engine = set(engine, how);
+            assert_eq!(
+                given(&mut engine, text),
+                [gives],
+                "{which}, {steps}, {text}"
+            );
+            assert_eq!(
+                engine.late_runs_cut(),
+                count,
+                "{which}, {steps}, {how}, {text}"
+            );
+        }
+    }
+}
+
+/// A step read late that ends the closure before it is taken, and is none out of order. One that
+/// stays hidden is, where the step would have taken it at its own time.
+#[test]
+fn a_step_read_late_is_counted_where_it_is_hidden() {
+    for (steps, how, count) in [
+        ("A -> all B -> C", "", 0),
+        ("A -> all B -> C", "stnm", 0),
+        ("A -> all B -> C -> B:d", "", 1),
+        ("A -> all B -> strict C", "", 1),
+        ("A -> all B>b -> C", "", 1),
+        // What leaves the closure would be in no run.
+        ("B:x -> all B -> C", "stnm", 1),
+        ("(A and B:x) -> all B -> C", "stnm", 1),
+        ("(A or B:x) -> all B -> C", "stnm", 1),
+        // Compared with B2, the last of the closure at the time of C1, and not with B3.
+        ("A -> all B -> C=b -> B:d", "", 1),
+        ("A -> all B -> strict C=b", "", 1),
+        ("A -> all B>b -> C=b", "", 1),
+        ("B:x -> all B -> C=b", "stnm", 1),
+        ("A -> all B -> (D and C=b) -> B:d", "", 1),
+        ("A -> all B -> C>2 -> B:d", "", 0),
+        // An absence that forbids it ends the run all the same.
+        ("A -> all B -> NOT C -> C -> B:d", "", 1),
+        ("A -> all B -> NOT C -> D", "", 0),
+    ] {
+        for (which, engine) in engines(&pattern(steps)) {
+            let mut engine = set(engine, how);
+            given(&mut engine, "A1@1 B1:1@2 B2:2@3 B3:3@6 C1:2@4");
+            let counted = (engine.total_steps_out_of_order, engine.late_runs_cut());
+            assert_eq!(counted, (count, 0), "{which}, {steps}, {how}");
+        }
+    }
+}
+
+/// One that stays hidden past the list of the closure is counted where the step can have taken it:
+/// where it reads the last event of the closure, which is not known.
+#[test]
+fn a_step_hidden_past_the_list_is_counted_where_it_can_have_been_taken() {
+    // B22 alone comes after C1.
+    let listed = (1..=22).map(|n| format!("B{n}@{}", 2 * n));
+    let listed = listed.collect::<Vec<_>>().join(" ");
+    for (steps, count) in [
+        ("A -> all B -> C=b -> B:d", 1),
+        ("A -> all B -> C>5 -> B:d", 0),
+    ] {
+        for (which, engine) in engines(&pattern(steps)) {
+            let mut engine = set(engine, "longest");
+            given(&mut engine, &format!("A1@1 {listed} C1:5@43"));
+            let counted = (engine.total_steps_out_of_order, engine.late_runs_cut());
+            assert_eq!(counted, (count, 0), "{which}, {steps}");
         }
     }
 }

@@ -66,9 +66,6 @@ const AFTER: [&str; 44] = [
     "until C? -> all D? as d -> E? as e",
 ];
 
-/// What comes after it where a later step takes the type of the closure.
-const AGAIN: [&str; 0] = [];
-
 /// A condition of `steps` in the place of each `?`: on its own event, or on what the run took
 /// by then. `closure` is the last it can read of the steps before.
 fn conditions(rng: &mut Rng, steps: &str, read: &[&str]) -> String {
@@ -89,24 +86,15 @@ fn conditions(rng: &mut Rng, steps: &str, read: &[&str]) -> String {
 }
 
 pub(super) fn gen(rng: &mut Rng) -> Case {
-    let mut before = *rng.pick(&BEFORE);
-    let again = !AGAIN.is_empty() && rng.chance(25);
-    let after = if again {
-        *rng.pick(&AGAIN)
-    } else {
-        *rng.pick(&AFTER)
-    };
-    // Left out: a pattern that is one closure, whose events after its end belong to no run.
+    let before = *rng.pick(&BEFORE);
+    let after = *rng.pick(&AFTER);
     let ends_the_pattern = after == "until C?";
-    if ends_the_pattern && before.is_empty() {
-        before = "A? as a";
-    }
     // The aliases that each match has an event under.
     let read = ["a", "f"].into_iter();
     let read = read.filter(|alias| before.contains(&format!(" as {alias}")));
     let sure = |alias: &&str| !(*alias == "f" && before.contains(" or "));
     let read: Vec<&str> = read.filter(sure).collect();
-    let closure = if again || after.starts_with("until") || rng.chance(70) {
+    let closure = if after.starts_with("until") || rng.chance(70) {
         "all B as b"
     } else {
         "all B? as b"
@@ -121,9 +109,10 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
     let first = conditions(rng, before, &read[..0]);
     let closure = conditions(rng, closure, &read);
     let of_all: Vec<&str> = read.iter().copied().chain(["b", "b"]).collect();
-    // Left out: an absence between the closure and the step that reads the last event of the
-    // closure. It is judged as it is read, and the last may have come after it.
-    let gap_first = after.find("NOT") < after.find(" as ") && after.contains("NOT");
+    // Left out: an absence right after the closure that reads the last event of the closure. It
+    // is judged as it is read, and the last may have come after it.
+    let step = after.find(" as ").unwrap_or(after.len());
+    let gap_first = after.find("NOT").is_some_and(|gap| gap < step);
     let asks_the_last = gap_first && emission != Emission::Each;
     let last = conditions(rng, after, if asks_the_last { &read } else { &of_all });
     let until = after.starts_with("until");
@@ -140,7 +129,10 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
         .next()
         .is_some_and(|step| step.contains(" where "));
     let steps_of_a_pattern = steps.contains('(') || steps.contains("NOT") || first_asks;
-    let stnm = !before.is_empty() && rng.chance(15);
+    // Left out where a run takes the events of the closure for good: an absence. It is judged as
+    // it is read, and ends the run with those that came after it.
+    let stnm = rng.chance(15) && !(before.is_empty() && after.contains("NOT"));
+    let for_good = before.is_empty() && (stnm || ends_the_pattern);
     let ends_open = last.ends_with("as c") && last.contains("all C") && !last.contains("->")
         || last.contains("all D") && last.ends_with("as d")
         || last.ends_with("NOT X")
@@ -158,9 +150,7 @@ pub(super) fn gen(rng: &mut Rng) -> Case {
         keyed: rng.chance(25),
         inline: !steps_of_a_pattern && rng.chance(25),
         within,
-        not: rng
-            .chance(8)
-            .then(|| conditions(rng, "N?", &of_all[..read.len()])),
+        not: (!for_good && rng.chance(8)).then(|| conditions(rng, "N?", &of_all[..read.len()])),
         lag: *rng.pick(&[1_550, 3_050, 6_050, 30_050, 100_050]),
         events: Vec::new(),
     };

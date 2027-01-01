@@ -1981,7 +1981,7 @@ impl SaseEngine {
             &mut self.global_negations,
         );
         (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
-        self.nfa.let_steps_end_late();
+        self.nfa.let_steps_end_late(!self.opens_after(true));
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2217,8 +2217,10 @@ impl SaseEngine {
     /// left its place to another run, or was one too many past their deadline over all
     /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
     /// one that forbids its match. One whose closure ends at a late event, past the events
-    /// that it lists, goes on without knowing which of these came before it. Not in a
-    /// snapshot.
+    /// that it lists, goes on without knowing which of these came before it, and so does one
+    /// that a step refuses there by the last of them. And where an event that a run has taken
+    /// opens none, what leaves a closure for the late event that ends it is in no run. Not in
+    /// a snapshot.
     pub fn late_runs_cut(&self) -> u64 {
         self.late_runs_cut.runs()
     }
@@ -3683,8 +3685,8 @@ impl SaseEngine {
             self.nfa.wait_for_the_next(|_, _| true);
             let trend_of = |at| self.trends.site(at).map(|site| site.trend);
             self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
-            self.let_each_wait();
         }
+        self.let_each_wait();
         self
     }
 
@@ -4030,7 +4032,7 @@ impl SaseEngine {
     /// [`Self::total_events_without_value`] when a step's condition could
     /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
     /// waiting one, in [`Self::total_closure_events_unasked`], and in
-    /// [`Self::late_runs_cut`] the runs that it ended a closure of past its list.
+    /// [`Self::late_runs_cut`] the runs whose closure it ended late at a loss ([`note_cut`]).
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
@@ -4040,8 +4042,7 @@ impl SaseEngine {
         let past_the_list = take_past_the_list();
         self.total_closure_events_unasked += u64::from(past_the_list.unasked);
         if past_the_list.cut > 0 {
-            self.late_runs_cut
-                .note_past_a_list(past_the_list.cut.into());
+            self.late_runs_cut.note_a_late_end(past_the_list.cut.into());
         }
         self.total_and_events_evicted += u64::from(take_evicted());
         result
@@ -5378,7 +5379,7 @@ impl SaseEngine {
                     && !Ahead::hides_no_more(&self.ahead, run)
                     && !ends_late(nfa, run, &event, evaluator, parts)
                 {
-                    let after = back_to_its_time(nfa, run, &event, evaluator, parts);
+                    let after = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
                     let Some(after) = after else {
                         if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                             if !run.or_families.is_empty() {
@@ -6121,6 +6122,7 @@ impl SaseEngine {
                     &event,
                     self.evaluator.as_deref(),
                     &self.parts,
+                    &mut hidden,
                 );
                 let Some(after) = after else {
                     if run.absence_ends_with(

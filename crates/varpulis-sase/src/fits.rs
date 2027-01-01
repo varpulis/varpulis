@@ -465,8 +465,8 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             asks: _,
             gives: _,
             closure: _,
-            // What the steps after it, which are listed, say for it.
-            late_ends: _,
+            // What the steps after it, which are listed, and the selection say for it.
+            late_steps: _,
             // What the negated steps, which are listed, say for it.
             hold_the_base: _,
         } = state;

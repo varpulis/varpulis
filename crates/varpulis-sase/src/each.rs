@@ -213,8 +213,8 @@ pub(crate) struct PastTheList {
     /// Whether a closure whose events are each asked took the event there
     /// (`SaseEngine::total_closure_events_unasked`).
     pub unasked: bool,
-    /// How many runs had a closure ended by the event, read late, without all of those past the
-    /// list that came after it having left (`SaseEngine::late_runs_cut`).
+    /// How many runs the event, read late, had at a loss ([`note_cut`],
+    /// `SaseEngine::late_runs_cut`).
     pub cut: u32,
 }
 
@@ -234,7 +234,8 @@ pub(crate) fn take_past_the_list() -> PastTheList {
     PAST_THE_LIST.take()
 }
 
-/// The event ended a closure of a run without all that came after it having left.
+/// The event, read late, ended a closure of a run, or was refused there, without the closure
+/// knowing all that came after it. Or what left the closure for it is in no run.
 pub(crate) fn note_cut() {
     let noted = PAST_THE_LIST.get();
     let cut = noted.cut.saturating_add(1);
