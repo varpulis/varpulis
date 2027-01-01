@@ -36,6 +36,7 @@ mod gen;
 mod late_step;
 mod metamorphic;
 mod model;
+mod or_winner;
 mod oracle;
 mod regressions;
 mod rng;
