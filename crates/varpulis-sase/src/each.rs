@@ -32,6 +32,7 @@ use varpulis_core::beside::Time;
 use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
+use super::advance::Listed;
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
 use super::open_closure::open_closure;
@@ -61,6 +62,8 @@ pub(crate) struct Waited {
     pub(crate) each: bool,
     /// Whether something after the closure asks each of its events.
     asks_each: bool,
+    /// Whether one of its events can wait no more while others do.
+    pub(crate) some_go: bool,
     pub(crate) closure: usize,
     pub(crate) alias: Arc<str>,
     /// Where a run waits once the closure is over ([`Nfa::after_closure`]).
@@ -372,9 +375,11 @@ impl Nfa {
         let before_clauses = before_clauses.collect();
         let of_a_clause = clauses.iter().any(|clause| clause.asks_each);
         let gives = last.gives.is_some();
+        let asks_each = each && (!steps.is_empty() || !absences.is_empty() || of_a_clause || gives);
         self.waited = Some(Box::new(Waited {
             each,
-            asks_each: each && (!steps.is_empty() || !absences.is_empty() || of_a_clause || gives),
+            asks_each,
+            some_go: asks_each || (each && some_are_gone),
             closure,
             alias,
             after,
@@ -533,6 +538,27 @@ impl Waited {
         taken.is_some_and(|taken| !taken.gone(Some(&self.alias)).is_empty())
     }
 
+    /// The events that wait, each with its place in the closure's list.
+    pub(crate) fn waiting<'r>(
+        &self,
+        run: &'r Run,
+    ) -> impl Iterator<Item = (u32, &'r SharedEvent)> + use<'_, 'r> {
+        let taken = run.kleene_capture.as_deref().into_iter();
+        taken.flat_map(|taken| taken.waiting(&self.alias))
+    }
+
+    /// Add to `listed` the events that the closure of `run` lists.
+    pub(crate) fn list(&self, run: &Run, listed: &mut Vec<Listed>) {
+        let taken = run.kleene_capture.as_deref();
+        let events = taken.map_or(&[][..], |taken| taken.listed(&self.alias));
+        let gone = taken.map_or(&[][..], |taken| taken.gone(Some(&self.alias)));
+        listed.extend((0..).zip(events).map(|(place, event)| Listed {
+            seq: run.seq,
+            event: Arc::clone(event),
+            gone: gone.contains(&place),
+        }));
+    }
+
     /// Whether an event waits.
     pub(crate) fn one_waits(&self, run: &Run) -> bool {
         self.last(run).is_some()
@@ -643,8 +669,7 @@ impl Waited {
         places: &[u32],
         families: &mut FxHashMap<(u64, u32), u64>,
     ) -> Vec<Run> {
-        let taken = run.kleene_capture.as_deref();
-        let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
+        let waiting: Vec<u32> = self.waiting(&run).map(|(place, _)| place).collect();
         let mut alone = |&place: &u32| {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
             let mut copy = self.for_the_others(nfa, &run, &others);

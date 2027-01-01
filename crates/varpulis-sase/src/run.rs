@@ -218,15 +218,17 @@ impl OrFamily {
     /// Whether this `or` is over for the member, by those that have `left` it: all but
     /// one that went another way through the alternative that the member follows. The run
     /// before the `or`, which has forked into some, follows none.
-    pub(crate) fn is_left(&self, left: &OrsLeft) -> bool {
-        let left = left.of_the_or(self.family, self.group);
-        let (Some(first), Some(last)) = (left.first(), left.last()) else {
-            return false;
-        };
-        // In the order of the alternatives, so between these two all are of one.
-        let of_its_own = [first, last].iter().all(|l| l.rank == self.rank);
-        let beside = self.forked.is_empty() && of_its_own;
-        !beside || left.binary_search_by_key(&self.way, |l| l.way).is_ok()
+    ///
+    /// For one `event` of its closure, by those that held it. What an absence before the
+    /// `or` has forbidden to an event in a copy it has forbidden to it in the run before.
+    pub(crate) fn is_left(&self, left: &OrsLeft, event: Option<&SharedEvent>) -> bool {
+        let event = event.filter(|_| self.forked.is_empty());
+        let left = left.of_the_or(self.family, self.group, event);
+        if self.forked.is_empty() {
+            self.left_by(0).is_over(left)
+        } else {
+            !left.is_empty()
+        }
     }
 }
 
@@ -241,12 +243,20 @@ impl Run {
     }
 
     /// Other members of the run's families left the `or`s of `left`. The run
-    /// ends if it is in one of them. Before an `or` whose alternative starts
+    /// ends if it is in one of them, or goes on for the events of its closure that they
+    /// had let go. Before an `or` whose alternative starts
     /// with one, it starts no more alternatives of that one, and ends once
     /// none is open to it.
     pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &OrsLeft) {
-        if self.or_families.iter().any(|m| m.is_left(left)) {
-            self.invalidated = true;
+        let is_left = |m: &OrFamily| !left.of_the_or(m.family, m.group, None).is_empty();
+        if left.one_had_let_go() && self.or_families.iter().any(is_left) {
+            let families = std::mem::take(&mut self.or_families);
+            self.goes_on_without(nfa, |event| families.iter().any(|m| m.is_left(left, event)));
+            self.or_families = families;
+        } else {
+            self.invalidated |= self.or_families.iter().any(|m| m.is_left(left, None));
+        }
+        if self.invalidated {
             return;
         }
         for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
@@ -258,6 +268,24 @@ impl Run {
                 self.invalidated |= m.forked.len() == all.len();
             }
         }
+    }
+
+    /// The events of the run's closure that are `over` wait no more, where each has a match
+    /// of its own, and the run ends once none waits. Any other run ends whole if it is `over`.
+    #[inline(never)]
+    pub(crate) fn goes_on_without(
+        &mut self,
+        nfa: &Nfa,
+        over: impl Fn(Option<&SharedEvent>) -> bool,
+    ) {
+        let mut ends = over(None);
+        if let Some(waited) = nfa.waited_in(self).filter(|waited| waited.each) {
+            let waiting = waited.waiting(self).filter(|(_, event)| over(Some(event)));
+            let places: Vec<u32> = waiting.map(|(place, _)| place).collect();
+            waited.let_go(self, &places);
+            ends = (ends || !places.is_empty()) && !waited.one_waits(self);
+        }
+        self.invalidated |= ends;
     }
 }
 

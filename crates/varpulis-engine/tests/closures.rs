@@ -843,6 +843,193 @@ fn an_and_in_an_or_holds_what_is_forbidden_to_one_event_of_a_closure() {
     }
 }
 
+/// What `steps` gives under `.each()` for the events of `log` ([`named`]), with a key and
+/// without: the event of the closure `b`, and the one under each alias of `also`.
+fn for_each_b(steps: &str, also: &str, log: &str) -> Vec<String> {
+    let also = also.chars().map(|alias| format!(", {alias}: {alias}.id"));
+    let also = also.collect::<Vec<String>>().concat();
+    let given = |by: &str| {
+        let stream = format!("stream S = P {by} .each() .emit(b: b.id{also})");
+        let vpl = format!("pattern P = {steps} within 1m\n{stream}\n");
+        given(&vpl, &named(log).replace("{ id", "{ k: 1, id"))
+    };
+    let whole = given("");
+    assert_eq!(given(".partition_by(k)"), whole, "{steps}: {log}, by key");
+    whole
+}
+
+/// What [`for_each_b`] gives for each B alone in the log, in their order.
+fn for_each_b_alone(steps: &str, also: &str, log: &str) -> Vec<String> {
+    let is_b = |event: &&str| event.starts_with('B');
+    let alone = |b: &str| {
+        let events = log.split(' ').filter(|event| !is_b(event) || *event == b);
+        for_each_b(steps, also, &events.collect::<Vec<_>>().join(" "))
+    };
+    log.split(' ').filter(is_b).flat_map(alone).collect()
+}
+
+/// An alternative of an `or` that completes ends the others for the events of the closure that
+/// it holds. One that it had let go, at an absence asked of each event, goes on in the others:
+/// each B gives what it gives alone in the log.
+#[test]
+fn an_alternative_ends_the_others_for_the_events_that_it_holds() {
+    let one = "A1 B2:7 B3:8 D4:0/1 X5:7 F6 E7:0/1";
+    let both_at_once = "A1 B2:7/1 B3:8/2 D4 X5:7 F6 F7 G8:0/2 G9:0/1";
+    let three = "A1 B2:7 B3:8 B4:9 D5 X6:7 F7 X8:8 G9 H10 E11";
+    let inside = "(((D as d or (G as g -> H as h)) -> E as e) or F as f)";
+    for (or, also, log, expected) in [
+        (
+            "((D as d -> E as e) or F as f)",
+            "def",
+            one,
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"][..],
+        ),
+        (
+            "(F as f or (D as d -> E as e))",
+            "def",
+            one,
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"],
+        ),
+        // One event completes both, and the one on the left holds B3 alone, or the two Bs.
+        (
+            "(F as f or (D as d -> F as e))",
+            "def",
+            both_at_once,
+            &["b=3 f=6 @6", "b=2 d=4 e=6 @6"],
+        ),
+        (
+            "((D as d -> F as e) or F as f)",
+            "def",
+            both_at_once,
+            &["b=2 d=4 e=6 @6", "b=3 d=4 e=6 @6"],
+        ),
+        // Past the `or`, each goes on with its own.
+        (
+            "(F as f or (D as d -> F as e)) -> G where w == b.w as g",
+            "defg",
+            both_at_once,
+            &["b=3 f=6 g=8 @8", "b=2 d=4 e=6 g=9 @9"],
+        ),
+        // Three alternatives, which three events complete, then one.
+        (
+            "((D as d -> E as e) or (F as f -> H as h) or G as g)",
+            "defgh",
+            three,
+            &["b=4 g=9 @9", "b=3 f=7 h=10 @10", "b=2 d=5 e=11 @11"],
+        ),
+        (
+            "(G as g or (F as f -> G as h) or (D as d -> G as e))",
+            "defgh",
+            three,
+            &["b=4 g=9 @9", "b=2 d=5 e=9 @9", "b=3 f=7 h=9 @9"],
+        ),
+        // An `and`, which has begun, or only holds the D.
+        (
+            "((D as d and E as e) or F as f)",
+            "def",
+            one,
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"],
+        ),
+        (
+            "((E as e and D where w == e.w as d) or F as f)",
+            "def",
+            one,
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"],
+        ),
+        // E8 completes the `and` for B3, and the other alternative for the two Bs. The `and`
+        // that holds the D of B2 apart ends with it.
+        (
+            "((E as e and D where w == e.w as d) or (F as f -> E as g))",
+            "defg",
+            "A1 B2:7 B3:8 D4:0/1 F5 X6:7 D7:0/2 E8:0/2 E9:0/1",
+            &["b=2 f=5 g=8 @8", "b=3 d=7 e=8 @8"],
+        ),
+        // An `or` inside an alternative: B2 goes on in it, then through the one around it.
+        (
+            inside,
+            "defgh",
+            "A1 B2:7 B3:8 D4 X5:7 F6 E7",
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"],
+        ),
+        (
+            inside,
+            "defgh",
+            "A1 B2:7 B3:8 G4 X5:7 D6 H7 E8",
+            &["b=2 e=8 g=4 h=7 @8", "b=3 d=6 e=8 @8"],
+        ),
+        (
+            inside,
+            "defgh",
+            "A1 B2:7 B3:8 G4 X5:7 D6 E7 H8 E9",
+            &["b=3 d=6 e=7 @7", "b=2 e=9 g=4 h=8 @9"],
+        ),
+        // Another `or` after it.
+        (
+            "((D as d -> E as e) or F as f) -> ((G as g -> H as h) or I as i)",
+            "defghi",
+            "A1 B2:7 B3:8 D4 X5:7 F6 E7 G8 I9 H10",
+            &["b=3 f=6 i=9 @9", "b=2 d=4 e=7 i=9 @9"],
+        ),
+        // A step of an alternative that reads the closure reads the last of those that wait.
+        (
+            "((D as d -> E where w == b.w as e) or F as f)",
+            "def",
+            "A1 B2:7/1 B3:8/2 D4 X5:7 F6 E7:0/2 E8:0/1",
+            &["b=3 f=6 @6", "b=2 d=4 e=8 @8"],
+        ),
+        // F and E are read late, past the end of the run, which is kept for them.
+        (
+            "((D as d -> E as e) or F as f)",
+            "def",
+            "A1 B2:7 B3:8 D4 X5:7 A90 F6 E7",
+            &["b=3 f=6 @6", "b=2 d=4 e=7 @7"],
+        ),
+        (
+            "(F as f or (D as d -> F as e))",
+            "def",
+            "A1 B2:7 B3:8 D4 X5:7 A90 F6",
+            &["b=3 f=6 @6", "b=2 d=4 e=6 @6"],
+        ),
+        // Every way through an alternative goes on with what the other had let go.
+        (
+            "((D as d -> each E as e -> G as g) or F as f)",
+            "defg",
+            "A1 B2:7 B3:8 D4 E5 E6 X7:7 F8 G9",
+            &["b=3 f=8 @8", "b=2 d=4 e=5 g=9 @9", "b=2 d=4 e=6 g=9 @9"],
+        ),
+    ] {
+        let steps = format!("A as a -> all B as b -> NOT X where v == b.v -> {or}");
+        let mut given = for_each_b(&steps, also, log);
+        assert_eq!(given, expected, "{steps}: {log}");
+        let mut alone = for_each_b_alone(&steps, also, log);
+        given.sort();
+        alone.sort();
+        assert_eq!(given, alone, "{steps}: {log}, each B alone");
+    }
+    // The run before the `or` ends whole. It does not see X4.5, which is read after a B that
+    // it took since and the copy did not: B2 is over in it all the same, as alone in the log,
+    // and so are the B that it took since and the one to come.
+    let steps = "A as a -> all B as b -> NOT X where v == b.v
+         -> ((E as e and D where w == e.w as d) or F as f)";
+    let log = "A1 B2:7 B3:8 D4:0/1 B5:9 X4.5:7 D6:0/2 E7:0/2 F8 B9 F10";
+    assert_eq!(for_each_b(steps, "def", log), ["b=3 d=6 e=7 @7"]);
+}
+
+/// Where each event of the closure before the `or` has no match of its own, a run ends whole:
+/// under `.longest()`, and where the last closure is another.
+#[test]
+fn an_alternative_ends_the_others_whole_where_the_closure_gives_one_match() {
+    let or = "((D as d -> E as e) or F as f)";
+    let log = "A1 B2:7 B3:8 D4 X5:7 F6 E7 G8 G9 H10";
+    let steps = format!("A as a -> all B as b -> NOT X where v == 7 and w == 1 -> {or}");
+    let longest = of_the_and(&steps, ".longest()", "def", log);
+    assert_eq!(longest, ["b=[2,3] f=6 @6"]);
+    let steps =
+        format!("A as a -> all B as b -> NOT X where v == b.v -> {or} -> all G as g -> H as h");
+    let given = of_the_and(&steps, ".each()", "defgh", log);
+    assert_eq!(given, ["b=3 f=6 g=8 h=10 @10", "b=3 f=6 g=9 h=10 @10"]);
+}
+
 /// Past the twenty events of its list, the closure counts those that came before the `and`,
 /// and its alias reads the last of them.
 #[test]

@@ -377,6 +377,54 @@ fn a_run_waits_for_an_alternative_and_for_an_operand() {
     assert!(host.feed(&ev("C", 4, 0, secs(9))).is_empty());
 }
 
+/// An alternative that ends with an absence is completed by time. It ends the others for the
+/// events of the closure that it holds: one that it had let go goes on in the run that is
+/// kept for a late step of another.
+#[test]
+fn an_alternative_that_time_completes_ends_the_others_for_the_events_that_it_holds() {
+    let not = |of: SasePattern| SasePattern::Not(Box::new(of));
+    let forbidden = SasePattern::Event {
+        event_type: "X".into(),
+        predicate: Some(Predicate::CompareRef {
+            field: "v".into(),
+            op: CompareOp::Eq,
+            ref_alias: "b".into(),
+            ref_field: "v".into(),
+        }),
+        alias: None,
+    };
+    let steps = vec![
+        step("A"),
+        SasePattern::KleenePlus(Box::new(step("B"))),
+        not(forbidden),
+        or(
+            SasePattern::Seq(vec![step("F"), step("E")]),
+            SasePattern::Seq(vec![step("D"), not(step("G"))]),
+        ),
+    ];
+    // X6 has the `v` of B1, which starts the first alternative before it. D5 is for B2 alone.
+    let of = |ty: &str, id: i64| ev(ty, id, 0, secs(if ty == "X" { 4 } else { id }));
+    for (log, given, late) in [
+        (
+            ["B1", "B2", "F3", "X6", "D5"],
+            "0,1,2,5 by 10000",
+            &["0,1,3,7"][..],
+        ),
+        (["B1", "F3", "X6", "D5", "A5"], "", &["0,1,3,7"]),
+        (["B2", "F3", "X6", "D5", "A5"], "0,2,5 by 10000", &[]),
+    ] {
+        let mut host = Host::new(engine(steps.clone(), Duration::from_secs(10)), true);
+        assert!(host.feed(&of("A", 0)).is_empty());
+        for event in &log {
+            let (ty, id) = event.split_at(1);
+            assert!(host.feed(&of(ty, id.parse().unwrap())).is_empty());
+        }
+        let passed = all_shown(&host.feed(&of("G", 30)));
+        assert_eq!(passed.concat(), given, "{log:?}");
+        assert_eq!(all_shown(&host.feed(&of("E", 7))), late, "{log:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The run cap
 // ---------------------------------------------------------------------------

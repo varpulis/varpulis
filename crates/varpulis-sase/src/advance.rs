@@ -144,12 +144,9 @@ pub(crate) fn taken_on_other_terms(
         return Vec::new();
     }
     let fits = |event: &SharedEvent| takes(own, event, &held, evaluator);
-    let mut waiting = taken.waiting_places(alias);
-    waiting.retain(|&place| {
-        let event = &taken.listed(alias)[place as usize];
-        !quietly(|| fits(event))
-    });
-    waiting
+    let waiting = taken.waiting(alias);
+    let left = waiting.filter(|(_, event)| !quietly(|| fits(event)));
+    left.map(|(place, _)| place).collect()
 }
 
 /// What `run` held under each alias once its closure `alias` had taken the last event that it
@@ -735,6 +732,8 @@ pub(crate) struct Effects {
     pub completed: Vec<Completed>,
     pub forks: Vec<Fork>,
     pub left: Vec<OrLeft>,
+    /// What the closure of each that left lists, where one of its events can wait no more.
+    pub listed: Vec<Listed>,
     /// A run could have taken the event had it come in time, as one that [`could_take`] an
     /// event that it hides.
     pub hidden: bool,
@@ -768,28 +767,66 @@ pub(crate) struct OrLeft {
     pub way: u64,
 }
 
+/// An event that the closure of a run lists, as the run leaves an `or`.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    /// The run's [`Run::seq`].
+    pub seq: u64,
+    pub event: SharedEvent,
+    /// The run had let it go: it waits for nothing there, and gives no match.
+    pub gone: bool,
+}
+
 impl OrLeft {
     /// Its place in [`OrsLeft`].
     const fn place(&self) -> (u64, usize, usize, u64) {
         (self.family, self.group, self.rank, self.way)
+    }
+
+    /// Whether the `or` is over for one that goes this way through it, by those that have
+    /// `left` it: all but one that went another way through its alternative.
+    pub fn is_over(&self, left: &[Self]) -> bool {
+        let (Some(first), Some(last)) = (left.first(), left.last()) else {
+            return false;
+        };
+        // In the order of the alternatives, so between these two all are of one.
+        let beside = [first, last].iter().all(|l| l.rank == self.rank);
+        !beside || left.binary_search_by_key(&self.way, |l| l.way).is_ok()
     }
 }
 
 /// What members left of their `or`s on one event, by family, then by `or`, by alternative
 /// and by way: what counts for a run is found without a look at the other families.
 #[derive(Debug, Default)]
-pub(crate) struct OrsLeft(Vec<OrLeft>);
+pub(crate) struct OrsLeft {
+    left: Vec<OrLeft>,
+    /// By family and by `or`, each event of a closure that one of its members had let go,
+    /// with what the others left. An `or` is over for an event by those that held it.
+    for_one: Vec<(OrLeft, SharedEvent, Vec<OrLeft>)>,
+}
 
 impl OrsLeft {
     pub fn new(mut left: Vec<OrLeft>) -> Self {
         left.sort_unstable_by_key(OrLeft::place);
-        Self(left)
+        let for_one = Vec::new();
+        Self { left, for_one }
     }
 
     /// The families, each once.
     pub fn families(&self) -> impl Iterator<Item = u64> + '_ {
-        let by_family = self.0.chunk_by(|one, next| one.family == next.family);
+        let by_family = self.left.chunk_by(|one, next| one.family == next.family);
         by_family.map(|left| left[0].family)
+    }
+
+    /// For `event` of a closure, `left` is what was left of the `or` that `of` is of. The
+    /// `or`s come in their order.
+    pub fn add(&mut self, of: OrLeft, event: SharedEvent, left: Vec<OrLeft>) {
+        self.for_one.push((of, event, Self::new(left).left));
+    }
+
+    /// Whether one of those that left had let go an event of its closure.
+    pub fn one_had_let_go(&self) -> bool {
+        !self.for_one.is_empty()
     }
 
     /// What was left in `family`.
@@ -797,22 +834,42 @@ impl OrsLeft {
         self.between(|l| l.family.cmp(&family))
     }
 
-    /// What was left of the `or` numbered `group` in `family`.
-    pub fn of_the_or(&self, family: u64, group: usize) -> &[OrLeft] {
+    /// What was left of the `or` numbered `group` in `family`: by all, or by those that
+    /// held the `event` of their closure.
+    pub fn of_the_or(&self, family: u64, group: usize, event: Option<&SharedEvent>) -> &[OrLeft] {
+        if let Some(event) = event {
+            let or = |of: &OrLeft| (of.family, of.group);
+            let for_one = &self.for_one;
+            let from = for_one.partition_point(|(of, ..)| or(of) < (family, group));
+            let mut own = for_one[from..].iter();
+            let mut own = own
+                .by_ref()
+                .take_while(|(of, ..)| or(of) == (family, group));
+            if let Some((.., left)) = own.find(|(_, of, _)| Arc::ptr_eq(of, event)) {
+                return left;
+            }
+        }
         self.between(|l| (l.family, l.group).cmp(&(family, group)))
     }
 
     /// Whether `left` is among them.
     pub fn holds(&self, left: &OrLeft) -> bool {
-        let at = self.0.binary_search_by_key(&left.place(), OrLeft::place);
-        at.is_ok_and(|at| self.0[at] == *left)
+        let at = (self.left).binary_search_by_key(&left.place(), OrLeft::place);
+        at.is_ok_and(|at| self.left[at] == *left)
+    }
+
+    /// Whether the `or` that `own` left is over, for the `event` of its closure, by others
+    /// than itself.
+    pub fn beat(&self, own: &OrLeft, event: Option<&SharedEvent>) -> bool {
+        let left = self.of_the_or(own.family, own.group, event);
+        own.is_over(left) && !left.contains(own)
     }
 
     /// Those that `side` puts neither before nor after what is asked for.
     fn between(&self, side: impl Fn(&OrLeft) -> Ordering) -> &[OrLeft] {
-        let from = self.0.partition_point(|l| side(l).is_lt());
-        let to = self.0.partition_point(|l| side(l).is_le());
-        &self.0[from..to]
+        let from = self.left.partition_point(|l| side(l).is_lt());
+        let to = self.left.partition_point(|l| side(l).is_le());
+        &self.left[from..to]
     }
 }
 
@@ -955,37 +1012,43 @@ pub(crate) fn advance_run_shared(
     let at = &nfa.states[before];
     let closed = || at.can_close() && nfa.after_closure(at) == Some(run.current_state);
     if run.current_state != before && !closed() {
-        move_past_or(nfa, run, &mut effects.left);
+        move_past_or(nfa, run, effects);
     }
     result
 }
 
 /// `run` has moved. Past the `or` it was at, it starts no more alternatives; and it leaves
 /// those that it is out of ([`leave_or_families`]).
-fn move_past_or(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
+fn move_past_or(nfa: &Nfa, run: &mut Run, effects: &mut Effects) {
     for m in &mut run.or_families {
         m.forked.clear();
     }
-    leave_or_families(nfa, run, left);
+    leave_or_families(nfa, run, effects);
 }
 
-/// Drop the run's memberships of the `or`s it has just left, recording
-/// them in `left`. A run whose closure the `and` that it completed has left without an
+/// Drop the run's memberships of the `or`s it has just left, recording them in
+/// [`Effects::left`]. A run whose closure the `and` that it completed has left without an
 /// event that waits gives no match: it ends none of the others.
-pub(crate) fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
+pub(crate) fn leave_or_families(nfa: &Nfa, run: &mut Run, effects: &mut Effects) {
     if run.or_families.is_empty() {
         return;
     }
     let (state, seq) = (run.current_state, run.seq);
     let waited = nfa.waited_in(run);
     let gives = waited.is_none_or(|waited| waited.one_waits(run));
+    let before = effects.left.len();
     run.or_families.retain(|m| {
         let gone = nfa.or_groups[m.group].is_left_at(state);
         if gone && gives {
-            left.push(m.left_by(seq));
+            effects.left.push(m.left_by(seq));
         }
         !gone
     });
+    if let Some(waited) = waited.filter(|waited| waited.some_go) {
+        if effects.left.len() > before {
+            waited.list(run, &mut effects.listed);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1848,7 +1911,7 @@ fn follow(
                 };
                 copy.seq = Run::next_seq();
                 join_ors(nfa, &mut copy, family, split, next_id);
-                leave_or_families(nfa, &mut copy, &mut effects.left);
+                leave_or_families(nfa, &mut copy, effects);
                 effects.forks.push(Fork {
                     run: copy,
                     of: run.seq,
@@ -2574,7 +2637,7 @@ fn copy_enters(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effe
         copy.seq = Run::next_seq();
     }
     copy.go_its_own_way();
-    move_past_or(nfa, &mut copy, &mut effects.left);
+    move_past_or(nfa, &mut copy, effects);
     if goes_on {
         effects.forks.push(Fork {
             run: copy,

@@ -282,10 +282,9 @@ impl KleeneCapture {
         self.named(alias).map_or(&[], |closure| &closure.events)
     }
 
-    /// The places of those that wait, in the list of the closure `alias`.
-    pub(crate) fn waiting_places(&self, alias: &str) -> Vec<u32> {
-        let waiting = self.named(alias).into_iter().flat_map(Closure::waiting);
-        waiting.map(|(place, _)| place).collect()
+    /// Those that wait, each with its place in the list of the closure `alias`.
+    pub(crate) fn waiting(&self, alias: &str) -> impl Iterator<Item = (u32, &SharedEvent)> {
+        self.named(alias).into_iter().flat_map(Closure::waiting)
     }
 
     /// How many events the closure `alias` lists.
