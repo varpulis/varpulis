@@ -113,51 +113,60 @@ pub(crate) fn holds_whatever_is_taken(
     truth == Some(true) && !cut.get()
 }
 
-/// What a run holds of a closure that the closure's condition would not take now: it changed
-/// since it took them.
+/// What a run holds of a closure, read by the condition that the closure has now: it can have
+/// changed since it took them.
 #[derive(Default)]
 pub(crate) struct OnOtherTerms {
-    /// The places, in the list of the closure, of those that wait.
+    /// The places, in the list of the closure, of those that wait and that it would not take.
     pub(crate) waiting: Vec<u32>,
-    /// Whether the first of the list is one, whether it waits or not.
+    /// Whether it would not take the first of the list, whether it waits or not.
     pub(crate) first: bool,
+    /// The last that it would take, whether it waits or not.
+    pub(crate) last: Option<SharedEvent>,
 }
 
-/// What `run` holds of the closure `alias` that its condition `own` would not take next.
-/// Nothing where it takes each of the list after the one before. Nothing is counted.
+/// What `run` holds of the closure `alias`, each event read by the condition `own` after the
+/// last before it that this takes. Without one, all are taken. Nothing is counted.
 pub(crate) fn taken_on_other_terms(
-    own: &Predicate,
+    own: Option<&Predicate>,
     alias: &str,
     run: &Run,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> OnOtherTerms {
+    let mut read = OnOtherTerms::default();
     let Some(taken) = run.kleene_capture.as_deref() else {
-        return OnOtherTerms::default();
+        return read;
     };
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-    let held = captured_in_the_closure(run, alias);
-    let mut captured = held.clone();
-    captured.remove(alias);
-    let mut fits_after_the_one_before = |event: &SharedEvent| {
-        let fits = if captured.contains_key(alias) {
-            takes(own, event, &captured, evaluator)
-        } else {
-            takes_on_first_entry(own, event, &captured, alias, evaluator)
-        };
-        captured.insert(alias.to_string(), Arc::clone(event));
-        fits
+    let mut captured = captured_in_the_closure(run, alias);
+    // The last that the closure took is past those that it lists, where it took more.
+    let past = (captured.remove(alias)).filter(|_| taken.past(alias) > 0);
+    let mut is_taken = |event: &SharedEvent| {
+        let is_taken = own.is_none_or(|own| {
+            quietly(|| match captured.contains_key(alias) {
+                true => takes(own, event, &captured, evaluator),
+                false => takes_on_first_entry(own, event, &captured, alias, evaluator),
+            })
+        });
+        if is_taken {
+            captured.insert(alias.to_string(), Arc::clone(event));
+        }
+        is_taken
     };
-    let mut listed = taken.listed(alias).iter();
-    let first = quietly(|| !listed.next().is_none_or(&mut fits_after_the_one_before));
-    if !first && quietly(|| listed.all(&mut fits_after_the_one_before)) {
-        return OnOtherTerms::default();
+    let mut waiting = taken.waiting(alias).map(|(place, _)| place).peekable();
+    for (place, event) in (0..).zip(taken.listed(alias)) {
+        let waits = waiting.next_if_eq(&place).is_some();
+        if !is_taken(event) {
+            read.first |= place == 0;
+            read.waiting.extend(waits.then_some(place));
+        }
     }
-    let fits = |event: &SharedEvent| takes(own, event, &held, evaluator);
-    let waiting = taken.waiting(alias);
-    let left = waiting.filter(|(_, event)| !quietly(|| fits(event)));
-    let waiting = left.map(|(place, _)| place).collect();
-    OnOtherTerms { waiting, first }
+    if let Some(past) = &past {
+        is_taken(past);
+    }
+    read.last = captured.remove(alias);
+    read
 }
 
 /// What `run` held under each alias once its closure `alias` had taken the last event that it

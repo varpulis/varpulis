@@ -1708,13 +1708,14 @@ fn a_run_taken_up_by_another_condition_goes_on_for_what_fits() {
             "F1x0 F2y0 | F3y0 O4",
             "f=2 fails=2 @4, f=1 fails=1 @4, f=2 fails=1 @4, f=3 fails=2 @4, f=3 fails=1 @4",
         ),
-        // It would open a run with the first of them still, and takes what comes next.
+        // The first of them would open a run still: it waits on in it, and what comes next is
+        // compared with it.
         (
             "",
             rises,
             rises_by_two,
             "F1x1 F2x2 | F3x5 O4",
-            "f=3 fails=3 @4, f=1 fails=1 @4, f=2 fails=2 @4",
+            "f=1 fails=1 @4, f=3 fails=3 @4, f=2 fails=2 @4",
         ),
         (
             login,

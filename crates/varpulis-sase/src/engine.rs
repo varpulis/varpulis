@@ -3595,8 +3595,8 @@ impl SaseEngine {
     /// ([`Self::with_fields_tied`]): it waits in a run of its own. The key of the partition
     /// is one in them whatever the condition was. In a run whose events
     /// do not all wait, the alias of the closure names the last that does. In a run that goes
-    /// on in the closure, and holds none set apart, it names the last that the closure took,
-    /// as in a program that never stopped: where each event gives its match, where the closure
+    /// on in the closure, it names the last that the closure took, and would take now, as in a
+    /// program that never stopped: where each event gives its match, where the closure
     /// compares each event with the one before, and for what ends the closure.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
@@ -3621,9 +3621,8 @@ impl SaseEngine {
                 let OnOtherTerms {
                     waiting: apart,
                     first: first_apart,
-                } = own.map_or_else(OnOtherTerms::default, |own| {
-                    taken_on_other_terms(own, &waited.alias, &run, evaluator)
-                });
+                    last,
+                } = taken_on_other_terms(own, &waited.alias, &run, evaluator);
                 let first = runs.len();
                 let ends = first_apart && waited.opened(&run);
                 if apart.is_empty() && !ends {
@@ -3636,13 +3635,15 @@ impl SaseEngine {
                         continue;
                     }
                     some_are_gone = true;
-                    let is_whole = apart.is_empty();
-                    let names_the_last_taken = (waited.is_open(run)
-                        && (compares_its_own || (waited.each && is_whole)))
-                        || (is_whole && closure.end_reads_it() && waited.goes_on(nfa, run));
-                    if !names_the_last_taken && waited.has_the_alias(run) {
-                        waited.name_the_last(run);
+                    if !waited.has_the_alias(run) {
+                        continue;
                     }
+                    let goes_on = (waited.is_open(run) && (compares_its_own || waited.each))
+                        || (closure.end_reads_it() && waited.goes_on(nfa, run));
+                    match last.as_ref().filter(|_| goes_on) {
+                        Some(last) => waited.name(run, Arc::clone(last)),
+                        None => waited.name_the_last(run),
+                    };
                 }
             }
         };

@@ -638,9 +638,8 @@ fn an_event_set_apart_at_a_restore_takes_no_more_beside_the_and() {
 }
 
 /// A run from which a restore sets events apart goes on at the `and` while none of its own
-/// waits there, also when the next one gives no match. What ends its closure is then compared
-/// with the last event that waits in it, as the operands are, and with the last that it took once
-/// it has taken one.
+/// waits there, also when the next one gives no match. What ends its closure is compared with
+/// the last that it took and would take now.
 #[test]
 fn a_run_whose_events_are_set_apart_goes_on_beside_the_and() {
     let vpl = |own: &str, end: &str, and: &str, ops: &str| {
@@ -682,6 +681,57 @@ fn a_run_whose_events_are_set_apart_goes_on_beside_the_and() {
         let (before, after) = (vpl(any, end, and, ops), vpl(tied, end, and, ops));
         let given = restored(&before, taken, &after, rest);
         assert_eq!(given, expected, "{taken} | {rest}\n{after}");
+    }
+}
+
+/// Restored in a program whose closure has another condition, a run goes on from the last
+/// event that the closure took and would take now: an absence that says one thing of them all
+/// is read of it, the next event is compared with it, and so is what ends the closure. In the
+/// program as it was, it goes on from the last that it took.
+#[test]
+fn a_restored_closure_goes_on_from_the_last_that_it_would_take() {
+    let until_u = "until U where w == b.w";
+    let forms = [
+        ("", "NOT X where w == b.w -> "),
+        (".not(X where w == b.w)", ""),
+    ];
+    let vpl = |own: &str, until: &str, (clause, step): (&str, &str)| {
+        let steps = format!("A as a -> all B {own} as b {until} -> {step}C where v == b.v as c");
+        let stream = format!("stream S = P{clause}.each().emit(b: b.id, c: c.id)");
+        format!("pattern P = {steps} within 1m\n{stream}")
+    };
+    let any = ("", "where w == 1");
+    let rising = ("where v >= b.v", "where v >= b.v and w == 1");
+    // The closure would take B1, which waits, and not B2, which the X3 ended.
+    let taken = "A0 B1:2/1 B2:4/0 X3:0/0";
+    for ((before, after), until, rest, expected) in [
+        (any, "", "X4:0/0 B5:5/1 C6:2", &["b=1 c=6 @6"][..]),
+        // An X forbidden to B1 is so to each that the closure would take: it ends the run.
+        (any, "", "X4:0/1 B5:2/1 C6:2", &[]),
+        (
+            rising,
+            "",
+            "X4:0/0 B5:3/1 C6:2 C7:3",
+            &["b=1 c=6 @6", "b=5 c=7 @7"],
+        ),
+        (
+            any,
+            until_u,
+            "U4:0/0 B5:5/1 C6:5 C7:2",
+            &["b=1 c=7 @7", "b=5 c=6 @6"],
+        ),
+    ] {
+        for form in forms {
+            let (before, after) = (vpl(before, until, form), vpl(after, until, form));
+            let given = restored(&before, taken, &after, rest);
+            assert_eq!(given, expected, "{rest}\n{before}\n{after}");
+        }
+    }
+    for form in forms {
+        let (before, after) = (vpl(any.0, until_u, form), vpl(any.1, until_u, form));
+        let as_it_was = [&*before, &*after, &*before];
+        let given = restored_through(&as_it_was, taken, "U4:0/0 B5:5/1 C6:5 C7:2");
+        assert_eq!(given, ["b=1 c=7 @7"], "{before}\n{after}, and as it was");
     }
 }
 
