@@ -1303,8 +1303,9 @@ stream Delivered = Paid
   A, a B with `v: 1`, a B with `v: 2`, a D, an X with `v: 1`, then an F and an E.
   The F gives the second B its match. The X had forbidden the first B to the
   alternative of F, not to that of the D read before it: the E gives it its match.
-  An event that completes two of them gives the matches of both. Which come first is
-  not promised, nor which one [`.latest()`](#latest-one-match-per-event) keeps.
+  One event can complete two of them, the second for an event that the first had let
+  go: both give their match. Which comes first is not promised, nor which one
+  [`.latest()`](#latest-one-match-per-event) keeps.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.
