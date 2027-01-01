@@ -128,9 +128,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An absence that reads each event of a closure forbids its event to those that it names
   alone, in the alternatives of an `or` as elsewhere: in `A -> all B as b -> NOT X where
   v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
-  the one that it names too, its match with that D. The first alternative to be complete
-  ends the others, as before. After a restart with a rule whose closure asks something more of
-  its events, each of those that it took before has at most one match through an `or`.
+  the one that it names too, its match with that D. An alternative that is complete ends the
+  others for the events that it holds: one that it had let go has its match through another.
+  After a restart with a rule whose closure asks something more of its events, each of those
+  that it took before has at most one match through an `or`.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
   keeps the base that it has once a forbidden event has come. A snapshot of an earlier
   version does not hold that one has: its open runs go on as though none had.

@@ -1295,6 +1295,12 @@ stream Delivered = Paid
   inner `or`, and an E or a D is next. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
+- **After a closure, under `.each()`, each of its events goes through the `or` on
+  its own**: an alternative that completes ends the others for the events that it
+  holds. In `A -> all B as b -> NOT X where v == b.v -> ((D -> E) or F)`, take an
+  A, a B with `v: 1`, a B with `v: 2`, a D, an X with `v: 1`, then an F and an E.
+  The F gives the second B its match. The X had forbidden the first B to the
+  alternative of F, not to that of the D read before it: the E gives it its match.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.
