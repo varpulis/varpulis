@@ -631,18 +631,20 @@ impl OrPass {
             let of_it = own.get(&seq);
             of_it.is_some_and(|(left, _)| left.iter().any(|l| winners.beat(l, event)))
         };
-        let settle = |run: &mut Run, seq: u64| {
+        // No copy waits where a run left an `or` at this event: a step that asks each event of
+        // the closure is in no alternative, and an `and` that only holds the event goes on.
+        let settle = |run: &mut Run| {
             run.others_left(nfa, winners);
+            let seq = run.seq;
             if own.contains_key(&seq) {
                 run.goes_on_without(nfa, |event| loses(seq, event));
             }
         };
         for run in runs.iter_mut() {
-            settle(run, run.seq);
+            settle(run);
         }
         self.forks.retain_mut(|fork| {
-            let seq = if fork.waits { fork.of } else { fork.run.seq };
-            settle(&mut fork.run, seq);
+            settle(&mut fork.run);
             !fork.run.invalidated
         });
         completed.retain_mut(|done| {
