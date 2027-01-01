@@ -626,34 +626,32 @@ impl Case {
         Some((was, later))
     }
 
-    /// Whether the part `at`, which follows `all`, stays hidden where it is read late: one that
-    /// is to take the next event, one past which the pattern reads the type of the closure
-    /// again, and under `.stnm()` any, where an event of that type opens a run.
+    /// Whether the part `at`, which follows `all`, stays hidden where it is read late: the
+    /// pattern makes something of what was read since. `all strict`, or a part from there on that
+    /// is to take the next event, ends the run at an event that it does not take; past the part
+    /// stands an absence; or one past it takes events of the type of the closure, as it does
+    /// itself for more than one. And under `.stnm()` any, where an event of that type opens a run.
     fn hides(&self, all: &All, at: usize) -> bool {
         let own = |filter: &Filter| filter.ty == all.takes.ty;
-        let of = |step: &Step| own(&step.takes) || step.no.as_ref().is_some_and(own);
-        let word = match &self.parts[at] {
+        let next = |part: &Part| match part {
             Part::One(step) => step.word == Word::Strict,
-            Part::All(next) => next.first,
-            _ => false,
-        };
-        let inside = match &self.parts[at] {
-            Part::Either(_, alternatives) => alternatives.iter().flat_map(|s| &s[1..]).any(of),
-            Part::Both(_, two) => two.iter().any(|(takes, _)| own(takes)),
-            _ => false,
-        };
-        let reads = |part: &Part| match part {
-            Part::Either(no, of_it) => {
-                no.as_ref().is_some_and(own) || of_it.iter().flatten().any(of)
+            Part::All(all) => all.first || all.next,
+            Part::Either(_, alternatives) => {
+                (alternatives.iter().flatten()).any(|step| step.word == Word::Strict)
             }
-            _ => part.takes().into_iter().chain(part.absence()).any(own),
+            Part::Both(..) => false,
         };
-        let past = self.parts[at + 1..].iter().any(reads) || self.last.as_ref().is_some_and(own);
+        let (part, past) = (&self.parts[at], &self.parts[at + 1..]);
+        let held = all.next || self.parts[at..].iter().any(next);
+        let watched = self.last.is_some() || past.iter().any(|part| part.absence().is_some());
+        let for_one = matches!(part, Part::One(step) if step.word != Word::Each);
+        let past_it = past.iter().flat_map(Part::takes).any(own);
+        let takes_them = past_it || !for_one && part.takes().into_iter().any(own);
         let opens = match &self.parts[0] {
             Part::Either(_, alternatives) => alternatives.iter().any(|s| own(&s[0].takes)),
             first => first.takes().into_iter().any(own),
         };
-        self.strict || word || inside || past || self.stnm && opens
+        self.strict || held || watched || takes_them || self.stnm && opens
     }
 
     /// What `event` makes of `run` as it is, and whether a step took it, or its closure.

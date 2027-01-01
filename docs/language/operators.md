@@ -390,7 +390,8 @@ A count that stops rising is not left unsaid:
 - Of the events past its list, a closure knows the last alone. An event that comes late,
   stamped before some of them, and ends the closure leaves that one out: the event of its
   `until`, or one that the step after it takes, an operand of an `and` included.
-  `_kleene_truncated` is then the most that it can be, and the run counts in
+  `_kleene_truncated` is then the most that it can be, `b.x` reads the last event of the list,
+  and the run counts in
   [`late_runs_cut`](syntax.md#conditions-without-a-value). So it does where the condition of
   such an event reads the last event of the closure and does not hold: the one that it read may
   not be the last before it.

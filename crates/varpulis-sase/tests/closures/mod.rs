@@ -573,7 +573,6 @@ pub const CASES: &[(&str, &[Case])] = &[
             case("A -> all B -> C", "subsets", "A1@1 B1@2 B2@3 B3@6 C1@4", &["c1: a1b2c1 a1b1c1 a1b1b2c1"]),
             case("A -> all B -> C", "latest", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
             case("A -> all B -> C", "longest stnm", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
-            case("A -> all strict B -> C", "longest", "A1@1 B1@2 B2@6 C1@4", &["c1: a1b1c1"]),
             // At one time, the two come as they were read.
             case("A -> all B -> C", "longest", "A1@1 B1@2 B2@4 B3@6 C1@4", &["c1: a1b1b2c1"]),
             // Each run has its own: for one that the C comes before, it is no step.
@@ -640,9 +639,12 @@ pub const CASES: &[(&str, &[Case])] = &[
         ],
     ),
     (
-        "a step that is read late is hidden where what was read meanwhile was to say something past it",
+        "a step that is read late is hidden where the pattern makes something of what was read meanwhile",
         &[
-            // To break what is to come next.
+            // To break a closure, or what is to come next: what is hidden breaks nothing.
+            case("A -> all strict B -> C", "longest", "A1@1 B1@2 B2@6 C1@4", &[]),
+            case("A -> all strict B -> C>5", "", "A1@1 B1@2 B2@6 C1:1@4 B3@9 C2:9@8", &[]),
+            case("A -> all strict B -> C>5", "", "A1@1 B1@2 C1:1@4 B2@6 B3@9 C2:9@8", &["c2: a1b1c2"]),
             case("A -> all B -> C -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 D1@7 C2@8 D2@9", &["d2: a1b1b2c2d2"]),
             case("A -> all B -> each C -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 D1@7 C2@8 D2@9", &["d2: a1b1b2c2d2"]),
             case("A -> all B -> (C and E) -> strict D", "longest", "A1@1 B1@2 B2@6 C1@4 E1@7 D1@8 C2@9 D2@10", &["d2: a1b1b2e1c2d2"]),

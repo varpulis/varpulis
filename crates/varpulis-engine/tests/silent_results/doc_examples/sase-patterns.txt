@@ -2434,8 +2434,9 @@ pattern P = A as a -> all B as b -> C as c -> B
 stream S = P
     .longest()
     .emit(n: count(b), at: c.n)
-says: Timeout Handling: "But the C stays hidden, and counts in `sequence_steps_out_of_order`
-  [...] where the pattern reads the Bs again past it, as `A -> all B -> C -> B` [...]"
+says: Timeout Handling: "So the C stays hidden, and counts in `sequence_steps_out_of_order`,
+  where the pattern makes something of those events: - past the C stands an absence, the event
+  of an `until`, or a step that takes Bs again, as in [...] `A -> all B -> C -> B`;"
 events:
 @0s A { }
 @1s B { }
@@ -2447,6 +2448,84 @@ expect:
 S { n: 2, at: 2 }
 losses: sequence_steps_out_of_order 1
 
+statement: the same, with an absence past the step
+program:
+pattern P = A as a -> all B as b -> C as c -> NOT X -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "past the C stands an absence, the event of an `until`, or a step that
+  takes Bs again, as in `A -> all B -> C -> NOT X -> D` [...]" The X is read before the C.
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s X { }
+@2s C { n: 1 }
+@5s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, where a step past it is to take the next event
+program:
+pattern P = A as a -> all B as b -> C as c -> strict D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "the closure is `all strict`, or the C or a step past it is to take the
+  next event, by `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@4s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, with an absence that reads the last event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "an absence before the C, or a `.not()`, reads the last B." The X came
+  after the B of 1 second, which it names, and was asked of the last.
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 1 }
+@2s C { n: 1 }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same under .each(), where the absence asks each event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .each()
+    .emit(n: b.n, at: c.n)
+says: Timeout Handling: "Under `.each()`, one that asks each B of the last closure has asked
+  those that stay, and hides nothing;"
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 2 }
+@2s C { n: 1 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
 statement: the same, where the pattern begins with the closure, under .stnm()
 program:
 pattern P = all B as b -> C as c
@@ -2456,8 +2535,8 @@ stream S = P
     .stnm()
     .longest()
     .emit(n: count(b), at: c.n)
-says: Timeout Handling: "But the C stays hidden, and counts in `sequence_steps_out_of_order`
-  [...] under `.stnm()` where the pattern begins with a B, as `all B -> C` does."
+says: Timeout Handling: "It stays hidden too after a trend; under `.stnm()` where the pattern
+  begins with a B, as `all B -> C` does;"
 events:
 @1s B { }
 @3s B { }

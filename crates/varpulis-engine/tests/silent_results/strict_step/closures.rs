@@ -78,7 +78,6 @@ fn by_hand() -> Vec<Row> {
         // The step that follows, read late, ends the closure at its own time: what it took later
         // leaves, but for a run that stays in it.
         ("A *B C", longest, "A1B2B6C4", &["1 2 4"]),
-        ("A *strict:B C", plain, "A1B2B6C4", &["1 2 4"]),
         ("A strict:*B C", plain, "A1B2B4B6C5", &["1 2 5", "1 2+3 5"]),
         ("A *B (C&D)", longest, "A1B2B6C4D5", &["1 2 4 5"]),
         ("A *B *C D", longest, "A1B2B6C4C5D7", &["1 2 4+5 6"]),
@@ -89,22 +88,21 @@ fn by_hand() -> Vec<Row> {
             "A1B2B6C4C9",
             &["1 2 4", "1 2 5", "1 2+3 5"],
         ),
-        (
-            "A *B each:B",
-            longest,
-            "A1B2B6B4B8",
-            &["1 2 3", "1 2 4", "1 2+3+4 5"],
-        ),
+        // It stays hidden where an event that is not taken ends what the run has; where an absence
+        // stands past it; where the pattern takes the type of the closure past it, or in a step
+        // that is for more than one event; and under `.stnm()` where such an event opens a run.
+        ("A *B strict:C", longest, "A1B2B6C4C9", &["1 2+3 5"]),
+        ("A *strict:B C", plain, "A1B2B6C4", &[]),
         (
             "A *strict:B each:C",
             plain,
             "A1B2B6C4C9",
-            &["1 2 4", "1 2 5"],
+            &["1 2 5", "1 2+3 5"],
         ),
-        // It stays hidden where it is to take the next event, where the pattern reads the type of
-        // the closure again past it, and under `.stnm()` where such an event opens a run.
-        ("A *B strict:C", longest, "A1B2B6C4C9", &["1 2+3 5"]),
+        ("A *B C strict:D", longest, "A1B2B6C4D7", &[]),
+        ("A *B C X!D", longest, "A1B2B6C4D7", &[]),
         ("A *B C B", longest, "A1B2B6C4B7C8B9", &["1 2+3+5 6 7"]),
+        ("A *B each:B", longest, "A1B2B6B4B8", &["1 2 3", "1 2+3 5"]),
         ("*B C", stnm, "B1B6C4C9", &["1 4", "1+2 4"]),
         ("A *B C", stnm, "A1B2B6C4", &["1 2 4"]),
         // The step that follows is offered each event first.

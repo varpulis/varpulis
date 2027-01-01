@@ -90,7 +90,7 @@ impl Nfa {
     /// run read it before it was at that step, and does not read it again. It can be for
     ///
     /// - a step that is to take the next event, or a closure that an event which it does not take
-    ///   ends, from the closure on;
+    ///   ends, this one included: what is hidden breaks nothing;
     /// - an absence past the step, or the event that ends a closure there;
     /// - a step that takes events of the type of the closure, `own`, past this one: those that
     ///   leave would be for it. Or this one, where it is for more than one event;
@@ -131,8 +131,7 @@ impl Nfa {
             taken.any(|taken| predicate_references_alias(condition, taken))
         };
 
-        self.states[at].strict
-            || before.iter().chain(from_there).any(takes_the_next)
+        self.states[at..].iter().any(takes_the_next)
             || from_there.iter().any(watches)
             || from_there.iter().any(takes_them)
             || absences.any(|info| reads_the_last(info.predicate.as_ref(), info.asks_each))

@@ -1647,11 +1647,21 @@ the same events in time order:
   the run when it is read before that C.
 - A closure ends at the step after it as the events are read. In `A -> all B -> C`,
   where the Cs lag behind the Bs, a C ends the closure at its own time: the Bs
-  stamped after it leave, and the match is that of time order. But the C stays
-  hidden, and counts in `sequence_steps_out_of_order`, after a trend; where it is
-  written `strict`, or the pattern is under `.strict()`; where the pattern reads
-  the Bs again past it, as `A -> all B -> C -> B` and `A -> all B -> C -> NOT B -> D`
-  do; and under `.stnm()` where the pattern begins with a B, as `all B -> C` does.
+  stamped after it leave, and the match is that of time order. What was read
+  meanwhile is not read again. So the C stays hidden, and counts in
+  `sequence_steps_out_of_order`, where the pattern makes something of those events:
+  - past the C stands an absence, the event of an `until`, or a step that takes Bs
+    again, as in `A -> all B -> C -> NOT X -> D` and `A -> all B -> C -> B`;
+  - the closure is `all strict`, or the C or a step past it is to take the next event, by
+    `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;
+  - the step is for more than one event and takes Bs itself, as `each B` and `(C or B)`;
+  - an absence before the C, or a `.not()`, reads the last B. Under `.each()`, one that
+    asks each B of the last closure has asked those that stay, and hides nothing;
+  - a `.not()` reads the C, or an event past it.
+
+  It stays hidden too after a trend; under `.stnm()` where the pattern begins with a B,
+  as `all B -> C` does; and once the closure is over, by the event of its `until`, or by
+  another operand where the C is one of an `and`.
   That count also takes an event that came behind where no match is lost for it.
   Where the Bs lag behind the Cs, a B stamped before the C and read after it is not
   taken. In `A -> all B -> C -> D`, where the Cs lag behind the Ds too, a D read
