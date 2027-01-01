@@ -131,7 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
   the one that it names too, its match with that D. An alternative that is complete ends the
   run before the `or`, and the others: an event that it had let go goes on in those that have
-  begun.
+  begun, until their `within` passes.
   After a restart with a rule whose closure asks something more of its events, each of those
   that it took before has at most one match through an `or`.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,

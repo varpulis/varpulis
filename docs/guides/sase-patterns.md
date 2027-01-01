@@ -1296,13 +1296,15 @@ stream Delivered = Paid
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
 - **After a closure, under `.each()`, an event that one alternative has let go goes
-  on in the others.** The first alternative to complete ends the run before the
-  `or`. It ends the other alternatives for the events that waited in it, and for
-  those that the closure took after it began. In
+  on in the others**, until the `within` passes. The first alternative to complete
+  ends the run before the `or`. It ends the other alternatives for the events that
+  waited in it, and for those that the closure took after it began. In
   `A -> all B as b -> NOT X where v == b.v -> ((D -> E) or F)`, take an
   A, a B with `v: 1`, a B with `v: 2`, a D, an X with `v: 1`, then an F and an E.
   The F gives the second B its match. The X had forbidden the first B to the
   alternative of F, not to that of the D read before it: the E gives it its match.
+  An event that completes two of them gives the matches of both. Which come first is
+  not promised, nor which one [`.latest()`](#latest-one-match-per-event) keeps.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.
