@@ -126,9 +126,23 @@ fn a_closed_closure_reads_the_events_without_the_b_s_that_come_later() {
     assert!(matches > 1_000 && changed > 2_500, "{matches} {changed}");
 }
 
+/// What comes before the closure with an end in the patterns drawn.
+const BEFORE: [&str; 9] = [
+    "",
+    "",
+    " -> NOT D",
+    " -> F",
+    " -> all F",
+    " -> all F until E",
+    " -> all F until E",
+    " -> all F until X",
+    " -> all F until E -> NOT D",
+];
+
 /// `text`, the events of a run that A0 opens, with another type for each B from the first
 /// event on that fits `end`, past the step `before` the closure `all B{condition}`: from the
-/// first event of that step on.
+/// first event of that step on, or past the one that ended it where that step is a closure
+/// with an end of its own. Until then, a B that fits `end` is of neither.
 fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> String {
     let fits = |k: &str, condition: &str, last: Option<&str>| match condition {
         "" => true,
@@ -136,21 +150,21 @@ fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> S
         "=b" => last == Some(k),
         more => k > more.trim_start_matches('>'),
     };
-    let mut waits = !before.ends_with('F');
+    let (_, its_end) = before.split_once(" until ").unwrap_or_default();
+    let (mut began, mut waits) = (!before.contains('F'), !before.contains('F'));
     let (mut last, mut ended) = (None, false);
     let read = text.split_whitespace().map(|word| {
         let (ty, (_, k)) = (&word[..1], word.split_once(':').expect("a number"));
-        if waits {
-            ended |= *ty == end[..1] && fits(k, &end[1..], last);
-        } else {
-            waits = ty == "F";
+        let is_an_end = *ty == end[..1] && fits(k, &end[1..], last);
+        let taken = ty == "B" && began && !is_an_end && fits(k, condition, last);
+        ended |= waits && is_an_end;
+        began |= ty == "F";
+        // The closure before is over at its end, or at the first event that this one takes.
+        waits |= began && (its_end.is_empty() || its_end.starts_with(ty) || taken);
+        if ty == "B" && (ended || (is_an_end && began)) {
+            return word.replacen('B', "X", 1);
         }
-        if ty == "B" && waits {
-            if ended {
-                return word.replacen('B', "X", 1);
-            }
-            last = Some(k).filter(|k| fits(k, condition, last)).or(last);
-        }
+        last = Some(k).filter(|_| taken).or(last);
         word.to_string()
     });
     read.collect::<Vec<_>>().join(" ")
@@ -161,11 +175,13 @@ fn without_those_past(text: &str, before: &str, condition: &str, end: &str) -> S
 #[test]
 fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
     let mut pick = picker(64_001);
-    let (mut matches, mut changed) = (0, 0);
+    // Lines of matches, and logs read with another type for some of their B's: where the step
+    // before has no end of its own, and where it has one.
+    let (mut matches, mut changed) = ([0, 0], [0, 0]);
     let then: Vec<&str> = THEN.into_iter().filter(|t| !t.contains(" and ")).collect();
     for round in 0..1_600 {
         let then = then[round % then.len()];
-        let before = ["", "", " -> NOT D", " -> F", " -> all F"][pick(5)];
+        let before = BEFORE[pick(BEFORE.len())];
         let mut strict = || ["", "", "strict "][pick(3)];
         let (first, others) = (strict(), strict());
         let condition = ["", "=a"][pick(2)];
@@ -203,11 +219,14 @@ fn a_closure_with_an_end_reads_the_events_without_the_b_s_past_it() {
                 expected,
                 "{with_the_word}, {mode:?}, {strategy:?}, {which}\n{text}\nread as\n{read}"
             );
-            matches += expected.len();
-            changed += usize::from(read != text);
+            let of = usize::from(before.contains("until"));
+            matches[of] += expected.len();
+            changed[of] += usize::from(read != text);
         }
     }
-    assert!(matches > 2_000 && changed > 2_500, "{matches} {changed}");
+    let enough = |found: [usize; 2], least: [usize; 2]| found[0] > least[0] && found[1] > least[1];
+    let seen = enough(matches, [1_000, 300]) && enough(changed, [1_500, 300]);
+    assert!(seen, "{matches:?} {changed:?}");
 }
 
 /// Where each event of the closure waits for its own, the run ends with its closure once none

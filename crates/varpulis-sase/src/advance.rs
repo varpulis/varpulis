@@ -1028,7 +1028,11 @@ fn advance_inner(
         if neg.asks_each && of_its_type() && nfa.waited_in(run).is_some() {
             of_each = true;
         } else if neg.violated_in(&event, &run.captured, evaluator, parts) {
-            // The event that ends the closure right after is none of its own.
+            // The event that ends the closure right after is none of its own. That absence is
+            // the last of those that the run watches.
+            if neg.ends_the_closure && !inside_gap && current_state.until.is_some() {
+                return read_in_its_closure(&step(), run, effects);
+            }
             if !neg.until_next || neg.ends_the_closure {
                 return RunAdvanceResult::Invalidate;
             }
@@ -1411,6 +1415,23 @@ fn advance_in_closure(
         }
         None => RunAdvanceResult::Invalidate,
     }
+}
+
+/// Advance a run at a closure with an end of its own, at an event that ends the closure after it
+/// (`all B until C -> all D until E`). That one is not open before this one is over: the event
+/// is for no step after, and says nothing of what comes next. This closure takes it, or ends at
+/// it, or does not read it.
+#[inline(never)]
+fn read_in_its_closure(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
+    let closure = &ctx.nfa.states[run.current_state];
+    let is_its_end = closure.ends_at(ctx.event, &run.captured, ctx.evaluator, ctx.parts, true);
+    if !is_its_end && fits_closure(ctx, run, closure) {
+        return grow(ctx, run, closure, effects);
+    }
+    if (closure.unbroken || is_its_end) && !ctx.strict && !close(ctx.nfa, run, closure) {
+        return RunAdvanceResult::Invalidate;
+    }
+    not_taken(ctx.strict)
 }
 
 /// Whether the event fits the condition of `closure`, which has taken its first.

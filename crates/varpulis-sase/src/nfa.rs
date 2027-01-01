@@ -10,6 +10,7 @@ use varpulis_core::event::every_event_has;
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
 use super::each::{Asks, Waited};
 use super::event_parts::{rest_holds, EventParts};
+use super::run::Run;
 use super::run_index::{exclude_each_other, in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern, SharedEvent};
 use crate::ExprEvaluator;
@@ -889,6 +890,19 @@ impl Nfa {
         Some(match self.states[exit].transitions[..] {
             [next] if self.states[next].negation_info.is_some() => next,
             _ => exit,
+        })
+    }
+
+    /// Whether the last events of `run` are those of a closure with an end of its own
+    /// ([`State::until`]), which it is in, or which an event has ended.
+    pub(crate) fn is_from_an_end(&self, run: &Run) -> bool {
+        let last = run.stack.last().and_then(|entry| entry.alias.as_ref());
+        self.states.iter().any(|closure| {
+            let is_there = || {
+                closure.id == run.current_state
+                    || self.after_closure(closure) == Some(run.current_state)
+            };
+            closure.until.is_some() && closure.alias.as_ref() == last && is_there()
         })
     }
 

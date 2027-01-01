@@ -421,9 +421,12 @@ impl Run {
         let waited = nfa.waited_in(self).filter(|_| asked);
         let forbids =
             |n: &NegationConstraint, captured: &_| n.violated_in(event, captured, evaluator, parts);
+        // What ends the closure to come is watched from the end of the one before, where that one
+        // has an end of its own: nothing that the run hides comes after it.
+        let watched = |n: &NegationConstraint| !n.ends_the_closure || !nfa.is_from_an_end(self);
         let of_the_run = |n: &&NegationConstraint| waited.is_none() || !n.asks_each;
         let mut of_the_run = self.pending_negations.iter().filter(of_the_run);
-        if of_the_run.any(|n| forbids(n, &self.captured))
+        if of_the_run.any(|n| forbids(n, &self.captured) && watched(n))
             && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
         {
             return true;

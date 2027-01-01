@@ -77,7 +77,9 @@ pub enum SasePattern {
     /// the [`Event`](Self::Event) that ends it (`A -> all B until C`): past the step before the
     /// closure, or its first event where it comes first, the closure takes none from the first C
     /// on. The run keeps what it took and waits for the step after the closure, which is offered
-    /// that C first; a run whose closure has taken nothing is over. The condition of C reads the
+    /// that C first; a run whose closure has taken nothing is over. Where the step before is a
+    /// closure with an end of its own (`A -> all B until C -> all D until C`), that is from the
+    /// event that ended it on: until then a C is for that one alone. The condition of C reads the
     /// steps before and the last event of the closure; one that reads an event of the closure
     /// fits none before there is one. The C is in no match: its alias says nothing. Around
     /// anything but a closure it says nothing.
