@@ -217,10 +217,10 @@ impl OrFamily {
 
     /// Whether this `or` is over for the member, by those that have `left` it: all but
     /// one that went another way through the alternative that the member follows. The run
-    /// before the `or`, which has forked into some, follows none.
+    /// before the `or`, which has forked into some, follows none: the first to leave ends it
+    /// whole.
     ///
-    /// For one `event` of its closure, by those that held it. What an absence before the
-    /// `or` has forbidden to an event in a copy it has forbidden to it in the run before.
+    /// For one `event` of its closure, by those that held it.
     pub(crate) fn is_left(&self, left: &OrsLeft, event: Option<&SharedEvent>) -> bool {
         let event = event.filter(|_| self.forked.is_empty());
         let left = left.of_the_or(self.family, self.group, event);

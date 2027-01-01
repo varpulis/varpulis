@@ -533,8 +533,13 @@ impl OrPass {
             let by_rank = || ranks(*one).cmp(ranks(*other)).then_with(by_seq);
             way(one).cmp(&way(other)).then_with(by_rank)
         });
-        let some_go = self.listed.iter().any(|listed| listed.gone);
-        let all_in_order = if some_go { first.clone() } else { Vec::new() };
+        let mut let_go: Vec<_> = self.listed.iter().filter(|listed| listed.gone).collect();
+        let_go.sort_unstable_by_key(|listed| listed.seq);
+        let all_in_order = if let_go.is_empty() {
+            Vec::new()
+        } else {
+            first.clone()
+        };
         first.dedup_by_key(|at| way(at));
         let mut winners = Vec::with_capacity(first.len());
         for ways in first.chunk_by(|one, next| or(one) == or(next)) {
@@ -542,25 +547,27 @@ impl OrPass {
         }
         let mut winners = OrsLeft::new(winners);
         for left in all_in_order.chunk_by(|one, next| or(one) == or(next)) {
-            self.won_by_those_that_held(left, &mut winners);
+            self.won_by_those_that_held(left, &let_go, &mut winners);
         }
         winners
     }
 
     /// Add to `winners`, for each event that a member had let go as it left one `or`, those
     /// among the others: `left` are the places of all that left it, by way, the first on each
-    /// before those that it beats.
+    /// before those that it beats, and `let_go` the events that all of the pass had let go, by
+    /// the number of each run.
     #[inline(never)]
-    fn won_by_those_that_held(&self, left: &[usize], winners: &mut OrsLeft) {
+    fn won_by_those_that_held(&self, left: &[usize], let_go: &[&Listed], winners: &mut OrsLeft) {
         let left: Vec<OrLeft> = left.iter().map(|&at| self.left[at]).collect();
         let members: FxHashSet<u64> = left.iter().map(|l| l.seq).collect();
-        let let_go = self.listed.iter().filter(|listed| listed.gone);
-        let let_go = let_go.filter(|listed| members.contains(&listed.seq));
         let mut by_event: FxHashMap<_, (&SharedEvent, FxHashSet<u64>)> = FxHashMap::default();
-        for Listed { event, seq, .. } in let_go {
-            let of_the_event = by_event.entry(Arc::as_ptr(event));
-            let (_, by) = of_the_event.or_insert_with(|| (event, FxHashSet::default()));
-            by.insert(*seq);
+        for seq in members {
+            let of_it = &let_go[let_go.partition_point(|listed| listed.seq < seq)..];
+            for listed in of_it.iter().take_while(|listed| listed.seq == seq) {
+                let of_the_event = by_event.entry(Arc::as_ptr(&listed.event));
+                let (_, by) = of_the_event.or_insert_with(|| (&listed.event, FxHashSet::default()));
+                by.insert(seq);
+            }
         }
         for (event, by) in by_event.into_values() {
             let held = left.iter().copied().filter(|l| !by.contains(&l.seq));

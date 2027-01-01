@@ -116,8 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written of any other is the same.
 - After a restore in a program whose condition on a closure has changed, a run goes on with
   the events that the new condition takes, in a pattern with `partition by` as in one without.
-  Where the condition holds a field equal in them, as `where host == "web1"` does, a run that
-  began with an event that it would not take now takes no more: the next one opens a run.
+  In one without, where the condition holds a field equal in them, as `where host == "web1"`
+  does, a run that began with an event that it would not take now takes no more: the next one
+  opens a run.
 - A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
   that came before the first event that the `and` takes. A D that waits for its C ends
   nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
@@ -129,7 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alone, in the alternatives of an `or` as elsewhere: in `A -> all B as b -> NOT X where
   v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
   the one that it names too, its match with that D. An alternative that is complete ends the
-  others for the events that it holds: one that it had let go has its match through another.
+  run before the `or`, and the others: an event that it had let go goes on in those that have
+  begun.
   After a restart with a rule whose closure asks something more of its events, each of those
   that it took before has at most one match through an `or`.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,

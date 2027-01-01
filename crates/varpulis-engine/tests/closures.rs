@@ -923,6 +923,18 @@ fn an_alternative_ends_the_others_for_the_events_that_it_holds() {
             three,
             &["b=4 g=9 @9", "b=2 d=5 e=9 @9", "b=3 f=7 h=9 @9"],
         ),
+        // One of them on two ways: B2 has its matches through it alone.
+        (
+            "((D as d -> each E as e -> G as g) or (F as f -> G as h) or (H as i -> G as j))",
+            "defghij",
+            "A1 B2:7 B3:8 D4 E5 E6 F7 X8:7 H9 G10",
+            &[
+                "b=2 d=4 e=5 g=10 @10",
+                "b=3 d=4 e=5 g=10 @10",
+                "b=2 d=4 e=6 g=10 @10",
+                "b=3 d=4 e=6 g=10 @10",
+            ],
+        ),
         // An `and`, which has begun, or only holds the D.
         (
             "((D as d and E as e) or F as f)",

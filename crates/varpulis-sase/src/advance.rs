@@ -804,6 +804,12 @@ impl OrLeft {
         let beside = [first, last].iter().all(|l| l.rank == self.rank);
         !beside || left.binary_search_by_key(&self.way, |l| l.way).is_ok()
     }
+
+    /// Whether it is one of those that have `left`, in the order of their places.
+    fn is_among(&self, left: &[Self]) -> bool {
+        let at = left.binary_search_by_key(&self.place(), Self::place);
+        at.is_ok_and(|at| left[at] == *self)
+    }
 }
 
 /// What members left of their `or`s on one event, by family, then by `or`, by alternative
@@ -863,15 +869,14 @@ impl OrsLeft {
 
     /// Whether `left` is among them.
     pub fn holds(&self, left: &OrLeft) -> bool {
-        let at = (self.left).binary_search_by_key(&left.place(), OrLeft::place);
-        at.is_ok_and(|at| self.left[at] == *left)
+        left.is_among(&self.left)
     }
 
     /// Whether the `or` that `own` left is over, for the `event` of its closure, by others
     /// than itself.
     pub fn beat(&self, own: &OrLeft, event: Option<&SharedEvent>) -> bool {
         let left = self.of_the_or(own.family, own.group, event);
-        own.is_over(left) && !left.contains(own)
+        own.is_over(left) && !own.is_among(left)
     }
 
     /// Those that `side` puts neither before nor after what is asked for.
