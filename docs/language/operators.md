@@ -337,12 +337,13 @@ takes the next event that fits it (skip-till-next-match).
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
 | `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
-### Words before a step
+### Words of a step
 
 | Word | Description | Example |
 |------|-------------|---------|
 | `each` | Before a step: [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself, where `A -> B` goes on with the first | `stream X = A -> each B .within(5m).emit(...)` |
 | `strict` | Before a step: the event [right after the one just taken](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over. Beside the `all` of a closure, it says [which of its events come without a gap](../guides/sase-patterns.md#in-a-closure) | `stream X = A -> strict B .within(5m).emit(...)` |
+| `until` | After a closure: [the event that ends it](../guides/sase-patterns.md#until-an-event-until). The closure takes no more, and the run goes on | `stream X = A -> all B until C -> D .within(5m).emit(...)` |
 
 `each` is not `.each()`, which says what the events of a closure give. `strict` is said of one
 step or closure, and `.strict()` of the whole pattern.

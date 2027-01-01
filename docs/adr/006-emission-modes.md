@@ -296,6 +296,12 @@ that the match shows can differ. It is refused (E094) where time can complete th
 matches, where the last start is a closure's last event alone, and beside a
 condition on the whole match, which would judge the last start's alone.
 
+### Amendment (2027-01-01): `until`, the event that ends a closure
+
+In `A -> all B until C`, the closure takes no B once a C has come, and the run goes on.
+It is compiled as an absence before the closure and as an end in it. It is refused under
+`.strict()` and on a trend (E096), where a closure ends by itself.
+
 ## Consequences
 
 ### Positive

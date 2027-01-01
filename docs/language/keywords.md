@@ -70,6 +70,7 @@ refused when the program loads.
 | `all` | Before a step, [a closure](../guides/sase-patterns.md#kleene-plus-all): one event of it or more, and with `strict` on either side, [without a gap](../guides/sase-patterns.md#in-a-closure) |
 | `each` | Before a step, [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself. An event type can have this name |
 | `strict` | Before a step, [the very next event](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over. It also goes [on either side of `all`](../guides/sase-patterns.md#in-a-closure). An event type can have this name |
+| `until` | After a closure, [the event that ends it](../guides/sase-patterns.md#until-an-event-until): `all B until C` takes no more B once a C has come. An event type can have this name |
 
 ## Types and Values
 

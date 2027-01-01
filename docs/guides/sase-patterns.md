@@ -957,6 +957,58 @@ stream Exports = Covered
   two closures, the first does where one of these reads any field of its events but the
   key of `partition by`.
 
+#### Until an event (`until`)
+
+A closure takes every event that fits it until the next step comes. `until` names an event
+after which it takes no more:
+
+```vpl
+# What a user read before the screen was locked, when an upload follows
+stream Sent = Login as l
+    -> all FileRead where user == l.user as read until ScreenLocked where user == l.user
+    -> Upload where user == l.user as up
+    .within(8h)
+    .longest()
+    .emit(user: l.user, files: count(read))
+```
+
+A user logs in, reads two files, locks the screen, comes back, reads a third file and
+uploads. The result has `files: 2`. Without the `until`, it has 3.
+
+- **After the event, the run goes on without the closure.** It keeps what it holds and waits
+  for what the pattern asks next.
+- **The next step is asked first.** An event that both the next step and the `until` name is
+  taken by the step.
+- **When it comes before the first B, there is no match**: a closure holds one event at least.
+- **Its condition** reads the steps before the closure, and the closure's own event:
+  `until Reading where celsius < hot.celsius - 20` reads the last one that the closure took.
+  The event of an `until` has no name of its own; to use its fields, write it as the next
+  step: `-> C as c`.
+- **At the end of a pattern**, `A -> all B until C` gives a match at each B under `.each()`,
+  the default. Under `.longest()` and `.subsets()` it gives its match at the C, or when the
+  `within` passes, whichever comes first. It needs no `within`.
+- **Before an absence that ends the pattern**, `A -> all B until C -> NOT D`, a run whose
+  closure is over waits for the deadline.
+- **Two closures, each with its end, are two phases**: `A -> all P until S -> all Q until S`
+  gives the Ps up to the first S and the Qs between it and the second. Nothing between the
+  first S and the first Q may end the second phase: an S there ends the run.
+- **Before an `and`**, the event ends the closure while an operand waits for its sibling too,
+  and what waits goes on waiting.
+- **Beside `strict`**: `strict all B until C` asks that the first B come right after the A.
+  `all strict B until C` ends at a C too, one between two Bs included, which `all strict B`
+  alone does not see when no step of the pattern reads the Cs.
+- **An event read late ends the closure at its own time**: the Bs stamped after it leave, and
+  the run goes on from there. What `.each()` has given by then stays given. A B stamped
+  before the C and read after it is not taken, and a C stamped before the first B, or read
+  once the closure is over, changes nothing. The Bs that leave open no run of their own where
+  a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure.
+
+`until` is refused (E096, or by the parser) on a step that is no closure, on an absence, on a
+trend, beside `each`, under `.strict()`, in a `.not()`, in `sequence(…)`, after a group, and
+twice on one closure. It stands before one event: to end a closure at whichever of several
+comes first, name a stream of them, `stream End = merge(C, D)`, and write `until End`. An
+event type, a field or an alias called `until` is still one.
+
 **NFA Structure:**
 ```
 [Start] -> [Match Event] -> [Accept]
@@ -1073,7 +1125,8 @@ first event; before an `or` or an `and` it ends with the first event of
 the alternative or operand the run takes. An event that an `and` holds until
 a sibling comes ([below](#both-in-any-order-and)) ends it if an operand takes it
 then: a B read after it cancels the run when none does. A pattern that starts
-with `NOT B`, and `all NOT B`, are refused (E038).
+with `NOT B`, and `all NOT B`, are refused (E038). To keep Bs out of a closure once an event
+has come, write [`until`](#until-an-event-until) on the closure.
 
 **Implementation:** See `NegationInfo` in `crates/varpulis-sase/src/and_op.rs`
 and `follow_past_negation` in `crates/varpulis-sase/src/advance.rs`
@@ -1564,9 +1617,13 @@ A program put back from a snapshot finds what the one that never stopped finds
 while the program holds fewer than 100,000 events, and each pattern fewer runs than
 its maximum.
 
-Where one source lags behind another, five forms can also find other matches than
+Where one source lags behind another, six forms can also find other matches than
 the same events in time order:
 
+- A closure with an [`until`](#until-an-event-until) ends as the events are read. Where the
+  Cs lag behind the Bs, a C read once the run has its D changes nothing, what `.each()` has
+  given stays given, and a C stamped before the first B and read after it changes nothing.
+  Where the Bs lag behind the Cs, a B stamped before the C and read after it is not taken.
 - An absence between two steps is judged as the events come. In
   `A -> NOT B -> C`, where the Cs lag behind the Bs, a B stamped after a C cancels
   the run when it is read before that C.
