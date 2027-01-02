@@ -35,8 +35,9 @@ hashlink = "0.11"
 # depth limit is the same in every build and on every target.
 stacker = "0.1.25"
 
-# ONNX Runtime — no stable 2.x exists (all versions are RC); pinned for reproducibility
-ort = { version = "=2.0.0-rc.15", features = ["load-dynamic"], optional = true }
+# ONNX Runtime — no stable 2.x exists (all versions are RC), and one RC may change
+# what the one before offered: moved by hand, with `onnx.rs`
+ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
 
 # Binary serialization
 rmp-serde = { version = "1.3", optional = true }
