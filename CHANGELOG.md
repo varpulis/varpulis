@@ -143,6 +143,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A program put back from a snapshot gives no match of a trend that the program that
   never stopped does not give, where an event comes too late for the login, say, that
   waits for it.
+- After a trend, an event that `each`, or an alternative of an `or`, takes beside it is for
+  the trend one that it does not take. In `A as a -> all B.increasing(x) where k == a.k ->
+  each A`, an A of another key opens the run of its own; in a pattern that starts with its
+  trend, it becomes the base of a trend that has no first point; and the A that completes
+  `((D -> A) or C)` begins the next trend of its key.
+  [One run per trend](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#one-run-per-trend).
 
 ## [0.12.0] - 2026-12-27
 

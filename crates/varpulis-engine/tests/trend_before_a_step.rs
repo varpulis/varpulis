@@ -49,6 +49,12 @@ fn what_a_copy_of_the_run_takes_is_not_in_the_trend() {
         (keyed(both), "A1 B2 A3 B4 C5", &["a1 b4 c5 n2 @5"]),
         // Nor one that an `and` holds until it has read the event that it is compared with.
         (keyed(waits), "A1 B2 A3 B4 C5", &["a1 b4 c5 n2 @5"]),
+        // Nor one that comes late, and that the run hides.
+        (
+            keyed("((D -> D as c) or C as e)"),
+            "A1 B2 D3 B4@5 A9@4 B10@6 C7@7",
+            &["a1 b10 c7 n3 @7"],
+        ),
         // One of another group begins its own.
         (
             each.clone(),
