@@ -20,7 +20,7 @@ varpulis-runtime = { version = "0.12.0", path = "../varpulis-runtime", default-f
 clap = { workspace = true }
 rustc-hash = { workspace = true }
 # `run` ends well when it is asked to stop: its state is written first.
-signal-hook = { version = "0.3.18", default-features = false }
+signal-hook = { version = "0.4.7", default-features = false }
 # The results that a run holds until its file is read to the end.
 tempfile = "3"
 tracing-subscriber = { workspace = true }
