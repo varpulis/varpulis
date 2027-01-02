@@ -1437,6 +1437,115 @@ events:
 => S { n: 2, low: 9 }
 end
 
+example: stream Exports = Covered
+says: Kleene Plus, Before an `and`: "login, file, upload for ticket 7, file, ticket 7 |
+  1: the `and` began at the upload"; "login, file, upload for ticket 8, file, upload for
+  ticket 7, file, ticket 7 | 2: the upload for ticket 8 waits, and is not taken".
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 1, ticket: 7 }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 2, ticket: 7 }
+end
+losses: none
+
+statement: a closure before an `and`, one match per file
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number as up)
+    within 1h
+stream Exports = Covered
+    .emit(user: l.user, file: read.file)
+says: Kleene Plus, Before an `and`: "Under `.each()`, each event that the closure holds in
+  the end gives its match: here one, then two."
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", file: "a" }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", file: "a" }
+=> Exports { user: "bo", file: "b" }
+end
+
+statement: a closure before an `and` of which an operand is of its type
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number as up
+        and FileRead where ticket == t.number as proof)
+    within 1h
+stream Exports = Covered
+    .longest()
+    .emit(user: l.user, files: count(read), proof: proof.file)
+says: Kleene Plus, Before an `and`: "While nothing waits in the `and`, a file that it could
+  take later is the closure's alone. Beside one that waits, that file waits too, and leaves
+  the closure if the `and` takes it."
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", ticket: 7 }
+@2m FileRead { user: "ann", file: "b", ticket: 7 }
+@3m Upload { ticket: 7 }
+@4m FileRead { user: "ann", file: "c", ticket: 7 }
+@5m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 2, proof: "c" }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", ticket: 7 }
+@12m Upload { ticket: 8 }
+@13m FileRead { user: "bo", file: "b", ticket: 8 }
+@14m Upload { ticket: 7 }
+@15m FileRead { user: "bo", file: "c", ticket: 7 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 2, proof: "c" }
+end
+
+statement: a closure before an `and` of which an operand reads the size of a file
+program:
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number and size > read.size as up)
+    within 1h
+stream Exports = Covered
+    .longest()
+    .emit(user: l.user, files: count(read))
+says: Kleene Plus, Before an `and`: "So does a closure where a field that can differ from
+  one of its events to the next is read by an operand".
+events:
+@0s Login { user: "ann" }
+@1m FileRead { user: "ann", file: "a", size: 1 }
+@2m Upload { ticket: 7, size: 9 }
+@3m FileRead { user: "ann", file: "b", size: 2 }
+@4m Ticket { user: "ann", number: 7 }
+=> Exports { user: "ann", files: 1 }
+@10m Login { user: "bo" }
+@11m FileRead { user: "bo", file: "a", size: 1 }
+@12m Upload { ticket: 8, size: 9 }
+@13m FileRead { user: "bo", file: "b", size: 2 }
+@14m Upload { ticket: 7, size: 9 }
+@15m FileRead { user: "bo", file: "c", size: 3 }
+@16m Ticket { user: "bo", number: 7 }
+=> Exports { user: "bo", files: 1 }
+end
+
 statement: an alternative that starts at an event the closure before it takes too
 program:
 pattern P = X -> all B as b -> ((B where v > 5 -> C as c) or D as d) within 1m
@@ -1770,6 +1879,27 @@ events:
 @5s E { id: "e2" }
 end
 
+statement: or after a closure, each of its events on its own
+program:
+pattern P = A as a -> all B as b -> NOT X where v == b.v -> ((D as d -> E as e) or F as f) within 1h
+stream S = P
+    .emit(a: a.id, b: b.id, e: e.id ?? "none", f: f.id ?? "none")
+says: Either: "take an A, a B with `v: 1`, a B with `v: 2`, a D, an X with
+  `v: 1`, then an F and an E. The F gives the second B its match. The X had
+  forbidden the first B to the alternative of F, not to that of the D read
+  before it: the E gives it its match."
+events:
+@0s A { id: "a1" }
+@1s B { id: "b1", v: 1 }
+@2s B { id: "b2", v: 2 }
+@3s D { id: "d1" }
+@4s X { v: 1 }
+@5s F { id: "f1" }
+=> S { a: "a1", b: "b2", e: "none", f: "f1" }
+@6s E { id: "e1" }
+=> S { a: "a1", b: "b1", e: "e1", f: "none" }
+end
+
 statement: or, two alternatives that start with the same event
 program:
 pattern P = X as x -> ((B -> C as c) or (B -> D as d)) within 1h
@@ -2015,6 +2145,46 @@ events:
 @5m Upload { user: "ana", bytes: 10 }
 expect: nothing
 
+statement: a trend before an absence, a step and the first point read behind another key
+program:
+pattern P = Start as s -> Load as l -> all Temp.increasing(v) as t -> NOT Stop
+    within 10s partition by k
+stream S = P
+    .emit(k: s.k, load: l.n, temps: collect(t.v))
+says: Timeout Handling: "a run that no event of its group has come past stays open,
+  whichever step it is at, until the clocks that its match waits for have passed its
+  deadline too"; "A B or a T that comes late, but inside its `within`, is still taken."
+events:
+@0s Start { k: "u" }
+@20s Load { k: "w", n: 1 }
+@4s Load { k: "u", n: 2 }
+@20s Temp { k: "w", v: 1 }
+@5s Temp { k: "u", v: 3 }
+@30s Stop { k: "w" }
+@40s Temp { k: "w", v: 1 }
+=> S { k: "u", load: 2, temps: [3] }
+end
+
+statement: a closure that ends the pattern, its login read behind another
+program:
+stream Sent = Login as l
+    -> all Upload where user == l.user as u
+    .within(10m)
+    .longest()
+    .emit(user: l.user, files: count(u))
+says: Timeout Handling: "A match that time gives, that of an absence or of a closure that
+  ends the pattern, comes as much later". The login of bo comes 8 minutes behind that of
+  ana, and its deadline is at 22 minutes.
+events:
+@20m Login { user: "ana" }
+@12m Login { user: "bo" }
+@13m Upload { user: "bo" }
+@25m Upload { user: "cy" }
+@21m Upload { user: "bo" }
+@31m Upload { user: "cy" }
+=> Sent { user: "bo", files: 2 }
+end
+
 statement: a login behind more uploads than a step keeps
 program:
 stream Exfiltration = Login as l
@@ -2256,6 +2426,189 @@ events:
 expect: nothing
 losses: none
 
+statement: the step after a closure, read behind it
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "In `A -> all B -> C`, where the Cs lag behind the Bs, a C ends the
+  closure at its own time: the Bs stamped after it leave, and the match is that of time order."
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
+statement: the same, where the pattern reads the closure's type again
+program:
+pattern P = A as a -> all B as b -> C as c -> B
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "So the C stays hidden, and counts in `sequence_steps_out_of_order`,
+  where the pattern makes something of those events: - past the C stands an absence, the event
+  of an `until`, or a step that takes Bs again, as in [...] `A -> all B -> C -> B`;"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+@7s B { }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: the same, with an absence past the step
+program:
+pattern P = A as a -> all B as b -> C as c -> NOT X -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "past the C stands an absence, the event of an `until`, or a step that
+  takes Bs again, as in `A -> all B -> C -> NOT X -> D` [...]" The X is read before the C.
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s X { }
+@2s C { n: 1 }
+@5s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, where a step past it is to take the next event
+program:
+pattern P = A as a -> all B as b -> C as c -> strict D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "the closure is `all strict`, or the C or a step past it is to take the
+  next event, by `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@4s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, with an absence that reads the last event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "an absence before the C, or a `.not()`, reads the last B." The X came
+  after the B of 1 second, which it names, and was asked of the last.
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 1 }
+@2s C { n: 1 }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same under .each(), where the absence asks each event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .each()
+    .emit(n: b.n, at: c.n)
+says: Timeout Handling: "Under `.each()`, one that asks each B of the last closure has asked
+  those that stay, and hides nothing;"
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 2 }
+@2s C { n: 1 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
+statement: the same, where the pattern begins with the closure, under .stnm()
+program:
+pattern P = all B as b -> C as c
+    within 1m
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "It stays hidden too after a trend; under `.stnm()` where the pattern
+  begins with a B, as `all B -> C` does;"
+events:
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: an absence after the closure that begins the pattern, read late, under .stnm()
+program:
+pattern P = all B as b -> NOT X
+    within 20s
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b))
+says: Timeout Handling: "In `all B -> NOT X`, an X read late ends the run, and the Bs stamped
+  after it are in no run. No counter tells of either."
+events:
+@1s B { }
+@6s B { }
+@4s X { }
+@90s X { }
+@91s B { }
+@92s X { }
+expect: nothing
+losses: none
+
+statement: a step read before the late one that it follows, after a closure
+program:
+pattern P = A as a -> all B as b -> C as c -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: d.n)
+says: Timeout Handling: "a D read before the C that it follows is passed over. No counter
+  tells of these two."
+events:
+@0s A { }
+@1s B { }
+@4s B { }
+@3s D { n: 1 }
+@2s C { }
+@6s D { n: 2 }
+expect:
+S { n: 1, at: 2 }
+losses: none
+
 example: stream RisingTemp = TempReading
 says: Rising & Monotonic Patterns: "`.increasing()` / `.decreasing()`
   automatically use `.longest()` mode — one alert when the trend ends";
@@ -2304,6 +2657,29 @@ events:
 @4s TempReading { sensor_id: "s1", temperature: 12.0 }
 @5s TempReading { sensor_id: "s1", temperature: 11.0 }
 => Warming { sensor: "s1", start: 8.0, peak: 12.0, steps: 2 }
+end
+
+statement: a trend under .strict(), a reading without its value
+program:
+stream Warming = TempReading as first
+    -> all TempReading.increasing(temperature) as rising
+    .partition_by(sensor_id)
+    .strict()
+    .emit(start: first.temperature, peak: rising.temperature, steps: count(rising))
+says: One run per trend: "Under `.strict()`, an event of the trend's type that the
+  condition does not take ends the trend whatever it lacks, unless it is hidden from the
+  run."
+events:
+@1s TempReading { sensor_id: 1, temperature: 10 }
+@2s TempReading { sensor_id: 1, temperature: 12 }
+@3s TempReading { sensor_id: 1 }
+=> Warming { start: 10, peak: 12, steps: 1 }
+@11s TempReading { sensor_id: 2, temperature: 10 }
+@13s TempReading { sensor_id: 2, temperature: 12 }
+@12s TempReading { sensor_id: 2 }
+@14s TempReading { sensor_id: 2, temperature: 14 }
+@15s TempReading { sensor_id: 2, temperature: 3 }
+=> Warming { start: 10, peak: 14, steps: 2 }
 end
 
 example: pattern StrictlyRising = SensorReading as first
@@ -2596,3 +2972,886 @@ events:
 @0s Login { user_id: "ana", status: "failed" }
 expect: nothing
 losses: none
+
+example: stream Hot = Started as start
+says: In a closure: "| `all strict` | 2 | 2 |". The machine m1 gives the first line of
+  readings, m2 the second.
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 2 }
+Hot { readings: 2 }
+
+statement: hot readings under `all`
+program:
+stream Hot = Started as start
+    -> all Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `all` | 3 | 3 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 3 }
+Hot { readings: 3 }
+
+statement: hot readings under `strict all`
+program:
+stream Hot = Started as start
+    -> strict all Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `strict all` | no match | 3 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 3 }
+
+statement: hot readings under `strict all strict`
+program:
+stream Hot = Started as start
+    -> strict all strict Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+says: In a closure: "| `strict all strict` | no match | 2 |".
+events:
+@0s Started { machine: "m1" }
+@60s Reading { machine: "m1", celsius: 40.0 }
+@120s Reading { machine: "m1", celsius: 95.0 }
+@180s Reading { machine: "m1", celsius: 96.0 }
+@240s Reading { machine: "m1", celsius: 80.0 }
+@300s Reading { machine: "m1", celsius: 97.0 }
+@360s Stopped { machine: "m1" }
+@600s Started { machine: "m2" }
+@660s Reading { machine: "m2", celsius: 95.0 }
+@720s Reading { machine: "m2", celsius: 96.0 }
+@780s Reading { machine: "m2", celsius: 80.0 }
+@840s Reading { machine: "m2", celsius: 97.0 }
+@900s Stopped { machine: "m2" }
+expect:
+Hot { readings: 2 }
+
+statement: all strict before a step, a later C
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "`A -> all strict B -> C` gives its match at the next C, right after the Bs or later."
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+@4s B { id: 3 }
+@5s C { }
+=> S { n: 2 }
+@6s C { }
+end
+
+statement: all strict before a step, a C right after the Bs
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "`A -> all strict B -> C` gives its match at the next C, right after the Bs or later."
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: all strict at the end, under .each()
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .emit(n: count(b))
+says: In a closure: "`all strict B` gives a match at each B under `.each()`"
+events:
+@0s A { }
+@1s B { id: 1 }
+=> S { n: 1 }
+@2s B { id: 2 }
+=> S { n: 2 }
+@3s B { id: 0 }
+@4s B { id: 3 }
+end
+
+statement: all strict at the end, an event ends it
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "Under `.longest()` and `.subsets()` the closure gives its match as soon as an event ends it"
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+=> S { n: 2 }
+@4s B { id: 3 }
+end
+
+statement: all strict at the end, the within passes
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "and otherwise when the `within` passes." The pattern reads A and B, so the
+  match waits for both to be read past the deadline, on the slowest clock of the two.
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@2m B { id: 3 }
+@2m A { }
+=> S { n: 2 }
+end
+
+statement: all strict at the end under .subsets()
+program:
+pattern P = A as a -> all strict B where id > 0 as b
+    within 1m
+
+stream S = P
+    .subsets()
+    .emit(n: count(b))
+says: In a closure: "Under `.longest()` and `.subsets()`"
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+=> S { n: 1 }
+=> S { n: 1 }
+=> S { n: 2 }
+end
+
+statement: all strict before an absence
+program:
+pattern P = A as a -> all strict B where id > 0 as b -> NOT C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "the deadline has passed once both B and C have been read past it."
+events:
+@0s A { }
+@1s B { id: 1 }
+@2s B { id: 2 }
+@3s B { id: 0 }
+@2m B { id: 0 }
+@2m C { }
+=> S { n: 2 }
+end
+
+statement: strict C after all strict B
+program:
+pattern P = A as a -> all strict B as b -> strict C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "the C comes right after the last B taken"
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: strict C after all strict B, an event between
+program:
+pattern P = A as a -> all strict B as b -> strict C as c -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: In a closure: "or the match is over."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s D { }
+@4s C { }
+@5s D { }
+expect: nothing
+
+example: stream Sent = Login as l
+says: Until an event: "A user logs in, reads two files, locks the screen, comes back, reads a third file and uploads. The result has `files: 2`. Without the `until`, it has 3."
+events:
+@0s Login { user: "ana" }
+@60s FileRead { user: "ana" }
+@120s FileRead { user: "ana" }
+@180s ScreenLocked { user: "ana" }
+@600s FileRead { user: "ana" }
+@660s Upload { user: "ana" }
+expect:
+Sent { user: "ana", files: 2 }
+
+statement: the files read before an upload, with no until
+program:
+stream Sent = Login as l
+    -> all FileRead where user == l.user as read
+    -> Upload where user == l.user as up
+    .within(8h)
+    .longest()
+    .emit(user: l.user, files: count(read))
+says: Until an event: "Without the `until`, it has 3."
+events:
+@0s Login { user: "ana" }
+@60s FileRead { user: "ana" }
+@120s FileRead { user: "ana" }
+@180s ScreenLocked { user: "ana" }
+@600s FileRead { user: "ana" }
+@660s Upload { user: "ana" }
+expect:
+Sent { user: "ana", files: 3 }
+
+statement: until, then the step after the closure
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "It keeps what it holds and waits for what the pattern asks next."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+@4s B { }
+@5s D { }
+=> S { n: 2 }
+end
+
+statement: an event that the next step and the until name
+program:
+pattern P = A as a -> all B as b until C -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "An event that both the next step and the `until` name is taken by the step."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: the event of an until before the first B
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "When it comes before the first B, there is no match"
+events:
+@0s A { }
+@1s C { }
+@2s B { }
+@3s D { }
+expect: nothing
+
+statement: an until that reads the last event the closure took
+program:
+stream Warm = Alarm as a
+    -> all Reading as hot until Reading where celsius < hot.celsius - 20
+    -> Reset
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot), last: hot.celsius)
+says: Until an event: "`until Reading where celsius < hot.celsius - 20` reads the last one that the closure took."
+events:
+@0s Alarm { }
+@1s Reading { celsius: 90 }
+@2s Reading { celsius: 100 }
+@3s Reading { celsius: 75 }
+@4s Reading { celsius: 99 }
+@5s Reset { }
+expect:
+Warm { readings: 2, last: 100 }
+
+statement: an until that reads the closure, before its first event
+program:
+pattern P = A as a -> all B as b until C where k == b.k -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "One that reads the closure is asked once it holds an event: what comes before the first B ends nothing then."
+events:
+@0s A { }
+@1s C { k: 1 }
+@2s B { k: 1 }
+@3s C { k: 2 }
+@4s B { k: 1 }
+@5s C { k: 1 }
+@6s B { k: 1 }
+@7s D { }
+expect:
+S { n: 2 }
+
+statement: the event of an until, written as the next step too
+program:
+pattern P = A as a -> all B as b until C -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), id: c.id)
+says: Until an event: "to use its fields, write it as the next step: `-> C as c`."
+events:
+@0s A { }
+@1s B { }
+@2s C { id: 7 }
+expect:
+S { n: 1, id: 7 }
+
+statement: until at the end, under .each()
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .emit(n: count(b))
+says: Until an event: "`A -> all B until C` gives a match at each B under `.each()`, the default."
+events:
+@0s A { }
+@1s B { }
+=> S { n: 1 }
+@2s B { }
+=> S { n: 2 }
+@3s C { }
+@4s B { }
+end
+
+statement: until at the end, under .longest(), at the C
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "Under `.longest()` and `.subsets()` it gives its match at the C"
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 2 }
+@4s B { }
+end
+
+statement: until at the end, under .subsets(), at the C
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .subsets()
+    .emit(n: count(b))
+says: Until an event: "Under `.longest()` and `.subsets()` it gives its match at the C"
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 1 }
+=> S { n: 1 }
+=> S { n: 2 }
+@4s B { }
+end
+
+statement: until at the end, the within passes
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "or when the `within` passes, whichever comes first." The pattern
+  reads A, B and C, so the deadline has passed once B and C have been read past it.
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@120s B { }
+@121s C { }
+=> S { n: 2 }
+end
+
+statement: until at the end, the Cs behind the Bs
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "The `within` has passed once the Bs and the Cs are both read past it: a C that lags behind the Bs still ends the closure."
+events:
+@0s A { }
+@1s B { }
+@20s B { }
+@120s B { }
+@10s C { }
+=> S { n: 1 }
+end
+
+statement: until at the end, no within
+program:
+pattern P = A as a -> all B as b until C
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "It needs no `within`."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+=> S { n: 2 }
+end
+
+statement: until before an absence that ends the pattern
+program:
+pattern P = A as a -> all B as b until C -> NOT D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "a run whose closure is over waits for the deadline. It has passed once the Bs, the Cs and the Ds are all read past it."
+events:
+@0s A { }
+@1s B { }
+@2s C { }
+@3s B { }
+@120s D { }
+@121s B { }
+@122s C { }
+=> S { n: 1 }
+end
+
+statement: two closures, each with its end
+program:
+pattern P = A as a -> all F as p until E -> all G as q until E
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(p: count(p), q: count(q))
+says: Until an event: "`A -> all P until S -> all Q until S` gives the Ps up to the first S and the Qs between it and the second."
+events:
+@0s A { }
+@1s F { }
+@2s F { }
+@3s E { }
+@4s F { }
+@5s G { }
+@6s G { }
+@7s E { }
+@8s G { }
+expect:
+S { p: 2, q: 2 }
+
+statement: two closures, the end of the second while the first lasts
+program:
+pattern P = A as a -> all F as p until E -> all G as q until T -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(p: count(p), q: count(q))
+says: Until an event: "a T says nothing while the first lasts, and neither does one stamped before the S that is read later."
+events:
+@0s A { }
+@1s F { }
+@2s T { }
+@3s F { }
+@5s E { }
+@4s T { }
+@6s G { }
+@7s G { }
+@8s T { }
+@9s G { }
+@10s D { }
+expect:
+S { p: 2, q: 2 }
+
+statement: two closures, a second end before the first Q
+program:
+pattern P = A as a -> all F as p until E -> all G as q until E
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(p: count(p), q: count(q))
+says: Until an event: "an S there ends the run."
+events:
+@0s A { }
+@1s F { }
+@2s F { }
+@3s E { }
+@4s E { }
+@5s G { }
+@6s G { }
+@7s E { }
+@8s G { }
+expect: nothing
+
+statement: until before an and
+program:
+pattern P = A as a -> all B as b until C -> (D as d and E where w == d.w as e)
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "the event ends the closure while an operand waits for its sibling too, and what waits goes on waiting."
+events:
+@0s A { }
+@1s B { }
+@2s E { w: 1 }
+@3s C { }
+@4s B { }
+@5s D { w: 1 }
+expect:
+S { n: 1 }
+
+statement: strict all with until, the B right after the A
+program:
+pattern P = A as a -> strict all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "`strict all B until C` asks that the first B come right after the A."
+events:
+@0s A { }
+@1s B { }
+@2s C { }
+@3s D { }
+expect:
+S { n: 1 }
+
+statement: strict all with until, an event before the first B
+program:
+pattern P = A as a -> strict all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "`strict all B until C` asks that the first B come right after the A."
+events:
+@0s A { }
+@1s C { }
+@2s B { }
+@3s D { }
+expect: nothing
+
+statement: all strict with until, a C between two Bs
+program:
+pattern P = A as a -> all strict B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "`all strict B until C` ends at a C too, one between two Bs included, which `all strict B` alone does not see when no step of the pattern reads the Cs."
+events:
+@0s A { }
+@1s B { }
+@2s C { }
+@3s B { }
+@4s D { }
+expect:
+S { n: 1 }
+
+statement: all strict alone, a C that no step reads
+program:
+pattern P = A as a -> all strict B as b -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "`all strict B until C` ends at a C too, one between two Bs included, which `all strict B` alone does not see when no step of the pattern reads the Cs."
+events:
+@0s A { }
+@1s B { }
+@2s C { }
+@3s B { }
+@4s D { }
+expect:
+S { n: 2 }
+
+statement: a C read late
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "An event read late ends the closure at its own time"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { }
+@6s D { }
+expect:
+S { n: 1 }
+
+statement: a C read late, what .each() gave stays
+program:
+pattern P = A as a -> all B as b until C
+    within 1m
+
+stream S = P
+    .emit(n: count(b))
+says: Until an event: "What `.each()` has given by then stays given."
+events:
+@0s A { }
+@1s B { }
+=> S { n: 1 }
+@3s B { }
+=> S { n: 2 }
+@4s B { }
+=> S { n: 3 }
+@2s C { }
+@6s B { }
+end
+
+statement: a B read after the C that is stamped after it
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "A B stamped before the C and read after it is not taken"
+events:
+@0s A { }
+@1s B { }
+@4s C { }
+@2s B { }
+@6s D { }
+expect:
+S { n: 1 }
+
+statement: a C stamped before the first B and read after it
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "a C stamped before the first B, or read once the closure is over, changes nothing."
+events:
+@0s A { }
+@3s B { }
+@4s B { }
+@2s C { }
+@6s D { }
+expect:
+S { n: 2 }
+
+statement: a C read once the closure is over
+program:
+pattern P = A as a -> all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "a C stamped before the first B, or read once the closure is over, changes nothing."
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s C { }
+@2s C { }
+@6s D { }
+expect:
+S { n: 2 }
+
+statement: the Bs that leave, under .stnm()
+program:
+pattern P = all B as b until C -> D as d
+    within 1m
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
+events:
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { }
+@6s D { }
+expect:
+S { n: 1 }
+losses: late_runs_cut 1
+
+statement: the Bs that leave, in a pattern of one closure
+program:
+pattern P = all B as b until C
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b))
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
+events:
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { }
+@9s C { }
+expect:
+S { n: 1 }
+losses: late_runs_cut 1
+
+statement: a C read late, past the twentieth B
+program:
+pattern P = A as a -> all B as b until C -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), unlisted: _kleene_truncated)
+says: Until an event: "Past its twentieth B a closure knows the last alone, and that one leaves."
+events:
+@0s A { }
+@1s B { } x20
+@2s B { }
+@3s B { }
+@5s B { }
+@4s C { }
+@6s D { }
+expect:
+S { n: 20, unlisted: 2 }
+losses: late_runs_cut 1
+
+statement: until a stream of two events
+program:
+stream End = merge(ScreenLocked, Logout)
+
+stream S = Login as l
+    -> all FileRead where user == l.user as read until End where user == l.user
+    -> Upload where user == l.user as up
+    .within(8h)
+    .longest()
+    .emit(files: count(read))
+says: Until an event: "name a stream of them, `stream End = merge(C, D)`, and write `until End`."
+events:
+@0s Login { user: "ana" }
+@60s FileRead { user: "ana" }
+@180s Logout { user: "ana" }
+@600s FileRead { user: "ana" }
+@660s Upload { user: "ana" }
+expect:
+S { files: 1 }
+
+statement: a type, a field and an alias called until
+program:
+pattern P = until as until -> all B where until > 0 as b until C where until > 5 -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), first: until.until)
+says: Until an event: "An event type, a field or an alias called `until` is still one."
+events:
+@0s until { until: 1 }
+@1s B { until: 2 }
+@2s C { until: 9 }
+@3s B { until: 3 }
+@4s D { }
+expect:
+S { n: 1, first: 1 }

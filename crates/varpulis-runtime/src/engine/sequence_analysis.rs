@@ -37,7 +37,7 @@ pub(super) fn read_whole(program: &Program) -> FxHashSet<&str> {
                 }
             }
             Stmt::PatternDecl { expr, .. } => {
-                for condition in expr.items().into_iter().filter_map(|i| i.filter.as_ref()) {
+                for condition in expr.items().into_iter().flat_map(|i| i.expressions()) {
                     walk(condition, &mut names);
                 }
             }

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-31
+## [0.13.0] - 2027-01-02
 
 Rules that read several logs hold when one of them comes late, and the command
 runs a program over a live log. For a set of Sigma rules, take this version with
@@ -24,6 +24,21 @@ steps without its snapshot: that version may refuse it.
   app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
   install. `--state <file>` keeps what is open from one run to the next
   ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md)).
+- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
+  have none of the fields a time is read from, and what time they took.
+- A Windows event that names no type is read by the name of its log too,
+  `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
+  outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
+  the browser build and `Program::read_json`. Where the program reads both, the
+  event takes its own, and `LossCounters::events_by_one_name` counts it
+  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md#json-lines)).
+- `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
+  the types the program reads had no event, and which types of their input it
+  does not read. `Program::event_types` in `varpulis-engine` gives the types a
+  program reads and does not make.
+- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
+  that names its own type, or takes the one the host gives, with the time it
+  came.
 - `.latest()` on a stream that finds a pattern: an event gives one match at most, the one
   that began last of those that it completes. Three logons on a host and a service
   installed there give one alert, with the last logon. In a sequence whose steps each
@@ -46,34 +61,35 @@ steps without its snapshot: that version may refuse it.
   match is over. The other steps take the next event that fits them. An event type called
   `strict` is still one.
   [The Very Next Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#the-very-next-event-strict).
+- `strict` on either side of a closure's `all`: in `A -> strict all B` the first
+  B comes right after the A, in `A -> all strict B` each next B comes right
+  after the one before it, and `strict all strict` says both. After `all
+  strict`, the first event that the closure does not take ends the closure, not
+  the match. [In a closure](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#in-a-closure).
+- `until` after a closure, `A -> all B until C -> D`: the closure takes no B once a C has come,
+  and the run goes on. It keeps out of a closure what comes after an event that closes it, as
+  in `all FileRead as read until ScreenLocked`.
+  [Until an Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#until-an-event-until).
+- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
+  a condition compares with it or looks for it (W064): a string has no escapes,
+  so it holds each backslash twice and no path does. The warning has the text to
+  write.
 - The engine as a Python package, in `crates/varpulis-python`: a program takes
   events as `dict`s or JSON and gives its results as `dict`s, on the time of
   the events or, with `live=True`, on the clock of the machine; its state goes
   out and back in as bytes. A time without a time zone is refused, and what a
   program logs goes to the `logging` logger `varpulis`. One package for each
   system serves every CPython from 3.10 on. It is built from the sources for now.
-- A Windows event that names no type is read by the name of its log too,
-  `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
-  outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
-  the browser build and `Program::read_json`. Where the program reads both, the
-  event takes its own, and `LossCounters::events_by_one_name` counts it
-  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md#json-lines)).
-- `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
-  the types the program reads had no event, and which types of their input it
-  does not read. `Program::event_types` in `varpulis-engine` gives the types a
-  program reads and does not make.
-- `varpulis simulate` says at its end, on stderr, how many events of JSON lines
-  have none of the fields a time is read from, and what time they took.
-- A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
-  a condition compares with it or looks for it (W064): a string has no escapes,
-  so it holds each backslash twice and no path does. The warning has the text to
-  write.
-- `Program::read_json_at` in `varpulis-engine`: an event read from a payload
-  that names its own type, or takes the one the host gives, with the time it
-  came.
 
 ### Changed
 
+- The step after a closure ends it at its own time. In `A -> all B -> C`, where the log of the
+  Cs is read behind that of the Bs, the Bs stamped after a C leave the match, as they do for an
+  `until`. The C stays hidden, and counts in `sequence_steps_out_of_order`, where the pattern makes
+  something of what was read meanwhile, as `all strict B` does, and an absence, a `strict` or another
+  step that takes Bs past the C. `late_runs_cut` counts a run that cannot tell which events leave,
+  past the twenty that a closure lists, and one where those that leave for an `until` are in no run.
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - A pattern with an `and` gives the matches of time order whichever of its sources is
   read behind the others, as a sequence of steps does: alone, after a step, before one,
   or before an absence at the end. In `A and B`, an event read late finds the first
@@ -90,7 +106,9 @@ steps without its snapshot: that version may refuse it.
 - `late_runs_cut` counts a run that gives its match before its time at the maximum of open
   runs: one that waits past its deadline for an absence, or in a closure that ends the
   pattern, because its events came behind others of their type. An event read later could
-  have forbidden that match.
+  have forbidden that match. It counts a run too whose closure, past the twenty events that
+  it lists, ends at an operand of the `and` after it that comes late, or at the event of its
+  `until`: of the others the closure knows the last alone.
   [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - At the maximum of open runs, an event that many open runs take into an alternative of
   an `or` is read in less time. The matches, their order and the counters are the same.
@@ -102,13 +120,47 @@ steps without its snapshot: that version may refuse it.
 
 ### Fixed
 
+- After a restore in a program whose condition on a closure has changed, a closure beside an
+  `and` goes on when every event that it held is set apart, and after a second restore no
+  event gives its match twice. A snapshot that holds such a run has one field more; what is
+  written of any other is the same.
+- After a restore in a program whose condition on a closure has changed, a run goes on with
+  the events that the new condition takes, in a pattern with `partition by` as in one without.
+  In one without, where the condition holds a field equal in them, as `where host == "web1"`
+  does, a run that began with an event that it would not take now takes no more: the next one
+  opens a run. What is asked of the last event of the closure, by the next event, an absence or
+  an `until`, is asked of the last that the new condition takes.
+- A closure before an `and`, `A -> all B -> (C as c and D where k == c.k)`, holds the events
+  that came before the first event that the `and` takes. A D that waits for its C ends
+  nothing: the closure goes on beside it. A trend and `all strict B` end at the first event
+  that waits, and so does a closure of which an operand, an absence before the `and` or a
+  `.not()` reads a field that can differ from one of its events to the next. An earlier
+  version refuses a snapshot taken once a closure has gone on so, and reads the others.
+  [Where a closure ends](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#kleene-plus-all).
+- An absence that reads each event of a closure forbids its event to those that it names
+  alone, in the alternatives of an `or` as elsewhere: in `A -> all B as b -> NOT X where
+  v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
+  the one that it names too, its match with that D. An alternative that is complete ends the
+  run before the `or`, and the others: an event that it had let go goes on in those that have
+  begun, until their `within` passes.
+  After a restart with a rule whose closure asks something more of its events, each of those
+  that it took before has at most one match through an `or`.
 - A trend whose starting step follows an absence, `A -> NOT X -> B -> all C.increasing(v)`,
-  keeps the base that it has once a forbidden event has come. A snapshot written by an
-  earlier version does not say whether one has come: its open runs go on as though none had.
+  keeps the base that it has once a forbidden event has come. A snapshot of an earlier
+  version does not hold that one has: its open runs go on as though none had.
 - A trend after two absences or more in a row, `B -> NOT Y -> NOT Z -> all C.increasing(v)`,
   starts from the last B before its first point, as it does after one.
-- A program put back from a snapshot gives the trends that the program that never stopped
-  gives, where an event of a trend had come too late for one of its open runs.
+- A program put back from a snapshot gives no match of a trend that the program that
+  never stopped does not give, where an event comes too late for the login, say, that
+  waits for it.
+- After a trend, an event that `each`, or an alternative of an `or`, takes beside it is for
+  the trend one that it does not take. In `A as a -> all B.increasing(x) where k == a.k ->
+  each A`, an A of another key opens the run of its own; in a pattern that starts with its
+  trend, it becomes the base of a trend that has no first point; and the A that completes
+  `((D -> A) or C)` begins the next trend of its key.
+  At the bound of open runs the copy takes the place of its run: an A that begins the next
+  trend then finds no room, and counts in `runs_dropped`.
+  [One run per trend](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#one-run-per-trend).
 
 ## [0.12.0] - 2026-12-27
 

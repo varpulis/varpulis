@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{beside, Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
+use super::open_closure::HadTaken;
 use super::predicate::{are_equal, note_without_value};
 use super::run_index::{compared_with, CapturedRef, Earlier};
 use super::types::{CompareOp, Predicate, SharedEvent};
@@ -389,6 +390,10 @@ pub struct WaitingEvent {
     pub options: Vec<(usize, usize)>,
     /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
     pub place: u64,
+    /// What the closure right before the `and` had taken when it was read, where that one goes
+    /// on while the `and` only holds events. The closure of a run from a snapshot that does not
+    /// say so had taken all that it has: the engine says it as the run resumes.
+    pub had_taken: Option<HadTaken>,
 }
 
 impl WaitingEvent {
@@ -429,6 +434,10 @@ pub struct AndState {
     /// opens a run of its own. `None` where it holds nothing, and where that
     /// time was not read.
     pub after: Option<DateTime<Utc>>,
+    /// The closure right before the `and`, which could go on beside it, does not: the run came
+    /// from past that closure, or an event has ended it there, or the run is one that a restore
+    /// has set apart.
+    pub closure_is_over: bool,
 }
 
 impl AndState {
@@ -441,6 +450,7 @@ impl AndState {
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 
@@ -463,6 +473,11 @@ impl AndState {
     pub(crate) fn matched(&self) -> u64 {
         let completed = self.completed.iter().enumerate();
         completed.fold(0, |all, (idx, &is)| all | u64::from(is) << idx)
+    }
+
+    /// How many branches have been completed.
+    pub(crate) fn how_many_matched(&self) -> usize {
+        self.completed.iter().filter(|is| **is).count()
     }
 
     /// Whether every sibling that `option` reads has matched.
@@ -523,11 +538,7 @@ impl AndState {
     pub fn from_completed(completed: Vec<bool>) -> Self {
         Self {
             completed,
-            taken: Vec::new(),
-            waiting: Vec::new(),
-            anchor: None,
-            before_forbidden: None,
-            after: None,
+            ..Self::new()
         }
     }
 
@@ -560,4 +571,8 @@ pub struct NegationInfo {
     /// ([`super::nfa::Nfa::let_each_wait`]): it ends the wait of those that it
     /// fits, and the run once none waits.
     pub(crate) asks_each: bool,
+    /// The step after it is a closure that such an event ends ([`super::nfa::Until`]): one that
+    /// it forbids is for no step. Where the step before is a closure with an end of its own, it
+    /// forbids nothing before that one is over ([`super::nfa::Nfa::closure_with_an_end`]).
+    pub(crate) ends_the_closure: bool,
 }

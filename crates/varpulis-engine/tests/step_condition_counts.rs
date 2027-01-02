@@ -1512,8 +1512,9 @@ fn a_part_whose_lambda_names_an_earlier_step_is_read_by_each_run() {
 }
 
 /// Programs of A, B and C in which the B is forbidden: by an absence in the
-/// middle of a pattern, by one at its end, and by a `.not()`, each where
-/// `<MAP> and id == a.id`.
+/// middle of a pattern, by one at its end, and by a `.not()`, or in which it
+/// ends a closure: one that waits for its first event, and one that has
+/// begun. Each where `<MAP> and id == a.id`.
 fn absences_and_not() -> Vec<(&'static str, String)> {
     let types = "event A:\n    id: int\n    limit: float\n\n\
                  event B:\n    id: int\n    price: float\n    k: int\n\n\
@@ -1537,6 +1538,20 @@ fn absences_and_not() -> Vec<(&'static str, String)> {
             "a .not()",
             format!(
                 "stream S = A as a\n    -> C as c\n    .not(B where {MAP} and id == a.id)\n    \
+                 .within(1m)\n    .emit(i: c.id)\n"
+            ),
+        ),
+        (
+            "the end of a closure that waits for its first event",
+            format!(
+                "stream S = A as a\n    -> all C as c until B where {MAP} and id == a.id\n    \
+                 .within(1m)\n    .emit(i: c.id)\n"
+            ),
+        ),
+        (
+            "the end of a closure that has begun",
+            format!(
+                "stream S = all A as a until B where {MAP} and id == a.id\n    -> C as c\n    \
                  .within(1m)\n    .emit(i: c.id)\n"
             ),
         ),
@@ -1581,7 +1596,7 @@ fn every_kind_of_step() -> Vec<(&'static str, String)> {
     absences_and_not().into_iter().chain(others).collect()
 }
 
-/// A step, a closure, an absence in the middle of a pattern and at its
+/// A step, a closure and what ends it, an absence in the middle of a pattern and at its
 /// end, a `.not()` and an operand of an `and` read the parts of their
 /// condition that read the event alone once per event, before any run:
 /// with three runs waiting, the map leaves `gone` out once for each B, of
@@ -1611,7 +1626,7 @@ fn every_kind_of_step_reads_the_parts_that_read_the_event_alone_once_per_event()
 
 /// Three runs, of ids 1, 2 and 2, then a B of `id` 2: the equality of two
 /// runs holds, and each of them reads what is left of the condition of an
-/// absence or a `.not()`. The map is read once per event, before the runs,
+/// absence, a `.not()` or the end of a closure. The map is read once per event, before the runs,
 /// and by none of them again.
 #[test]
 fn an_absence_and_a_not_read_the_part_once_when_a_run_reads_the_rest() {

@@ -8,14 +8,16 @@ pub const TYPES: &str = "event A:\n    x: int\n    k: str\n\nevent B:\n    x: in
                      event C:\n    x: int\n    k: str\n\nevent D:\n    x: int\n    k: str\n\n";
 
 /// The events that `text` names, a second apart from 1 s on, as the lines of an event file:
-/// `B2` is of type `B` and has 2 in `x`, and `B2v` has `v` in `k` (`u` where none is
-/// written).
+/// `B2` is of type `B` and has 2 in `x`, `B2v` has `v` in `k` (`u` where none is written),
+/// and `B2@4` is stamped 4 s, wherever it stands.
 pub fn lines(text: &str) -> String {
     let line = |(at, word): (usize, &str)| {
+        let own = (at + 1).to_string();
+        let (word, secs) = word.split_once('@').unwrap_or((word, &own));
         let digits = word[1..].trim_end_matches(|c: char| c.is_ascii_lowercase());
         let (ty, k) = (&word[..1], &word[1 + digits.len()..]);
         let k = if k.is_empty() { "u" } else { k };
-        format!("@{}s {ty} {{ x: {digits}, k: \"{k}\" }}\n", at + 1)
+        format!("@{secs}s {ty} {{ x: {digits}, k: \"{k}\" }}\n")
     };
     text.split_whitespace().enumerate().map(line).collect()
 }

@@ -3,8 +3,15 @@
 //! (`A -> strict B`), the step takes the event that comes right after the last one that the
 //! match took, among those that the pattern reads, or the match is over. Both go before a
 //! step that takes one event and follows another.
+//!
+//! `strict` goes with a closure too, on either side of its `all`: `A -> strict all B` says it
+//! of the first event that the closure takes, and `A -> all strict B` of each that it takes
+//! after that one. What follows another in the closure alone, the second can be said of the
+//! first step of a pattern.
 
-use super::session_reads::Compiled;
+use std::cell::LazyCell;
+
+use super::session_reads::{all_of, is_closure, is_step_closure, Closure, Compiled};
 use super::{Severity, Validator};
 use crate::ast::*;
 use crate::span::Span;
@@ -56,6 +63,20 @@ impl Word {
                  {meaning}"
             ),
         )
+    }
+
+    /// Before the `all` of a closure that is the first step of a pattern, or of a stream.
+    pub fn before_the_first_closure(self) -> Refusal {
+        let (why, hint) = self.before_the_first();
+        match self {
+            Self::Each => (why, hint),
+            Self::Strict => (
+                why,
+                "remove it, or write it after `all`: in `all strict B`, each B past the first \
+                 comes right after the one before it"
+                    .to_string(),
+            ),
+        }
     }
 
     /// Before a group of steps, `A -> each (B or C)`.
@@ -121,6 +142,95 @@ impl Word {
     }
 }
 
+/// A step, with the words before it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Worded<'a> {
+    /// The type of its event.
+    pub(super) name: &'a str,
+    /// Whether it is the absence of one, `NOT name`.
+    pub(super) absent: bool,
+    /// Whether it is a closure: `all name`, or a trend operator with `all` or without it.
+    pub(super) all: bool,
+    /// Whether it has a trend operator, `name.increasing(…)`.
+    monotonic: bool,
+    pub(super) each: bool,
+    strict: bool,
+    /// `strict` after `all`.
+    all_strict: bool,
+}
+
+impl<'a> From<&'a FollowedByClause> for Worded<'a> {
+    fn from(clause: &'a FollowedByClause) -> Self {
+        Self {
+            name: &clause.event_type,
+            absent: false,
+            all: is_step_closure(clause),
+            monotonic: clause.monotonic.is_some(),
+            each: clause.each,
+            strict: clause.strict,
+            all_strict: is_step_closure(clause) && clause.all_strict,
+        }
+    }
+}
+
+impl<'a> From<&'a SasePatternItem> for Worded<'a> {
+    fn from(item: &'a SasePatternItem) -> Self {
+        let absent = item.event_type.strip_prefix('!');
+        Self {
+            name: absent.unwrap_or(&item.event_type),
+            absent: absent.is_some(),
+            all: item.kleene.is_some(),
+            monotonic: item.monotonic.is_some(),
+            each: item.each,
+            strict: item.strict,
+            all_strict: item.kleene.is_some() && item.all_strict,
+        }
+    }
+}
+
+impl<'a> Worded<'a> {
+    /// The step that the source of a sequence written in a stream is, where it can have a
+    /// word: `all strict name`.
+    pub(super) const fn source(source: &'a StreamSource) -> Option<Self> {
+        match source {
+            StreamSource::AllWithAlias {
+                name, all_strict, ..
+            } => Some(Self {
+                name: name.as_str(),
+                absent: false,
+                all: true,
+                monotonic: false,
+                each: false,
+                strict: false,
+                all_strict: *all_strict,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether `word` stands before it, on either side of its `all`.
+    pub(super) const fn has(&self, word: Word) -> bool {
+        match word {
+            Word::Each => self.each,
+            Word::Strict => self.strict || self.all_strict,
+        }
+    }
+
+    /// `word` and the step, as its program writes them: `strict B`, `all strict B`. A trend
+    /// operator may have no `all`: it is said where `strict` comes after it.
+    fn written(&self, word: Word) -> String {
+        let step = if self.all && (self.all_strict || !self.monotonic) {
+            all_of(self.name, self.all_strict)
+        } else {
+            self.name.to_string()
+        };
+        match word {
+            Word::Strict if !self.strict => step,
+            word => format!("{} {step}", word.name()),
+        }
+    }
+}
+
 /// Where an item of a named pattern stands, for the word before it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -136,22 +246,27 @@ enum Place {
 
 /// E095 on each word of a named pattern that is before a step that it does not go with.
 pub(super) fn check_pattern(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
-    check_items(v, expr, span, Place::First);
+    let pattern = Compiled::Named { name: "", expr };
+    check_items(v, &pattern, expr, span, Place::First);
 }
 
-/// [`check_pattern`], of a part that stands at `place`.
-fn check_items(v: &mut Validator, expr: &SasePatternExpr, span: Span, place: Place) {
+/// [`check_pattern`], of a part of `pattern` that stands at `place`.
+fn check_items(
+    v: &mut Validator,
+    pattern: &Compiled<'_>,
+    expr: &SasePatternExpr,
+    span: Span,
+    place: Place,
+) {
     match expr {
         SasePatternExpr::Seq(items) => {
             for (i, item) in items.iter().enumerate() {
                 let place = if i == 0 { place } else { Place::After };
-                let absent = item.event_type.strip_prefix('!');
-                let name = absent.unwrap_or(&item.event_type);
-                let closure = item.kleene.is_some().then_some(item.monotonic.is_some());
-                let words = (item.each, item.strict);
-                let refused = refusals(name, words, |word| {
-                    let beside = beside(word, name, absent.is_some(), closure);
-                    beside.or_else(|| at_the_place(word, name, place))
+                let step = Worded::from(item);
+                let refused = refusals(step, |word| {
+                    let trend = is_closure(item).then(|| trend(pattern, Closure::from(item)));
+                    let beside = beside(word, step, trend.flatten());
+                    beside.or_else(|| at_the_place(word, step, place))
                 });
                 for (message, hint) in refused {
                     v.emit_with_hint(Severity::Error, span, NOT_THERE, message, hint);
@@ -160,7 +275,8 @@ fn check_items(v: &mut Validator, expr: &SasePatternExpr, span: Span, place: Pla
         }
         SasePatternExpr::FollowedBy(parts) => {
             for (i, part) in parts.iter().enumerate() {
-                check_items(v, part, span, if i == 0 { place } else { Place::After });
+                let place = if i == 0 { place } else { Place::After };
+                check_items(v, pattern, part, span, place);
             }
         }
         SasePatternExpr::Or(alternatives) => {
@@ -169,28 +285,25 @@ fn check_items(v: &mut Validator, expr: &SasePatternExpr, span: Span, place: Pla
                 other => other,
             };
             for alternative in alternatives {
-                check_items(v, alternative, span, place);
+                check_items(v, pattern, alternative, span, place);
             }
         }
         SasePatternExpr::And(operands) => {
             for operand in operands {
-                check_items(v, operand, span, Place::Operand);
+                check_items(v, pattern, operand, span, Place::Operand);
             }
         }
     }
 }
 
-/// What is refused of the words before a step of the type `name`, whose tree says whether it
-/// has `each` and `strict`: what `alone` says of each, or else that the two go together.
-fn refusals(
-    name: &str,
-    (each, strict): (bool, bool),
-    alone: impl Fn(Word) -> Option<Refusal>,
-) -> Vec<Refusal> {
-    let words = [(Word::Each, each), (Word::Strict, strict)];
-    let there = words.into_iter().filter(|(_, there)| *there);
-    let mut refused: Vec<Refusal> = there.filter_map(|(word, _)| alone(word)).collect();
-    if refused.is_empty() && each && strict {
+/// What is refused of the words before `step`: what `alone` says of each, or else that the two
+/// go together.
+fn refusals(step: Worded<'_>, alone: impl Fn(Word) -> Option<Refusal>) -> Vec<Refusal> {
+    let name = step.name;
+    let words = [Word::Each, Word::Strict].into_iter();
+    let there = words.filter(|word| step.has(*word));
+    let mut refused: Vec<Refusal> = there.filter_map(alone).collect();
+    if refused.is_empty() && step.each && step.strict {
         refused.push((
             format!("`each` and `strict` on `{name}`"),
             format!(
@@ -202,15 +315,19 @@ fn refusals(
     refused
 }
 
-/// What `word` says before a step of the type `name` that stands at `place`: why it is refused
-/// there, and what to write.
-fn at_the_place(word: Word, name: &str, place: Place) -> Option<Refusal> {
-    let says = word.name();
+/// What `word` says before `step`, which stands at `place`: why it is refused there, and what
+/// to write. After `all` it says nothing of what comes before the step.
+fn at_the_place(word: Word, step: Worded<'_>, place: Place) -> Option<Refusal> {
+    let (says, name, written) = (word.name(), step.name, step.written(word));
+    if word == Word::Strict && !step.strict {
+        return None;
+    }
     match place {
         Place::After => None,
+        Place::First if step.all => Some(word.before_the_first_closure()),
         Place::First => Some(word.before_the_first()),
         Place::Alternative => Some((
-            format!("`{says} {name}` starts an alternative of an `or`"),
+            format!("`{written}` starts an alternative of an `or`"),
             match word {
                 Word::Each => format!(
                     "an `or` is over once an event has taken one of its alternatives: remove \
@@ -225,7 +342,7 @@ fn at_the_place(word: Word, name: &str, place: Place) -> Option<Refusal> {
             },
         )),
         Place::Operand => Some((
-            format!("`{says} {name}` inside an `and`"),
+            format!("`{written}` inside an `and`"),
             format!(
                 "an `and` takes one event for each of its operands, in any order: remove `{says}`"
             ),
@@ -242,11 +359,31 @@ fn another(name: &str) -> &'static str {
     }
 }
 
-/// What `word` says beside another word on one step, that of the type `name`: why it is
-/// refused and what to write. `closure`: whether the step is one, and a trend.
-fn beside(word: Word, name: &str, absent: bool, closure: Option<bool>) -> Option<Refusal> {
-    let says = word.name();
-    if absent {
+/// Where a trend stands in its pattern.
+#[derive(Clone, Copy)]
+pub(super) enum Trend {
+    /// The pattern ends on it.
+    Last,
+    /// Something follows it.
+    Before,
+}
+
+/// Where `closure` stands in `pattern`, if it is a trend.
+pub(super) fn trend(pattern: &Compiled<'_>, closure: Closure<'_>) -> Option<Trend> {
+    pattern.is_trend(closure).then(|| {
+        if pattern.ends_on(closure) {
+            Trend::Last
+        } else {
+            Trend::Before
+        }
+    })
+}
+
+/// What `word` says beside another word on `step`: why it is refused and what to write.
+/// `trend`: where the step stands, if it is one.
+fn beside(word: Word, step: Worded<'_>, trend: Option<Trend>) -> Option<Refusal> {
+    let (says, name) = (word.name(), step.name);
+    if step.absent {
         return Some((
             word.on_an_absence(name),
             format!(
@@ -256,31 +393,27 @@ fn beside(word: Word, name: &str, absent: bool, closure: Option<bool>) -> Option
             ),
         ));
     }
-    let trend = closure?;
-    Some(if trend {
-        let why = match word {
-            Word::Each => "a trend holds its events in one match",
-            Word::Strict => {
-                "a trend ends at the first event of its group that does not continue it"
+    if let Some(trend) = trend {
+        let hint = match (word, trend) {
+            (Word::Each, _) => "a trend holds its events in one match: remove `each`",
+            (Word::Strict, Trend::Last) => {
+                "a trend ends at the first event of its group that does not continue it: remove \
+                 `strict`"
+            }
+            (Word::Strict, Trend::Before) => {
+                "a trend that does not end the pattern skips the events that do not continue it: \
+                 remove `strict`, or write `.strict()` for the whole sequence"
             }
         };
+        return Some((format!("`{says}` on a trend of `{name}`"), hint.to_string()));
+    }
+    (word == Word::Each && step.all).then(|| {
         (
-            format!("`{says}` on a trend of `{name}`"),
-            format!("{why}: remove `{says}`"),
-        )
-    } else {
-        (
-            format!("`{says}` and `all` on `{name}`"),
-            match word {
-                Word::Each => format!(
-                    "keep one: with `each {name}` the match goes on from each `{name}` by \
-                     itself, and `all {name}` is a closure, which holds those that it took"
-                ),
-                Word::Strict => format!(
-                    "keep one: `strict {name}` takes the one event that comes right after, and \
-                     `all {name}` is a closure, which takes those that follow"
-                ),
-            },
+            format!("`each` and `all` on `{name}`"),
+            format!(
+                "keep one: with `each {name}` the match goes on from each `{name}` by itself, \
+                 and `all {name}` is a closure, which holds those that it took"
+            ),
         )
     })
 }
@@ -296,19 +429,27 @@ pub(super) fn check_stream(
     span: Span,
 ) {
     let at = |i: usize| op_spans.get(i).copied().unwrap_or(span);
+    let declared = |name: &str| {
+        program.statements.iter().find_map(|s| match &s.node {
+            Stmt::PatternDecl { name: n, expr, .. } if n == name => Some(expr),
+            _ => None,
+        })
+    };
+    // Asked for where there is a word, or a mode that may leave one nothing to say.
+    let pattern = LazyCell::new(|| Compiled::of(source, ops, &declared));
     for (i, op) in ops.iter().enumerate() {
         let refused = match op {
             StreamOp::FollowedBy(clause) => {
-                let trend = clause.monotonic.is_some();
-                let closure = (clause.match_all || trend).then_some(trend);
-                let name = &clause.event_type;
-                refusals(name, (clause.each, clause.strict), |word| {
-                    beside(word, name, false, closure)
+                let step = Worded::from(clause);
+                refusals(step, |word| {
+                    let pattern = pattern.as_ref().filter(|_| is_step_closure(clause));
+                    let trend = pattern.and_then(|pattern| trend(pattern, Closure::from(clause)));
+                    beside(word, step, trend)
                 })
             }
             StreamOp::Not(clause) => {
                 let name = &clause.event_type;
-                refusals(name, (clause.each, clause.strict), |word| {
+                refusals(Worded::from(clause), |word| {
                     let says = word.name();
                     let hint = format!(
                         "a `.not()` cancels a match at the first event that it names: remove \
@@ -342,13 +483,7 @@ pub(super) fn check_stream(
     let Some((i, mode, words, says)) = mode else {
         return;
     };
-    let declared = |name: &str| {
-        program.statements.iter().find_map(|s| match &s.node {
-            Stmt::PatternDecl { name: n, expr, .. } if n == name => Some(expr),
-            _ => None,
-        })
-    };
-    let Some(pattern) = Compiled::of(source, ops, &declared) else {
+    let Some(pattern) = &*pattern else {
         return;
     };
     for &word in words {
@@ -359,7 +494,7 @@ pub(super) fn check_stream(
             Severity::Error,
             at(i),
             NOT_THERE,
-            format!("`{mode}` on a sequence with `{} {step}`", word.name()),
+            format!("`{mode}` on a sequence with `{}`", step.written(word)),
             format!("under `{mode}` {says}: remove one of the two"),
         );
     }

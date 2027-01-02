@@ -383,6 +383,14 @@ const OPERATORS: &[(&str, Refused)] = &[
         "A as a -> strict B where nosuch0() as b\n    .within(1m)",
         Each,
     ),
+    (
+        "A as a -> strict all strict B where nosuch0() as b\n    .within(1m)",
+        Each,
+    ),
+    (
+        "A as a -> all B where nosuch0() as b until C where nosuch1()\n    .within(1m)",
+        Each,
+    ),
     ("A as a -> B as b\n    .within(nosuch0())", ByItsOwn("E061")),
     (
         "A as a -> B as b\n    .not(C where nosuch0(a.x))\n    .within(1m)",
@@ -442,6 +450,10 @@ const SOURCES: &[(&str, Refused)] = &[
     ("A where nosuch0() as a", Each),
     ("A.from(In, topic: nosuch0())", ByItsOwn("E061")),
     ("all A as a -> B as b\n    .within(1m)", Nothing),
+    (
+        "all A as a until C where nosuch0() -> B as b\n    .within(1m)",
+        Each,
+    ),
     (
         "sequence(a: A where nosuch0(), b: B where a.x > nosuch1())",
         Each,
@@ -523,6 +535,14 @@ const STATEMENTS: &[(&str, Refused)] = &[
     ),
     (
         "pattern P = A as a -> strict B where nosuch0() as b within 1m",
+        Each,
+    ),
+    (
+        "pattern P = A as a -> strict all strict B where nosuch0() as b within 1m",
+        Each,
+    ),
+    (
+        "pattern P = all A where nosuch0() as a until C where nosuch1() within 1m",
         Each,
     ),
     (

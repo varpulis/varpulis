@@ -96,6 +96,8 @@ pub(crate) struct SiteMap {
     /// (`NegationInfo::continue_state`, `NegationConstraint::next_state`):
     /// the site of the negated step's condition.
     absence: Vec<Option<usize>>,
+    /// By closure: the site of the condition of the event that ends it.
+    until: Vec<Option<usize>>,
     /// By AND state, branch and option: the site of the option's `where`.
     options: Vec<Vec<Vec<Option<usize>>>>,
     /// By AND state, branch and option: the conditions of the option's `where`
@@ -161,6 +163,7 @@ impl EventParts {
             step: vec![None; states],
             of_a_start: vec![None; states],
             absence: vec![None; states],
+            until: vec![None; states],
             options: vec![Vec::new(); states],
             conditions: vec![Vec::new(); states],
             equal: vec![EqualFields::default(); states],
@@ -200,6 +203,12 @@ impl EventParts {
                         *slot = site;
                     }
                 }
+            }
+            if let Some(until) = &state.until {
+                parts.until[id] = until.predicate.as_ref().and_then(|predicate| {
+                    let read_for = Some(Some(&*until.event_type));
+                    parts.site(predicate, &before[id], evaluator, read_for, true)
+                });
             }
             if let Some(config) = &state.and_config {
                 let names = operand_names(&before[id], config);
@@ -251,7 +260,8 @@ impl EventParts {
             })
             .collect();
         parts.waits = parts.every_type > 0 || parts.types.iter().any(|&(_, count)| count > 0);
-        parts.sited = parts.step.iter().chain(&parts.absence).any(Option::is_some)
+        let mut of_a_state = parts.step.iter().chain(&parts.absence).chain(&parts.until);
+        parts.sited = of_a_state.any(Option::is_some)
             || parts
                 .options
                 .iter()
@@ -425,6 +435,7 @@ impl EventParts {
             waited: can_wait,
             step,
             absence,
+            until,
             options,
             ..
         } = &**of;
@@ -438,6 +449,7 @@ impl EventParts {
                 .copied()
                 .flatten(),
             Waiting::Absence(next) => absence.get(next).copied().flatten(),
+            Waiting::Until(closure) => until.get(closure).copied().flatten(),
         };
         let found = Cell::new(0);
         let mut mark = |site: usize| {
@@ -763,6 +775,24 @@ impl EventParts {
             return Some(whole);
         }
         let site = self.absence.get(next).copied().flatten();
+        self.reading(site, whole, event, evaluator, checked)
+    }
+
+    /// [`EventParts::reading`] of the condition of the event that ends the closure at
+    /// `state`, `whole`.
+    #[inline]
+    pub(crate) fn until<'a>(
+        &'a self,
+        state: usize,
+        whole: Option<&'a Predicate>,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+        checked: bool,
+    ) -> Reading<'a> {
+        if !self.sited {
+            return Some(whole);
+        }
+        let site = self.until.get(state).copied().flatten();
         self.reading(site, whole, event, evaluator, checked)
     }
 

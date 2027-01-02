@@ -99,7 +99,9 @@ stream_decl = {
     &kw_stream ~ "stream" ~ identifier ~ type_annotation? ~ "=" ~ stream_expr
 }
 
-stream_expr = { stream_source ~ stream_op* }
+// `until_clause` ends a closure, `all_source`. It is read after any source, to be refused after
+// the others.
+stream_expr = { stream_source ~ until_clause* ~ stream_op* }
 
 // Order matters in PEG - put identifier last as fallback
 stream_source = {
@@ -129,6 +131,7 @@ full_join_source = { "full_join" ~ "(" ~ join_clause_list ~ ")" }
 sequence_source = { "sequence" ~ "(" ~ sequence_decl ~ ")" }
 timer_source = { "timer" ~ "(" ~ timer_args ~ ")" }
 timer_args = { expr ~ ("," ~ named_arg)? }
+// `strict` stands there, which says how the events of the closure follow one another.
 all_source = { &kw_all ~ "all" ~ step_word* ~ identifier ~ (&kw_as ~ "as" ~ identifier)? }
 // Read to be refused: the first event of a stream follows none.
 word_source = { step_word+ ~ (all_source | filtered_source | aliased_source | identifier) }
@@ -149,7 +152,7 @@ join_clause = {
 
 sequence_decl = { sequence_step ~ ("," ~ sequence_step)* }
 sequence_step = { 
-    identifier ~ ":" ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ within_suffix?
+    identifier ~ ":" ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ sase_until_clause* ~ within_suffix?
 }
 within_suffix = { "." ~ "within" ~ "(" ~ expr ~ ")" }
 
@@ -193,21 +196,33 @@ latest_op = { "latest" ~ "(" ~ ")" }
 
 // followed_by: use filter_expr for filter (stops before stream ops), 'as identifier' handled at end
 match_all_keyword = { &kw_all ~ "all" }
-followed_by_op = { "->" ~ step_word* ~ match_all_keyword? ~ step_word* ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
+followed_by_op = { "->" ~ step_word* ~ match_all_keyword? ~ step_word* ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? ~ until_clause* }
+
+// After a closure, the event that ends it: `all B as b until C where ...`. The checker says
+// after what it can stand, so it is read after any step. Written more than once after one, or
+// with an alias, it is read to be refused: its event is not in the match.
+//
+// A type, an alias or a field may be called `until`. It is the word after a whole step, where
+// a type comes next.
+until_clause = { until_keyword ~ identifier ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
+until_keyword = { &kw_until ~ "until" ~ !after_a_step ~ &identifier }
 
 // The words before a step. `each`: every event that the step takes continues the match,
 // where a step takes the first alone. `strict`: the step takes the event right after the
-// last one of the match, or the match is over. The checker says where a word can stand, so
-// they are read beside `all`, `NOT` and one another too. Written more than once before a
-// step, one is read to be refused.
+// last one of the match, or the match is over. Of a closure, `strict` before `all` says it
+// of the first event, and after `all` of each past that one. The checker says where a word
+// can stand, so they are read beside `all`, `NOT` and one another too. Written more than
+// once before a step, on one side of its `all`, one is read to be refused.
 //
 // An event type may have such a name. It is the type where what comes next is what can
-// follow one: its condition, its alias, the end of the pattern, another statement.
+// follow one: its condition, its alias, the event that ends it, the end of the pattern,
+// another statement.
 step_word = _{ each_keyword | strict_keyword }
 each_keyword = { &kw_each ~ "each" ~ !after_a_step ~ &identifier }
 strict_keyword = { &kw_strict ~ "strict" ~ !after_a_step ~ &identifier }
 after_a_step = _{
     kw_where | kw_as | kw_and | kw_or | kw_within | (kw_partition ~ kw_by) | statement_head
+    | kw_until ~ !after_a_step ~ identifier
 }
 // The start of a statement, as far as it takes to tell it from a type and what
 // follows this one: `event as e` is a type and its alias.
@@ -328,7 +343,7 @@ on_error_op = { "on_error" ~ "(" ~ expr ~ ")" }
 collect_op = { "collect" ~ "(" ~ ")" }
 on_op = { "on" ~ "(" ~ expr ~ ")" }
 within_op = { "within" ~ "(" ~ expr ~ ")" }
-not_op = { "not" ~ "(" ~ step_word* ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ ")" }
+not_op = { "not" ~ "(" ~ step_word* ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ sase_until_clause* ~ ")" }
 fork_op = { "fork" ~ "(" ~ fork_path_list ~ ")" }
 any_op = { "any" ~ "(" ~ integer? ~ ")" }
 all_op = { "all" ~ "(" ~ ")" }
@@ -423,13 +438,13 @@ pattern_partition_clause = { &kw_partition ~ "partition" ~ &kw_by ~ "by" ~ ident
 pattern_arrow_expr = { pattern_or_group ~ ("->" ~ pattern_or_group)* }
 pattern_or_group = { pattern_and_group ~ (pattern_or_keyword ~ pattern_and_group)* }
 pattern_and_group = { pattern_atom ~ (pattern_and_keyword ~ pattern_atom)* }
-pattern_atom = { "(" ~ pattern_arrow_expr ~ ")" | pattern_arrow_item }
+pattern_atom = { "(" ~ pattern_arrow_expr ~ ")" ~ sase_until_clause* | pattern_arrow_item }
 pattern_and_keyword = @{ "and" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_or_keyword = @{ "or" ~ !(ASCII_ALPHANUMERIC | "_") }
 pattern_arrow_item = {
     step_word* ~ match_all_keyword? ~ step_word* ~
     sase_not_keyword? ~ step_word* ~ identifier ~
-    monotonic_op? ~ sase_where_clause? ~ sase_alias_clause?
+    monotonic_op? ~ sase_where_clause? ~ sase_alias_clause? ~ sase_until_clause*
 }
 
 // Monotonic operators: .increasing(field) / .decreasing(field)
@@ -439,6 +454,8 @@ monotonic_fn = { (&kw_increasing ~ "increasing") | (&kw_decreasing ~ "decreasing
 
 sase_where_clause = { &kw_where ~ "where" ~ expr }
 sase_alias_clause = { &kw_as ~ "as" ~ identifier }
+// `until_clause`, in a named pattern.
+sase_until_clause = { until_keyword ~ identifier ~ sase_where_clause? ~ sase_alias_clause? }
 
 // ============================================================================
 // Event Declaration
@@ -786,6 +803,7 @@ kw_then = @{ "then" ~ !IDENT_CHAR }
 kw_timestamp = @{ "timestamp" ~ !IDENT_CHAR }
 kw_true = @{ "true" ~ !IDENT_CHAR }
 kw_type = @{ "type" ~ !IDENT_CHAR }
+kw_until = @{ "until" ~ !IDENT_CHAR }
 kw_var = @{ "var" ~ !IDENT_CHAR }
 kw_websocket = @{ "websocket" ~ !IDENT_CHAR }
 kw_where = @{ "where" ~ !IDENT_CHAR }

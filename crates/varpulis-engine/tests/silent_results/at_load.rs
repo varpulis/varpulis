@@ -1763,14 +1763,14 @@ fn a_forecast_is_refused_at_its_line_whatever_its_arguments() {
     }
 }
 
-/// `.latest()` is refused where no event completes the matches, where it would keep a
+/// `.latest()` is refused where time can complete the matches, where it would keep a
 /// closure's last event alone, and beside a condition on the match (E094).
 #[test]
 fn latest_is_refused_where_it_keeps_nothing_of_use() {
     let by_time = |ends: &str| {
         format!(
-            "error[E094] `.latest()` keeps one match for each event that completes some, and no \
-             event completes those of a pattern that ends with `{ends}`: time does"
+            "error[E094] `.latest()` keeps one match for each event that completes some, and time \
+             can complete those of a pattern that ends with `{ends}`, each at its own deadline"
         )
     };
     let starts = "error[E094] `.latest()` on a pattern that starts with `all A` would keep the \
@@ -1789,10 +1789,19 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
                 .to_string(),
             by_time("all B"),
         ),
+        // An event ends these too.
         (
             "stream S = A as a\n    -> all B where x > b.x as b\n    .within(5s)\n    .latest()"
                 .to_string(),
             by_time("all B"),
+        ),
+        (
+            named("A as a -> all B as b") + "\n    .longest()\n    .strict()",
+            by_time("all B"),
+        ),
+        (
+            named("A as a -> all strict B as b") + "\n    .longest()",
+            by_time("all strict B"),
         ),
         (
             "stream S = all A as a\n    -> B as b\n    .within(5s)\n    .latest()".to_string(),
@@ -1891,6 +1900,8 @@ fn latest_is_refused_where_it_keeps_nothing_of_use() {
          .latest()"
             .to_string(),
         named("all A where x <= a.x as a -> B as b") + "\n    .stnm()",
+        named("A as a -> all strict B as b"),
+        named("A as a -> all strict C as c -> B as b") + "\n    .longest()",
     ] {
         let vpl = format!("{stream}\n    .emit(x: a.x)\n");
         Program::check(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));

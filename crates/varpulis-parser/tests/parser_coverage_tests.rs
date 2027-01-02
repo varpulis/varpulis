@@ -567,7 +567,7 @@ fn test_all_source_with_alias() {
     let stmt = parse_first_stmt("stream S = all SensorReading as sr");
     match stmt {
         Stmt::StreamDecl { source, .. } => match source {
-            StreamSource::AllWithAlias { name, alias } => {
+            StreamSource::AllWithAlias { name, alias, .. } => {
                 assert_eq!(name, "SensorReading");
                 assert_eq!(alias, Some("sr".to_string()));
             }
@@ -582,7 +582,7 @@ fn test_all_source_without_alias() {
     let stmt = parse_first_stmt("stream S = all SensorReading");
     match stmt {
         Stmt::StreamDecl { source, .. } => match source {
-            StreamSource::AllWithAlias { name, alias } => {
+            StreamSource::AllWithAlias { name, alias, .. } => {
                 assert_eq!(name, "SensorReading");
                 assert!(alias.is_none());
             }

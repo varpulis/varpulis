@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
-use varpulis_core::ast::{Expr, StreamOp, StreamSource};
+use varpulis_core::ast::{Expr, StreamOp, StreamSource, UntilClause};
 use varpulis_core::validate::filters::Filters;
 use varpulis_core::validate::match_conditions::{and, settle, Bodies, Settled};
 
@@ -41,6 +41,14 @@ const MAX_COUNT_WINDOW_EVENTS: u64 = 10_000_000;
 /// long: `as i64` turned one past 292 years into a negative span.
 fn span(ns: u64) -> Duration {
     varpulis_core::time_range::delta(std::time::Duration::from_nanos(ns))
+}
+
+/// The type of the events of a step, `name`, then that of the event that ends its closure.
+fn with_its_end<'a>(
+    name: &'a String,
+    until: Option<&'a UntilClause>,
+) -> impl Iterator<Item = &'a String> {
+    std::iter::once(name).chain(until.map(|end| &end.event_type))
 }
 
 /// An argument `at_load::resolve` leaves as a literal that is not one: a
@@ -1224,6 +1232,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 if let Some(idx) = type_indices_map.get(name) {
                     type_indices_map.insert(alias.clone(), *idx);
@@ -1319,6 +1328,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 alias_to_event_type.insert(alias.clone(), name.clone());
             }
@@ -1425,20 +1435,24 @@ impl Engine {
             StreamSource::Ident(name)
             | StreamSource::IdentWithAlias { name, .. }
             | StreamSource::IdentWithFilterAndAlias { name, .. }
-            | StreamSource::AllWithAlias { name, .. }
                 if sequence =>
             {
                 vec![name.clone()]
+            }
+            StreamSource::AllWithAlias { name, until, .. } if sequence => {
+                with_its_end(name, until.as_deref()).cloned().collect()
             }
             _ => match named {
                 Some(pattern) => compiler::extract_event_types_from_pattern_expr(&pattern.expr),
                 None => return Box::default(),
             },
         };
-        names.extend(ops.iter().filter_map(|op| match op {
-            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(clause.event_type.clone()),
-            _ => None,
-        }));
+        for op in ops {
+            if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+                let read = with_its_end(&clause.event_type, clause.until.as_deref());
+                names.extend(read.cloned());
+            }
+        }
         let mut ways: Vec<Way> = Vec::new();
         for name in &names {
             let way = Way {

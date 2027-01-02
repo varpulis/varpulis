@@ -69,6 +69,11 @@ impl PatternBuilder {
         SasePattern::Strict(Box::new(inner))
     }
 
+    /// A closure, and the event that ends it ([`SasePattern::Until`])
+    pub fn until(closure: SasePattern, end: SasePattern) -> SasePattern {
+        SasePattern::Until(Box::new(closure), Box::new(end))
+    }
+
     /// Kleene plus (one or more)
     pub fn one_or_more(inner: SasePattern) -> SasePattern {
         SasePattern::KleenePlus(Box::new(inner))

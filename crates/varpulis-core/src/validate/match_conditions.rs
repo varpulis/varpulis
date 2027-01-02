@@ -32,7 +32,7 @@ use super::shapes::OF_A_MATCH;
 use super::{Severity, Validator};
 use crate::ast::{
     Arg, BinOp, EmissionMode, Expr, MonotonicOp, Program, SasePatternExpr, SelectionMode, Stmt,
-    StreamOp, StreamSource, UnaryOp,
+    StreamOp, StreamSource, UnaryOp, UntilClause,
 };
 use crate::constant::names;
 use crate::event::every_event_has;
@@ -132,8 +132,11 @@ struct Step<'p> {
     beside: Beside,
     /// Whether its event may come after the one that starts the run.
     waited_for: bool,
-    /// Whether `strict` stands before it.
+    /// Whether each event that it takes comes right after the one before it: `strict`
+    /// stands before it, and after the `all` of a closure too.
     strict: bool,
+    /// The event that ends it, `until C` after a closure.
+    until: Option<&'p UntilClause>,
 }
 
 impl<'s> From<&'s Step<'_>> for Written<'s> {
@@ -143,7 +146,8 @@ impl<'s> From<&'s Step<'_>> for Written<'s> {
             alias: step.alias,
             closure: step.takes.is_a_closure(),
             negated: step.takes == Takes::Nothing,
-            // Of a `.not()` alone, which is no step here.
+            // No step here is the end of a closure, nor a `.not()`.
+            until: false,
             ends_run: false,
             beside: &step.beside,
         }
@@ -362,7 +366,8 @@ impl<'p> Pattern<'p> {
                         rank: steps.len(),
                         beside: Rc::from([]),
                         waited_for: true,
-                        strict: clause.strict,
+                        strict: clause.strict && (closure.is_none() || clause.all_strict),
+                        until: clause.until.as_deref(),
                     });
                 }
             }
@@ -370,7 +375,7 @@ impl<'p> Pattern<'p> {
                 named = Some(*expr);
                 key = key.or(declared(name)?.1);
                 of_a_pattern(expr, &compiled, None, false, &mut steps);
-                for (step, beside) in steps.iter_mut().zip(beside_each(expr)) {
+                for (step, beside) in steps.iter_mut().zip(beside_each(expr, |_| 1)) {
                     step.beside = beside;
                 }
             }
@@ -652,7 +657,7 @@ impl<'p> Pattern<'p> {
             _ => !closure,
         };
         // Under `.strict()`, and at a step after `strict`, a run takes the next
-        // event or ends, but where a closure takes what the step refuses.
+        // event or ends, but where a closure before takes what the step refuses.
         let mut before = self.steps[..at].iter();
         let strict = step.strict || self.selection == Some(SelectionMode::Strict);
         let passes_over = !strict || before.any(|step| step.takes.is_a_closure());
@@ -1221,6 +1226,7 @@ struct Loss {
 
 /// Adds the steps that the source of a sequence written in a stream makes.
 fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
+    let mut ends_at = None;
     let (event_type, filter, alias, takes) = match source {
         StreamSource::Sequence(decl) => {
             steps.extend(decl.steps.iter().enumerate().map(|(at, step)| Step {
@@ -1233,6 +1239,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
                 beside: Rc::from([]),
                 waited_for: at > 0,
                 strict: false,
+                until: None,
             }));
             return;
         }
@@ -1245,7 +1252,10 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
             filter,
             alias,
         } => (name.as_str(), Some(filter), alias.as_ref(), Takes::One),
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias {
+            name, alias, until, ..
+        } => {
+            ends_at = until.as_deref();
             (name.as_str(), None, alias.as_ref(), Takes::Several)
         }
         // It starts no sequence.
@@ -1261,6 +1271,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
         beside: Rc::from([]),
         waited_for: false,
         strict: false,
+        until: ends_at,
     });
 }
 
@@ -1291,7 +1302,8 @@ fn of_a_pattern<'p>(
                     rank: group.map_or(steps.len(), |(_, rank)| rank),
                     beside: Rc::from([]),
                     waited_for: after || at > 0,
-                    strict: item.strict,
+                    strict: item.strict && (closure.is_none() || item.all_strict),
+                    until: item.until.as_deref(),
                 });
             }
             return;
@@ -1342,11 +1354,12 @@ fn check_latest(
     }
 }
 
-/// E056: under `.subsets()`, a step, an absence or a `.not()` of `pattern` that reads
-/// the event of a closure before it. A match has any of the closure's events, and one
-/// answer would have to do for all the matches: it does where the field that is read has
-/// one value in all of them ([`Pattern::tied`]). Where it holds one time and is read as each
-/// event wrote it, W039: the answer is that of the last event.
+/// E056: under `.subsets()`, a step, an absence, the `until` of a closure or a `.not()` of
+/// `pattern` that reads the event of a closure before it. A match has any of the closure's
+/// events, and one answer would have to do for all the matches: it does where the field that is
+/// read has one value in all of them ([`Pattern::tied`]). Where it holds one time and is read as
+/// each event wrote it, W039: the answer is that of the last event. An `until` can read the last
+/// event of its own closure: where that one ends is one for them all.
 fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], span: Span) {
     if pattern.mode != EmissionMode::Subsets {
         return;
@@ -1357,6 +1370,14 @@ fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], spa
         let what = if absent { "NOT " } else { "" };
         (at, format!("`{what}{}`", step.event_type), step.filter)
     });
+    let ends = steps.iter().enumerate().filter_map(|(at, step)| {
+        let end = step.until?;
+        Some((
+            at,
+            format!("`until {}`", end.event_type),
+            end.filter.as_ref(),
+        ))
+    });
     let clauses = ops.iter().filter_map(|op| match op {
         StreamOp::Not(clause) => Some((
             steps.len(),
@@ -1365,7 +1386,7 @@ fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], spa
         )),
         _ => None,
     });
-    for (at, what, condition) in later.chain(clauses) {
+    for (at, what, condition) in later.chain(ends).chain(clauses) {
         let Some(condition) = condition else { continue };
         // An alias is that of the last step that takes it.
         let mut named = HashSet::new();

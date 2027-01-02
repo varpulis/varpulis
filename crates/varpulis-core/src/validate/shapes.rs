@@ -29,6 +29,7 @@ use super::kinds::{self, Kinds};
 use super::{join, names, Validator};
 use crate::ast::{
     Expr, JoinClause, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
+    UntilClause,
 };
 use crate::beside::Time;
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
@@ -486,8 +487,11 @@ pub(super) struct Taken<'p> {
     pub(super) alias: Option<&'p str>,
     /// `all B as b`: it takes several events, and `b.x` is the last one's.
     pub(super) closure: bool,
-    /// A `.not()` clause or a negated item: it takes no event.
+    /// A `.not()` clause or a negated item: it takes no event. So does the event that ends a
+    /// closure.
     pub(super) negated: bool,
+    /// The event that ends the closure before it, `until C`.
+    pub(super) until: bool,
     /// The step whose event ends the match.
     pub(super) ends_run: bool,
     beside: names::Beside,
@@ -512,6 +516,7 @@ impl<'s> From<&'s Taken<'_>> for names::Written<'s> {
             alias: step.alias,
             closure: step.closure,
             negated: step.negated,
+            until: step.until,
             ends_run: step.ends_run,
             beside: &step.beside,
         }
@@ -1696,7 +1701,9 @@ impl<'p> StepReads<'p> {
     /// The condition, for a message.
     pub(super) fn place(&self) -> String {
         let judged = &self.steps[self.at];
-        if judged.negated {
+        if judged.until {
+            format!("the `where` of `until {}`", judged.event_type)
+        } else if judged.negated {
             format!("the `where` of `.not({})`", judged.event_type)
         } else if self.moved {
             format!("the `.where()` after step '{}'", judged.event_type)
@@ -1811,14 +1818,29 @@ impl Reads<'_> {
 pub(super) struct StreamReads<'p> {
     /// Each expression of the source.
     pub(super) source: Vec<(&'p Expr, Reads<'p>)>,
-    /// The expressions of each operator.
-    pub(super) ops: Vec<Reads<'p>>,
+    /// The expressions of each operator, but for those of `ends`.
+    ops: Vec<Reads<'p>>,
+    /// The condition of each event that ends the closure of a `->`.
+    ends: Vec<(&'p Expr, Reads<'p>)>,
     /// The event that each operator gets: the match, for those of a sequence.
     pub(super) gets: Vec<Rc<Shape<'p>>>,
     /// The keys its events are found by.
     pub(super) keys: Vec<Key<'p>>,
     /// What the stream's results hold.
     result: Rc<Shape<'p>>,
+}
+
+impl<'p> StreamReads<'p> {
+    /// How the expressions of the operator at `at` are read.
+    pub(super) fn of(&self, at: usize) -> &Reads<'p> {
+        &self.ops[at]
+    }
+
+    /// How `e` is read, an expression of the operator at `at`.
+    pub(super) fn of_the(&self, e: &Expr, at: usize) -> &Reads<'p> {
+        let of_an_end = self.ends.iter().find(|(of, _)| std::ptr::eq(*of, e));
+        of_an_end.map_or(&self.ops[at], |(_, reads)| reads)
+    }
 }
 
 /// What the events of a program hold.
@@ -2099,12 +2121,23 @@ impl<'p> Shapes<'p> {
             alias,
             closure: false,
             negated: false,
+            until: false,
             ends_run: false,
             beside: Rc::from([]),
             again: false,
             answers: true,
             of: None,
             event: self.event(event_type),
+        }
+    }
+
+    /// The event that ends the closure of a step, right after it.
+    fn end(&self, end: &'p UntilClause, beside: names::Beside) -> Taken<'p> {
+        Taken {
+            negated: true,
+            until: true,
+            beside,
+            ..self.step(&end.event_type, None)
         }
     }
 
@@ -2145,17 +2178,22 @@ impl<'p> Shapes<'p> {
         taken_again(pattern, &mut Vec::new(), &mut again);
         let items = pattern.items().into_iter().zip(again);
         items
-            .zip(names::beside_each(pattern))
-            .map(|((item, again), beside)| Taken {
-                closure: matches!(item.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
-                negated: item.event_type.starts_with('!'),
-                ends_run: ending.iter().any(|e| std::ptr::eq(*e, item)),
-                beside,
-                again,
-                ..self.step(
-                    item.event_type.trim_start_matches('!'),
-                    item.alias.as_deref(),
-                )
+            .zip(names::beside_each(pattern, names::steps_of))
+            .flat_map(|((item, again), beside)| {
+                let end = item.until.as_deref();
+                let end = end.map(|end| self.end(end, Rc::clone(&beside)));
+                let step = Taken {
+                    closure: matches!(item.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
+                    negated: item.event_type.starts_with('!'),
+                    ends_run: ending.iter().any(|e| std::ptr::eq(*e, item)),
+                    beside,
+                    again,
+                    ..self.step(
+                        item.event_type.trim_start_matches('!'),
+                        item.alias.as_deref(),
+                    )
+                };
+                std::iter::once(step).chain(end)
             })
             .collect()
     }
@@ -2173,11 +2211,14 @@ impl<'p> Shapes<'p> {
             pattern,
             SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_)
         );
-        pattern
-            .items()
-            .into_iter()
+        // The condition of each step, `None` for one without.
+        let conditions = pattern.items().into_iter().flat_map(|item| {
+            let end = item.until.as_deref().map(|end| end.filter.as_ref());
+            std::iter::once(item.filter.as_ref()).chain(end)
+        });
+        conditions
             .enumerate()
-            .filter_map(|(at, item)| {
+            .filter_map(|(at, condition)| {
                 let reads = Reads::Step(StepReads {
                     event: self.event(steps[at].source),
                     steps: Rc::clone(&steps),
@@ -2186,7 +2227,7 @@ impl<'p> Shapes<'p> {
                     in_order,
                     key: key.and_then(key_field),
                 });
-                Some((item.filter.as_ref()?, reads))
+                Some((condition?, reads))
             })
             .collect()
     }
@@ -2319,21 +2360,27 @@ impl<'p> Shapes<'p> {
                 .into_iter()
                 .map(|e| (e, Reads::AtLoad))
                 .collect(),
+            // The condition of the event that ends it, the second step.
+            StreamSource::AllWithAlias { until, .. } => {
+                let condition = until.as_ref().and_then(|end| end.filter.as_ref());
+                Vec::from_iter(condition.map(|e| (e, judged(1, false))))
+            }
             StreamSource::Ident(_)
             | StreamSource::IdentWithAlias { .. }
-            | StreamSource::AllWithAlias { .. }
             | StreamSource::FromConnector { .. } => Vec::new(),
         };
         // The number of steps and `.not()` clauses written so far, those of
         // the source or of the named pattern first, and the step a
         // `.where()` before the last `->` belongs to.
-        let in_ops = ops
-            .iter()
-            .filter(|op| matches!(op, StreamOp::FollowedBy(_) | StreamOp::Not(_)))
-            .count();
-        let mut written = steps.len().saturating_sub(in_ops);
-        let mut step = written.checked_sub(1);
+        let in_ops = ops.iter().map(|op| match op {
+            StreamOp::FollowedBy(clause) => 1 + usize::from(clause.until.is_some()),
+            StreamOp::Not(_) => 1,
+            _ => 0,
+        });
+        let mut written = steps.len().saturating_sub(in_ops.sum());
+        let mut step = steps[..written].iter().rposition(|step| !step.until);
         let mut reads = Vec::with_capacity(ops.len());
+        let mut ends = Vec::new();
         let mut gets = Vec::with_capacity(ops.len());
         // The operator to point at for the key: its `.partition_by()`, or a
         // `.select()` after it.
@@ -2345,10 +2392,16 @@ impl<'p> Shapes<'p> {
             gets.push(Rc::clone(&shape));
             let on_event = || Reads::Event(Rc::clone(&shape));
             reads.push(match op {
-                StreamOp::FollowedBy(_) => {
-                    step = Some(written);
+                StreamOp::FollowedBy(clause) => {
+                    let at = written;
+                    step = Some(at);
                     written += 1;
-                    judged(written - 1, false)
+                    if let Some(end) = &clause.until {
+                        let condition = end.filter.as_ref();
+                        ends.extend(condition.map(|e| (e, judged(written, false))));
+                        written += 1;
+                    }
+                    judged(at, false)
                 }
                 StreamOp::Not(_) if !steps.is_empty() => {
                     written += 1;
@@ -2474,6 +2527,7 @@ impl<'p> Shapes<'p> {
         StreamReads {
             source: source_reads,
             ops: reads,
+            ends,
             gets,
             keys,
             result: shape,
@@ -2491,7 +2545,9 @@ impl<'p> Shapes<'p> {
             StreamSource::Ident(name) => self.event(name),
             StreamSource::IdentWithAlias { name, alias } => self.aliased(name, Some(alias)),
             StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-            | StreamSource::AllWithAlias { name, alias } => self.aliased(name, alias.as_deref()),
+            | StreamSource::AllWithAlias { name, alias, .. } => {
+                self.aliased(name, alias.as_deref())
+            }
             // The events of the outside: a stream may have their name.
             StreamSource::FromConnector { event_type, .. } => {
                 if self.results.contains_key(event_type.as_str()) {
@@ -2533,10 +2589,16 @@ impl<'p> Shapes<'p> {
             StreamSource::IdentWithFilterAndAlias { name, alias, .. } if last_arrow.is_some() => {
                 vec![self.step(name, alias.as_deref())]
             }
-            StreamSource::AllWithAlias { name, alias } => vec![Taken {
-                closure: true,
-                ..self.step(name, alias.as_deref())
-            }],
+            StreamSource::AllWithAlias {
+                name, alias, until, ..
+            } => {
+                let closure = Taken {
+                    closure: true,
+                    ..self.step(name, alias.as_deref())
+                };
+                let end = until.as_deref().map(|end| self.end(end, Rc::from([])));
+                std::iter::once(closure).chain(end).collect()
+            }
             StreamSource::Sequence(decl) => decl
                 .steps
                 .iter()
@@ -2550,10 +2612,14 @@ impl<'p> Shapes<'p> {
         }
         for op in ops {
             match op {
-                StreamOp::FollowedBy(clause) => steps.push(Taken {
-                    closure: clause.match_all || clause.monotonic.is_some(),
-                    ..self.step(&clause.event_type, clause.alias.as_deref())
-                }),
+                StreamOp::FollowedBy(clause) => {
+                    steps.push(Taken {
+                        closure: clause.match_all || clause.monotonic.is_some(),
+                        ..self.step(&clause.event_type, clause.alias.as_deref())
+                    });
+                    let end = clause.until.as_deref();
+                    steps.extend(end.map(|end| self.end(end, Rc::from([]))));
+                }
                 StreamOp::Not(clause) => steps.push(Taken {
                     negated: true,
                     ..self.step(&clause.event_type, clause.alias.as_deref())

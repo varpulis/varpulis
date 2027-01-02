@@ -32,10 +32,12 @@ use varpulis_core::beside::Time;
 use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
+use super::advance::Listed;
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
+use super::open_closure::open_closure;
 use super::predicate::{compare_at_once, compare_times_at_once, takes};
-use super::run::Run;
+use super::run::{OrFamily, Run};
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
 use super::types::{CompareOp, GlobalNegation, Predicate, SharedEvent};
 use crate::ExprEvaluator;
@@ -60,11 +62,11 @@ pub(crate) struct Waited {
     pub(crate) each: bool,
     /// Whether something after the closure asks each of its events.
     asks_each: bool,
+    /// Whether one of its events can wait no more while others do.
+    pub(crate) some_go: bool,
     pub(crate) closure: usize,
     pub(crate) alias: Arc<str>,
-    /// Where a run waits once the closure is over and before the next step has
-    /// taken an event: at the negated step right after the closure, or else at
-    /// the closure's exit.
+    /// Where a run waits once the closure is over ([`Nfa::after_closure`]).
     pub(crate) after: usize,
     /// By state, the look at a run before its step asks each.
     steps: Vec<Look>,
@@ -208,23 +210,45 @@ impl Look {
     }
 }
 
-thread_local! {
-    /// Set when a closure whose events are each asked takes the event being processed
-    /// on this thread past those that it lists. The engine reads and clears it once per
-    /// event (`SaseEngine::total_closure_events_unasked`).
-    static UNASKED: Cell<bool> = const { Cell::new(false) };
+/// What is noted, while an event is processed, of the closures past the events that they list.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PastTheList {
+    /// Whether a closure whose events are each asked took the event there
+    /// (`SaseEngine::total_closure_events_unasked`).
+    pub unasked: bool,
+    /// How many runs the event, read late, left at a loss ([`note_cut`],
+    /// `SaseEngine::late_runs_cut`).
+    pub cut: u32,
 }
 
-/// Whether a closure took the event past those that it asks since the last call, and
-/// clear it.
-pub(crate) fn take_unasked() -> bool {
-    UNASKED.with(|noted| noted.replace(false))
+thread_local! {
+    /// Of the event being processed on this thread. The engine reads and clears it once per
+    /// event.
+    static PAST_THE_LIST: Cell<PastTheList> = const {
+        Cell::new(PastTheList {
+            unasked: false,
+            cut: 0,
+        })
+    };
+}
+
+/// What has been noted since the last call, and clear it.
+pub(crate) fn take_past_the_list() -> PastTheList {
+    PAST_THE_LIST.take()
+}
+
+/// The event, read late, ended a closure of a run, or was refused there, without the closure
+/// knowing all that came after it. Or what left the closure for it is in no run.
+pub(crate) fn note_cut() {
+    let noted = PAST_THE_LIST.get();
+    let cut = noted.cut.saturating_add(1);
+    PAST_THE_LIST.set(PastTheList { cut, ..noted });
 }
 
 impl Nfa {
     /// The closure whose events can each wait for their own, by the shape of the
     /// pattern alone: its state, its alias, and where a run waits for them once it is
-    /// over ([`Waited::after`]). `None` when no closure is followed by a step, or when
+    /// over ([`Self::after_closure`]). `None` when no closure is followed by a step, or when
     /// another before it has its alias.
     pub(crate) fn waits_apart(&self) -> Option<(usize, &Arc<str>, usize)> {
         if self.has_final_kleene() {
@@ -237,15 +261,7 @@ impl Nfa {
         if closures.any(|state| takes_the_alias(state, alias)) {
             return None;
         }
-        let mut exits = last.epsilon_transitions.iter();
-        let exit = *exits.find(|&&to| to != last.id)?;
-        // An `or` right after the closure can start with an absence: the run is
-        // before all its alternatives.
-        let after = match self.states[exit].transitions[..] {
-            [next] if self.states[next].negation_info.is_some() => next,
-            _ => exit,
-        };
-        Some((last.id, alias, after))
+        Some((last.id, alias, self.after_closure(last)?))
     }
 
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
@@ -359,9 +375,11 @@ impl Nfa {
         let before_clauses = before_clauses.collect();
         let of_a_clause = clauses.iter().any(|clause| clause.asks_each);
         let gives = last.gives.is_some();
+        let asks_each = each && (!steps.is_empty() || !absences.is_empty() || of_a_clause || gives);
         self.waited = Some(Box::new(Waited {
             each,
-            asks_each: each && (!steps.is_empty() || !absences.is_empty() || of_a_clause || gives),
+            asks_each,
+            some_go: asks_each || (each && some_are_gone),
             closure,
             alias,
             after,
@@ -417,7 +435,8 @@ impl State {
     }
 
     /// The closure has just taken `event`, which gives a match only if it meets
-    /// [`State::gives`]: it waits no more when it does not. One past those that the
+    /// [`State::gives`]: it waits no more when it does not, and is the last that the closure
+    /// took all the same, for what ends it ([`State::end_reads_it`]). One past those that the
     /// closure lists does not wait.
     pub(crate) fn let_the_last_go(
         &self,
@@ -434,6 +453,9 @@ impl State {
         let place = taken.and_then(|taken| taken.place_of(self.alias.as_deref(), event));
         if let Some((waited, place)) = nfa.waited_in(run).zip(place) {
             waited.let_go(run, &[place]);
+            if self.end_reads_it() {
+                waited.name(run, Arc::clone(event));
+            }
         }
     }
 }
@@ -443,7 +465,11 @@ impl Waited {
     /// nothing, and its match does not come.
     pub(crate) fn note_past_the_list(&self, state: usize) {
         if self.asks_each && state == self.closure {
-            UNASKED.with(|noted| noted.set(true));
+            let noted = PAST_THE_LIST.get();
+            PAST_THE_LIST.set(PastTheList {
+                unasked: true,
+                ..noted
+            });
         }
     }
 
@@ -500,10 +526,45 @@ impl Waited {
         run.current_state == self.closure
     }
 
+    /// Whether the closure takes more events: `run` is in it, or at the `and` beside which it goes
+    /// on.
+    pub(crate) fn goes_on(&self, nfa: &Nfa, run: &Run) -> bool {
+        self.is_open(run) || open_closure(nfa, run).is_some()
+    }
+
+    /// Whether `run` began with the first event of the closure.
+    pub(crate) fn opened(&self, run: &Run) -> bool {
+        let taken = run.kleene_capture.as_deref();
+        let of_it = taken.and_then(|taken| taken.listed(&self.alias).first());
+        let first = run.stack.first().map(|entry| &entry.event);
+        matches!((first, of_it), (Some(first), Some(of_it)) if Arc::ptr_eq(first, of_it))
+    }
+
     /// Whether an event that the closure lists waits no more.
     pub(crate) fn some_are_gone(&self, run: &Run) -> bool {
         let taken = run.kleene_capture.as_deref();
         taken.is_some_and(|taken| !taken.gone(Some(&self.alias)).is_empty())
+    }
+
+    /// The events that wait, each with its place in the closure's list.
+    pub(crate) fn waiting<'r>(
+        &self,
+        run: &'r Run,
+    ) -> impl Iterator<Item = (u32, &'r SharedEvent)> + use<'_, 'r> {
+        let taken = run.kleene_capture.as_deref().into_iter();
+        taken.flat_map(|taken| taken.waiting(&self.alias))
+    }
+
+    /// Add to `listed` the events that the closure of `run` lists.
+    pub(crate) fn list(&self, run: &Run, listed: &mut Vec<Listed>) {
+        let taken = run.kleene_capture.as_deref();
+        let events = taken.map_or(&[][..], |taken| taken.listed(&self.alias));
+        let gone = taken.map_or(&[][..], |taken| taken.gone(Some(&self.alias)));
+        listed.extend((0..).zip(events).map(|(place, event)| Listed {
+            seq: run.seq,
+            event: Arc::clone(event),
+            gone: gone.contains(&place),
+        }));
     }
 
     /// Whether an event waits.
@@ -533,8 +594,8 @@ impl Waited {
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
     /// the closure is over, or lists no more than the `most` it has.
-    pub(crate) fn is_over(&self, run: &Run, most: u32) -> bool {
-        !self.one_waits(run) && (!self.is_open(run) || self.listed(run) >= most)
+    pub(crate) fn is_over(&self, nfa: &Nfa, run: &Run, most: u32) -> bool {
+        !self.one_waits(run) && (!self.goes_on(nfa, run) || self.listed(run) >= most)
     }
 
     /// The events at `places` wait no more.
@@ -594,25 +655,60 @@ impl Waited {
             copy.current_state = self.after;
         }
         self.let_go(&mut copy, places);
-        // The run leaves with this event the `or`s that the closure ends.
+        // The run leaves with this event the `or`s that the closure ends, not one that it
+        // stands before.
         let state = copy.current_state;
-        (copy.or_families).retain(|m| !nfa.or_groups[m.group].is_left_at(state));
+        let is_left = |m: &OrFamily| nfa.or_groups[m.group].is_left_at(state);
+        (copy.or_families).retain(|m| !m.forked.is_empty() || !is_left(m));
         copy
     }
 
     /// Give each event of `run` at `places` a run of its own, where it waits alone, and
-    /// leave the others in `run`, when it can still give a match.
-    pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
-        let taken = run.kleene_capture.as_deref();
-        let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
-        let alone = |&place: &u32| {
+    /// leave the others in `run`, when it can still give a match. Where `ends`, it takes no
+    /// more events in the closure: it began with one that would open no run now, and the next
+    /// one opens a run.
+    ///
+    /// In an `or`, the members of a family that hold an event are a family of its own from
+    /// then on: the first to leave the `or` ends the others for that event alone. An
+    /// alternative that had begun before the event was read stays closed to it. `families`
+    /// holds the number, by the number of the former family and the place of the event.
+    pub(crate) fn set_apart(
+        &self,
+        nfa: &Nfa,
+        mut run: Run,
+        places: &[u32],
+        ends: bool,
+        families: &mut FxHashMap<(u64, u32), u64>,
+    ) -> Vec<Run> {
+        let waiting: Vec<u32> = self.waiting(&run).map(|(place, _)| place).collect();
+        let mut alone = |&place: &u32| {
             let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
-            self.for_the_others(nfa, &run, &others)
+            let mut copy = self.for_the_others(nfa, &run, &others);
+            for m in &mut copy.or_families {
+                let of_its_own = families.entry((m.family, place));
+                m.family = *of_its_own.or_insert_with(OrFamily::next_id);
+            }
+            Self::end_beside_the_and(nfa, &mut copy);
+            copy
         };
-        let copies: Vec<Run> = places.iter().map(alone).collect();
-        self.let_go(&mut run, places);
-        let goes_on = self.is_open(&run) || self.one_waits(&run);
+        let copies: Vec<Run> = places.iter().map(&mut alone).collect();
+        if ends {
+            let seq = run.seq;
+            run = self.for_the_others(nfa, &run, places);
+            run.seq = seq;
+            Self::end_beside_the_and(nfa, &mut run);
+        } else {
+            self.let_go(&mut run, places);
+        }
+        let goes_on = self.goes_on(nfa, &run) || self.one_waits(&run);
         goes_on.then_some(run).into_iter().chain(copies).collect()
+    }
+
+    /// The closure that goes on beside the `and` of `run` takes no more events.
+    fn end_beside_the_and(nfa: &Nfa, run: &mut Run) {
+        if let Some(and) = run.and_state.as_deref_mut() {
+            and.closure_is_over = nfa.states[run.current_state].closure.is_some();
+        }
     }
 }
 

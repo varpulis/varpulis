@@ -4,7 +4,9 @@
 //! rendering with Vue Flow (or any graph visualization library).
 
 use serde::{Deserialize, Serialize};
-use varpulis_core::ast::{ConnectorParam, Expr, Program, Stmt, StreamOp, StreamSource, WindowArgs};
+use varpulis_core::ast::{
+    ConnectorParam, Expr, Program, Stmt, StreamOp, StreamSource, UntilClause, WindowArgs,
+};
 use varpulis_core::validate::args::TOPIC;
 
 // =============================================================================
@@ -124,6 +126,17 @@ fn next_id(counter: &mut usize) -> String {
     id
 }
 
+/// The event that ends a closure: what a label writes after the closure, and its config.
+fn end_of_a_closure(until: Option<&UntilClause>) -> (String, serde_json::Value) {
+    until.map_or_else(Default::default, |end| {
+        let config = serde_json::json!({
+            "event_type": end.event_type,
+            "has_filter": end.filter.is_some(),
+        });
+        (format!(" until {}", end.event_type), config)
+    })
+}
+
 /// Extract node info from a [`StreamSource`].
 fn source_to_node_info(
     source: &StreamSource,
@@ -151,15 +164,29 @@ fn source_to_node_info(
                 serde_json::json!({ "event_type": name, "has_filter": true, "alias": alias, "stream_name": stream_name }),
             )
         }
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias {
+            name,
+            alias,
+            all_strict,
+            until,
+        } => {
+            let all = if *all_strict { "all strict" } else { "all" };
+            let (end, until) = end_of_a_closure(until.as_deref());
             let label = match alias {
-                Some(a) => format!("{stream_name} = all {name} as {a}"),
-                None => format!("{stream_name} = all {name}"),
+                Some(a) => format!("{stream_name} = {all} {name} as {a}{end}"),
+                None => format!("{stream_name} = {all} {name}{end}"),
             };
             (
                 label,
                 "source".to_string(),
-                serde_json::json!({ "event_type": name, "match_all": true, "alias": alias, "stream_name": stream_name }),
+                serde_json::json!({
+                    "event_type": name,
+                    "match_all": true,
+                    "all_strict": all_strict,
+                    "until": until,
+                    "alias": alias,
+                    "stream_name": stream_name,
+                }),
             )
         }
         StreamSource::FromConnector {
@@ -409,14 +436,19 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
             )
         }
         StreamOp::FollowedBy(clause) => {
-            let word = match (clause.each, clause.strict) {
-                (true, _) => "each ",
-                (_, true) => "strict ",
-                _ => "",
-            };
+            // In the order that they are written in.
+            let words = [
+                (clause.each, "each "),
+                (clause.strict, "strict "),
+                (clause.match_all && clause.monotonic.is_none(), "all "),
+                (clause.all_strict, "strict "),
+            ];
+            let words = words.iter().filter(|(there, _)| *there);
+            let words: String = words.map(|(_, word)| *word).collect();
+            let (end, until) = end_of_a_closure(clause.until.as_deref());
             let label = match &clause.alias {
-                Some(a) => format!("-> {word}{} as {a}", clause.event_type),
-                None => format!("-> {word}{}", clause.event_type),
+                Some(a) => format!("-> {words}{} as {a}{end}", clause.event_type),
+                None => format!("-> {words}{}{end}", clause.event_type),
             };
             (
                 label,
@@ -428,6 +460,8 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
                     "match_all": clause.match_all,
                     "each": clause.each,
                     "strict": clause.strict,
+                    "all_strict": clause.all_strict,
+                    "until": until,
                 }),
             )
         }
@@ -927,28 +961,71 @@ mod tests {
         assert!(has_seq_step, "Should have a sequence_step node");
     }
 
-    /// A step says the word that stands before it.
+    /// A step says the words that stand before it, and which are there.
     #[test]
-    fn a_step_after_a_word_is_drawn_with_it() {
-        let program = parse_vpl(
-            "stream S = Login as l -> each Download as d -> strict Upload -> Logout\n    \
-             .within(5m)\n",
-        );
-        let graph = program_to_graph(&program);
-        let steps = graph
-            .nodes
-            .iter()
-            .filter(|n| n.node_type == "sequence_step");
-        let drawn: Vec<_> = steps
-            .map(|n| (&*n.label, &n.config["each"], &n.config["strict"]))
-            .collect();
-        let (yes, no) = (&serde_json::json!(true), &serde_json::json!(false));
+    fn a_step_after_words_is_drawn_with_them() {
+        let drawn = |vpl: &str| -> Vec<(String, Vec<&str>)> {
+            let graph = program_to_graph(&parse_vpl(vpl));
+            let steps = graph.nodes.iter();
+            let steps = steps.filter(|n| matches!(&*n.node_type, "source" | "sequence_step"));
+            let words = ["each", "strict", "match_all", "all_strict"];
+            steps
+                .map(|n| {
+                    let there = words.iter().filter(|word| n.config[**word] == true);
+                    (n.label.clone(), there.copied().collect())
+                })
+                .collect()
+        };
+        let of = |label: &str, words: &[&'static str]| (label.to_string(), words.to_vec());
         assert_eq!(
-            drawn,
+            drawn(
+                "stream S = Login as l -> each Download as d -> strict Upload -> Logout\n    \
+                 .within(5m)\n",
+            ),
             [
-                ("-> each Download as d", yes, no),
-                ("-> strict Upload", no, yes),
-                ("-> Logout", no, no),
+                of("S = Login as l", &[]),
+                of("-> each Download as d", &["each"]),
+                of("-> strict Upload", &["strict"]),
+                of("-> Logout", &[]),
+            ]
+        );
+        assert_eq!(
+            drawn(
+                "stream S = all strict Login as l -> all Download as d -> strict all Upload as u\n    \
+                 -> all strict Share -> strict all strict Delete as x -> Tick.increasing(n) as t\n    \
+                 .within(5m)\n",
+            ),
+            [
+                of("S = all strict Login as l", &["match_all", "all_strict"]),
+                of("-> all Download as d", &["match_all"]),
+                of("-> strict all Upload as u", &["strict", "match_all"]),
+                of("-> all strict Share", &["match_all", "all_strict"]),
+                of("-> strict all strict Delete as x", &["strict", "match_all", "all_strict"]),
+                of("-> Tick as t", &["match_all"]),
+            ]
+        );
+    }
+
+    /// A closure says the event that ends it, in its label and in its config.
+    #[test]
+    fn a_closure_is_drawn_with_its_end() {
+        let graph = program_to_graph(&parse_vpl(
+            "stream S = all Login as l until Logout -> all strict Download until Upload where n > 1\n    \
+             -> all Share as s -> Delete\n    .within(5m)\n",
+        ));
+        let steps = graph.nodes.iter();
+        let steps = steps.filter(|n| matches!(&*n.node_type, "source" | "sequence_step"));
+        let end = |event_type: &str, has_filter: bool| serde_json::json!({ "event_type": event_type, "has_filter": has_filter });
+        let none = serde_json::Value::Null;
+        assert_eq!(
+            steps
+                .map(|n| (n.label.as_str(), &n.config["until"]))
+                .collect::<Vec<_>>(),
+            [
+                ("S = all Login as l until Logout", &end("Logout", false)),
+                ("-> all strict Download until Upload", &end("Upload", true)),
+                ("-> all Share as s", &none),
+                ("-> Delete", &none),
             ]
         );
     }

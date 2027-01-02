@@ -3168,6 +3168,7 @@ mod tests {
         let mut run = run_that_has(state_of_the_and(&nfa), 1);
         assert!(index.key_for(&run).is_some());
         run.and_state.as_mut().unwrap().waiting.push(WaitingEvent {
+            had_taken: None,
             event: Arc::new(ev("B", &[])),
             options: vec![(1, 0)],
             place: 1,

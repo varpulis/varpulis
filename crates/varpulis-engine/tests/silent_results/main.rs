@@ -24,6 +24,7 @@
 //! about two minutes for the whole file in CI), `VARPULIS_SILENT_SEED` the
 //! first seed.
 
+mod and_after_a_closure;
 mod at_load;
 #[path = "../common/mod.rs"]
 mod common;
@@ -32,8 +33,10 @@ mod doc_examples;
 mod each_step;
 mod engine;
 mod gen;
+mod late_step;
 mod metamorphic;
 mod model;
+mod or_winner;
 mod oracle;
 mod regressions;
 mod rng;
@@ -43,6 +46,7 @@ mod strict_step;
 mod time_order;
 mod timers_and_idle;
 mod trend_base;
+mod until_step;
 mod writings;
 
 /// Cases per test.

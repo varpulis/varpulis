@@ -12,8 +12,9 @@
 //! the engine loads every program the validator accepts; it refuses every
 //! program E045 alone refuses for a closure; and it gives no match of one
 //! E045 alone refuses for an absence with no `within`. A second family holds
-//! what decides E045 under `.strict()`: the types the pattern reads, through
-//! the streams its steps name, and its `.not()`s.
+//! what decides E045 under `.strict()`, and for a closure with `strict` after
+//! its `all`: the types the pattern reads, through the streams its steps name,
+//! and its `.not()`s.
 //!
 //! The first family also comes through a stream between the session window
 //! and the reader, read by its name or as the type of its `.emit as`, and
@@ -48,9 +49,9 @@ const MODES: [&str; 4] = ["", "\n    .each()", "\n    .longest()", "\n    .subse
 /// a field of the event, alone or as an argument, and `b.x` written as one
 /// name on the left of a comparison, which names a field; the engine counts
 /// that name in a condition that calls a function, which it keeps whole.
-/// Then the trend operators, with and without an alias, and closures with
-/// no alias.
-const CLOSURES: [&str; 26] = [
+/// Then the trend operators, with and without an alias, closures with
+/// no alias, and closures that an event ends.
+const CLOSURES: [&str; 28] = [
     "all Visits where x > b.x as b",
     "all Visits where b.x < x as b",
     "all Visits where x > b?.x as b",
@@ -77,6 +78,8 @@ const CLOSURES: [&str; 26] = [
     "all Visits where b > 3",
     "all Visits where x > 3",
     "all Visits",
+    "all Visits as b until Visits where x > 5",
+    "all Visits where x > 1 as b until Visits where x > b.x",
 ];
 
 /// Steps that are not closures: a negated step, which time completes, and
@@ -545,28 +548,39 @@ const NAMES: [&str; 6] = ["Visits", "Click", "Copy", "Hot", "Later", "Last"];
 /// The selection modes, none included.
 const SELECTIONS: [&str; 3] = ["", "\n    .strict()", "\n    .stnm()"];
 
-/// What decides E045 under `.strict()`: a closure that ends the pattern
-/// refuses an event its condition refuses, and one of another type the
-/// pattern reads. A sequence written in the stream, from each name, to a
-/// closure of each name, with no condition, a condition, no alias, a trend
-/// operator with no alias and a trend, and a `.not()` of a type, of another
-/// or of a stream that filters. Then named patterns whose other steps read
-/// the closure's type or another, in an `and`, a negated step or an `or`,
-/// with the closure's condition in each form, read with a `.within()` or a
-/// `.not()` of the stream's. Each with and without `within`, under each
-/// selection mode, with and without `.longest()`.
-fn strict_programs() -> Vec<String> {
+/// What decides E045 where a closure ends at an event: under `.strict()`, and
+/// with `strict` after its `all`. A closure that ends the pattern refuses an
+/// event its condition refuses, and one of another type the pattern reads. A
+/// sequence written in the stream, from each name, to a closure of each name,
+/// with no condition, a condition, no alias, a trend operator with no alias and
+/// a trend, and a `.not()` of a type, of another or of a stream that filters.
+/// Then named patterns whose other steps read the closure's type or another, in
+/// an `and`, a negated step or an `or`, with the closure's condition in each
+/// form, read with a `.within()` or a `.not()` of the stream's. Each with and
+/// without `within`, under each selection mode, with and without `.longest()`.
+///
+/// `all` is what the closures are written with: `all`, or `all strict`, which no
+/// trend has, nor any closure under `.strict()` (E095).
+fn strict_programs(all: &str) -> Vec<String> {
     let mut out = Vec::new();
     let head = format!("{COUNTED}{NAMED}");
+    let has_the_word = all != "all";
+    let selections = SELECTIONS.into_iter();
+    let selections: Vec<&str> = selections
+        .filter(|mode| !(has_the_word && mode.contains("strict")))
+        .collect();
     for source in NAMES {
         for name in NAMES {
-            for closure in [
-                format!("all {name} as b"),
-                format!("all {name} where x > 3 as b"),
-                format!("all {name}"),
-                format!("{name}.increasing(x)"),
-                format!("all {name} where x > b.x as b"),
-            ] {
+            let mut closures = vec![
+                format!("{all} {name} as b"),
+                format!("{all} {name} where x > 3 as b"),
+                format!("{all} {name}"),
+            ];
+            if !has_the_word {
+                closures.push(format!("{name}.increasing(x)"));
+                closures.push(format!("all {name} where x > b.x as b"));
+            }
+            for closure in closures {
                 for not in [
                     "",
                     "\n    .not(Visits)",
@@ -574,7 +588,7 @@ fn strict_programs() -> Vec<String> {
                     "\n    .not(Hot)",
                 ] {
                     for within in ["", "\n    .within(10m)"] {
-                        for selection in SELECTIONS {
+                        for selection in &selections {
                             for mode in ["", "\n    .longest()"] {
                                 out.push(format!(
                                     "{head}stream R = {source} as a\n    -> \
@@ -590,21 +604,25 @@ fn strict_programs() -> Vec<String> {
     let mut shapes = Vec::new();
     for other in ["Visits", "Click"] {
         for name in NAMES {
-            shapes.push(format!("{other} as a -> all {name} as b"));
+            shapes.push(format!("{other} as a -> {all} {name} as b"));
         }
-        shapes.push(format!("({other} as c and Visits as v) -> all Visits as b"));
-        shapes.push(format!("Visits as a -> NOT {other} -> all Visits as b"));
         shapes.push(format!(
-            "Visits as a -> ({other} as c or Visits as d) -> all Visits as b"
+            "({other} as c and Visits as v) -> {all} Visits as b"
+        ));
+        shapes.push(format!("Visits as a -> NOT {other} -> {all} Visits as b"));
+        shapes.push(format!(
+            "Visits as a -> ({other} as c or Visits as d) -> {all} Visits as b"
         ));
     }
     for condition in ["x > 3", "x > b.x", "b > 3"] {
-        shapes.push(format!("Visits as a -> all Visits where {condition} as b"));
+        shapes.push(format!(
+            "Visits as a -> {all} Visits where {condition} as b"
+        ));
     }
     for shape in &shapes {
         for within in ["", " within 10m"] {
             for read in ["", "\n    .within(10m)", "\n    .not(Click)"] {
-                for selection in SELECTIONS {
+                for selection in &selections {
                     for mode in ["", "\n    .longest()"] {
                         out.push(format!(
                             "{head}pattern P = {shape}{within}\nstream R = \
@@ -618,19 +636,22 @@ fn strict_programs() -> Vec<String> {
     out
 }
 
-/// Over the programs that decide E045 under `.strict()`, the engine loads
-/// every program the validator accepts and refuses every program E045 alone
-/// refuses.
+/// Over the programs that decide E045 where a closure ends at an event, the engine
+/// loads every program the validator accepts and refuses every program E045
+/// alone refuses.
 #[test]
 fn e045_refuses_a_closure_exactly_when_the_engine_does() {
-    let classes = judge_all(strict_programs(), false);
-    let n = classes
-        .get(&Outcome::NeverEnds {
-            engine_refuses: true,
-        })
-        .copied()
-        .unwrap_or(0);
-    assert!(n >= 1000, "{n} programs E045 alone refuses");
-    let loads = classes.get(&Outcome::Loads).copied().unwrap_or(0);
-    assert!(loads >= 1000, "{loads} programs load");
+    // With `all strict`, more load than have a `within`: an event can end the closure.
+    for (all, refused, load) in [("all", 1000, 1000), ("all strict", 300, 3000)] {
+        let classes = judge_all(strict_programs(all), false);
+        let n = classes
+            .get(&Outcome::NeverEnds {
+                engine_refuses: true,
+            })
+            .copied()
+            .unwrap_or(0);
+        assert!(n >= refused, "`{all}`: {n} programs E045 alone refuses");
+        let loads = classes.get(&Outcome::Loads).copied().unwrap_or(0);
+        assert!(loads >= load, "`{all}`: {loads} programs load");
+    }
 }

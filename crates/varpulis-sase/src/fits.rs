@@ -267,11 +267,16 @@ impl<'n> Paths<'n> {
     }
 
     /// A run arrives at `state`: it is there, or at the negated step right
-    /// after it, which it enters at once, or past the closure it is at, some of
-    /// whose events wait there ([`super::each`]): whatever the pattern asks of them,
-    /// and in every mode, for it may have asked another thing when the run was taken.
+    /// after it, which it enters at once, or past the closure it is at, which
+    /// an event ended ([`State::can_close`]) or some of whose events wait there
+    /// ([`super::each`]): whatever the pattern asks of them, and in every mode,
+    /// for it may have asked another thing when the run was taken.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
+        let closed = Some(&self.nfa.states[state]).filter(|closure| closure.can_close());
+        if let Some(past) = closed.and_then(|closure| self.nfa.after_closure(closure)) {
+            put(Place::At(past), after);
+        }
         if let Some((_, past)) = self.waits.filter(|(closure, _)| *closure == state) {
             put(Place::At(past), after);
         }
@@ -454,9 +459,14 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             // the same state.
             each: _,
             strict: _,
+            unbroken,
+            until,
             // A condition, and what the conditions make of it.
             asks: _,
             gives: _,
+            closure: _,
+            // What the steps after it, which are listed, and the selection say for it.
+            late_steps: _,
             // What the negated steps, which are listed, say for it.
             hold_the_base: _,
         } = state;
@@ -466,6 +476,8 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             // A trend keeps one run for each of its groups, a closure as many
             // as it opens.
             StateType::Kleene if *is_greedy => "trend",
+            // A run in it has read each event that came since its first.
+            StateType::Kleene if *unbroken => "all strict",
             StateType::Kleene => "all",
             StateType::Negation => "not",
             StateType::And => "and",
@@ -502,6 +514,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             continue_state,
             ends_pattern: _,
             asks_each: _,
+            ends_the_closure: _,
         }) = negation_info
         {
             let _ = write!(
@@ -509,6 +522,10 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
                 " no {} then {continue_state}",
                 name(Some(forbidden_type))
             );
+        }
+        // No event of this type has ended it for a run that is in it.
+        if let Some(until) = until {
+            let _ = write!(text, " until {}", name(Some(&until.event_type)));
         }
         text.push('\n');
     }

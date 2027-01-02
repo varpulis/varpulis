@@ -26,10 +26,11 @@ use super::at_load::source_names;
 use super::filters::Filters;
 use super::results::{stream_results, stream_results_in_full, Results};
 use super::shapes::{self, Item, Naming};
+use super::until::ends;
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, BinOp, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt,
-    StreamOp, StreamSource,
+    StreamOp, StreamSource, UntilClause,
 };
 use crate::event::{every_event_has, TYPE_KEY};
 use crate::span::Span;
@@ -78,8 +79,10 @@ struct Step<'a> {
     /// A closure (`all B as b`) reads its own alias: the last event it took.
     closure: bool,
     /// A `.not()` clause, or a negated item of a pattern: it cancels runs,
-    /// and binds nothing.
+    /// and binds nothing. So does the event that ends a closure.
     negated: bool,
+    /// The event that ends the closure before it, `until C`.
+    until: bool,
     /// The step whose event ends the match: its alias is bound only as the
     /// run ends, so a `.not()` clause, which cancels a run in flight, never
     /// reads it. A closure keeps the run open after its first event, and so
@@ -94,7 +97,24 @@ struct Step<'a> {
     span: Span,
 }
 
-impl Step<'_> {
+impl<'a> Step<'a> {
+    /// The event that ends the closure of a step, right after it, for what its condition reads:
+    /// the steps before, and the last event of the closure.
+    fn end(end: &'a UntilClause, beside: Beside, span: Span) -> Self {
+        Self {
+            event_type: &end.event_type,
+            alias: None,
+            closure: false,
+            negated: true,
+            until: true,
+            ends_run: false,
+            beside,
+            filter: end.filter.as_ref(),
+            moved: Vec::new(),
+            span,
+        }
+    }
+
     /// Whether the step binds `name` for what reads it.
     fn binds(&self, name: &str) -> bool {
         !self.negated && self.alias == Some(name)
@@ -102,7 +122,9 @@ impl Step<'_> {
 
     /// The step as a message names it.
     fn label(&self) -> String {
-        if self.negated {
+        if self.until {
+            format!("`until {}`", self.event_type)
+        } else if self.negated {
             format!("`.not({})`", self.event_type)
         } else {
             format!("step '{}'", self.event_type)
@@ -123,6 +145,8 @@ pub(super) struct Written<'s> {
     pub(super) alias: Option<&'s str>,
     pub(super) closure: bool,
     pub(super) negated: bool,
+    /// Whether it ends the closure before it: the steps after it have taken no event yet.
+    pub(super) until: bool,
     pub(super) ends_run: bool,
     pub(super) beside: &'s [Range<usize>],
 }
@@ -134,6 +158,7 @@ impl<'s> From<&'s Step<'_>> for Written<'s> {
             alias: step.alias,
             closure: step.closure,
             negated: step.negated,
+            until: step.until,
             ends_run: step.ends_run,
             beside: &step.beside,
         }
@@ -166,7 +191,8 @@ impl Named {
 /// stream, and the type at the source of a stream that only filters. Another event
 /// that the condition can read has the name that its own step is written with: that
 /// of a step before, which comes in a row with this one, and in a closure the last
-/// one that it took. For a `.not()`, each step of the pattern counts.
+/// one that it took. For a `.not()`, each step of the pattern counts. The event that ends a
+/// closure comes right after it.
 ///
 /// The alias of another step comes before all of them, and so does that of a
 /// closure, which is the last event that it took. Two operands may share an alias,
@@ -203,7 +229,8 @@ where
     // the last to be named in a hint.
     let is_read = |i: &usize| !(judged.negated && step(*i).ends_run);
     let before = || (0..at).rev().filter(|i| has_the_name(i) && !is_beside(i));
-    let any = || (0..steps.len()).find(|i| judged.negated && has_the_name(i));
+    let of_any = judged.negated && !judged.until;
+    let any = || (0..steps.len()).find(|i| of_any && has_the_name(i));
     Named {
         judged: judged.event_type == name || source == name,
         last: judged.closure && judged.event_type == name && !is_declared,
@@ -255,6 +282,7 @@ fn stream_steps<'a>(
         alias,
         closure,
         negated: false,
+        until: false,
         ends_run: !closure,
         beside: Rc::from([]),
         filter,
@@ -282,6 +310,10 @@ fn stream_steps<'a>(
                             None,
                         )
                     });
+                    steps.extend(item.until.as_deref().map(|end| Step {
+                        filter: None,
+                        ..Step::end(end, Rc::from([]), span)
+                    }));
                 }
             }
         }
@@ -293,8 +325,12 @@ fn stream_steps<'a>(
             filter,
             alias,
         } if has_arrow => steps.push(step(name, alias.as_deref(), false, Some(filter))),
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias {
+            name, alias, until, ..
+        } => {
             steps.push(step(name, alias.as_deref(), true, None));
+            let end = until.as_deref();
+            steps.extend(end.map(|end| Step::end(end, Rc::from([]), span)));
         }
         StreamSource::Sequence(decl) => {
             for s in &decl.steps {
@@ -321,16 +357,20 @@ fn stream_steps<'a>(
     for (i, op) in ops.iter().enumerate() {
         let at = op_spans.get(i).copied().unwrap_or(span);
         match op {
-            StreamOp::FollowedBy(clause) => steps.push(Step {
-                span: at,
-                ends_run: !(clause.match_all || clause.monotonic.is_some()),
-                ..step(
-                    &clause.event_type,
-                    clause.alias.as_deref(),
-                    clause.match_all,
-                    clause.filter.as_ref(),
-                )
-            }),
+            StreamOp::FollowedBy(clause) => {
+                steps.push(Step {
+                    span: at,
+                    ends_run: !(clause.match_all || clause.monotonic.is_some()),
+                    ..step(
+                        &clause.event_type,
+                        clause.alias.as_deref(),
+                        clause.match_all,
+                        clause.filter.as_ref(),
+                    )
+                });
+                let end = clause.until.as_deref();
+                steps.extend(end.map(|end| Step::end(end, Rc::from([]), at)));
+            }
             StreamOp::Not(clause) => steps.push(Step {
                 negated: true,
                 ends_run: false,
@@ -411,33 +451,63 @@ pub(super) fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
     }
 }
 
-/// For each item of `pattern`, in order, what is written [beside](Beside) it.
-pub(super) fn beside_each(pattern: &SasePatternExpr) -> Vec<Beside> {
-    fn walk(pattern: &SasePatternExpr, beside: &mut Vec<Range<usize>>, each: &mut Vec<Beside>) {
-        match pattern {
-            SasePatternExpr::Seq(items) => {
-                each.extend(items.iter().map(|_| Rc::from(beside.as_slice())));
-            }
-            SasePatternExpr::FollowedBy(parts) => {
-                for part in parts {
-                    walk(part, beside, each);
+/// The steps that an item of a pattern makes: itself, and the event that ends its closure.
+pub(super) fn steps_of(item: &SasePatternItem) -> usize {
+    1 + usize::from(item.until.is_some())
+}
+
+/// For each item of `pattern`, in order, what is written [beside](Beside) it, by the places
+/// of the steps. `steps_of`: how many steps an item makes.
+pub(super) fn beside_each(
+    pattern: &SasePatternExpr,
+    steps_of: fn(&SasePatternItem) -> usize,
+) -> Vec<Beside> {
+    struct Walk {
+        steps_of: fn(&SasePatternItem) -> usize,
+        /// The place of the step at hand.
+        at: usize,
+        beside: Vec<Range<usize>>,
+        each: Vec<Beside>,
+    }
+    impl Walk {
+        fn steps(&self, pattern: &SasePatternExpr) -> usize {
+            pattern.items().into_iter().map(self.steps_of).sum()
+        }
+
+        fn walk(&mut self, pattern: &SasePatternExpr) {
+            match pattern {
+                SasePatternExpr::Seq(items) => {
+                    for item in items {
+                        self.each.push(Rc::from(self.beside.as_slice()));
+                        self.at += (self.steps_of)(item);
+                    }
                 }
-            }
-            SasePatternExpr::And(parts) | SasePatternExpr::Or(parts) => {
-                let first = each.len();
-                let last = first + pattern.items().len();
-                for part in parts {
-                    let at = each.len();
-                    beside.extend([first..at, at + part.items().len()..last]);
-                    walk(part, beside, each);
-                    beside.truncate(beside.len() - 2);
+                SasePatternExpr::FollowedBy(parts) => {
+                    for part in parts {
+                        self.walk(part);
+                    }
+                }
+                SasePatternExpr::And(parts) | SasePatternExpr::Or(parts) => {
+                    let first = self.at;
+                    let last = first + self.steps(pattern);
+                    for part in parts {
+                        let after = self.at + self.steps(part);
+                        self.beside.extend([first..self.at, after..last]);
+                        self.walk(part);
+                        self.beside.truncate(self.beside.len() - 2);
+                    }
                 }
             }
         }
     }
-    let mut each = Vec::new();
-    walk(pattern, &mut Vec::new(), &mut each);
-    each
+    let mut walk = Walk {
+        steps_of,
+        at: 0,
+        beside: Vec::new(),
+        each: Vec::new(),
+    };
+    walk.walk(pattern);
+    walk.each
 }
 
 /// The declaration of pattern `name`.
@@ -706,7 +776,7 @@ pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTree
             names.extend([name.as_str(), alias]);
         }
         StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-        | StreamSource::AllWithAlias { name, alias } => {
+        | StreamSource::AllWithAlias { name, alias, .. } => {
             names.insert(name);
             names.extend(alias.as_deref());
         }
@@ -735,6 +805,7 @@ pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTree
             names.extend(clause.alias.as_deref());
         }
     }
+    names.extend(ends(source, ops).map(|(end, _)| end.event_type.as_str()));
     names
 }
 
@@ -745,7 +816,10 @@ pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTree
 pub fn of_the_steps(pattern: &SasePatternExpr) -> BTreeSet<&str> {
     let items = pattern.items().into_iter();
     items
-        .flat_map(|item| [Some(item.event_type.as_str()), item.alias.as_deref()])
+        .flat_map(|item| {
+            let end = item.until.as_ref().map(|end| end.event_type.as_str());
+            [Some(item.event_type.as_str()), item.alias.as_deref(), end]
+        })
         .flatten()
         .collect()
 }
@@ -821,7 +895,7 @@ fn check_condition(
                      last event it took"
                 ),
             )
-        } else if step.negated && steps.iter().any(ends_run) {
+        } else if step.negated && !step.until && steps.iter().any(ends_run) {
             (
                 Severity::Error,
                 UNBOUND_ALIAS,
@@ -836,7 +910,11 @@ fn check_condition(
                 Severity::Error,
                 UNBOUND_ALIAS,
                 format!("`{root}` is bound by a later step"),
-                if step.negated {
+                if step.until {
+                    "the condition after `until` reads the aliases of the steps before, and that of \
+                     the closure that it ends: compare in the later step"
+                        .to_string()
+                } else if step.negated {
                     "a `.not()` clause reads the aliases of the steps written before it: write \
                      it after the step that binds the alias"
                         .to_string()
@@ -1200,11 +1278,17 @@ fn check_pattern_reads(
             }
         }
     }
+    let at = |i: usize| op_spans.get(i).copied().unwrap_or(span);
     for (i, op) in ops.iter().enumerate() {
         if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
             if is_pattern(&clause.event_type) {
-                misread.push((&clause.event_type, op_spans.get(i).copied().unwrap_or(span)));
+                misread.push((&clause.event_type, at(i)));
             }
+        }
+    }
+    for (end, i) in ends(source, ops) {
+        if is_pattern(&end.event_type) {
+            misread.push((&end.event_type, i.map_or(span, at)));
         }
     }
     for (name, at) in misread {
@@ -1327,9 +1411,12 @@ pub(super) fn check_pattern_decl(
     let aliases: Vec<&str> = items.iter().filter_map(|i| i.alias.as_deref()).collect();
     check_alias_prefixes(v, &aliases, span);
     for item in &items {
+        let end = item.until.as_deref().map(|end| end.event_type.as_str());
         let name = item.event_type.trim_start_matches('!');
-        if v.symbols.patterns.contains_key(name) {
-            pattern_misread(v, name, span);
+        for name in [Some(name), end].into_iter().flatten() {
+            if v.symbols.patterns.contains_key(name) {
+                pattern_misread(v, name, span);
+            }
         }
     }
     if let Some(steps) = pattern_steps(expr, span) {
@@ -1348,17 +1435,23 @@ fn pattern_steps(expr: &SasePatternExpr, span: Span) -> Option<Vec<Step<'_>>> {
     let (SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_)) = expr else {
         return None;
     };
-    let items = expr.items().into_iter().zip(beside_each(expr));
-    let steps = items.map(|(i, beside)| Step {
-        event_type: i.event_type.trim_start_matches('!'),
-        alias: i.alias.as_deref(),
-        closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
-        negated: i.event_type.starts_with('!'),
-        ends_run: false,
-        beside,
-        filter: i.filter.as_ref(),
-        moved: Vec::new(),
-        span,
+    let items = expr.items().into_iter().zip(beside_each(expr, steps_of));
+    let steps = items.flat_map(|(i, beside)| {
+        let end = i.until.as_deref();
+        let end = end.map(|end| Step::end(end, Rc::clone(&beside), span));
+        let step = Step {
+            event_type: i.event_type.trim_start_matches('!'),
+            alias: i.alias.as_deref(),
+            closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
+            negated: i.event_type.starts_with('!'),
+            until: false,
+            ends_run: false,
+            beside,
+            filter: i.filter.as_ref(),
+            moved: Vec::new(),
+            span,
+        };
+        std::iter::once(step).chain(end)
     });
     Some(steps.collect())
 }
@@ -1698,14 +1791,18 @@ fn each_name_read<'a>(
         match patterns.get(name) {
             Some(expr) => {
                 for item in expr.items() {
-                    read(
-                        item.event_type.trim_start_matches('!'),
-                        Place::Pattern(name),
-                    );
+                    let end = item.until.as_deref().map(|end| end.event_type.as_str());
+                    let step = item.event_type.trim_start_matches('!');
+                    for read_there in [Some(step), end].into_iter().flatten() {
+                        read(read_there, Place::Pattern(name));
+                    }
                 }
             }
             None => read(name, place),
         }
+    }
+    for (end, _) in ends(source, ops) {
+        read(&end.event_type, Place::Step);
     }
     for op in ops {
         match op {
