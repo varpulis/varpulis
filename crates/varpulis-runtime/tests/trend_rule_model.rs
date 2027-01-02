@@ -104,8 +104,34 @@ enum After {
     Nothing,
     /// `-> U1 as x`.
     Step,
-    /// `-> T1 where v < s.v as x`, past the anchor the other way.
+    /// `-> T1 where v < s.v as x`, past the anchor the other way: past the trend's last point
+    /// (`t.v`) without an anchor step.
     Drop,
+    /// `-> each U1 as x`.
+    EachStep,
+    /// `-> each` and the step of [`After::Drop`].
+    EachDrop,
+    /// `-> ((T1 where v < s.v as x -> U1 as w) or Z1 as z)`, its T1 as [`After::Drop`]'s.
+    OrDrop,
+    /// `-> ((U1 as w -> T1 as x) or Z1 as z)`.
+    OrThenT,
+}
+
+impl After {
+    /// The step that the trend is followed by is after `each`.
+    const fn is_each(self) -> bool {
+        matches!(self, Self::EachStep | Self::EachDrop)
+    }
+
+    /// The trend is followed by an `or`.
+    const fn is_or(self) -> bool {
+        matches!(self, Self::OrDrop | Self::OrThenT)
+    }
+
+    /// An U1 is an event of it.
+    const fn has_u1(self) -> bool {
+        matches!(self, Self::Step | Self::EachStep) || self.is_or()
+    }
 }
 
 /// The alias a key compares with.
@@ -209,11 +235,18 @@ impl Shape {
         } else {
             rng.pick(&[Part::None, Part::None, Part::Ok])
         };
-        let after = if anchor == Anchor::None {
-            rng.pick(&[After::Nothing, After::Step])
-        } else {
-            rng.pick(&[After::Nothing, After::Step, After::Drop])
-        };
+        let after = rng.pick(&[
+            After::Nothing,
+            After::Nothing,
+            After::Step,
+            After::Step,
+            After::Drop,
+            After::Drop,
+            After::EachStep,
+            After::EachDrop,
+            After::OrDrop,
+            After::OrThenT,
+        ]);
         let mut aliases = vec![KeyOf::Own];
         if anchor != Anchor::None {
             aliases.push(KeyOf::Anchor);
@@ -250,7 +283,7 @@ impl Shape {
             keys,
             within: rng.chance(40).then_some(4),
             lag: rng.chance(35).then_some(3),
-            stnm: rng.chance(30),
+            stnm: !after.is_each() && rng.chance(30),
         }
     }
 
@@ -353,9 +386,11 @@ impl Shape {
                 format!("all T1.{name}(v){filter} as t")
             }
         });
+        let each = if self.after.is_each() { "each " } else { "" };
         match self.after {
             After::Nothing => {}
-            After::Step => {
+            After::OrThenT => steps.push("((U1 as w -> T1 as x) or Z1 as z)".to_string()),
+            After::Step | After::EachStep => {
                 let filter = match (self.keys, &key) {
                     (
                         Keys::Condition {
@@ -365,11 +400,21 @@ impl Shape {
                     ) => format!(" where {key}"),
                     _ => String::new(),
                 };
-                steps.push(format!("U1{filter} as x"));
+                steps.push(format!("{each}U1{filter} as x"));
             }
-            After::Drop => {
+            After::Drop | After::EachDrop | After::OrDrop => {
                 let key = key.map(|key| format!("{key} and ")).unwrap_or_default();
-                steps.push(format!("T1 where {key}v {below} s.v as x"));
+                let of = if self.anchor == Anchor::None {
+                    "t"
+                } else {
+                    "s"
+                };
+                let drop = format!("{each}T1 where {key}v {below} {of}.v as x");
+                steps.push(if self.after == After::OrDrop {
+                    format!("(({drop} -> U1 as w) or Z1 as z)")
+                } else {
+                    drop
+                });
             }
         }
         let mut src =
@@ -408,6 +453,9 @@ impl Shape {
         if self.after != After::Nothing {
             emit.push("x: x.i");
         }
+        if self.after.is_or() {
+            emit.extend(["w: w.i", "z: z.i"]);
+        }
         src.push_str(&format!("\n    .emit({})\n", emit.join(", ")));
         src
     }
@@ -425,6 +473,7 @@ enum Kind {
     U2,
     X1,
     X2,
+    Z1,
 }
 
 /// A `v`: a number, no field, or `null`.
@@ -525,13 +574,14 @@ fn generated(rng: &mut Rng, shape: &Shape, long: bool) -> Vec<Point> {
             Kind::S1
         } else {
             match rng.range(0, 99) {
-                0..=9 if shape.after == After::Step => Kind::U1,
+                0..=9 if shape.after.has_u1() => Kind::U1,
                 10..=15 if shape.negation => Kind::X1,
                 16..=24 if shape.before => Kind::S1,
                 25..=35 if s2 => Kind::S2,
                 36..=46 if s3 => Kind::S3,
                 47..=57 if u2 => Kind::U2,
                 58..=67 if x2 => Kind::X2,
+                68..=72 if shape.after.is_or() => Kind::Z1,
                 _ => Kind::T1,
             }
         };
@@ -556,7 +606,7 @@ fn generated(rng: &mut Rng, shape: &Shape, long: bool) -> Vec<Point> {
 // -------------------------------------------------------------- the model
 
 /// A match: the places of `p`, `s`, `r`, `u`, `y`, of the trend's points as
-/// it lists them and of its last, and of the step after it.
+/// it lists them and of its last, and of the steps after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Found {
     p: Option<i64>,
@@ -567,6 +617,8 @@ struct Found {
     ts: Vec<i64>,
     last: Option<i64>,
     x: Option<i64>,
+    w: Option<i64>,
+    z: Option<i64>,
 }
 
 /// Where a run stands.
@@ -581,6 +633,8 @@ enum Pos {
     Waiting,
     /// Following the trend.
     InTrend,
+    /// A copy past the trend, inside the first alternative of the `or` after it.
+    Past,
 }
 
 #[derive(Clone, Debug)]
@@ -602,8 +656,11 @@ struct Held {
     /// Inside an `and` past the first step, the run's latest second before
     /// it: what is stamped before is hidden from the `and`.
     and_after: Option<i64>,
-    /// The run at an `or` past the first step and its copy in the
-    /// sequence alternative: the first to leave the `or` ends the other.
+    /// The first step of the alternative that it is in, past the trend.
+    after: Option<Point>,
+    /// The run at an `or`, of the anchor step past the pattern's first step or after the
+    /// trend, and its copy in the sequence alternative: the first to leave the `or` ends
+    /// the other.
     family: Option<u64>,
     forked: bool,
     /// Set while the event is offered: the run hid it.
@@ -646,6 +703,12 @@ struct Held {
 /// `and`). The end of the input ends the runs whose `within` the latest
 /// time read has passed. Under `.stnm()`, an event a run takes opens no
 /// run. An absence (`NOT X1`) ends a run waiting for its trend.
+///
+/// An event that the step after the trend takes moves the run there, out of its trend. After
+/// `each`, and at the first step of an alternative of an `or`, it moves a copy: the run is
+/// where it was, and the event is for its trend one that the trend does not take. The first
+/// to leave the `or` ends the other, at the event that completes its alternative: the group
+/// then has no run, and the event opens the next.
 struct Model<'a> {
     shape: &'a Shape,
     runs: Vec<Held>,
@@ -679,7 +742,13 @@ impl<'a> Model<'a> {
     }
 
     fn found(&mut self, r: &Held, x: Option<&Point>) {
-        self.found.push(Found {
+        let found = self.of_the_trend(r, x);
+        self.found.push(found);
+    }
+
+    /// The match of `r` whose trend is over, with `x` after it.
+    fn of_the_trend(&self, r: &Held, x: Option<&Point>) -> Found {
+        Found {
             p: r.p.map(|e| e.i),
             s: r.s.map(|e| e.i),
             r: r.r.map(|e| e.i),
@@ -688,7 +757,9 @@ impl<'a> Model<'a> {
             ts: r.points.iter().take(LISTED).map(|e| e.i).collect(),
             last: r.points.last().map(|e| e.i),
             x: x.map(|e| e.i),
-        });
+            w: None,
+            z: None,
+        }
     }
 
     /// The value of the key in `e`: `g`, or `meta.g`, none without `meta`.
@@ -784,9 +855,24 @@ impl<'a> Model<'a> {
         if e.kind != Kind::T1 || !self.key_holds(r, e) {
             return false;
         }
-        match (e.v.int(), r.s.and_then(|a| a.v.int())) {
+        let of = match self.shape.anchor {
+            Anchor::None => r.points.last().copied(),
+            _ => r.s,
+        };
+        match (e.v.int(), of.and_then(|a| a.v.int())) {
             (Some(v), Some(a)) => self.above(a, v),
             _ => false,
+        }
+    }
+
+    /// The step after the trend takes `e`, the first step of the sequence alternative where it
+    /// is an `or`.
+    fn after_takes(&self, r: &Held, e: &Point) -> bool {
+        match self.shape.after {
+            After::Nothing => false,
+            After::Step | After::EachStep => self.step_takes(r, e),
+            After::Drop | After::EachDrop | After::OrDrop => self.drop_takes(r, e),
+            After::OrThenT => e.kind == Kind::U1,
         }
     }
 
@@ -859,6 +945,7 @@ impl<'a> Model<'a> {
             y: None,
             base: None,
             points: Vec::new(),
+            after: None,
             start: e.secs,
             deadline: self.shape.within.map(|w| e.secs + w),
             latest: e.secs,
@@ -882,6 +969,7 @@ impl<'a> Model<'a> {
         }
         r.base = Some(*e);
         r.pos = Pos::Waiting;
+        r.forked = false;
         r.latest = r.latest.max(e.secs);
     }
 
@@ -1049,12 +1137,32 @@ impl<'a> Model<'a> {
                         r.points.push(*e);
                         r.latest = r.latest.max(e.secs);
                         consumed = true;
-                    } else if (self.shape.after == After::Step && self.step_takes(&r, e))
-                        || (self.shape.after == After::Drop && self.drop_takes(&r, e))
-                    {
-                        self.found(&r, Some(e));
+                    } else if self.shape.after.is_or() && e.kind == Kind::Z1 {
+                        let mut found = self.of_the_trend(&r, None);
+                        found.z = Some(e.i);
+                        self.found.push(found);
                         gone.insert(r.seq);
+                        settled.extend(r.family.take());
                         consumed = true;
+                    } else if !r.forked && self.after_takes(&r, e) {
+                        consumed = true;
+                        if self.shape.after.is_or() {
+                            let family = *r.family.get_or_insert(r.seq);
+                            r.forked = true;
+                            forks.push(Held {
+                                pos: Pos::Past,
+                                after: Some(*e),
+                                latest: r.latest.max(e.secs),
+                                family: Some(family),
+                                forked: false,
+                                ..r.clone()
+                            });
+                        } else {
+                            self.found(&r, Some(e));
+                            if !self.shape.after.is_each() {
+                                gone.insert(r.seq);
+                            }
+                        }
                     } else if e.kind == Kind::T1
                         && self.of_group(&r, e)
                         && !Self::says_nothing(e)
@@ -1062,6 +1170,22 @@ impl<'a> Model<'a> {
                     {
                         self.found(&r, None);
                         gone.insert(r.seq);
+                    }
+                }
+                Pos::Past => {
+                    let ends = self.shape.after == After::OrDrop;
+                    if e.kind == if ends { Kind::U1 } else { Kind::T1 } {
+                        let (x, w) = if ends {
+                            (r.after, Some(*e))
+                        } else {
+                            (Some(*e), r.after)
+                        };
+                        let mut found = self.of_the_trend(&r, x.as_ref());
+                        found.w = w.map(|e| e.i);
+                        self.found.push(found);
+                        gone.insert(r.seq);
+                        settled.extend(r.family.take());
+                        consumed = true;
                     }
                 }
             }
@@ -1560,6 +1684,8 @@ fn engine_found(out: &[Event]) -> Vec<Found> {
                 ts,
                 last: int(e.get("last")),
                 x: int(e.get("x")),
+                w: int(e.get("w")),
+                z: int(e.get("z")),
             }
         })
         .collect();
@@ -1632,7 +1758,8 @@ fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
 /// condition or not, or no anchor; an absence before the trend or not;
 /// `.increasing()`, `.decreasing()` or a `where` that reads the closure's
 /// alias, alone or under `or`, with a part beside the comparison or not;
-/// ending the pattern, or followed by a step or by a drop past the anchor;
+/// ending the pattern, or followed by a step or by a drop past the anchor, after
+/// `each` or not, or by an `or` that one of them begins or ends;
 /// without keys, by `partition by`, or by a key on a field or a field path
 /// of the anchor, of the closure's own alias, of the step before the anchor
 /// step or of the anchor step's other part; with `within` or not, under a
@@ -1655,6 +1782,7 @@ fn the_engine_gives_what_the_rule_gives() {
     let mut rng = Rng(0x005e_ed0f_2a3b_4c5d);
     let mut programs = BTreeSet::new();
     let (mut events, mut matches, mut late, mut silent, mut long) = (0, 0, 0, 0, 0);
+    let (mut each, mut or) = (0, 0);
     let mut failures = Vec::new();
     for n in 0..inputs {
         let shape = Shape::drawn(&mut rng);
@@ -1694,6 +1822,8 @@ fn the_engine_gives_what_the_rule_gives() {
         let got = engine_found(&out);
         events += input.len();
         matches += wanted.len();
+        each += usize::from(shape.after.is_each()) * wanted.len();
+        or += usize::from(shape.after.is_or()) * wanted.len();
         let past_the_list = |found: &&Found| found.last != found.ts.last().copied();
         long += wanted.iter().filter(past_the_list).count();
         let mut latest = i64::MIN;
@@ -1712,7 +1842,7 @@ fn the_engine_gives_what_the_rule_gives() {
     eprintln!(
         "{} programs, {inputs} inputs, {events} events ({late} stamped before an earlier \
          one, {silent} readings without a value), {matches} matches, {long} of a trend \
-         longer than it lists",
+         longer than it lists, {each} of a step after `each` and {or} of an `or`",
         programs.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
