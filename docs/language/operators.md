@@ -392,9 +392,10 @@ A count that stops rising is not left unsaid:
   `until`, or one that the step after it takes, an operand of an `and` included.
   `_kleene_truncated` is then the most that it can be, `b.x` reads the last event of the list,
   and the run counts in
-  [`late_runs_cut`](syntax.md#conditions-without-a-value). So it does where the condition of
-  such an event reads the last event of the closure and does not hold: the one that it read may
-  not be the last before it.
+  [`late_runs_cut`](syntax.md#conditions-without-a-value). Where one event alone is past the
+  list, that one leaves, the others are known, and nothing counts. A run counts too where the
+  condition of such an event reads the last event of the closure and does not hold: the one that
+  it read may not be the last before it.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
