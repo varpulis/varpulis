@@ -38,7 +38,10 @@
 //! host ([`EventDecoder`]). Its type is the text under `event_type`. Without
 //! one it is the text under `type`, or the name of a Windows event, which
 //! its `EventID` and `Channel` give: `SysmonProcessCreate`, `WinEvent4624`.
-//! These stay fields of the event.
+//! A reader that is told the types of its program
+//! ([`StreamingEventReader::for_types`]) names a Windows event by its log,
+//! `WindowsSecurity` or `WindowsSystem`, when the program reads that name from
+//! outside and not the event's own. These stay fields of the event.
 //!
 //! # The clock
 //!
@@ -58,6 +61,7 @@
 //! outside the range of the engine's clocks ([`varpulis_core::time_range`]).
 
 mod scanner;
+mod windows;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -67,10 +71,14 @@ use std::{fmt, fs};
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::decode::EventDecoder;
+/// The names of the fields an event's time is read from.
+pub use varpulis_core::event_time::TIME_FIELDS;
 use varpulis_core::event_time::{
     event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
 };
 use varpulis_core::Value;
+#[doc(hidden)]
+pub use windows::WindowsTypes;
 
 use crate::event::Event;
 use crate::limits::MAX_LINE_LENGTH;
@@ -149,6 +157,11 @@ struct LineReader {
     batch: bool,
     /// The offset of the last `@` or `BATCH`.
     offset_ms: u64,
+    /// The events of JSON lines that have no time field and were given the
+    /// clock's time, unmarked.
+    without_time: u64,
+    /// How the program reads the events of Windows, when the reader is told it.
+    windows: WindowsTypes,
 }
 
 impl LineReader {
@@ -160,6 +173,8 @@ impl LineReader {
             out_of_range: false,
             batch: false,
             offset_ms: 0,
+            without_time: 0,
+            windows: WindowsTypes::new(),
         }
     }
 
@@ -206,7 +221,12 @@ impl LineReader {
             TimeHint::None
         };
         let (mut event, taken) = if line.starts_with('{') {
-            self.json_event(line, hint)?
+            let (event, taken) = self.json_event(line, hint)?;
+            // Past the range of the engine's clocks, the event is marked below.
+            if taken == TimeTaken::Fields(EventTime::Absent) && !self.out_of_range {
+                self.without_time += 1;
+            }
+            (event, taken)
         } else {
             own_form_event(line, hint)?
         };
@@ -239,8 +259,11 @@ impl LineReader {
     /// The event of a JSON line, as a host reads it, and where its time came
     /// from.
     fn json_event(&mut self, line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
+        let windows = &mut self.windows;
         self.decoder
-            .decode_typed_by(line.as_bytes(), hint, other_event_type)
+            .decode_typed_by(line.as_bytes(), hint, |event| {
+                other_event_type(event, windows)
+            })
             .map_err(|e| format!("Invalid JSON: {e}"))?
             .ok_or_else(|| NO_EVENT_TYPE_ERROR.to_string())
     }
@@ -323,10 +346,11 @@ pub const NO_EVENT_TYPE_ERROR: &str =
     "Missing event_type field (or a text under 'type', or an 'EventID')";
 
 /// The type that the fields of a JSON event name without an `event_type`: the
-/// text under `type`, or that of a Windows event. `varpulis-engine` shares
-/// it: its `Program::read_json` types a payload as a file types a line.
+/// text under `type`, or that of a Windows event, by the names that the
+/// program reads those by. `varpulis-engine` shares it: its
+/// `Program::read_json` types a payload as a file types a line.
 #[doc(hidden)]
-pub fn other_event_type(event: &Event) -> Option<Arc<str>> {
+pub fn other_event_type(event: &Event, windows: &mut WindowsTypes) -> Option<Arc<str>> {
     if let Some(event_type) = event.get_str("type") {
         return Some(event_type.into());
     }
@@ -337,33 +361,7 @@ pub fn other_event_type(event: &Event) -> Option<Arc<str>> {
         _ => return None,
     };
     let channel = event.get_str("Channel").unwrap_or_default();
-    Some(windows_event_type(id, channel).into())
-}
-
-/// The type of a Windows event: the event `id` of the log `channel`.
-fn windows_event_type(id: i64, channel: &str) -> String {
-    if !channel.contains("Sysmon") {
-        return format!("WinEvent{id}");
-    }
-    let name = match id {
-        1 => "ProcessCreate",
-        2 => "FileCreateTime",
-        3 => "NetworkConnect",
-        5 => "ProcessTerminate",
-        7 => "ImageLoad",
-        8 => "CreateRemoteThread",
-        10 => "ProcessAccess",
-        11 => "FileCreate",
-        12 => "RegistryAddDel",
-        13 => "RegistryValueSet",
-        15 => "FileCreateStreamHash",
-        17 => "PipeCreated",
-        18 => "PipeConnected",
-        22 => "DnsQuery",
-        23 => "FileDelete",
-        _ => return format!("Sysmon{id}"),
-    };
-    format!("Sysmon{name}")
+    Some(windows.type_of(id, channel))
 }
 
 /// Reads an event file one event at a time, without holding the file.
@@ -396,6 +394,17 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
         }
     }
 
+    /// The same reader, told the types that the streams of its program read
+    /// (`read`), and those of them that the program does not make itself
+    /// (`from_outside`): a JSON line of a Windows event that names no type
+    /// takes the name of its log (`WindowsSecurity`) when `from_outside` has
+    /// that name and `read` has not the event's own (`WinEvent5145`).
+    #[must_use]
+    pub fn for_types<T: AsRef<str>>(mut self, read: &[T], from_outside: &[T]) -> Self {
+        self.lines.windows = WindowsTypes::of(read, from_outside);
+        self
+    }
+
     /// Get count of events read so far
     pub const fn events_read(&self) -> usize {
         self.events_read
@@ -409,6 +418,26 @@ impl<R: std::io::BufRead> StreamingEventReader<R> {
     /// file for it adds this to the loss counters.
     pub fn inputs_cut(&self) -> u64 {
         self.lines.decoder.inputs_cut()
+    }
+
+    /// The events read so far that the program reads by another name than the
+    /// one they took: the name of a Windows event's log, when it reads the
+    /// event's own too. The streams on that other name do not see them.
+    ///
+    /// Whoever reads a file for a program adds this to the loss counters, as
+    /// [`StreamingEventReader::inputs_cut`].
+    pub const fn events_by_one_name(&self) -> u64 {
+        self.lines.windows.by_one_name()
+    }
+
+    /// The events read so far from JSON lines that have none of the
+    /// [`TIME_FIELDS`], each placed at the time of the file's clock: that of
+    /// the last line that has one, the epoch before it.
+    ///
+    /// A line at an `@` or a `BATCH` has its time from it and is not counted,
+    /// nor is an event that is marked as having no usable time.
+    pub const fn events_without_time(&self) -> u64 {
+        self.lines.without_time
     }
 }
 
@@ -459,6 +488,35 @@ mod tests {
         EventFileParser::parse_line(line)
             .unwrap_or_else(|e| panic!("{line}: {e}"))
             .unwrap_or_else(|| panic!("{line}: no event"))
+    }
+
+    #[test]
+    fn json_events_with_no_time_field_are_counted() {
+        let json = |fields: &str| format!("{{\"event_type\": \"A\"{fields}}}\n");
+        let timed = [
+            r#", "@timestamp": "2026-01-02T03:04:05Z""#,
+            r#", "timestamp": 1000"#,
+            r#", "ts": 1000"#,
+            r#", "UtcTime": "2026-01-02 03:04:05""#,
+            r#", "TimeCreated": "2026-01-02T03:04:05Z""#,
+        ];
+        let none = json("") + &json(r#", "time": 1000"#);
+        let cases = [
+            (timed.map(json).concat(), 0),
+            (none.clone(), 2),
+            (json(r#", "ts": "soon""#), 0),
+            (json(r#", "@time_unreadable": true"#), 0),
+            ("A { v: 1 }\n@5s A { v: 1 }\n".to_string(), 0),
+            (format!("@5s {}", json("")), 0),
+            (format!("BATCH 100\n{none}"), 0),
+            (format!("@9999999999999999999 A {{ v: 1 }}\n{none}"), 0),
+            (format!("@5s A {{ v: 1 }}\n{none}"), 2),
+        ];
+        for (file, count) in cases {
+            let mut reader = StreamingEventReader::new(file.as_bytes());
+            assert!(reader.by_ref().all(|event| event.is_ok()), "{file}");
+            assert_eq!(reader.events_without_time(), count, "{file}");
+        }
     }
 
     #[test]

@@ -3,13 +3,17 @@
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use rustc_hash::FxHashMap;
 use varpulis_core::beside::Time;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
 use super::each::{Asks, Waited};
+use super::event_parts::{rest_holds, EventParts};
+use super::run::Run;
 use super::run_index::{exclude_each_other, in_reading_order, Earlier};
-use super::types::{Predicate, SasePattern};
+use super::types::{Predicate, SasePattern, SharedEvent};
+use crate::ExprEvaluator;
 
 // ============================================================================
 // NFA STATE MACHINE
@@ -48,6 +52,35 @@ pub enum StateType {
     And,
     /// Final accepting state
     Accept,
+}
+
+/// Where a pattern reads an event: a step, an absence, or an option of an operand
+/// of an `and`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The state of the step, of the absence or of the `and`.
+    pub(crate) state: usize,
+    /// In an `and`, the operand, by its branch, then its option.
+    pub(crate) option: Option<(usize, usize)>,
+}
+
+impl Place {
+    /// The step, or the absence, at `state`.
+    pub(crate) fn step(state: usize) -> Self {
+        let option = None;
+        Self { state, option }
+    }
+
+    /// Of the `and` at `state`, that option of that operand.
+    pub(crate) fn option(state: usize, option: (usize, usize)) -> Self {
+        let option = Some(option);
+        Self { state, option }
+    }
+
+    /// The operand that it is an option of, in an `and`.
+    pub(crate) fn operand(self) -> Option<usize> {
+        self.option.map(|(operand, _)| operand)
+    }
 }
 
 /// A single state in the SASE+ NFA.
@@ -91,12 +124,62 @@ pub struct State {
     /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
     /// matches and reads one condition for each event it takes.
     pub(crate) excludes_next: bool,
+    /// `each` stands before this step ([`SasePattern::Each`]): a run that waits for it
+    /// stays there, and a copy of it takes each event.
+    pub(crate) each: bool,
+    /// A run that waits here takes the next event that it is offered, or ends there: the step
+    /// that it waits for comes after `strict` ([`SasePattern::Strict`]), or every step does
+    /// ([`super::types::SelectionStrategy::StrictContiguous`]).
+    pub(crate) strict: bool,
+    /// For a closure whose event is written after `strict` (`all strict B`): once it has its
+    /// first, an event that it does not take ends it, and the run goes on without it
+    /// ([`Nfa::after_closure`]).
+    pub(crate) unbroken: bool,
+    /// For a closure with an end of its own (`all B until C`): the event that ends it.
+    pub(crate) until: Option<Box<Until>>,
+    /// For a closure: what the steps after it do with an event of theirs that is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub(crate) late_steps: Box<[LateStep]>,
+    /// For an `and`: the closure right before it, where that one goes on while the `and`
+    /// only holds events ([`Nfa::leave_closures_open`]).
+    pub(crate) closure: Option<usize>,
     /// What it asks of the events of the last closure, each of which waits for
     /// its own ([`Nfa::let_each_wait`]).
     pub(crate) asks: Asks,
     /// For the last closure under `.each()`: what an event it lists has to meet
     /// to give a match ([`crate::SaseEngine::with_matches_where`]).
     pub(crate) gives: Option<Box<Predicate>>,
+    /// Where a run waits for the first point of a trend, and moves its base: the negated
+    /// steps right before the anchor step. The base stays from the first event that one of
+    /// them forbids ([`crate::Run::base_stays`]). Empty at any other state.
+    pub(crate) hold_the_base: Box<[usize]>,
+}
+
+/// The event that ends a closure ([`SasePattern::Until`]). Once the closure has its first event,
+/// the run goes on without it ([`Nfa::after_closure`]). Before that, the negated step right
+/// before the closure forbids it ([`NegationInfo::ends_the_closure`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Until {
+    pub event_type: String,
+    pub predicate: Option<Predicate>,
+    /// Its condition reads an event of the closure: it fits none before there is one.
+    pub reads_the_closure: bool,
+    /// What the closure took after it is in no run, where it is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub loses_the_later: bool,
+}
+
+/// What a step after a closure does with the events of a type that are read late, stamped before
+/// some that the closure has taken.
+#[derive(Debug, Clone)]
+pub(crate) struct LateStep {
+    /// The state of the step.
+    pub at: usize,
+    pub event_type: String,
+    /// One that it takes ends the closure at its own time. Otherwise it is hidden, and counted.
+    pub ends_it: bool,
+    /// Its condition reads the last event of the closure.
+    pub reads_it: bool,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -410,18 +493,91 @@ impl State {
             is_greedy: false,
             trend_group: None,
             excludes_next: false,
+            each: false,
+            strict: false,
+            unbroken: false,
+            until: None,
+            late_steps: Box::default(),
+            closure: None,
             asks: Asks::Nothing,
             gives: None,
+            hold_the_base: Box::default(),
         }
+    }
+
+    /// Whether the run stays here for the events that it takes.
+    pub(crate) fn is_closure(&self) -> bool {
+        self.state_type == StateType::Kleene && self.self_loop
+    }
+
+    /// Whether an event can end this closure alone, the run going on without it
+    /// ([`Self::unbroken`], [`Self::until`]).
+    #[inline]
+    pub(crate) const fn can_close(&self) -> bool {
+        self.unbroken || self.until.is_some()
+    }
+
+    /// Whether the event that ends this closure ([`Self::until`]) is of type `ty`.
+    pub(crate) fn ends_at_type(&self, ty: &str) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.event_type == ty)
+    }
+
+    /// Whether the condition of the event that ends this closure reads the last that it took.
+    pub(crate) fn end_reads_it(&self) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.reads_the_closure)
+    }
+
+    /// Whether what leaves this closure for the event that ends it, read late, is in no run.
+    pub(crate) fn end_loses_the_later(&self) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.loses_the_later)
+    }
+
+    /// Whether `event` ends this closure ([`Until`]) in a run that captured `captured`, the
+    /// parts of the condition that read the event alone being those that the engine read once
+    /// for the event ([`EventParts`]). `checked`: it read them before the runs. Out of line: a
+    /// closure without an end of its own pays for the question whether it has one, no more.
+    #[inline(never)]
+    pub(crate) fn ends_at(
+        &self,
+        event: &varpulis_core::Event,
+        captured: &FxHashMap<String, SharedEvent>,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+        checked: bool,
+    ) -> bool {
+        (self.until.as_deref()).is_some_and(|until| {
+            let whole = until.predicate.as_ref();
+            *event.event_type == until.event_type
+                && (whole.is_none() || {
+                    let reading = parts.until(self.id, whole, event, evaluator, checked);
+                    rest_holds(reading, event, captured, evaluator)
+                })
+        })
     }
 
     /// The types of the events it takes: its own, or those of the operands of
     /// its `and`.
     pub(crate) fn takes(&self) -> impl Iterator<Item = &str> {
+        self.takes_where().map(|(ty, _)| ty)
+    }
+
+    /// The same, each with the condition that it has to meet.
+    pub(crate) fn takes_where(&self) -> impl Iterator<Item = (&str, Option<&Predicate>)> {
         let operands = self.and_config.iter().flat_map(|and| &and.branches);
         let options = operands.flat_map(|operand| &operand.options);
         let own = self.event_type.as_deref().into_iter();
-        own.chain(options.map(|option| option.event_type.as_str()))
+        own.map(|ty| (ty, self.predicate.as_ref()))
+            .chain(options.map(|option| (option.event_type.as_str(), option.predicate.as_ref())))
+    }
+
+    /// The states that a run goes to from here: along the transitions and the epsilon
+    /// transitions, from a negated step to the step its absence confirms, and from an `and` to
+    /// its join.
+    pub(crate) fn leads_to(&self) -> impl Iterator<Item = usize> + '_ {
+        let along = self.transitions.iter().chain(&self.epsilon_transitions);
+        let confirmed = self.negation_info.as_ref().map(|info| info.continue_state);
+        let joined = self.and_config.as_ref().map(|config| config.join_state);
+        along.copied().chain(confirmed).chain(joined)
     }
 
     /// The type of the events that it reads, where that is one, and their
@@ -472,6 +628,9 @@ pub struct Nfa {
     /// The closure whose events each wait for their own
     /// ([`Self::let_each_wait`]). `None` for a pattern that asks nothing of each.
     pub(crate) waited: Option<Box<Waited>>,
+    /// Whether an event that no step takes can change a run: one that waits for the next event
+    /// at a state ([`State::strict`]), or in a closure ([`State::unbroken`]).
+    pub(crate) strict: bool,
 }
 
 /// An `or` of the pattern, with what a run needs to follow every
@@ -511,6 +670,7 @@ impl Nfa {
             accept_states: Vec::new(),
             or_groups: Vec::new(),
             waited: None,
+            strict: false,
         }
     }
 
@@ -612,6 +772,16 @@ impl Nfa {
         std::iter::successors(after(state), move |(_, info)| after(info.continue_state))
     }
 
+    /// What is read at `place` ([`State::reads`]).
+    pub(crate) fn reads_at(&self, place: Place) -> Option<(&str, Option<&Predicate>)> {
+        let state = &self.states[place.state];
+        let Some((branch, option)) = place.option else {
+            return state.reads();
+        };
+        let option = &state.and_config.as_ref()?.branches[branch].options[option];
+        Some((&option.event_type, option.predicate.as_ref()))
+    }
+
     /// Whether an event of type `ty` can open a run.
     pub fn opens_on(&self, ty: &str) -> bool {
         let first = self.states[self.start_state].transitions.iter();
@@ -621,13 +791,15 @@ impl Nfa {
     }
 
     /// The types of the events the pattern reads at its steps, those of its
-    /// absences included.
+    /// absences and those that end its closures included.
     pub(crate) fn types_read(&self) -> impl Iterator<Item = &str> {
         self.states.iter().flat_map(|state| {
             let absence = state.negation_info.iter();
+            let until = state.until.iter().map(|until| until.event_type.as_str());
             state
                 .takes()
                 .chain(absence.map(|info| info.forbidden_type.as_str()))
+                .chain(until)
         })
     }
 
@@ -698,6 +870,28 @@ impl Nfa {
         found
     }
 
+    /// Where a run waits for `step`, each place with the states that it comes from: a state
+    /// that leads to the step, which it is at, or, where negated steps come before the step,
+    /// the first of them, from which it watches them all.
+    pub(crate) fn waits_for(&self, step: usize) -> Vec<(usize, Vec<usize>)> {
+        let absences = self.absences_before(step);
+        let after_an_absence = |at: usize| {
+            let mut infos = absences
+                .iter()
+                .filter_map(|&n| self.states[n].negation_info.as_ref());
+            infos.any(|info| info.continue_state == at)
+        };
+        let from = |to: usize| -> Vec<usize> {
+            let leads = |at: &usize| self.states[*at].transitions.contains(&to);
+            let leading = (0..self.states.len()).filter(leads);
+            leading.filter(|&at| !after_an_absence(at)).collect()
+        };
+        let mut waits: Vec<_> = from(step).into_iter().map(|at| (at, vec![at])).collect();
+        waits.extend(absences.iter().map(|&absence| (absence, from(absence))));
+        waits.retain(|(_, from)| !from.is_empty());
+        waits
+    }
+
     /// The states an event can take a run at `state` into, as the run
     /// follows them on an event: the transitions of the state and of those
     /// its epsilon transitions lead to, and past a negated step in the
@@ -730,6 +924,49 @@ impl Nfa {
             }
         }
         steps
+    }
+
+    /// A run that waits at a state that `is_strict` takes the next event, or ends there
+    /// ([`State::strict`]).
+    pub(crate) fn wait_for_the_next(&mut self, is_strict: impl Fn(&Self, usize) -> bool) {
+        for at in 0..self.states.len() {
+            let strict = is_strict(self, at);
+            self.states[at].strict |= strict;
+            self.strict |= strict || self.states[at].unbroken;
+        }
+    }
+
+    /// Where a run waits once `closure` is over and before the next step has taken an event:
+    /// at the negated step right after the closure, or else at the closure's exit.
+    pub(crate) fn after_closure(&self, closure: &State) -> Option<usize> {
+        let mut exits = closure.epsilon_transitions.iter();
+        let exit = *exits.find(|&&to| to != closure.id)?;
+        // An `or` right after the closure can start with an absence: the run is
+        // before all its alternatives.
+        Some(match self.states[exit].transitions[..] {
+            [next] if self.states[next].negation_info.is_some() => next,
+            _ => exit,
+        })
+    }
+
+    /// The closure with an end of its own ([`State::until`]) that took the last events of `run`:
+    /// the run is in it, or an event has ended it.
+    pub(crate) fn closure_with_an_end(&self, run: &Run) -> Option<&State> {
+        let last = run.stack.last().and_then(|entry| entry.alias.as_ref());
+        self.states.iter().find(|closure| {
+            let is_there = || {
+                closure.id == run.current_state
+                    || self.after_closure(closure) == Some(run.current_state)
+            };
+            closure.until.is_some() && closure.alias.as_ref() == last && is_there()
+        })
+    }
+
+    /// Whether `step` takes the event right after the one before it, or none
+    /// ([`State::strict`]).
+    pub(crate) fn is_the_next_at(&self, step: usize) -> bool {
+        let mut before = self.states.iter().filter(|s| s.transitions.contains(&step));
+        before.any(|state| state.strict)
     }
 
     /// Whether the state `at` is a closure, and no event it takes fits a step
@@ -787,12 +1024,17 @@ impl Default for Nfa {
 #[derive(Debug)]
 pub struct NfaCompiler {
     nfa: Nfa,
+    /// The states of the steps after `strict` ([`SasePattern::Strict`]).
+    strict: Vec<usize>,
 }
 
 impl NfaCompiler {
     /// Create a new NFA compiler with a fresh empty NFA.
     pub fn new() -> Self {
-        Self { nfa: Nfa::new() }
+        Self {
+            nfa: Nfa::new(),
+            strict: Vec::new(),
+        }
     }
 
     /// Compile a [`SasePattern`] into a ready-to-use NFA.
@@ -826,6 +1068,13 @@ impl NfaCompiler {
                 info.ends_pattern = ends_pattern;
             }
         }
+        // The start waits for no event after another. Nothing is left to a run whose closure
+        // is over at the end of the pattern.
+        let strict = std::mem::take(&mut self.strict);
+        self.nfa.wait_for_the_next(|nfa, at| {
+            nfa.states[at].unbroken && nfa.states[at].is_final_kleene()
+                || at != start && (nfa.steps_after(at).iter()).any(|step| strict.contains(step))
+        });
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
         // states use greedy emission semantics — accumulate then emit on break.
@@ -963,6 +1212,12 @@ impl NfaCompiler {
                 let mut ends = Vec::new();
                 for alternative in alternatives {
                     let frag = self.compile_pattern(alternative, prevs);
+                    // The first event of an alternative leaves no run before the `or`,
+                    // which waits for any of them.
+                    for &entry in &frag.entries {
+                        self.nfa.states[entry].each = false;
+                    }
+                    self.strict.retain(|step| !frag.entries.contains(step));
                     entries.extend(frag.entries);
                     ends.extend(frag.ends);
                 }
@@ -993,6 +1248,7 @@ impl NfaCompiler {
                     continue_state,
                     ends_pattern: false,
                     asks_each: false,
+                    ends_the_closure: false,
                 });
 
                 let neg_state_id = self.nfa.add_state(neg_state);
@@ -1055,6 +1311,59 @@ impl NfaCompiler {
                 }
             }
 
+            SasePattern::Each(inner) => {
+                let frag = self.compile_pattern(inner, prevs);
+                if let (SasePattern::Event { .. }, [step]) = (&**inner, &frag.entries[..]) {
+                    self.nfa.states[*step].each = true;
+                }
+                frag
+            }
+
+            SasePattern::Strict(inner) => {
+                let frag = self.compile_pattern(inner, prevs);
+                if let (SasePattern::Event { .. } | SasePattern::KleenePlus(_), [step]) =
+                    (&**inner, &frag.entries[..])
+                {
+                    self.strict.push(*step);
+                }
+                frag
+            }
+
+            SasePattern::Until(closure, end) if is_closure_of_an_event(closure) => {
+                // No run waits for the first step of a pattern.
+                let gap = (prevs != [self.nfa.start_state])
+                    .then(|| self.compile_pattern(&SasePattern::Not(end.clone()), prevs));
+                let before = gap.as_ref().map_or(prevs, |gap| &gap.ends);
+                let frag = self.compile_pattern(closure, before);
+                let (event_type, predicate) = extract_event_info(end);
+                let closure = &mut self.nfa.states[frag.entries[0]];
+                let reads = |condition| (closure.alias.as_deref()).zip(condition);
+                let reads_the_closure = reads(predicate.as_ref())
+                    .is_some_and(|(alias, condition)| predicate_mentions_alias(condition, alias));
+                closure.until = Some(Box::new(Until {
+                    event_type: event_type.unwrap_or_default(),
+                    predicate,
+                    reads_the_closure,
+                    loses_the_later: false,
+                }));
+                let Some(gap) = gap else {
+                    return frag;
+                };
+                if let Some(absence) = &mut self.nfa.states[gap.entries[0]].negation_info {
+                    absence.ends_the_closure = true;
+                    if reads_the_closure {
+                        let none = varpulis_core::ast::Expr::Bool(false);
+                        absence.predicate = Some(Predicate::Expr(Box::new(none)));
+                    }
+                }
+                Frag {
+                    entries: gap.entries,
+                    ends: frag.ends,
+                }
+            }
+
+            SasePattern::Until(inner, _) => self.compile_pattern(inner, prevs),
+
             SasePattern::Within(inner, duration) => {
                 // Compile inner with timeout tracking. The timeout is tracked
                 // at runtime, on the state a run starts in: every entry, so an
@@ -1080,10 +1389,16 @@ impl NfaCompiler {
     /// the end of the closure, the expression would be judged on its
     /// combinations instead, and `v > x.v * 1.0` would match otherwise than
     /// `v > x.v`.
+    ///
+    /// `strict` before that event is said of those that follow the first
+    /// ([`State::unbroken`]).
     fn mark_kleene(&mut self, state_id: usize) {
+        let unbroken = self.strict.contains(&state_id);
+        self.strict.retain(|&step| step != state_id);
         if let Some(state) = self.nfa.states.get_mut(state_id) {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
+            state.unbroken = unbroken;
             if state.alias.is_none() {
                 let alias = format!("{UNNAMED_CLOSURE}{state_id}");
                 if let Some(condition) = &mut state.predicate {
@@ -1092,6 +1407,19 @@ impl NfaCompiler {
                 state.alias = Some(alias.into());
             }
         }
+    }
+}
+
+/// Whether `pattern` is a closure of one event, which `strict` can stand before
+/// ([`SasePattern::Until`]).
+fn is_closure_of_an_event(pattern: &SasePattern) -> bool {
+    match pattern {
+        SasePattern::Strict(closure) => is_closure_of_an_event(closure),
+        SasePattern::KleenePlus(taken) => match &**taken {
+            SasePattern::Strict(event) => matches!(**event, SasePattern::Event { .. }),
+            event => matches!(event, SasePattern::Event { .. }),
+        },
+        _ => false,
     }
 }
 
@@ -1240,6 +1568,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
             alias: _,
         } => (Some(event_type.clone()), predicate.clone()),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_event_info(&patterns[0]),
+        SasePattern::Each(inner) | SasePattern::Strict(inner) => extract_event_info(inner),
         _ => (None, None),
     }
 }
@@ -1264,9 +1593,8 @@ pub(crate) fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
 /// run captured, so a condition the state judges reads an earlier event
 /// only under one of them ([`Earlier`]).
 ///
-/// A run moves along the transitions and the epsilon transitions, from a
-/// negated step to the step its absence confirms, and from an `and` to its
-/// join. A loop brings the aliases after it back to its start.
+/// A run moves as [`State::leads_to`] says. A loop brings the aliases after it back to its
+/// start.
 pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
     let mut before: Vec<Vec<String>> = vec![Vec::new(); nfa.states.len()];
     let mut changed = true;
@@ -1279,14 +1607,7 @@ pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
                     out.push(alias.to_string());
                 }
             }
-            let next = state
-                .transitions
-                .iter()
-                .chain(&state.epsilon_transitions)
-                .copied()
-                .chain(state.negation_info.as_ref().map(|info| info.continue_state))
-                .chain(state.and_config.as_ref().map(|config| config.join_state));
-            for to in next {
+            for to in state.leads_to() {
                 for alias in &out {
                     if !before[to].contains(alias) {
                         before[to].push(alias.clone());
@@ -1326,6 +1647,11 @@ impl Nfa {
             if let Some(info) = state.negation_info.as_mut() {
                 if let Some(predicate) = info.predicate.take() {
                     info.predicate = Some(in_reading_order(predicate, Earlier { before }));
+                }
+            }
+            if let Some(until) = state.until.as_mut() {
+                if let Some(predicate) = until.predicate.take() {
+                    until.predicate = Some(in_reading_order(predicate, Earlier { before }));
                 }
             }
             if let Some(config) = state.and_config.as_mut() {
@@ -1376,6 +1702,7 @@ fn extract_alias(pattern: &SasePattern) -> Option<String> {
     match pattern {
         SasePattern::Event { alias, .. } => alias.clone(),
         SasePattern::Seq(patterns) if !patterns.is_empty() => extract_alias(&patterns[0]),
+        SasePattern::Each(inner) | SasePattern::Strict(inner) => extract_alias(inner),
         _ => None,
     }
 }

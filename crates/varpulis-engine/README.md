@@ -65,6 +65,10 @@ also tries a rule from a script, in any language.
   minute ahead counts in `losses().times_ahead`. An event with no time takes its
   arrival. Under an idle grace, silence is counted on the arrivals (see [A live
   host](#a-live-host)).
+- **`Program::event_types`**: the types the program reads and does not make, in
+  the order its streams read them. The names of its streams are not there, nor
+  a type that one of them (`.emit as`) or a timer makes: an event fed under
+  such a type is read all the same. A host compares them with what it feeds.
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
   together with `feed_batch`. It feeds nothing. The events that a program reads,
@@ -86,10 +90,11 @@ also tries a rule from a script, in any language.
   match of a pattern that has other steps, an event of a window of another
   length, of a join by another key or of a stream that is not there, is refused.
   The error names the stream, and says of a window or of a join what it was and
-  what it is. What can change between the two: a condition, a `.not()`, an
-  `.emit()`, an aggregate, a constant, the selection mode of a pattern
+  what it is. What can change between the two: a condition, `strict` before a
+  step or before `all` (not after `all`: that snapshot is refused), a `.not()`,
+  an `.emit()`, an aggregate, a constant, the selection mode of a pattern
   (`.strict()`, `.stnm()`, `.stam()`) or its emission mode (`.each()`,
-  `.longest()`, `.subsets()`), a `.within()`, the period of a timer, the
+  `.longest()`, `.subsets()`), `.latest()`, a `.within()`, the period of a timer, the
   `.watermark()` or the `.allowed_lateness()` of a pattern or of a window, a
   stream added, a rule that holds nothing, removed or changed; what has been let
   in, and what a stream has given, stays as it was. What was begun goes on,
@@ -135,10 +140,17 @@ also tries a rule from a script, in any language.
   before what was due before them, once as many as may were waiting
   (`events_read_early`), events that a closure took past the twenty that it
   lists, where what comes after it asks each of its events
-  (`closure_events_unasked`), runs opened or moved on by an event so far behind
-  that some of what their sequence had read after it is gone (`late_runs_cut`: a
-  program keeps about 100,000 events, and 10,000 for a step, several times the
-  first where the types are read one after another), and JSON payloads
+  (`closure_events_unasked`), runs of a sequence that came behind others and went
+  on, or ended, without all that was to come to them, for want of room or because an
+  event came late
+  (`late_runs_cut`: a program keeps about 100,000 events, and 10,000 for a step,
+  several times the first where the types are read one after another; at the
+  maximum of open runs, one that waits past its deadline gives its match before what
+  could still forbid it, or go into its closure; past the twenty events that it
+  lists, a closure that a late event ends can keep some that came after that one; and
+  what leaves a closure for a late `until` can be in no run),
+  Windows events that streams read by
+  two names and that took one (`events_by_one_name`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was
@@ -264,7 +276,10 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
-`try`/`catch`. A sequence is `A -> B`. An absence is `A -> NOT B`, with
+`try`/`catch`. A sequence is `A -> B`, which goes on with the first B;
+`A -> each B` goes on with every B, and `A -> strict B` takes a B that is the
+very next event, or the match is over; `A -> all strict B` takes Bs that follow
+each other; `A -> all B until C` takes no B once a C has come. An absence is `A -> NOT B`, with
 `within 5s` on the line below, in a `pattern` declaration, where `A and B`
 (both, in either order) and `A or B` (either) combine steps too.
 

@@ -58,6 +58,22 @@ impl PatternBuilder {
         SasePattern::Not(Box::new(inner))
     }
 
+    /// Each event that the step takes continues the match, by itself ([`SasePattern::Each`])
+    pub fn each(inner: SasePattern) -> SasePattern {
+        SasePattern::Each(Box::new(inner))
+    }
+
+    /// The step takes the event right after the one before it, or the run ends there
+    /// ([`SasePattern::Strict`])
+    pub fn strict(inner: SasePattern) -> SasePattern {
+        SasePattern::Strict(Box::new(inner))
+    }
+
+    /// A closure, and the event that ends it ([`SasePattern::Until`])
+    pub fn until(closure: SasePattern, end: SasePattern) -> SasePattern {
+        SasePattern::Until(Box::new(closure), Box::new(end))
+    }
+
     /// Kleene plus (one or more)
     pub fn one_or_more(inner: SasePattern) -> SasePattern {
         SasePattern::KleenePlus(Box::new(inner))

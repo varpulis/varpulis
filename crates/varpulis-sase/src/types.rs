@@ -58,6 +58,32 @@ pub enum SasePattern {
     KleenePlus(Box<SasePattern>),
     /// Kleene star: A* (zero or more occurrences)
     KleeneStar(Box<SasePattern>),
+    /// Each event that the step takes continues the match (`A -> each B`): a copy of the
+    /// run takes it, and the run waits for the next. It holds an [`Event`](Self::Event)
+    /// that follows another step; anywhere else, and under a strategy that gives an event
+    /// to one run or to the next step alone, it says nothing.
+    Each(Box<SasePattern>),
+    /// The step takes the event right after the one before it, or the run ends there
+    /// (`A -> strict B`): the next one that the pattern receives in the run's partition. It
+    /// holds an [`Event`](Self::Event) that follows another step, or a closure
+    /// ([`KleenePlus`](Self::KleenePlus)), of which it says it of the first event
+    /// (`A -> strict all B`). Around the event of a closure it says it of those that follow
+    /// the first (`A -> all strict B`): one that the closure does not take ends the closure,
+    /// and the run waits for the step after it. Anywhere else it says nothing.
+    /// [`SelectionStrategy::StrictContiguous`] says it of every step, of the operands of an
+    /// `and` and of the events of a closure.
+    Strict(Box<SasePattern>),
+    /// A closure ([`KleenePlus`](Self::KleenePlus), or one after [`Strict`](Self::Strict)), and
+    /// the [`Event`](Self::Event) that ends it (`A -> all B until C`): past the step before the
+    /// closure, or its first event where it comes first, the closure takes none from the first C
+    /// on. The run keeps what it took and waits for the step after the closure, which is offered
+    /// that C first; a run whose closure has taken nothing is over. Where the step before is a
+    /// closure with an end of its own (`A -> all B until C -> all D until C`), that is from the
+    /// event that ended it on: until then a C is for that one alone. The condition of C reads the
+    /// steps before and the last event of the closure; one that reads an event of the closure
+    /// fits none before there is one. The C is in no match: its alias says nothing. Around
+    /// anything but a closure it says nothing.
+    Until(Box<SasePattern>, Box<SasePattern>),
     /// Temporal constraint: pattern within duration
     Within(Box<SasePattern>, Duration),
 }
@@ -171,7 +197,8 @@ pub enum SelectionStrategy {
     /// `.stnm()`: as the default, and an event that a run takes, to extend or
     /// to complete it, opens no other run.
     SkipTillNextMatch,
-    /// `.strict()`: each step takes the very next event the pattern receives.
+    /// `.strict()`: each step takes the very next event the pattern receives, as after
+    /// [`SasePattern::Strict`].
     StrictContiguous,
 }
 

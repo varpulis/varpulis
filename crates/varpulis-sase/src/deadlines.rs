@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rustc_hash::FxHashSet;
 use varpulis_core::{time_range, PartitionKey};
 
 use super::run::{Held, Run};
@@ -147,6 +148,16 @@ pub(crate) struct NoMoreLate {
     /// How many they are. The caller finds each
     /// ([`PartitionDeadlines::no_longer_late`]).
     pub(crate) held: u32,
+}
+
+impl NoMoreLate {
+    /// How many of them are not over yet: too many wait on past their deadline.
+    pub(crate) const fn too_many(&self) -> usize {
+        match self.which {
+            Which::Over(_) => 0,
+            Which::Due(_) => self.held as usize,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -507,6 +518,14 @@ impl PartitionDeadlines {
         if Some(deadline) < self.passed.1 {
             self.passed.0 -= runs;
         }
+    }
+
+    /// The partitions with a run that holds a deadline before `at`, each once. A late
+    /// wait is not counted there.
+    pub(crate) fn passed_partitions(&self, at: DateTime<Utc>) -> Vec<PartitionKey> {
+        let passed = self.held.range(..first_pair(at)).map(|((_, key), _)| key);
+        let mut seen = FxHashSet::default();
+        passed.filter(|key| seen.insert(*key)).cloned().collect()
     }
 
     /// Whether more than `room` runs hold a deadline before `at`, a time that

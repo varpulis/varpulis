@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
-use varpulis_core::ast::{Expr, StreamOp, StreamSource};
+use varpulis_core::ast::{Expr, StreamOp, StreamSource, UntilClause};
 use varpulis_core::validate::filters::Filters;
 use varpulis_core::validate::match_conditions::{and, settle, Bodies, Settled};
 
@@ -41,6 +41,14 @@ const MAX_COUNT_WINDOW_EVENTS: u64 = 10_000_000;
 /// long: `as i64` turned one past 292 years into a negative span.
 fn span(ns: u64) -> Duration {
     varpulis_core::time_range::delta(std::time::Duration::from_nanos(ns))
+}
+
+/// The type of the events of a step, `name`, then that of the event that ends its closure.
+fn with_its_end<'a>(
+    name: &'a String,
+    until: Option<&'a UntilClause>,
+) -> impl Iterator<Item = &'a String> {
+    std::iter::once(name).chain(until.map(|end| &end.event_type))
 }
 
 /// An argument `at_load::resolve` leaves as a literal that is not one: a
@@ -488,8 +496,7 @@ impl Engine {
         let mut within_expr_for_hamlet: Option<varpulis_core::ast::Expr> = None;
 
         // For SASE+ explicit selection / emission mode operators
-        let mut selection_mode_override: Option<varpulis_core::ast::SelectionMode> = None;
-        let mut emission_mode_override: Option<varpulis_core::ast::EmissionMode> = None;
+        let mut modes = Modes::default();
 
         // Prepend inline filter from IdentWithFilterAndAlias source — but ONLY
         // for non-sequence streams. For sequence patterns, the filter becomes a
@@ -575,11 +582,15 @@ impl Engine {
                     continue;
                 }
                 StreamOp::SelectionMode(mode) => {
-                    selection_mode_override = Some(*mode);
+                    modes.selection = Some(*mode);
                     continue;
                 }
                 StreamOp::EmissionMode(mode) => {
-                    emission_mode_override = Some(*mode);
+                    modes.emission = Some(*mode);
+                    continue;
+                }
+                StreamOp::Latest => {
+                    modes.latest = true;
                     continue;
                 }
                 StreamOp::Score(spec) => {
@@ -1148,8 +1159,7 @@ impl Engine {
             around,
             &mut partition_key,
             &mut runtime_ops,
-            selection_mode_override,
-            emission_mode_override,
+            modes,
             sase_time,
         )?;
 
@@ -1222,6 +1232,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 if let Some(idx) = type_indices_map.get(name) {
                     type_indices_map.insert(alias.clone(), *idx);
@@ -1317,6 +1328,7 @@ impl Engine {
             StreamSource::AllWithAlias {
                 name,
                 alias: Some(alias),
+                ..
             } => {
                 alias_to_event_type.insert(alias.clone(), name.clone());
             }
@@ -1423,20 +1435,24 @@ impl Engine {
             StreamSource::Ident(name)
             | StreamSource::IdentWithAlias { name, .. }
             | StreamSource::IdentWithFilterAndAlias { name, .. }
-            | StreamSource::AllWithAlias { name, .. }
                 if sequence =>
             {
                 vec![name.clone()]
+            }
+            StreamSource::AllWithAlias { name, until, .. } if sequence => {
+                with_its_end(name, until.as_deref()).cloned().collect()
             }
             _ => match named {
                 Some(pattern) => compiler::extract_event_types_from_pattern_expr(&pattern.expr),
                 None => return Box::default(),
             },
         };
-        names.extend(ops.iter().filter_map(|op| match op {
-            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(clause.event_type.clone()),
-            _ => None,
-        }));
+        for op in ops {
+            if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+                let read = with_its_end(&clause.event_type, clause.until.as_deref());
+                names.extend(read.cloned());
+            }
+        }
         let mut ways: Vec<Way> = Vec::new();
         for name in &names {
             let way = Way {
@@ -1469,8 +1485,7 @@ impl Engine {
         around: &Around<'_>,
         partition_key: &mut Option<String>,
         runtime_ops: &mut Vec<RuntimeOp>,
-        selection_mode: Option<varpulis_core::ast::SelectionMode>,
-        emission_mode: Option<varpulis_core::ast::EmissionMode>,
+        modes: Modes,
         time_semantics: SaseTimeSemantics,
     ) -> Result<Option<SaseEngine>, super::error::EngineError> {
         let is_pattern_ref =
@@ -1525,7 +1540,7 @@ impl Engine {
                 }
 
                 // Apply explicit selection / emission mode operators
-                engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = apply_sase_modes(engine, modes);
                 engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
@@ -1601,7 +1616,7 @@ impl Engine {
                 }
 
                 // Apply explicit selection / emission mode operators
-                engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = apply_sase_modes(engine, modes);
                 engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
@@ -1761,14 +1776,19 @@ fn refuse_never_ending(engine: &SaseEngine) -> Result<(), super::error::EngineEr
     Ok(())
 }
 
-/// Apply user-specified SASE+ selection and emission modes to a freshly-built
-/// engine. AST-level enums are mapped to runtime-level enums.
-fn apply_sase_modes(
-    mut engine: SaseEngine,
+/// How a stream says that its pattern matches (`.stnm()`, `.longest()`,
+/// `.latest()`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Modes {
     selection: Option<varpulis_core::ast::SelectionMode>,
     emission: Option<varpulis_core::ast::EmissionMode>,
-) -> SaseEngine {
-    if let Some(s) = selection {
+    latest: bool,
+}
+
+/// Apply user-specified SASE+ selection and emission modes to a freshly-built
+/// engine. AST-level enums are mapped to runtime-level enums.
+fn apply_sase_modes(mut engine: SaseEngine, modes: Modes) -> SaseEngine {
+    if let Some(s) = modes.selection {
         let runtime_strategy = match s {
             varpulis_core::ast::SelectionMode::Strict => {
                 crate::sase::SelectionStrategy::StrictContiguous
@@ -1782,13 +1802,16 @@ fn apply_sase_modes(
         };
         engine = engine.with_strategy(runtime_strategy);
     }
-    if let Some(e) = emission {
+    if let Some(e) = modes.emission {
         let runtime_mode = match e {
             varpulis_core::ast::EmissionMode::Each => crate::sase::EmissionMode::Each,
             varpulis_core::ast::EmissionMode::Longest => crate::sase::EmissionMode::Longest,
             varpulis_core::ast::EmissionMode::Subsets => crate::sase::EmissionMode::Subsets,
         };
         engine = engine.with_emission_mode(runtime_mode);
+    }
+    if modes.latest {
+        engine = engine.with_latest();
     }
     engine
 }
@@ -1835,6 +1858,7 @@ pub(super) const fn stream_op_name(op: &StreamOp) -> &'static str {
         StreamOp::Alert(_) => ".alert()",
         StreamOp::SelectionMode(_) => ".selection_mode()",
         StreamOp::EmissionMode(_) => ".emission_mode()",
+        StreamOp::Latest => ".latest()",
     }
 }
 

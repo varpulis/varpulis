@@ -31,8 +31,12 @@ pub mod results;
 pub mod scope;
 pub mod session_reads;
 mod shapes;
+#[doc(hidden)]
+pub mod step_words;
 mod suggest;
 pub mod support;
+#[doc(hidden)]
+pub mod until;
 mod values;
 
 use std::collections::HashMap;
@@ -626,6 +630,10 @@ mod tests {
                         alias: None,
                         match_all: false,
                         monotonic: None,
+                        each: false,
+                        strict: false,
+                        all_strict: false,
+                        until: None,
                     }),
                     StreamOp::Within(Expr::Str("bad".into())),
                 ],

@@ -33,7 +33,7 @@ fn condition(source: &str) -> Expr {
 }
 
 /// The forms a source and a step have a condition in, `~` standing for it.
-const FORMS: [&str; 10] = [
+const FORMS: [&str; 12] = [
     "stream S = A where ~ as a\n    .emit(x: 1)\n",
     "stream S = A where ~\n    .emit(x: 1)\n",
     "stream S = A where ~ .emit(x: 1)\n",
@@ -43,6 +43,8 @@ const FORMS: [&str; 10] = [
     "stream S = A as a\n    -> B where ~\n    .within(5m)\n",
     "stream S = A as a -> B where ~ -> C as c\n    .within(5m)\n",
     "stream S = A as a -> all B where ~ as b .within(5m)\n",
+    "stream S = A as a -> each B where ~ as b .within(5m)\n",
+    "stream S = A as a -> strict B where ~ as b .within(5m)\n",
     "stream S = A as a -> B.increasing(x) where ~ as b\n    .emit as T (x: 1)\n",
 ];
 
@@ -365,7 +367,7 @@ fn a_printed_condition_reads_as_it_was() {
 }
 
 /// The operators the grammar has after a dot, each with arguments it reads.
-const OPERATORS: [(&str, &str); 42] = [
+const OPERATORS: [(&str, &str); 43] = [
     ("aggregate", "n: count()"),
     ("alert", "message: \"m\""),
     ("all", ""),
@@ -383,6 +385,7 @@ const OPERATORS: [(&str, &str); 42] = [
     ("forecast", ""),
     ("fork", "p: .emit(z: z)"),
     ("having", "z > 1"),
+    ("latest", ""),
     ("limit", "2"),
     ("log", "message: \"m\""),
     ("longest", ""),
@@ -633,7 +636,7 @@ fn the_operators_a_hint_names_are_accepted() {
                 "A\n    .watermark(out_of_order: 5s)\n    .allowed_lateness(5s)\n    .window(5m)\n    \
                  .aggregate(n: count())"
             }
-            "strict" | "stnm" | "stam" => &format!("{sequence}\n    .{name}()"),
+            "strict" | "stnm" | "stam" | "latest" => &format!("{sequence}\n    .{name}()"),
             "each" | "longest" | "subsets" => {
                 &format!("A as a -> all B as b\n    .within(5m)\n    .{name}()")
             }

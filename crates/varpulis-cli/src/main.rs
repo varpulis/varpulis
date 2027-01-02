@@ -1,9 +1,9 @@
 //! `varpulis` — the engine's command line.
 //!
-//! Three things, all offline: check a program, print its syntax tree, run it
-//! over an event file and print what it emits. Running a program on a bus
-//! is a host's job; the reference host is Vejas, where a program is a
-//! `detect` unit.
+//! Check a program, print its syntax tree, run it over an event file or over
+//! the events that come on the standard input, and print what it emits.
+//! Running a program on a bus is a host's job; the reference host is Vejas,
+//! where a program is a `detect` unit.
 //!
 //! Stdout holds the results and nothing else. What there is to say of them
 //! goes to stderr: diagnostics, what the program itself prints and logs, what
@@ -19,13 +19,17 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 use varpulis_engine::{CompileOptions, Emit, Program, TimerClock};
 use varpulis_runtime::engine::{PROGRAM_LOG_TARGET, VALIDATOR_LOG_TARGET};
-use varpulis_runtime::StreamingEventReader;
+use varpulis_runtime::event_file::TIME_FIELDS;
+use varpulis_runtime::{LossCounters, StreamingEventReader};
+
+mod run;
+mod types;
 
 #[derive(Parser)]
 #[command(
     name = "varpulis",
     version,
-    about = "The Varpulis CEP engine: check, parse and simulate VPL programs"
+    about = "The Varpulis CEP engine: check, simulate and run VPL programs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -60,13 +64,16 @@ enum Command {
         #[arg(short = 'w', long, hide = true)]
         workers: Option<usize>,
     },
+    /// Run a VPL program over the events that come on the standard input, one
+    /// JSON object per line, and print what it emits as it comes
+    Run(run::Args),
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match command() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(io::stderr(), "error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -133,13 +140,36 @@ fn meaning(counter: &str) -> &'static str {
             "events past the twenty that a closure lists: they wait for nothing"
         }
         "late_runs_cut" => {
-            "pattern runs so late that some of what the pattern read after them is gone"
+            "late pattern runs cut short, for want of room or by an event read late: a match missing, with more or fewer events, or not forbidden in time"
+        }
+        "events_by_one_name" => {
+            "Windows events that streams read by two names: they came under one, their own if it is read"
         }
         _ => "see the documentation of the engine's loss counters",
     }
 }
 
-fn run() -> Result<(), String> {
+/// Say on stderr what was lost: a line for each counter that is not zero.
+fn say_losses(losses: &LossCounters) {
+    for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
+        // Whether anybody reads stderr changes nothing of the run.
+        let _ = writeln!(io::stderr(), "{counter}: {n} ({})", meaning(counter));
+    }
+}
+
+/// Say on stderr how many of the `fed` events had no time to be read.
+fn say_without_time(n: u64, fed: usize) {
+    if n > 0 {
+        let fields = TIME_FIELDS.join(", ");
+        let _ = writeln!(
+            io::stderr(),
+            "events without a time: {n} of {fed} (none of the fields read for one: {fields}). \
+             Each took the time of the line before it, 1970-01-01 until a line gives one"
+        );
+    }
+}
+
+fn command() -> Result<(), String> {
     log_to_stderr();
     match Cli::parse().command {
         Command::Check { file } => {
@@ -179,7 +209,10 @@ fn run() -> Result<(), String> {
                 eprintln!("{warning}");
             }
             let in_file = |e: String| format!("{}: {e}", events.display());
-            let mut read = StreamingEventReader::from_file(&events).map_err(in_file)?;
+            let mut read = StreamingEventReader::from_file(&events)
+                .map_err(in_file)?
+                .for_types(program.types_read(), program.event_types());
+            let mut came = types::Came::default();
             // The results wait for the end of the file: a line that cannot be
             // read stops the run before it prints one.
             let unheld = |e: io::Error| format!("the results cannot wait in a temporary file: {e}");
@@ -197,6 +230,7 @@ fn run() -> Result<(), String> {
                     eprintln!("-> {}", String::from_utf8_lossy(&event.to_sink_payload()));
                 }
                 fed += 1;
+                came.count(&program, &event.event_type);
                 keep(program.feed(event).map_err(|e| e.to_string())?)?;
             }
             keep(program.end_of_input().map_err(|e| e.to_string())?)?;
@@ -205,12 +239,14 @@ fn run() -> Result<(), String> {
             io::copy(&mut results, &mut io::stdout().lock()).map_err(|e| e.to_string())?;
             let mut losses = program.losses();
             losses.inputs_cut += read.inputs_cut();
-            for (counter, n) in losses.iter().filter(|(_, n)| *n > 0) {
-                eprintln!("{counter}: {n} ({})", meaning(counter));
-            }
+            losses.events_by_one_name += read.events_by_one_name();
+            say_losses(&losses);
+            say_without_time(read.events_without_time(), fed);
+            came.say(&program, "file");
             eprintln!("{fed} events in, {emitted} emitted");
             Ok(())
         }
+        Command::Run(args) => run::run(&args),
     }
 }
 

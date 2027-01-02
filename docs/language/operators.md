@@ -337,6 +337,23 @@ takes the next event that fits it (skip-till-next-match).
 | `.longest()` | Emit one consolidated match when the closure ends | `stream X = A as a -> all B as b .within(5m).longest().emit(...)` |
 | `.subsets()` | Emit 2^N − 1 matches, one per subset of the closure's events (expert mode) | `stream X = A as a -> all B as b .within(5m).subsets().emit(...)` |
 
+### Words of a step
+
+| Word | Description | Example |
+|------|-------------|---------|
+| `each` | Before a step: [every event that it takes](../guides/sase-patterns.md#every-event-that-follows-each) continues the match, by itself, where `A -> B` goes on with the first | `stream X = A -> each B .within(5m).emit(...)` |
+| `strict` | Before a step: the event [right after the one just taken](../guides/sase-patterns.md#the-very-next-event-strict) fits it, or the match is over. Beside the `all` of a closure, it says [which of its events come without a gap](../guides/sase-patterns.md#in-a-closure) | `stream X = A -> strict B .within(5m).emit(...)` |
+| `until` | After a closure: [the event that ends it](../guides/sase-patterns.md#until-an-event-until). The closure takes no more, and the run goes on | `stream X = A -> all B until C -> D .within(5m).emit(...)` |
+
+`each` is not `.each()`, which says what the events of a closure give. `strict` is said of one
+step or closure, and `.strict()` of the whole pattern.
+
+### One match per event
+
+| Operator | Description | Example |
+|----------|-------------|---------|
+| `.latest()` | Of the matches that one event completes, keep [the one that began last](../guides/sase-patterns.md#latest-one-match-per-event) | `stream X = A -> B.latest().emit(...)` |
+
 ### The Kleene event cap
 
 A Kleene closure (`all X`) lists **at most 20 events per match**, each closure of
@@ -370,6 +387,14 @@ A count that stops rising is not left unsaid:
   it directly. A closure that ends the pattern under `.each()` (the default)
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
+- Of the events past its list, a closure knows the last alone. An event that comes late,
+  stamped before some of them, and ends the closure leaves that one out: the event of its
+  `until`, or one that the step after it takes, an operand of an `and` included.
+  `_kleene_truncated` is then the most that it can be, `b.x` reads the last event of the list,
+  and the run counts in
+  [`late_runs_cut`](syntax.md#conditions-without-a-value). So it does where the condition of
+  such an event reads the last event of the closure and does not hold: the one that it read may
+  not be the last before it.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
@@ -504,8 +529,10 @@ past its deadline has been read. A C that comes then, stamped inside the
 `within`, starts the wait. An `Ack` read before that C, stamped after it and
 inside the `within`, cancels the run there. Where there is none, and unless that C
 came behind another (below), the alert follows at once: the clock of `Ack` has
-passed the deadline. After a closure, an `and` or an `or`, with a `.not()` or
-under `.strict()`, only an `Ack` read after the event that starts the wait cancels.
+passed the deadline. After a closure or an `or`, with a `.not()` or under
+`.strict()`, only an `Ack` read after the event that starts the wait cancels. After
+an `and`, what it forbids is judged as [Sequence](../guides/sase-patterns.md#sequence)
+says: where the pattern keeps what it has read, an `Ack` read before cancels too.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So
@@ -674,7 +701,11 @@ pattern Paid =
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows
   all of them at once: the first to complete ends the others, the leftmost
-  when several complete on one event. Only the one
+  when several complete on one event. After a closure, an event that it had let go
+  [goes on in them](../guides/sase-patterns.md#either-or). Past the first step of an
+  alternative,
+  [`each`](../guides/sase-patterns.md#every-event-that-follows-each) goes on with every
+  event of its step. Only the one
   that matched binds its aliases; a shared alias (`p`) names whichever came.
 - A step's `where` takes `and`/`or` into its filter: join a filtered step after
   its alias (`A where x > 1 as a and B`) or in parentheses.

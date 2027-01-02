@@ -39,10 +39,11 @@
 
 use std::collections::BTreeMap;
 
+use super::step_words::{Word, Worded};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, JoinType, Program, SasePatternExpr,
-    SasePatternItem, Stmt, StreamOp, StreamSource, UnaryOp, WindowArgs,
+    SasePatternItem, Stmt, StreamOp, StreamSource, UnaryOp, UntilClause, WindowArgs,
 };
 use crate::event::every_event_has;
 use crate::span::Span;
@@ -433,7 +434,9 @@ fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
 /// Whether time completes some of a stream's matches, as the pattern engine
 /// decides on the pattern it compiles of the stream (`completes_on_time`):
 /// a negated step, or a closure that ends the pattern under `.longest()` or
-/// `.subsets()` ([`Compiled::emits_at_end`]).
+/// `.subsets()` ([`Compiled::emits_at_end`]). Before a closure that ends at an event,
+/// `A -> all B until C`, the engine waits for either of the two, in a step that is negated:
+/// it has none where the pattern starts with the closure.
 fn time_completes(
     patterns: &BTreeMap<&str, &SasePatternExpr>,
     source: &StreamSource,
@@ -444,13 +447,13 @@ fn time_completes(
     };
     // No step written in a stream is negated: a `.not()` cancels a run, and
     // time completes none.
-    let negated = match &pattern {
-        Compiled::Written { .. } => false,
-        Compiled::Named { expr, .. } => expr
-            .items()
-            .iter()
-            .any(|item| item.event_type.starts_with('!')),
-    };
+    let negated =
+        match &pattern {
+            Compiled::Written { clauses, .. } => clauses.iter().any(|step| step.until.is_some()),
+            Compiled::Named { expr, .. } => expr.items().iter().enumerate().any(|(i, item)| {
+                item.event_type.starts_with('!') || (i > 0 && item.until.is_some())
+            }),
+        };
     negated || (pattern.ends_on_closure(&|_| true).is_some() && pattern.emits_at_end(ops))
 }
 
@@ -482,6 +485,23 @@ pub(super) struct Closure<'a> {
     pub(super) filter: Option<&'a Expr>,
     /// Whether it is `.increasing()` or `.decreasing()`.
     pub(super) monotonic: bool,
+    /// Whether `strict` comes after its `all`: it ends at the first event that it refuses.
+    pub(super) all_strict: bool,
+    /// The event that ends it, `until C`.
+    pub(super) until: Option<&'a UntilClause>,
+}
+
+impl Closure<'_> {
+    /// Its words, as [`all_of`] gives them.
+    pub(super) fn written(&self) -> String {
+        all_of(self.event_type, self.all_strict)
+    }
+}
+
+/// A closure of `event_type`, as its program writes it: `all B`, `all strict B`.
+pub(super) fn all_of(event_type: &str, all_strict: bool) -> String {
+    let strict = if all_strict { "strict " } else { "" };
+    format!("all {strict}{event_type}")
 }
 
 impl<'a> From<&'a FollowedByClause> for Closure<'a> {
@@ -491,6 +511,8 @@ impl<'a> From<&'a FollowedByClause> for Closure<'a> {
             alias: clause.alias.as_deref(),
             filter: clause.filter.as_ref(),
             monotonic: clause.monotonic.is_some(),
+            all_strict: clause.all_strict,
+            until: clause.until.as_deref(),
         }
     }
 }
@@ -502,6 +524,8 @@ impl<'a> From<&'a SasePatternItem> for Closure<'a> {
             alias: item.alias.as_deref(),
             filter: item.filter.as_ref(),
             monotonic: item.monotonic.is_some(),
+            all_strict: item.all_strict,
+            until: item.until.as_deref(),
         }
     }
 }
@@ -549,6 +573,59 @@ impl<'a> Compiled<'a> {
         }
     }
 
+    /// The closure that the pattern starts with, if it does.
+    pub(super) fn starts_on_closure(&self) -> Option<Closure<'a>> {
+        match self {
+            Self::Written {
+                source:
+                    StreamSource::AllWithAlias {
+                        name,
+                        alias,
+                        all_strict,
+                        until,
+                    },
+                ..
+            } => Some(Closure {
+                event_type: name,
+                alias: alias.as_deref(),
+                filter: None,
+                monotonic: false,
+                all_strict: *all_strict,
+                until: until.as_deref(),
+            }),
+            Self::Written { .. } => None,
+            Self::Named { expr, .. } => starts_on_closure(expr),
+        }
+    }
+
+    /// The first step that `word` stands before, if any.
+    pub(super) fn step_after(&self, word: Word) -> Option<Worded<'a>> {
+        let has_it = |step: &Worded<'_>| step.has(word);
+        match self {
+            Self::Written { source, clauses } => {
+                let steps = clauses.iter().map(|clause| Worded::from(*clause));
+                Worded::source(source).into_iter().chain(steps).find(has_it)
+            }
+            Self::Named { expr, .. } => {
+                let items = expr.items().into_iter();
+                items.map(Worded::from).find(has_it)
+            }
+        }
+    }
+
+    /// Whether `strict` stands before each step that a match waits for: at the next event
+    /// that the pattern reads, it goes on or it is over.
+    pub(super) fn is_strict_at_each_step(&self) -> bool {
+        let steps = match self {
+            Self::Written { source, clauses } => {
+                let one = !matches!(source, StreamSource::Sequence(decl) if decl.steps.len() > 1);
+                one && clauses.iter().all(|clause| clause.strict)
+            }
+            Self::Named { expr, .. } => is_strict_at_each_step(expr, false),
+        };
+        steps && self.starts_on_closure().is_none()
+    }
+
     /// Whether the engine emits a match when its closure ends, as under
     /// `.longest()` or `.subsets()` (`resolved_emission_mode`): the mode
     /// written, or with none, `.longest()` when one of its closures is a
@@ -576,7 +653,7 @@ impl<'a> Compiled<'a> {
     /// is a closure for `all`, and never a trend: no condition of the
     /// source's own reads its alias, and a `.where()` before the first `->`
     /// that does is refused (E022).
-    fn closures(&self) -> Vec<Closure<'a>> {
+    pub(super) fn closures(&self) -> Vec<Closure<'a>> {
         match self {
             Self::Written { clauses, .. } => clauses
                 .iter()
@@ -602,6 +679,12 @@ impl<'a> Compiled<'a> {
         let own = closure.alias.zip(closure.filter);
         closure.monotonic
             || own.is_some_and(|(alias, filter)| condition_reads(filter, alias, &is_alias))
+    }
+
+    /// Whether the pattern ends on `closure`, one of its own.
+    pub(super) fn ends_on(&self, closure: Closure<'_>) -> bool {
+        let itself = |of: Closure<'_>| of.event_type.as_ptr() == closure.event_type.as_ptr();
+        self.ends_on_closure(&itself).is_some()
     }
 
     /// The aliases its steps take their events as, which a step's condition
@@ -659,6 +742,40 @@ fn ends_on_closure<'a>(
             .find_map(|alternative| ends_on_closure(alternative, before, pick)),
         // Its operands are single events, and it ends in a state of its own.
         SasePatternExpr::And(_) => None,
+    }
+}
+
+/// The closure that `expr` starts with, if it does.
+fn starts_on_closure(expr: &SasePatternExpr) -> Option<Closure<'_>> {
+    match expr {
+        SasePatternExpr::Seq(items) => {
+            let first = items.first().filter(|item| is_closure(item))?;
+            Some(Closure::from(first))
+        }
+        SasePatternExpr::FollowedBy(parts) => starts_on_closure(parts.first()?),
+        SasePatternExpr::Or(alternatives) => alternatives.iter().find_map(starts_on_closure),
+        SasePatternExpr::And(_) => None,
+    }
+}
+
+/// Whether `strict` stands before each step of `expr` that comes after another, which its first
+/// one does if `after`. An absence is no step, and an `and` waits for the event of an operand
+/// whatever comes before it.
+fn is_strict_at_each_step(expr: &SasePatternExpr, after: bool) -> bool {
+    match expr {
+        SasePatternExpr::Seq(items) => items.iter().enumerate().all(|(at, item)| {
+            let follows = after || at > 0;
+            !follows || item.strict || item.event_type.starts_with('!')
+        }),
+        SasePatternExpr::FollowedBy(parts) => {
+            let mut parts = parts.iter().enumerate();
+            parts.all(|(at, part)| is_strict_at_each_step(part, after || at > 0))
+        }
+        SasePatternExpr::Or(alternatives) => {
+            let mut alternatives = alternatives.iter();
+            alternatives.all(|alternative| is_strict_at_each_step(alternative, after))
+        }
+        SasePatternExpr::And(_) => false,
     }
 }
 

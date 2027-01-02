@@ -4,39 +4,42 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::validate::match_conditions::{Judged, Tied};
 use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
-    absence_follows_closure, complete_at_deadline, complete_run, could_take,
+    absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
-    takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
+    takes_on_first_entry, AndOffer, Effects, Fork, Listed, OnOtherTerms, OrLeft, OrsLeft,
+    RunAdvanceResult, Step, Uncounted,
 };
-use super::ahead::{apart, offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
+use super::ahead::{apart, offer, Ahead, HeldAhead, LateRunsCut, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
-use super::each::{take_unasked, Asks, Look, Waited};
+use super::each::{take_past_the_list, Asks, Look, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::fingerprint::Fingerprints;
 use super::fits::{Held, Paths, Stands};
 use super::interval_tree::Slot;
-use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, PART};
+use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, RoomFor, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
+use super::late_step::{back_to_its_time, AtItsTime};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
-use super::nfa::{Nfa, NfaCompiler, State, StateType};
+use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
+use super::open_closure::{ends_late, resume_beside_the_closure};
 use super::partition::Partition;
 use super::predicate::{eval_predicate, predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
-use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex, Woken};
+use super::run_index::{in_reading_order, Earlier, Files, IndexPlan, ParkKey, RunIndex, Woken};
 use super::steps::{is_wait, StepClocks, Steps};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
@@ -166,6 +169,8 @@ pub struct SaseEngine {
     /// an event waits for nothing, and gives no match. One per event, however many runs
     /// took it so; not kept in a checkpoint.
     pub total_closure_events_unasked: u64,
+    /// See [`Self::late_runs_cut`]: what the pattern holds `ahead` counts there too.
+    late_runs_cut: Arc<LateRunsCut>,
     /// Cumulative count of events an open run hid for being stamped before
     /// the latest event it took ([`Run::hides`], H45), and could have taken
     /// in a step (`advance::could_take`): under event time, a step out of
@@ -203,6 +208,8 @@ pub struct SaseEngine {
     /// the NFA: greedy patterns (`.increasing()`/`.decreasing()`) → Longest,
     /// otherwise → Each.
     pub(crate) emission_mode_override: Option<EmissionMode>,
+    /// Whether an event completes one match at most ([`Self::with_latest`]).
+    latest: bool,
     /// IDX-02: when the run index is used (`with_predicate_index`).
     index_mode: IndexMode,
     /// IDX-02: no state of the pattern can be planned, so the index is
@@ -236,6 +243,15 @@ pub struct SaseEngine {
     /// How many times a base moved without opening a run.
     #[cfg(test)]
     pub(crate) bases_moved: u64,
+    /// How many times a copy that found no free place had the open runs looked over.
+    #[cfg(test)]
+    looks_for_room: u64,
+    /// How many partitions were looked over for runs past their end.
+    #[cfg(test)]
+    partitions_looked_over: u64,
+    /// How many runs the events have visited, listed or woken.
+    #[cfg(test)]
+    visited: u64,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -253,10 +269,24 @@ pub const INDEX_ON_RUNS: usize = 8;
 /// does not move runs back and forth.
 pub const INDEX_OFF_RUNS: usize = 4;
 
+/// IDX-02: in `Auto` mode, the number of listed runs (IDX-03: of one
+/// partition) from which those are filed too that a type alone finds.
+///
+/// The next step of such a run compares nothing with an earlier event. Well above [`INDEX_ON_RUNS`]: an event that is not for such a run passes
+/// it over at its type, which costs less than filing it does as long as they
+/// are few.
+pub const INDEX_BY_TYPE_ON_RUNS: usize = 64;
+
+/// IDX-02: in `Auto` mode, the number of these runs, with those listed, under
+/// which they are listed again as they move.
+pub const INDEX_BY_TYPE_OFF_RUNS: usize = 32;
+
 /// IDX-02: when the predicate index is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexMode {
-    /// From [`INDEX_ON_RUNS`] runs on, down to [`INDEX_OFF_RUNS`].
+    /// From [`INDEX_ON_RUNS`] runs on, down to [`INDEX_OFF_RUNS`], where a
+    /// step finds runs by a value; from [`INDEX_BY_TYPE_ON_RUNS`] on, down to
+    /// [`INDEX_BY_TYPE_OFF_RUNS`], for those that a type alone finds.
     Auto,
     /// Whatever the number of runs.
     Always,
@@ -265,14 +295,28 @@ enum IndexMode {
 }
 
 impl IndexMode {
-    /// Whether `runs` runs call for an index, given whether one is already
-    /// there (the thresholds differ, see [`INDEX_OFF_RUNS`]).
-    fn wants(self, runs: usize, indexed: bool) -> bool {
+    /// What the runs of a list call for, `listed` there and the others in its
+    /// `index`: whether there is to be one, and which runs it files (the
+    /// thresholds of one that is there differ, see [`INDEX_OFF_RUNS`]).
+    /// `by_value`: whether a step of the pattern finds runs by a value.
+    fn wants(self, listed: usize, index: Option<&RunIndex>, by_value: bool) -> Option<Files> {
         match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::Auto if indexed => runs >= INDEX_OFF_RUNS,
-            Self::Auto => runs >= INDEX_ON_RUNS,
+            Self::Never => return None,
+            Self::Always => return Some(Files::All),
+            Self::Auto => {}
+        }
+        let (runs, by_type) = index.map_or((listed, listed), |index| {
+            (listed + index.len(), listed + index.by_type_alone())
+        });
+        let (least, least_by_type) = match index.map(RunIndex::files) {
+            None => (INDEX_ON_RUNS, INDEX_BY_TYPE_ON_RUNS),
+            Some(Files::ByValue) => (INDEX_OFF_RUNS, INDEX_BY_TYPE_ON_RUNS),
+            Some(Files::All) => (INDEX_OFF_RUNS, INDEX_BY_TYPE_OFF_RUNS),
+        };
+        if by_type >= least_by_type {
+            Some(Files::All)
+        } else {
+            (by_value && runs >= least).then_some(Files::ByValue)
         }
     }
 
@@ -330,6 +374,7 @@ impl std::fmt::Debug for SaseEngine {
                 "total_closure_events_unasked",
                 &self.total_closure_events_unasked,
             )
+            .field("late_runs_cut", &self.late_runs_cut())
             .field("total_steps_out_of_order", &self.total_steps_out_of_order)
             .field("total_and_events_evicted", &self.total_and_events_evicted)
             .field("instrumentation_enabled", &self.instrumentation_enabled)
@@ -374,23 +419,28 @@ fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
 }
 
 /// IDX-02, IDX-03: build or release the index of `partition` so that it has
-/// one exactly when `wanted`. The plan is computed on the first build, from
-/// `nfa`, and shared by every index of the engine; when no state can be
-/// planned, `unplannable` is set and no index is built.
+/// one that files the runs `wanted`, or none. The plan is computed on the first
+/// build, from `nfa`, and shared by every index of the engine; when no state can
+/// be planned, `unplannable` is set and no index is built, as where only those
+/// that a value finds are wanted and none does.
 fn sync_index(
     partition: &mut Partition,
-    wanted: bool,
+    wanted: Option<Files>,
     plan: &mut Option<Arc<IndexPlan>>,
     unplannable: &mut bool,
     nfa: &Nfa,
     expressions: bool,
 ) {
-    if !wanted {
+    let Some(files) = wanted else {
         partition.release_index();
         return;
-    }
-    if partition.is_indexed() {
-        return;
+    };
+    if let Some(index) = partition.index.as_mut() {
+        let files_more = files == Files::All && index.files() != files;
+        index.file(files);
+        if !files_more {
+            return;
+        }
     }
     if plan.is_none() {
         *plan = IndexPlan::new(nfa, expressions);
@@ -400,7 +450,12 @@ fn sync_index(
         *unplannable = true;
         return;
     };
-    let mut index = RunIndex::with_plan(Arc::clone(plan));
+    if files == Files::ByValue && !plan.by_value {
+        return;
+    }
+    let mut index =
+        (partition.index.take()).unwrap_or_else(|| Box::new(RunIndex::with_plan(Arc::clone(plan))));
+    index.file(files);
     // The runs already waiting move in, as far as they can, with room for
     // half as many again (the threshold is crossed one run at a time).
     let waiting = partition.runs.len();
@@ -415,7 +470,7 @@ fn sync_index(
     // The list keeps its capacity otherwise: as many whole runs again, empty,
     // in every partition that moved its runs in.
     partition.runs.shrink_to(partition.runs.len());
-    partition.index = Some(Box::new(index));
+    partition.index = Some(index);
 }
 
 /// What happened to `or` families during one pass over the runs: the
@@ -426,7 +481,21 @@ fn sync_index(
 struct OrPass {
     forks: Vec<Fork>,
     left: Vec<OrLeft>,
-    released: Vec<(u64, usize)>,
+    /// What the closures of those that left list ([`Effects::listed`]).
+    listed: Vec<Listed>,
+    /// From where on `left` is what the last run to have left an `or` left, and its copies.
+    last: usize,
+    released: Vec<Followed>,
+}
+
+/// An alternative of an `or` that a run follows, or followed until it ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Followed {
+    family: u64,
+    /// Its first state.
+    entry: usize,
+    /// The way of the run through it ([`OrFamily::way`]).
+    way: u64,
 }
 
 impl OrPass {
@@ -434,73 +503,175 @@ impl OrPass {
     /// of it in `effects` for the next run.
     fn take(&mut self, effects: &mut Effects) {
         self.forks.append(&mut effects.forks);
+        self.last = self.left.len();
         self.left.append(&mut effects.left);
+        self.listed.append(&mut effects.listed);
     }
 
-    /// End the families a member left during the pass. The member that left
-    /// first wins; members that left on the same event tie, and the one in
-    /// the leftmost alternative (lowest rank) wins. Two that leave from one
-    /// alternative are told apart by the `or` inside it, which they leave too;
-    /// the one created first wins among equals. So the outcome depends neither
-    /// on the order the pass visited them in nor on how the run forked, and one
-    /// member wins every `or` it left. Every other member ends
-    /// ([`Run::others_left`]):
-    /// marked invalidated in `runs` (the caller sweeps them out), dropped
-    /// from the forks, where the copy that a loser left to wait goes with it.
-    /// Returns the `seq` of the members whose matches this
-    /// pass must take back, the losers of a tie.
-    fn settle(&mut self, nfa: &Nfa, runs: &mut [Run]) -> Vec<u64> {
-        if self.left.is_empty() {
-            return Vec::new();
-        }
+    /// The members that win the `or`s left during the pass. In each, the leftmost
+    /// alternative (lowest rank) wins, and one member for each of the ways that went
+    /// through it ([`OrFamily::way`]). Two that leave it on one way are told apart by the
+    /// `or` inside it, which they leave too; the one created first wins among equals. So
+    /// the outcome depends neither on the order the pass visited them in nor on how the
+    /// run forked, and one alternative wins every `or` that its members left.
+    ///
+    /// An event of a closure that some of them had let go has its winners among the others.
+    fn winners(&self) -> OrsLeft {
+        let all = &self.left;
         // The ranks of a member from an `or` it left inwards: what it left on
         // one event stands together, outermost first.
-        let all = &self.left;
         let ranks = |at: usize| {
             let same = move |l: &&OrLeft| l.seq == all[at].seq;
             all[at..].iter().take_while(same).map(|l| l.rank)
         };
-        let mut winners: Vec<usize> = Vec::new();
-        for (at, left) in all.iter().enumerate() {
-            let same_or = |w: &OrLeft| (w.family, w.group) == (left.family, left.group);
-            match (winners.iter_mut()).find(|w| same_or(&all[**w])) {
-                Some(w) => {
-                    let by_seq = left.seq.cmp(&all[*w].seq);
-                    if ranks(at).cmp(ranks(*w)).then(by_seq).is_lt() {
-                        *w = at;
-                    }
-                }
-                None => winners.push(at),
+        let or = |at: &usize| (all[*at].family, all[*at].group);
+        let way = |at: &usize| (or(at), all[*at].way);
+        // The first on each way, the ways of one `or` together.
+        let mut first: Vec<usize> = (0..all.len()).collect();
+        first.sort_unstable_by(|one, other| {
+            let by_seq = || all[*one].seq.cmp(&all[*other].seq);
+            let by_rank = || ranks(*one).cmp(ranks(*other)).then_with(by_seq);
+            way(one).cmp(&way(other)).then_with(by_rank)
+        });
+        let mut let_go: Vec<_> = self.listed.iter().filter(|listed| listed.gone).collect();
+        let_go.sort_unstable_by_key(|listed| listed.seq);
+        let all_in_order = if let_go.is_empty() {
+            Vec::new()
+        } else {
+            first.clone()
+        };
+        first.dedup_by_key(|at| way(at));
+        let mut winners = Vec::with_capacity(first.len());
+        for ways in first.chunk_by(|one, next| or(one) == or(next)) {
+            winners.extend(leftmost(ways.iter().map(|&at| all[at])));
+        }
+        let mut winners = OrsLeft::new(winners);
+        for left in all_in_order.chunk_by(|one, next| or(one) == or(next)) {
+            self.won_by_those_that_held(left, &let_go, &mut winners);
+        }
+        winners
+    }
+
+    /// Add to `winners`, for each event that a member had let go as it left one `or`, those
+    /// among the others: `left` are the places of all that left it, by way, the first on each
+    /// before those that it beats, and `let_go` the events that all of the pass had let go, by
+    /// the number of each run.
+    #[inline(never)]
+    fn won_by_those_that_held(&self, left: &[usize], let_go: &[&Listed], winners: &mut OrsLeft) {
+        let left: Vec<OrLeft> = left.iter().map(|&at| self.left[at]).collect();
+        let members: FxHashSet<u64> = left.iter().map(|l| l.seq).collect();
+        let mut by_event: FxHashMap<_, (&SharedEvent, FxHashSet<u64>)> = FxHashMap::default();
+        for seq in members {
+            let of_it = &let_go[let_go.partition_point(|listed| listed.seq < seq)..];
+            for listed in of_it.iter().take_while(|listed| listed.seq == seq) {
+                let of_the_event = by_event.entry(Arc::as_ptr(&listed.event));
+                let (_, by) = of_the_event.or_insert_with(|| (&listed.event, FxHashSet::default()));
+                by.insert(seq);
             }
         }
-        let winners: Vec<OrLeft> = winners.into_iter().map(|at| all[at]).collect();
-        let losers: Vec<u64> = self
-            .left
-            .iter()
-            .filter(|l| !winners.contains(l))
-            .map(|l| l.seq)
-            .collect();
-        for run in runs.iter_mut() {
-            run.others_left(nfa, &self.left);
-            run.invalidated |= losers.contains(&run.seq);
+        for (event, by) in by_event.into_values() {
+            let held = left.iter().copied().filter(|l| !by.contains(&l.seq));
+            let mut first: Vec<OrLeft> = held.collect();
+            first.dedup_by_key(|l| l.way);
+            let won = leftmost(first.iter().copied()).collect();
+            winners.add(left[0], Arc::clone(event), won);
         }
-        let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(&self.left));
-        let lost = |f: &Fork| {
-            losers.contains(&f.run.seq) || (f.waits && losers.contains(&f.of)) || ends(&f.run)
-        };
-        self.forks.retain(|fork| !lost(fork));
+    }
+
+    /// End the families that the `winners` left ([`Self::winners`]). Every member that
+    /// this ends ([`Run::others_left`]) is marked invalidated in `runs` (the caller
+    /// sweeps them out), or dropped from the forks, where the copy that a loser left to
+    /// wait goes with it. What the losers of a tie gave goes from `completed`.
+    fn settle(
+        &mut self,
+        nfa: &Nfa,
+        runs: &mut [Run],
+        winners: &OrsLeft,
+        completed: &mut Vec<Completed>,
+    ) {
+        if self.left.is_empty() {
+            return;
+        }
+        if winners.one_had_let_go() {
+            self.settle_for_each(nfa, runs, winners, completed);
+        } else {
+            let losers = self.left.iter().filter(|l| !winners.holds(l));
+            let losers: FxHashSet<u64> = losers.map(|l| l.seq).collect();
+            for run in runs.iter_mut() {
+                run.others_left(nfa, winners);
+                run.invalidated |= losers.contains(&run.seq);
+            }
+            let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(winners, None));
+            let lost = |f: &Fork| {
+                losers.contains(&f.run.seq) || (f.waits && losers.contains(&f.of)) || ends(&f.run)
+            };
+            self.forks.retain(|fork| !lost(fork));
+            if !losers.is_empty() {
+                completed.retain(|done| !losers.contains(&done.seq()));
+            }
+        }
         self.left.clear();
-        losers
+        self.listed.clear();
+        self.last = 0;
+    }
+
+    /// [`Self::settle`] where one of those that left had let go an event of its closure: each
+    /// member ends, and each loser, for the events that the winners held.
+    #[inline(never)]
+    fn settle_for_each(
+        &mut self,
+        nfa: &Nfa,
+        runs: &mut [Run],
+        winners: &OrsLeft,
+        completed: &mut Vec<Completed>,
+    ) {
+        // By its number, what each left, and the events of its closure that waited.
+        let mut own: FxHashMap<u64, (Vec<OrLeft>, Vec<&SharedEvent>)> = FxHashMap::default();
+        for left in &self.left {
+            own.entry(left.seq).or_default().0.push(*left);
+        }
+        for listed in self.listed.iter().filter(|listed| !listed.gone) {
+            let (_, waiting) = own.entry(listed.seq).or_default();
+            waiting.push(&listed.event);
+        }
+        let loses = |seq: u64, event: Option<&SharedEvent>| {
+            let of_it = own.get(&seq);
+            of_it.is_some_and(|(left, _)| left.iter().any(|l| winners.beat(l, event)))
+        };
+        // No copy waits where a run left an `or` at this event: a step that asks each event of
+        // the closure is in no alternative, and an `and` that only holds the event goes on.
+        let settle = |run: &mut Run| {
+            run.others_left(nfa, winners);
+            let seq = run.seq;
+            if own.contains_key(&seq) {
+                run.goes_on_without(nfa, |event| loses(seq, event));
+            }
+        };
+        for run in runs.iter_mut() {
+            settle(run);
+        }
+        self.forks.retain_mut(|fork| {
+            settle(&mut fork.run);
+            !fork.run.invalidated
+        });
+        completed.retain_mut(|done| {
+            let seq = done.seq();
+            match own.get(&seq) {
+                Some((_, waiting)) if !waiting.is_empty() => {
+                    done.keep(waiting.iter().map(|event| !loses(seq, Some(event))))
+                }
+                _ => !loses(seq, None),
+            }
+        });
     }
 
     /// Whether the run numbered `seq` left an `or` during this pass. Such a
     /// run stays listed until the pass settles its families: it may lose a
     /// tie there, and the settle only sweeps the listed runs. The pass then
-    /// files it if it can be (`file_settled`), so that between two events a
-    /// run is filed exactly when its index is on and it has a key, as a
-    /// restore files it.
+    /// files it if it can be (`file_settled`), as a restore does. Asked right
+    /// after the visit of the run.
     fn left_now(&self, seq: u64) -> bool {
-        self.left.iter().any(|l| l.seq == seq)
+        self.left[self.last..].iter().any(|l| l.seq == seq)
     }
 
     /// The `seq` of each run that left an `or` during this pass, sorted.
@@ -510,34 +681,41 @@ impl OrPass {
         seqs
     }
 
-    /// Note that `run`, a member of `or` families, ended other than by its
+    /// Note that `run`, a member of `or` families, ended at `state` other than by its
     /// family settling (refuted, evicted): the alternative it followed is
-    /// open to the run before the `or` again.
-    fn release(&mut self, nfa: &Nfa, run: &Run) {
-        released_alternatives(nfa, run, &mut self.released);
+    /// open to the run before the `or` again. One that was to take the next event there
+    /// ([`State::strict`]) leaves it closed, as the run before would be over if it had no
+    /// other: under strict contiguity such a run is still there only in the closure before
+    /// the `or`, and its alternative was to start at the event that forked it.
+    fn release(&mut self, nfa: &Nfa, state: usize, run: &Run) {
+        if !nfa.states[state].strict {
+            released_alternatives(nfa, run, &mut self.released);
+        }
     }
 
     /// Give the released alternatives back to the runs before their `or`.
-    /// Under strict contiguity they stay closed: a run that forked is still
-    /// there only in the closure before the `or`, and its alternative was to
-    /// start at the event that forked it.
-    fn reopen(&mut self, strategy: SelectionStrategy, runs: &mut [Run]) {
-        if strategy != SelectionStrategy::StrictContiguous {
-            reopen_alternatives(runs, &self.released);
-        }
+    fn reopen(&mut self, nfa: &Nfa, runs: &mut [Run]) {
+        reopen_alternatives(nfa, runs, &self.forks, &self.released);
         self.released.clear();
     }
 }
 
-/// The alternatives `run` followed in its `or` families, as (family, first
-/// state of the alternative). The run before an `or` follows none.
-fn released_alternatives(nfa: &Nfa, run: &Run, out: &mut Vec<(u64, usize)>) {
+/// Of the first to leave one `or` on each `way`, those of the leftmost alternative.
+fn leftmost(ways: impl Iterator<Item = OrLeft> + Clone) -> impl Iterator<Item = OrLeft> {
+    let leftmost = ways.clone().map(|l| l.rank).min();
+    ways.filter(move |l| Some(l.rank) == leftmost)
+}
+
+/// The alternatives `run` follows in its `or` families. The run before an `or` follows
+/// none.
+fn released_alternatives(nfa: &Nfa, run: &Run, out: &mut Vec<Followed>) {
     for m in &run.or_families {
         if !m.forked.is_empty() {
             continue;
         }
         if let Some(&entry) = nfa.or_groups[m.group].entries.get(m.rank) {
-            out.push((m.family, entry));
+            let (family, way) = (m.family, m.way);
+            out.push(Followed { family, entry, way });
         }
     }
 }
@@ -549,17 +727,43 @@ fn release_evicted(nfa: &Nfa, runs: &mut [Run], victim: &Run) {
     }
     let mut released = Vec::new();
     released_alternatives(nfa, victim, &mut released);
-    reopen_alternatives(runs, &released);
+    reopen_alternatives(nfa, runs, &[], &released);
 }
 
-/// The runs before an `or` may start these alternatives again.
-fn reopen_alternatives(runs: &mut [Run], released: &[(u64, usize)]) {
+/// The runs before an `or` may start these alternatives again, but for one that a run goes
+/// through another way still, among `runs` and `forks`: a copy that a step after `each`
+/// made there, one that holds events of a closure apart, or the run that it was made from.
+fn reopen_alternatives(nfa: &Nfa, runs: &mut [Run], forks: &[Fork], released: &[Followed]) {
     if released.is_empty() {
         return;
     }
+    let of = |a: &Followed| (a.family, a.entry);
+    let mut followed = Vec::new();
+    if nfa.waited.is_some() || nfa.states.iter().any(|state| state.each) {
+        let copies = forks.iter().map(|fork| &fork.run);
+        for run in runs.iter().chain(copies).filter(|run| !run.invalidated) {
+            released_alternatives(nfa, run, &mut followed);
+        }
+        let mut asked: Vec<_> = released.iter().map(of).collect();
+        asked.sort_unstable();
+        followed.retain(|f| asked.binary_search(&of(f)).is_ok());
+    }
+    followed.sort_unstable_by_key(|f| (of(f), f.way));
+    // Its ways in their order: all are that of `a`, or the first or the last is not.
+    let is_free = |a: &&Followed| {
+        let ways = &followed[followed.partition_point(|f| of(f) < of(a))..];
+        let ways = &ways[..ways.partition_point(|f| of(f) == of(a))];
+        [ways.first(), ways.last()]
+            .into_iter()
+            .flatten()
+            .all(|f| f.way == a.way)
+    };
+    let mut released: Vec<_> = released.iter().filter(is_free).map(of).collect();
+    released.sort_unstable();
     for run in runs.iter_mut() {
         for m in &mut run.or_families {
-            m.forked.retain(|&t| !released.contains(&(m.family, t)));
+            m.forked
+                .retain(|&t| released.binary_search(&(m.family, t)).is_err());
         }
     }
 }
@@ -702,7 +906,7 @@ fn wake_late(late: &[Late], refuses: impl Fn(usize) -> bool, woken: &mut Vec<(u6
 /// What visiting a run did to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Visit {
-    /// The event left it as it was (`RunAdvanceResult::NoMatch`): a woken
+    /// The event left it as it was (`RunAdvanceResult::NoMatch`, `Stays`): a woken
     /// run stays where the index filed it.
     Unmoved,
     /// It took the event and lives on.
@@ -723,6 +927,14 @@ impl Visit {
             Self::Moved
         }
     }
+}
+
+/// Whether a run that `advanced` so is as it was before the event.
+const fn is_unmoved(advanced: &RunAdvanceResult) -> bool {
+    matches!(
+        advanced,
+        RunAdvanceResult::NoMatch | RunAdvanceResult::Stays
+    )
 }
 
 /// Where the runs of a pattern with a trend stand with respect to it, read
@@ -770,13 +982,14 @@ struct TrendSite {
     /// is: a run that arrives at a waiting site, completing the anchor
     /// step, takes the place of its group's run waiting for the trend
     /// ([`SaseEngine::settle_arrivals`]), and the group's run keeps the
-    /// group from any other ([`Offered::group_holds`]).
+    /// group from any other ([`Offered::keep_the_group`]).
     first: bool,
     /// Past the pattern's first step, an anchor step of one step, or an
     /// `or` of single steps: the range of [`Trends::rebinds`] that holds
     /// their states, each of which takes an event in place of the waiting
     /// run's anchor. `None` for an anchor step that is an `and` or holds a
-    /// sequence, which keeps the anchor that completed it first.
+    /// sequence, which keeps the anchor that completed it first, and for one after
+    /// `each`, where each event that it takes is the anchor of a run.
     rebind: Option<(u32, u32)>,
 }
 
@@ -903,62 +1116,40 @@ impl Trends {
             });
             let (mut anchored, mut anchored_first) = (false, false);
             // The anchor steps the trend's first point follows, by where a
-            // run that completed one waits: where it arrived, or at an
-            // absence between the anchor and the trend.
-            for (before, step) in nfa.states.iter().enumerate() {
-                if before == trend || !step.transitions.contains(&trend) {
+            // run that completed one waits: where it arrived, or at the first
+            // of the absences between the anchor and the trend.
+            for (at, ends) in nfa.waits_for(trend) {
+                let Some(anchor) = AnchorStep::of(nfa, &ends) else {
                     continue;
-                }
-                let absences: Vec<usize> = (0..nfa.states.len())
-                    .filter(|&n| {
-                        nfa.states[n]
-                            .negation_info
-                            .as_ref()
-                            .is_some_and(|info| info.continue_state == before)
-                    })
-                    .collect();
-                let waits: Vec<(usize, Vec<usize>)> = if absences.is_empty() {
-                    vec![(before, vec![before])]
-                } else {
-                    absences
-                        .iter()
-                        .map(|&absence| {
-                            let ends = (0..nfa.states.len())
-                                .filter(|&a| nfa.states[a].transitions.contains(&absence))
-                                .collect();
-                            (absence, ends)
-                        })
-                        .collect()
                 };
-                for (at, ends) in waits {
-                    let Some(anchor) = AnchorStep::of(nfa, &ends) else {
-                        continue;
-                    };
-                    let at_first = match &anchor {
-                        AnchorStep::Single(state) => first(*state),
-                        AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
-                        AnchorStep::And(and) => first(*and),
-                    };
-                    let rebind = (!at_first && anchor.all_single(nfa)).then(|| {
-                        let from = rebinds.len() as u32;
-                        rebinds.extend(anchor.singles(nfa));
-                        (from, rebinds.len() as u32)
-                    });
-                    if at_first {
-                        let singles = anchor.singles(nfa);
-                        keyed(&singles);
-                        at_sites.extend(singles);
-                    }
-                    sites[at] = Some(TrendSite {
-                        trend,
-                        waiting: true,
-                        first_is_base: false,
-                        first: at_first,
-                        rebind,
-                    });
-                    anchored |= true;
-                    anchored_first |= at_first;
+                let at_first = match &anchor {
+                    AnchorStep::Single(state) => first(*state),
+                    AnchorStep::Or(group) => group.prevs.contains(&nfa.start_state),
+                    AnchorStep::And(and) => first(*and),
+                };
+                // After `each`, the run before the anchor opens one with the event; after
+                // `strict`, the event is not the next one.
+                let has_a_word = matches!(anchor, AnchorStep::Single(at)
+                    if nfa.states[at].each || nfa.is_the_next_at(at));
+                let rebind = (!at_first && !has_a_word && anchor.all_single(nfa)).then(|| {
+                    let from = rebinds.len() as u32;
+                    rebinds.extend(anchor.singles(nfa));
+                    (from, rebinds.len() as u32)
+                });
+                if at_first {
+                    let singles = anchor.singles(nfa);
+                    keyed(&singles);
+                    at_sites.extend(singles);
                 }
+                sites[at] = Some(TrendSite {
+                    trend,
+                    waiting: true,
+                    first_is_base: false,
+                    first: at_first,
+                    rebind,
+                });
+                anchored |= true;
+                anchored_first |= at_first;
             }
             // A run at the trend is past an anchor step that is the
             // pattern's first, or the trend is.
@@ -997,6 +1188,86 @@ impl Trends {
             keyed_by_event,
             anchors: anchors.into_boxed_slice(),
         }
+    }
+
+    /// Where the runs of `nfa` stand with respect to its trends, with their
+    /// fingerprints there, once each state where the base of a trend moves has the
+    /// absences that hold it ([`State::hold_the_base`]).
+    fn read_in(nfa: &mut Nfa) -> (Self, Fingerprints) {
+        let trends = Self::of(nfa);
+        for (at, site) in trends.sites.iter().enumerate() {
+            // They stand before each alternative of the anchor step.
+            let anchor = site.and_then(|site| trends.anchors_past_the_first(site).first());
+            let before = anchor.map(|&anchor| nfa.absences_before(anchor));
+            nfa.states[at].hold_the_base = before.unwrap_or_default().into_boxed_slice();
+        }
+        let trend_of = |at| trends.site(at).map(|site| site.trend);
+        let fingerprints = Fingerprints::of(nfa, trend_of);
+        (trends, fingerprints)
+    }
+
+    /// The states that take an event in place of the anchor of a run that waits
+    /// at `site` ([`TrendSite::rebind`]).
+    fn anchors_past_the_first(&self, site: TrendSite) -> &[usize] {
+        let range = site.rebind.map(|(from, to)| from as usize..to as usize);
+        range.map_or(&[], |range| &self.rebinds[range])
+    }
+
+    /// Whether an absence before the anchor of `run`, which waits at `site` for the first
+    /// point of its trend, forbids `event`, read after the step before that absence: no later
+    /// event completes the anchor step for the run. The anchor itself can be one that they
+    /// forbid, as an event that takes the step is not inside the gap that it closes.
+    ///
+    /// `hidden`: the run hides the event ([`Run::hides`]), so its time says whether it is
+    /// in the gap, after the step before. The conditions read what the run held there.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn holds_the_base(
+        &self,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        hidden: bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        // Asked for each open run: most patterns have no such absence.
+        let absences = &nfa.states[run.current_state].hold_the_base;
+        !absences.is_empty()
+            && self.one_holds_the_base(absences, site, nfa, run, event, hidden, evaluator, parts)
+    }
+
+    /// [`Self::holds_the_base`], where the states of `absences` are there.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn one_holds_the_base(
+        &self,
+        absences: &[usize],
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        hidden: bool,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) -> bool {
+        let mut absences = absences
+            .iter()
+            .filter_map(|&at| nfa.states[at].negation_info.as_ref())
+            .filter(|absence| absence.forbidden_type == *event.event_type)
+            .peekable();
+        if absences.peek().is_none() {
+            return false;
+        }
+        let from = hidden.then(|| run.began_before_the_anchor()).flatten();
+        if from.is_some_and(|from| event.timestamp < from) {
+            return false;
+        }
+        let anchors = self.anchors_past_the_first(site).iter();
+        let aliases = anchors.filter_map(|&at| nfa.states[at].alias.as_deref());
+        let captured = run.captured_before_the_anchor(aliases);
+        absences.any(|absence| absence.forbids(event, &captured, evaluator, parts))
     }
 
     /// Whether the pattern has a trend.
@@ -1062,20 +1333,21 @@ struct Offered {
     /// A run took the event, to extend or complete it: under `.stnm()` it
     /// opens no run.
     consumed: bool,
-    /// A run of the event's group at a trend whose anchor step is the
-    /// pattern's first step, at the trend or waiting for its first point,
-    /// keeps the group: it took the event into its trend, or the event did
-    /// not continue the trend (a dip), says nothing about it (without the
-    /// value the trend compares) or is hidden from the run (stamped before
-    /// its latest event). The event opens no run that holds the trend's
-    /// base.
-    group_holds: bool,
+    /// The runs of the event's group, by `seq`, at a trend whose anchor step
+    /// is the pattern's first step, at the trend or waiting for its first
+    /// point, that keep the group: the run took the event into its trend, or
+    /// the event did not continue the trend (a dip), says nothing about it
+    /// (without the value the trend compares) or is hidden from the run
+    /// (stamped before its latest event). The event opens no run that holds
+    /// the trend's base while one of them is there
+    /// ([`SaseEngine::group_holds`]).
+    keep_the_group: Seqs,
     /// The runs, by `seq`, that hold only their trend's base, at the
     /// pattern's first step, and did not take the event, of their group, as
     /// the trend's first point: a run the event opens that holds the
     /// trend's base replaces them, so that a trend starts at the last event
     /// before its first point.
-    giving_way: GivingWay,
+    giving_way: Seqs,
     /// The runs, by `seq`, that the event moved into their trend's site
     /// from inside an anchor step that is the pattern's first step (the
     /// second half of an `and`, the last step of a sequence in an `or`):
@@ -1092,17 +1364,17 @@ struct Offered {
     late: Duration,
 }
 
-/// The runs of [`Offered::giving_way`]: a group has one run waiting for the
-/// trend, as a rule, and one run takes no list.
+/// Runs of the event's group, by `seq`: a group has one run at a trend or
+/// waiting for it, as a rule, and one run takes no list.
 #[derive(Debug, Default)]
-enum GivingWay {
+enum Seqs {
     #[default]
     None,
     One(u64),
     Several(Vec<u64>),
 }
 
-impl GivingWay {
+impl Seqs {
     fn push(&mut self, seq: u64) {
         match self {
             Self::None => *self = Self::One(seq),
@@ -1142,14 +1414,36 @@ impl Offered {
         };
         match advanced {
             // Into the trend: its first point, or one more.
-            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue if !site.waiting => {
-                self.group_holds |= site.first;
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue
+                if !site.waiting
+                    && run
+                        .last_event()
+                        .is_some_and(|last| Arc::ptr_eq(last, event)) =>
+            {
+                if site.first {
+                    self.keep_the_group.push(run.seq);
+                }
+                run.base_stays = false;
             }
             // Out of an anchor step, the pattern's first, that it was in.
-            RunAdvanceResult::Continue if site.first && trends.site(before).is_none() => {
+            RunAdvanceResult::Continue
+                if site.waiting && site.first && trends.site(before).is_none() =>
+            {
                 self.arrived.push(run.seq);
             }
-            RunAdvanceResult::NoMatch => {
+            // It took its anchor.
+            RunAdvanceResult::Continue if site.waiting => {
+                run.base_stays =
+                    trends.holds_the_base(site, nfa, run, event, false, evaluator, parts);
+            }
+            // The run did not take it. A copy may have, for a step after the trend, or hold
+            // it in an `and` there: for the run, which is in its trend still, it is an event
+            // like any other that the trend does not take.
+            RunAdvanceResult::Continue
+            | RunAdvanceResult::CompleteAndContinue
+            | RunAdvanceResult::Stays
+            | RunAdvanceResult::Held
+            | RunAdvanceResult::NoMatch => {
                 self.not_taken(trends, site, nfa, run, event, evaluator, parts);
             }
             _ => {}
@@ -1157,8 +1451,26 @@ impl Offered {
     }
 
     /// `run`, at `site`, did not take `event`: it refused it, or passed
-    /// over it (an event of another type than the steps it waits for).
-    ///
+    /// over it (an event of another type than the steps it waits for). It
+    /// moves the trend's base to it, unless an absence before the anchor step has it
+    /// stay ([`Run::base_stays`]), which this event can do for those after it.
+    #[allow(clippy::too_many_arguments)]
+    fn not_taken(
+        &mut self,
+        trends: &Trends,
+        site: TrendSite,
+        nfa: &Nfa,
+        run: &mut Run,
+        event: &SharedEvent,
+        evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
+    ) {
+        if !run.base_stays {
+            self.move_the_base(trends, site, nfa, run, event, evaluator, parts);
+            run.base_stays = trends.holds_the_base(site, nfa, run, event, false, evaluator, parts);
+        }
+    }
+
     /// An event of another group leaves the run as it is. Holding only its
     /// trend's base, the run moves the base to an event of its group that
     /// says something about the trend and that the anchor step takes. At
@@ -1168,7 +1480,7 @@ impl Offered {
     /// keeping its earlier steps and its `within`. Otherwise the run keeps
     /// its group.
     #[allow(clippy::too_many_arguments)]
-    fn not_taken(
+    fn move_the_base(
         &mut self,
         trends: &Trends,
         site: TrendSite,
@@ -1184,26 +1496,26 @@ impl Offered {
         }
         let base_only = site.waiting || (site.first_is_base && run.took_one_event());
         if !base_only || says_nothing(trend, event) {
-            self.group_holds |= site.first;
+            if site.first {
+                self.keep_the_group.push(run.seq);
+            }
             return;
         }
         if site.first {
             self.giving_way.push(run.seq);
             return;
         }
-        let Some((from, to)) = site.rebind else {
-            return;
-        };
         // At an absence, the run stays there; otherwise it is at the step
         // that took its anchor.
         let moves = nfa.states[run.current_state].state_type != StateType::Negation;
-        for &anchor in &trends.rebinds[from as usize..to as usize] {
+        for &anchor in trends.anchors_past_the_first(site) {
             let step = &nfa.states[anchor];
             if step_matches(event, step, &run.captured, evaluator, parts, false) {
                 let now = Timestamp::now();
                 let arrival = Arrival {
                     now,
                     late: self.late,
+                    place: 0,
                 };
                 run.anchor_again(Arc::clone(event), step.alias.as_deref(), arrival);
                 if moves {
@@ -1216,19 +1528,23 @@ impl Offered {
     }
 
     /// `run` hides `event`, stamped before its latest event: a run of the
-    /// event's group at a trend, or waiting for it, keeps its group.
+    /// event's group at a trend, or waiting for it, keeps its group. One that waits past
+    /// an absence keeps its base from there on where the event is one that the absence
+    /// forbids, stamped after the step before it.
     fn hidden(
         &mut self,
         trends: &Trends,
         nfa: &Nfa,
-        run: &Run,
+        run: &mut Run,
         event: &varpulis_core::Event,
         evaluator: Option<&dyn ExprEvaluator>,
+        parts: &EventParts,
     ) {
         if let Some(site) = trends.site(run.current_state) {
             if site.first && of_the_group(&nfa.states[site.trend], run, event, evaluator) {
-                self.group_holds = true;
+                self.keep_the_group.push(run.seq);
             }
+            run.base_stays |= trends.holds_the_base(site, nfa, run, event, true, evaluator, parts);
         }
     }
 }
@@ -1356,12 +1672,11 @@ fn end_on_the_wall_clock(
 impl SaseEngine {
     /// Create a new engine that matches the given pattern.
     pub fn new(pattern: SasePattern) -> Self {
-        let nfa = NfaCompiler::new().compile(&pattern);
+        let mut nfa = NfaCompiler::new().compile(&pattern);
         // IDX-01: Build event type index from NFA
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
         let parts = EventParts::new(&nfa, &[], None);
-        let trends = Trends::of(&nfa);
-        let fingerprints = Fingerprints::of(&nfa, |at| trends.site(at).map(|site| site.trend));
+        let (trends, fingerprints) = Trends::read_in(&mut nfa);
         let mut engine = Self {
             nfa,
             runs: Vec::new(),
@@ -1397,6 +1712,7 @@ impl SaseEngine {
             total_runs_completed: 0,
             total_events_without_value: 0,
             total_closure_events_unasked: 0,
+            late_runs_cut: Arc::default(),
             total_steps_out_of_order: 0,
             total_and_events_evicted: 0,
             event_type_index,
@@ -1410,6 +1726,7 @@ impl SaseEngine {
             cleanup_interval: Duration::from_millis(100),
             evaluator: None,
             emission_mode_override: None,
+            latest: false,
             index_mode: IndexMode::from_env(),
             index_unplannable: false,
             run_index: None,
@@ -1422,6 +1739,12 @@ impl SaseEngine {
             fingerprints,
             #[cfg(test)]
             bases_moved: 0,
+            #[cfg(test)]
+            looks_for_room: 0,
+            #[cfg(test)]
+            partitions_looked_over: 0,
+            #[cfg(test)]
+            visited: 0,
         };
         engine.let_each_wait();
         engine
@@ -1449,14 +1772,18 @@ impl SaseEngine {
     ///
     /// A run waiting for `B where id == a.id` is filed under `a.id`; one
     /// waiting for `B where price >= a.lo and price < a.hi` under the
-    /// interval. Runs the index cannot file, or whose state it cannot plan,
-    /// stay in the list every event visits. Matches, and their order, are
+    /// interval. One whose next step compares nothing with an earlier event is
+    /// filed by the type of the event it waits for, and one in an `and` by the
+    /// operands it lacks. Runs the index cannot file, or whose state it cannot
+    /// plan, stay in the list every event visits. Matches, and their order, are
     /// the same with and without it.
     ///
     /// By default the engine uses the index once it holds
     /// [`INDEX_ON_RUNS`] non-partitioned runs, and stops below
     /// [`INDEX_OFF_RUNS`]: under a few runs, visiting them all is cheaper.
-    /// Under `partition by` each partition decides alone, on its own runs:
+    /// The runs that a type alone finds are filed from
+    /// [`INDEX_BY_TYPE_ON_RUNS`] listed ones on, down to
+    /// [`INDEX_BY_TYPE_OFF_RUNS`]. Under `partition by` each partition decides alone, on its own runs:
     /// an event visits only its partition's runs, so that is the count the
     /// index saves visits on.
     /// `true` uses it whatever the number of runs, `false` never. The
@@ -1464,7 +1791,8 @@ impl SaseEngine {
     /// always, `0` for never.
     ///
     /// Inactive (every run visited, as without it) under strict contiguity
-    /// or with global negations.
+    /// or with global negations. A run that waits for a step after `strict`
+    /// ([`SasePattern::Strict`]) is visited too.
     pub fn with_predicate_index(mut self, enabled: bool) -> Self {
         self.index_mode = if enabled {
             IndexMode::Always
@@ -1533,15 +1861,21 @@ impl SaseEngine {
     }
 
     /// Whether an event can do nothing to a run but through the step it waits
-    /// for: any event can break a run under strict contiguity, and one a
-    /// `.not()` forbids cancels it.
+    /// for, wherever that is: any event can end a run that takes the next one
+    /// or its closure ([`Nfa::strict`]), and one a `.not()` forbids cancels it.
     fn steps_decide_alone(&self) -> bool {
-        self.strategy != SelectionStrategy::StrictContiguous && self.global_negations.is_empty()
+        !self.nfa.strict && self.files_runs()
+    }
+
+    /// Whether runs can be filed by the step they wait for, those of the states that
+    /// allow it: an event that a `.not()` forbids cancels a run at any.
+    fn files_runs(&self) -> bool {
+        self.global_negations.is_empty()
     }
 
     /// IDX-02: whether the shape of the engine allows an index at all.
     fn index_usable(&self) -> bool {
-        !self.index_unplannable && self.steps_decide_alone()
+        !self.index_unplannable && self.files_runs()
     }
 
     /// Whether comparisons written as expressions can be planned
@@ -1557,7 +1891,7 @@ impl SaseEngine {
     fn plan_kept(&mut self) {
         if self.steps.is_some() && !self.kept.is_planned() {
             let expressions = self.plans_expressions();
-            let filed = self.steps_decide_alone();
+            let filed = self.files_runs();
             self.kept.plan(&self.nfa, expressions, filed);
         }
     }
@@ -1614,23 +1948,32 @@ impl SaseEngine {
         partition: impl Fn(&PartitionKey) -> Option<bool>,
     ) {
         let mode = self.index_mode;
-        let wanted = |recorded: Option<bool>, runs: usize| match mode {
-            IndexMode::Auto => recorded.unwrap_or_else(|| mode.wants(runs, false)),
-            forced => forced.wants(runs, false),
+        let expressions = self.plans_expressions();
+        if self.index_plan.is_none() {
+            self.index_plan = IndexPlan::new(&self.nfa, expressions);
+        }
+        let by_value = (self.index_plan.as_ref()).is_some_and(|plan| plan.by_value);
+        // Which runs an index that was on filed is not said: no result tells.
+        let wanted = |recorded: Option<bool>, runs: usize| match (mode, recorded) {
+            (IndexMode::Auto, Some(false)) => None,
+            (IndexMode::Auto, Some(true)) if by_value && runs < INDEX_BY_TYPE_OFF_RUNS => {
+                Some(Files::ByValue)
+            }
+            (IndexMode::Auto, Some(true)) => Some(Files::All),
+            _ => mode.wants(runs, None, by_value),
         };
         if self.partition_by.is_none() {
             let runs = self.runs.len() + self.listed_parked_count();
-            let on = self.index_usable() && wanted(listed, runs);
-            self.set_run_index(on);
+            let files = wanted(listed, runs).filter(|_| self.index_usable());
+            self.set_run_index(files);
             return;
         }
-        let shape_allows = self.steps_decide_alone();
-        let expressions = self.plans_expressions();
+        let shape_allows = self.files_runs();
         for (key, part) in &mut self.partitioned_runs {
-            let on = shape_allows && !self.index_unplannable && wanted(partition(key), part.len());
+            let on = shape_allows && !self.index_unplannable;
             sync_index(
                 part,
-                on,
+                wanted(partition(key), part.len()).filter(|_| on),
                 &mut self.index_plan,
                 &mut self.index_unplannable,
                 &self.nfa,
@@ -1642,14 +1985,19 @@ impl SaseEngine {
     /// IDX-02: build the index if it was asked for and the engine allows it;
     /// release it if the engine no longer does.
     fn sync_run_index(&mut self) {
-        let usable = self.index_usable() && self.partition_by.is_none();
-        let runs = self.runs.len() + self.listed_parked_count();
-        self.set_run_index(usable && self.index_mode.wants(runs, self.is_indexed()));
+        let wanted = if self.index_usable() && self.partition_by.is_none() {
+            let by_value = (self.index_plan.as_ref()).is_none_or(|plan| plan.by_value);
+            let index = self.run_index.as_deref();
+            self.index_mode.wants(self.runs.len(), index, by_value)
+        } else {
+            None
+        };
+        self.set_run_index(wanted);
     }
 
     /// IDX-02: [`sync_index`] for the runs not partitioned.
-    fn set_run_index(&mut self, wanted: bool) {
-        if wanted == self.is_indexed() {
+    fn set_run_index(&mut self, wanted: Option<Files>) {
+        if wanted == self.run_index.as_deref().map(RunIndex::files) {
             return;
         }
         let expressions = self.plans_expressions();
@@ -1690,6 +2038,20 @@ impl SaseEngine {
         self
     }
 
+    /// Of the runs that one event completes, only the one that began last gives: its
+    /// match, or those that its emission mode gives of it.
+    ///
+    /// An event that the pattern has read ahead of a source that lags
+    /// ([`Self::follow_step_clocks`]) has given once a run that was open, or the first
+    /// that comes behind, has gone on to it: a later one ends there without a match.
+    ///
+    /// It says nothing of a match that time completes: that of an absence, or of a
+    /// closure, that ends the pattern.
+    pub fn with_latest(mut self) -> Self {
+        self.latest = true;
+        self
+    }
+
     /// What an event of the pattern's last closure has to meet to give a match
     /// under `.each()`: a condition on that event, read as the closure lists it,
     /// with the event at hand and those the run took before. An event that does not
@@ -1727,6 +2089,10 @@ impl SaseEngine {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
         let mut tied = self.tied.clone();
         tied.fields.extend(self.partition_by.clone());
+        let key = Tied {
+            fields: self.partition_by.iter().cloned().collect(),
+            ..Tied::default()
+        };
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
         self.nfa.let_each_wait(
@@ -1736,6 +2102,9 @@ impl SaseEngine {
             expressions,
             &mut self.global_negations,
         );
+        (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
+        let once = !self.opens_after(true);
+        (self.nfa).let_steps_end_late(once, &key, &tied, &self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -1750,7 +2119,8 @@ impl SaseEngine {
     /// the type an absence waits not to see, the type of a closure that ends
     /// the pattern under `.longest()` or `.subsets()`, or that an absence
     /// follows (the run takes its events while it waits), and the types of
-    /// the `.not()` clauses. Under `.strict()`, a closure that ends the pattern
+    /// the `.not()` clauses. With the type of either closure comes that of the event that
+    /// ends it (`all B until C`). Under `.strict()`, a closure that ends the pattern
     /// ends at the first event it refuses, so every type the pattern reads is
     /// among them. An event of one of them that comes late, but inside a run's
     /// `within`, cancels, extends or ends the run; so a run that time
@@ -1771,18 +2141,22 @@ impl SaseEngine {
             .states
             .iter()
             .filter(|state| is_wait(&self.nfa, state, closure_extends))
-            .filter_map(|state| match &state.negation_info {
-                Some(info) => Some(info.forbidden_type.as_str()),
-                None => state.event_type.as_deref(),
+            .flat_map(|state| {
+                let waited = match &state.negation_info {
+                    Some(info) => Some(info.forbidden_type.as_str()),
+                    None => state.event_type.as_deref(),
+                };
+                let until = state.until.iter().map(|until| until.event_type.as_str());
+                waited.into_iter().chain(until)
             })
             .collect();
         if ending.is_empty() {
             return Box::new([]);
         }
         let negations = self.global_negations.iter().map(|n| n.event_type.as_str());
-        let any_ends = closure_extends
-            && self.strategy == SelectionStrategy::StrictContiguous
-            && self.nfa.has_final_kleene();
+        let states = self.nfa.states.iter();
+        let any_ends =
+            closure_extends && { states }.any(|state| state.strict && state.is_final_kleene());
         let read = any_ends.then(|| self.nfa.types_read());
         let mut types: Vec<Arc<str>> = Vec::new();
         for ty in ending
@@ -1828,13 +2202,13 @@ impl SaseEngine {
     /// no more than one cap of the runs past it stay in all, the awaited ones
     /// among them. The host sets it once the pattern has its modes.
     ///
-    /// A pattern that is a sequence of steps, each of one event, with absences at
-    /// its end or none, holds what it has read for a step, or that such an absence
-    /// forbids, while an event of an earlier step can still come before it, in the
-    /// `room` that it shares with the host's other patterns. An absence waits for
-    /// the type that it forbids too, where a step takes it. Where the steps take no
-    /// other, the host says whether that type can come behind its own events
-    /// ([`Self::follow_types_that_lag`]).
+    /// A pattern that is a sequence of steps, each of one event or an `and` of such
+    /// steps, with absences at its end or none, holds what it has read for a step, or
+    /// that such an absence forbids, while an event of an earlier step, or of another
+    /// operand, can still come before it, in the `room` that it shares with the host's
+    /// other patterns. An absence waits for the type that it forbids too, where a step
+    /// takes it. Where the steps take no other, the host says whether that type can come
+    /// behind its own events ([`Self::follow_types_that_lag`]).
     pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
@@ -1870,6 +2244,9 @@ impl SaseEngine {
         let alone = self.steps_decide_alone() && !self.trends.any();
         let ahead = alone.then(|| Ahead::new(&self.nfa, takes_starts, &mut asked, room, lags));
         self.ahead = ahead.flatten();
+        if let Some(ahead) = &mut self.ahead {
+            ahead.count_in(&self.late_runs_cut);
+        }
         if let Some(steps) = &mut self.steps {
             steps.holds = self.ahead.is_some();
         }
@@ -1911,8 +2288,13 @@ impl SaseEngine {
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
         let evaluator = self.evaluator.as_deref();
-        self.ahead.as_ref()?.held(clocks, |step, event| {
-            self.parts.may_take(step, event, evaluator)
+        let runs = self.runs.iter().chain(self.parked_runs());
+        let partitions = self.partitioned_runs.values();
+        let runs = runs.chain(partitions.flat_map(|partition| partition.all_runs()));
+        let runs = runs.chain(self.kept_runs().map(|(_, run)| run));
+        let of_ands = runs.flat_map(Run::of_its_and);
+        self.ahead.as_ref()?.held(clocks, of_ands, |place, event| {
+            self.parts.may_take(place, event, evaluator)
         })
     }
 
@@ -1925,21 +2307,45 @@ impl SaseEngine {
 
     /// Hold what a snapshot has ([`Self::read_ahead`]) in place of what the
     /// pattern holds, but for the events that a condition of the program refuses
-    /// now. A pattern that holds none takes none.
+    /// now. A pattern that holds none takes none. The runs are back already: each
+    /// event of an `and` has its place among these, or was read after them.
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
-        if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, |step, event| {
-                self.parts.may_take(step, event, evaluator)
-            });
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        let mut places = FxHashMap::default();
+        let mut place_of = |event: &SharedEvent| {
+            let next = places.len() as u64;
+            *places.entry(Arc::as_ptr(event) as usize).or_insert(next)
+        };
+        for event in held.iter().flat_map(|held| &held.events) {
+            place_of(event);
         }
+        ahead.hold_again(held, |place, event| {
+            self.parts.may_take(place, event, evaluator)
+        });
+        let partitions = self.partitioned_runs.values_mut();
+        let of_keys = partitions.flat_map(|partition| &mut partition.runs);
+        for run in self.runs.iter_mut().chain(of_keys) {
+            run.read_again(&mut place_of);
+        }
+        ahead.goes_on_from(places.len() as u64);
     }
 
-    /// How many times a run that takes a late event has gone on without all that
-    /// the pattern had read after it: some had made room for later ones. Not in a
-    /// snapshot.
+    /// How many times a run behind the clocks has gone without all that was to come to
+    /// it, for want of room. One that takes a late event has gone on, some of what the
+    /// pattern had read after it having made room for later events. One that waits for
+    /// time has ended at its deadline, before the events that were still to come to it: it
+    /// left its place to another run, or was one too many past their deadline over all
+    /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
+    /// one that forbids its match. One whose closure ends at a late event, past the events
+    /// that it lists, goes on without knowing which of these came before it, and so does one
+    /// that a step refuses there by the last of them. And where an event that a run has taken
+    /// opens none, what leaves a closure for the late event that ends it is in no run. Not in
+    /// a snapshot.
     pub fn late_runs_cut(&self) -> u64 {
-        self.ahead.as_ref().map_or(0, Ahead::runs_cut)
+        self.late_runs_cut.runs()
     }
 
     /// Whether an event behind the clocks can leave, among the runs the host's
@@ -1980,7 +2386,7 @@ impl SaseEngine {
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks), false);
         if let Some(ahead) = &mut self.ahead {
-            ahead.follow(clocks);
+            ahead.before_a_clock_goes_back(clocks);
         }
         self.sort_out_the_kept(clocks);
     }
@@ -2010,16 +2416,16 @@ impl SaseEngine {
         matches!(self.clock, Clock::Host)
     }
 
-    /// Whether a closure ends this pattern that nothing ends: no `within`,
-    /// not a trend, and not under `.strict()` with an event it refuses.
+    /// Whether a closure ends this pattern that nothing ends: no `within`, not a trend, no
+    /// event that ends it (`all B until C`), and not under `.strict()` with an event it refuses.
     /// Under `.longest()` or `.subsets()` its match would never come out;
     /// under `.each()` its runs would never close, and once the engine held
     /// as many as it may, it would drop each new start.
     ///
     /// Under `.strict()` the closure ends at the first event it refuses: one
     /// its condition refuses, or one of another type the pattern reads (a
-    /// step's, or a `.not()`'s). With no condition and no other type, it
-    /// refuses none.
+    /// step's, an absence's or a `.not()`'s). With no condition and no other
+    /// type, it refuses none.
     ///
     /// The validator finds the same closure on the syntax tree, as the
     /// runtime compiles it (`check_closure_end` in
@@ -2029,18 +2435,16 @@ impl SaseEngine {
             return false;
         }
         let read = || {
-            self.nfa
-                .states
-                .iter()
-                .filter_map(|s| s.event_type.as_deref())
-                .chain(self.global_negations.iter().map(|n| n.event_type.as_str()))
+            let forbidden = self.global_negations.iter().map(|n| n.event_type.as_str());
+            self.nfa.types_read().chain(forbidden)
         };
         self.nfa.states.iter().any(|s| {
             s.state_type == StateType::Kleene
                 && s.self_loop
                 && s.has_epsilon_to_accept
                 && !s.is_greedy
-                && (self.strategy != SelectionStrategy::StrictContiguous
+                && s.until.is_none()
+                && (!s.strict
                     || (s.predicate.is_none()
                         && read().all(|t| Some(t) == s.event_type.as_deref())))
         })
@@ -2250,7 +2654,8 @@ impl SaseEngine {
     /// So are some of those that it finds past their deadline alone, where they
     /// are more than one run cap in all, the earliest deadlines first: under
     /// `partition by`, each key has a cap of its own, and no other cap holds
-    /// them.
+    /// them. Each of these counts ([`Self::late_runs_cut`]): an event still to come
+    /// could forbid its match.
     ///
     /// A host whose clock goes through several times in one go, each a close,
     /// calls it first: a late run can be over by the last of them and due at
@@ -2263,7 +2668,9 @@ impl SaseEngine {
     /// left, or however many there are.
     fn end_lateness_by(&mut self, clock: DateTime<Utc>, most: Option<usize>) {
         let mut due = None;
+        let mut cut = 0;
         while let Some(those) = self.partition_deadlines.no_more_late(clock, most) {
+            cut += those.too_many();
             let key = those.key.as_ref();
             let partition = key.and_then(|key| self.partitioned_runs.get_mut(key));
             let runs = partition.into_iter().flat_map(|of| of.runs.iter_mut());
@@ -2273,12 +2680,14 @@ impl SaseEngine {
             due = due.into_iter().chain(first).min();
         }
         while let Some(those) = self.listed_deadlines.no_more_late(clock, most) {
+            cut += those.too_many();
             let deadlines = &mut self.listed_deadlines;
             let runs = self.runs.iter_mut();
             let found = |run: &mut Run| deadlines.no_longer_late(run, &those);
             let first = no_longer_late(runs, those.held, found);
             due = due.into_iter().chain(first).min();
         }
+        self.count_cut(cut);
         if due.is_some() {
             self.behind_from = self.behind_from.into_iter().chain(due).min();
         }
@@ -2566,7 +2975,20 @@ impl SaseEngine {
             return;
         }
         let deadlines = &mut self.partition_deadlines;
-        let mut visit = |key: &PartitionKey, partition: &mut Partition| {
+        // Among all of them, those that hold a deadline that the clock has passed: no
+        // run of another leaves, however many keys are open.
+        let passed = match key {
+            Some(_) => Vec::new(),
+            None => deadlines.passed_partitions(own),
+        };
+        for key in key.into_iter().chain(&passed) {
+            let Some(partition) = self.partitioned_runs.get_mut(key) else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.partitions_looked_over += 1;
+            }
             let mut leave = |run: Run| {
                 deadlines.release(&run, key);
                 keep(run, Some(key));
@@ -2577,18 +2999,9 @@ impl SaseEngine {
             if let Some(index) = partition.index.as_mut() {
                 index.expire_event_time(to, leave);
             }
-            !partition.is_empty()
-        };
-        match key {
-            Some(key) => {
-                let partition = self.partitioned_runs.get_mut(key);
-                if partition.is_some_and(|partition| !visit(key, partition)) {
-                    self.partitioned_runs.remove(key);
-                }
+            if partition.is_empty() {
+                self.partitioned_runs.remove(key);
             }
-            None => self
-                .partitioned_runs
-                .retain(|key, partition| visit(key, partition)),
         }
     }
 
@@ -2608,7 +3021,7 @@ impl SaseEngine {
         }
         self.look_near_the_bound(self.kept.len());
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
-            self.make_room_among_the_kept(clocks);
+            self.make_room_among_the_kept(RoomFor::Start, clocks);
             if self.kept.len() > self.max_runs {
                 let cut = self.kept.cut(self.max_runs);
                 self.total_runs_dropped += cut.len() as u64;
@@ -2688,7 +3101,12 @@ impl SaseEngine {
             self.let_go.sort_out(over);
             let waits = |state| steps.waits_for(state, &event.event_type);
             let timed = !event.time_unreadable();
-            self.total_runs_dropped += self.let_go.lost(event.timestamp, timed, waits);
+            let no_more = self
+                .ahead
+                .as_ref()
+                .and_then(|ahead| ahead.let_go_to(clocks));
+            let lost = self.let_go.lost(event.timestamp, timed, no_more, waits);
+            self.total_runs_dropped += lost;
         }
     }
 
@@ -2710,8 +3128,12 @@ impl SaseEngine {
     }
 
     /// Put `back`, runs of the partition `key`, in the list an event visits,
-    /// in the order the engine created them.
-    fn list_again(&mut self, back: Vec<Run>, key: Option<PartitionKey>) {
+    /// in the order the engine created them. One that was aside is of its group
+    /// again.
+    fn list_again(&mut self, mut back: Vec<Run>, key: Option<PartitionKey>) {
+        for run in &mut back {
+            run.aside = false;
+        }
         let runs = match key {
             Some(key) => {
                 for run in &back {
@@ -2757,6 +3179,7 @@ impl SaseEngine {
         self.drop_refused_runs();
         self.restore_what_waits();
         self.rebuild_deadlines();
+        self.keep_those_aside();
         self.keep_the_passed(None, None, false);
         // Those that are over go before the others are counted against the cap.
         self.kept.sort_out_next();
@@ -2769,6 +3192,24 @@ impl SaseEngine {
         self.behind_from = self
             .earliest_deadline()
             .filter(|deadline| own.is_some_and(|own| *deadline < own));
+    }
+
+    /// Keep the restored runs that were aside ([`Run::aside`]): the pattern's
+    /// clock, by which the others are kept, can be behind the end of these.
+    fn keep_those_aside(&mut self) {
+        if self.steps.is_none() {
+            return;
+        }
+        let some_are = |runs: &[Run]| runs.iter().any(|run| run.aside);
+        if some_are(&self.runs) {
+            self.keep_aside(None, |run| run.aside);
+        }
+        let partitions = self.partitioned_runs.iter();
+        let keys = partitions.filter(|(_, partition)| some_are(&partition.runs));
+        let keys: Vec<PartitionKey> = keys.map(|(key, _)| key.clone()).collect();
+        for key in &keys {
+            self.keep_aside(Some(key), |run| run.aside);
+        }
     }
 
     /// Give each restored run the numbers that those cut from it take
@@ -2817,7 +3258,7 @@ impl SaseEngine {
                         !holds(&it.condition, event.unwrap_or(taken), captured)
                     });
                     waited.let_go(run, &answers.yes);
-                    return !waited.is_over(run, most);
+                    return !waited.is_over(nfa, run, most);
                 }
                 let event = match &it.alias {
                     Some(alias) => run.captured.get(alias),
@@ -3148,14 +3589,14 @@ impl SaseEngine {
                     let options = branches.iter().enumerate().flat_map(|(i, branch)| {
                         (0..branch.options.len()).map(move |option| (i, option))
                     });
-                    let may_take = |&(branch, option): &(usize, usize)| {
-                        let id = run.current_state;
-                        self.parts
-                            .option_may_take(id, branch, option, event, evaluator)
+                    let may_take = |&option: &(usize, usize)| {
+                        let place = Place::option(run.current_state, option);
+                        self.parts.may_take(place, event, evaluator)
                     };
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
             }
+            resume_beside_the_closure(&self.nfa, run);
         }
     }
 
@@ -3165,9 +3606,12 @@ impl SaseEngine {
     ///
     /// An event that the closure's condition would not take now can differ from those it
     /// takes next where the condition holds a field equal in them all
-    /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
-    /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event with the one before.
+    /// ([`Self::with_fields_tied`]): it waits in a run of its own. The key of the partition
+    /// is one in them whatever the condition was. In a run whose events
+    /// do not all wait, the alias of the closure names the last that does. In a run that goes
+    /// on in the closure, it names the last that the closure took, and would take now, as in a
+    /// program that never stopped: where each event gives its match, where the closure
+    /// compares each event with the one before, and for what ends the closure.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3175,34 +3619,45 @@ impl SaseEngine {
             return;
         };
         let nfa = &self.nfa;
-        let own = nfa.states[waited.closure].predicate.as_ref();
+        let closure = &nfa.states[waited.closure];
+        let own = closure.predicate.as_ref();
         let compares_its_own =
             own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
-        let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
+        let key = self.partition_by.as_ref();
+        let tied_fields = self.tied.fields.iter().filter(|&field| Some(field) != key);
+        let is_tied = tied_fields.count() > 0 || !self.tied.times.is_empty();
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
         let mut some_are_gone = false;
+        let mut families = FxHashMap::default();
         let mut settle = |runs: &mut Vec<Run>| {
             for run in std::mem::take(runs) {
-                let apart = match own.filter(|_| waited.has_the_alias(&run)) {
-                    Some(own) => taken_on_other_terms(own, &waited.alias, &run, evaluator),
-                    None => Vec::new(),
-                };
+                let OnOtherTerms {
+                    waiting: apart,
+                    first: first_apart,
+                    last,
+                } = taken_on_other_terms(own, &waited.alias, &run, evaluator);
                 let first = runs.len();
-                if apart.is_empty() {
+                let ends = first_apart && waited.opened(&run);
+                if apart.is_empty() && !ends {
                     runs.push(run);
                 } else {
-                    runs.extend(waited.set_apart(nfa, run, &apart));
+                    runs.extend(waited.set_apart(nfa, run, &apart, ends, &mut families));
                 }
                 for run in &mut runs[first..] {
                     if !waited.some_are_gone(run) {
                         continue;
                     }
                     some_are_gone = true;
-                    let goes_on = waited.is_open(run) && compares_its_own;
-                    if !goes_on && waited.has_the_alias(run) {
-                        waited.name_the_last(run);
+                    if !waited.has_the_alias(run) {
+                        continue;
                     }
+                    let goes_on = (waited.is_open(run) && (compares_its_own || waited.each))
+                        || (closure.end_reads_it() && waited.goes_on(nfa, run));
+                    match last.as_ref().filter(|_| goes_on) {
+                        Some(last) => waited.name(run, Arc::clone(last)),
+                        None => waited.name_the_last(run),
+                    };
                 }
             }
         };
@@ -3250,7 +3705,7 @@ impl SaseEngine {
     /// On a negated step, that is its latest event: the step before took
     /// it, and the run takes none while it waits, so watching again gives
     /// the time back. After a closure, in it or on the negated step once
-    /// strict contiguity has ended it or the run waits there for some of the
+    /// an event has ended it or the run waits there for some of the
     /// closure's events ([`super::each`]), it is the closure's first event,
     /// which the run's times do not give: the checkpoint keeps it, and an
     /// older checkpoint, written without it, gives the run's earliest event.
@@ -3281,10 +3736,13 @@ impl SaseEngine {
             {
                 let negated = run.current_state;
                 super::advance::watch_negations(nfa, run, negated);
-                let left = |state| super::advance::absence_after_closure(nfa, state);
+                let left = |state: &State| {
+                    let closed = state.can_close() && nfa.after_closure(state) == Some(negated);
+                    closed || super::advance::absence_after_closure(nfa, state) == Some(negated)
+                };
                 let waited = nfa.waited.as_deref();
                 if waited.is_some_and(|waited| waited.after == negated)
-                    || nfa.states.iter().any(|state| left(state) == Some(negated))
+                    || nfa.states.iter().any(left)
                 {
                     run.absences_from = absences_from;
                 }
@@ -3350,6 +3808,19 @@ impl SaseEngine {
     /// Set the event selection strategy.
     pub fn with_strategy(mut self, strategy: SelectionStrategy) -> Self {
         self.strategy = strategy;
+        // Under the others an event has one place in one match, or comes right after the
+        // one before it: a step takes the first alone ([`SasePattern::Each`]).
+        let one_way = strategy != SelectionStrategy::SkipTillAnyMatch;
+        if one_way && self.nfa.states.iter().any(|state| state.each) {
+            (self.nfa.states.iter_mut()).for_each(|state| state.each = false);
+            (self.trends, self.fingerprints) = Trends::read_in(&mut self.nfa);
+        }
+        if strategy == SelectionStrategy::StrictContiguous {
+            self.nfa.wait_for_the_next(|_, _| true);
+            let trend_of = |at| self.trends.site(at).map(|site| site.trend);
+            self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
+        }
+        self.let_each_wait();
         self
     }
 
@@ -3527,6 +3998,7 @@ impl SaseEngine {
                 self.metrics.record_run_expired();
             }
         }
+        self.keep_the_latest(&shared_event, &mut completed);
 
         let completed: Vec<MatchResult> = self.hand_on(completed).collect();
 
@@ -3630,6 +4102,7 @@ impl SaseEngine {
             completed.extend(advanced);
             self.open_runs(&event, None, offered, &clocks, &mut completed, &mut opened);
         }
+        self.keep_the_latest(&event, &mut completed);
 
         let matches: Vec<MatchResult> = self.hand_on(completed).collect();
         stats.runs_completed = matches.len();
@@ -3692,16 +4165,47 @@ impl SaseEngine {
     /// Run `process` for one event, and count the event in
     /// [`Self::total_events_without_value`] when a step's condition could
     /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
-    /// waiting one, and in [`Self::total_closure_events_unasked`].
+    /// waiting one, in [`Self::total_closure_events_unasked`], and in
+    /// [`Self::late_runs_cut`] the runs whose closure it ended late at a loss ([`note_cut`]).
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
-        take_unasked();
+        take_past_the_list();
         let result = process(self);
         self.total_events_without_value += u64::from(take_without_value());
-        self.total_closure_events_unasked += u64::from(take_unasked());
+        let past_the_list = take_past_the_list();
+        self.total_closure_events_unasked += u64::from(past_the_list.unasked);
+        if past_the_list.cut > 0 {
+            self.late_runs_cut.note_a_late_end(past_the_list.cut.into());
+        }
         self.total_and_events_evicted += u64::from(take_evicted());
         result
+    }
+
+    /// Under `.latest()`, leave out of the runs that are `completed` at `event` all but
+    /// the one that began last, for each event that completes some ([`Completed::end`]):
+    /// the one at hand, or one read before it. That of an event which has completed one
+    /// before is left out too.
+    fn keep_the_latest(&mut self, event: &SharedEvent, completed: &mut Vec<Completed>) {
+        if !self.latest || completed.is_empty() {
+            return;
+        }
+        let mut last = FxHashMap::default();
+        for run in completed.iter() {
+            if let Some(end) = run.end(event) {
+                let of_it = last.entry(Arc::as_ptr(end));
+                let (_, began) = of_it.or_insert_with(|| (Arc::clone(end), run.began()));
+                *began = run.began().max(*began);
+            }
+        }
+        if let Some(ahead) = &mut self.ahead {
+            last.retain(|_, (end, _)| ahead.completes_first(end));
+        }
+        completed.retain(|run| {
+            let kept = |end| last.get(&Arc::as_ptr(end));
+            run.end(event)
+                .is_none_or(|end| kept(end).is_some_and(|(_, began)| *began == run.began()))
+        });
     }
 
     /// Count the matches of the runs an event completed, and hand them on.
@@ -3755,10 +4259,11 @@ impl SaseEngine {
             completed.extend(advanced);
             self.open_runs(&event, None, offered, clocks, &mut completed, |_, _, _| {});
         }
+        self.keep_the_latest(&event, &mut completed);
 
         if let Some(ahead) = &mut self.ahead {
             let refused = self.parts.has_read_some()
-                && ahead.is_refused(&event, |step| self.parts.has_refused(step));
+                && ahead.is_refused(&event, |place| self.parts.has_refused(place));
             if !refused {
                 ahead.note(&event);
             }
@@ -3776,9 +4281,14 @@ impl SaseEngine {
         let field = self.partition_by.as_deref();
         let evaluator = self.evaluator.as_deref();
         apart(evaluator, &mut || {
-            ahead.ask(event, clocks, &self.nfa, field, evaluator, |step, event| {
-                self.parts.may_take(step, event, evaluator)
-            });
+            ahead.ask(
+                event,
+                clocks,
+                &self.nfa,
+                field,
+                evaluator,
+                |place, event| self.parts.may_take(place, event, evaluator),
+            );
         });
     }
 
@@ -3794,7 +4304,7 @@ impl SaseEngine {
     /// ([`crate::nfa::TrendGroup`]) past the trend's anchor step: it starts
     /// at the last event before the trend's first point, and while the
     /// trend lasts an event that does not continue it opens no other run
-    /// there ([`Offered::group_holds`]). At the pattern's first step, a run
+    /// there ([`Self::group_holds`]). At the pattern's first step, a run
     /// that completes the anchor step takes the place of its group's run
     /// waiting for the trend ([`Offered::giving_way`],
     /// [`Self::settle_arrivals`]). A closure that starts and ends the
@@ -3815,16 +4325,17 @@ impl SaseEngine {
         let trend = self.trends.any();
         let mut expired = 0;
         if !offered.aside.is_empty() {
-            self.keep_aside(key, &offered.aside);
+            self.keep_aside(key, |run| offered.aside.contains(&run.seq));
         }
         // What the runs noted of the event's group is the group of the run
         // it opens, and no other run arrived at a trend's site.
         let noted = trend && offered.arrived.is_empty() && self.trends.keyed_by_event;
+        let group_holds = noted && self.group_holds(key, &offered);
         if trend {
-            if noted && offered.group_holds && self.trends.opens_at_sites {
+            if group_holds && self.trends.opens_at_sites {
                 return expired;
             }
-            if let GivingWay::One(waiting) = offered.giving_way {
+            if let Seqs::One(waiting) = offered.giving_way {
                 let moves =
                     noted && !self.trends.anchors.is_empty() && self.opens_after(offered.consumed);
                 if let Some(moved) = moves
@@ -3853,10 +4364,10 @@ impl SaseEngine {
             });
             let stays = if noted {
                 let giving_way = offered.giving_way.as_slice();
-                if at_site && !offered.group_holds && !giving_way.is_empty() {
+                if at_site && !group_holds && !giving_way.is_empty() {
                     self.give_way(key, giving_way);
                 }
-                !(at_site && offered.group_holds)
+                !(at_site && group_holds)
             } else if at_site || !offered.arrived.is_empty() {
                 let opening = first.as_ref().filter(|_| at_site);
                 let arrived = &offered.arrived;
@@ -3910,7 +4421,6 @@ impl SaseEngine {
         };
         let reading = ReadingOn {
             nfa: &self.nfa,
-            strategy: self.strategy,
             limits: self.kleene_limits(),
             arrival: Arrival::in_time(),
             evaluator: self.evaluator.as_deref(),
@@ -3923,6 +4433,26 @@ impl SaseEngine {
         let advanced = reading.read_on(run, &mut effects);
         completed.append(&mut effects.completed);
         !Self::apply_advance(advanced, &mut false)
+    }
+
+    /// Whether one of the runs that keep the event's group ([`Offered::keep_the_group`]) is
+    /// there still, among those of the partition `key` (all runs without one): the event can
+    /// have ended it, as it completed another alternative of an `or`, and at the bound of open
+    /// runs its copy takes its place.
+    fn group_holds(&self, key: Option<&PartitionKey>, offered: &Offered) -> bool {
+        let keep = offered.keep_the_group.as_slice();
+        if keep.is_empty() {
+            return false;
+        }
+        let runs = match key {
+            Some(key) => self
+                .partitioned_runs
+                .get(key)
+                .map_or(&[][..], |partition| &partition.runs[..]),
+            None => &self.runs,
+        };
+        keep.iter()
+            .any(|seq| runs.binary_search_by_key(seq, |run| run.seq).is_ok())
     }
 
     /// At the pattern's first step ([`Trends::anchors`]), move the base of
@@ -4085,7 +4615,7 @@ impl SaseEngine {
         }
         let opening_stays = opening.is_none_or(|run| !leaving.contains(&run.seq));
         if !aside.is_empty() {
-            self.keep_aside(key, &aside);
+            self.keep_aside(key, |run| aside.contains(&run.seq));
         }
         if !expired.is_empty() {
             let ending = Ending {
@@ -4144,15 +4674,16 @@ impl SaseEngine {
     }
 
     /// Keep the runs of the partition `key` (of all runs without one) that
-    /// are in `aside`: at a trend, or waiting for it, an event of their group
-    /// came past their `within`, and the step they wait for can still come.
-    fn keep_aside(&mut self, key: Option<&PartitionKey>, aside: &[u64]) {
+    /// `leaves` says are aside: at a trend, or waiting for it, an event of their
+    /// group came past their `within`, and the step they wait for can still come.
+    fn keep_aside(&mut self, key: Option<&PartitionKey>, leaves: impl Fn(&Run) -> bool) {
         self.plan_kept();
-        let leaves = |run: &mut Run| aside.contains(&run.seq);
+        let leaves = |run: &mut Run| leaves(run);
+        let aside = |run: Run| Run { aside: true, ..run };
         let Some(key) = key else {
             for run in self.runs.extract_if(.., leaves) {
                 self.listed_deadlines.release(&run);
-                self.kept.insert(run, None);
+                self.kept.insert(aside(run), None);
             }
             return;
         };
@@ -4161,7 +4692,7 @@ impl SaseEngine {
         };
         for run in partition.runs.extract_if(.., leaves) {
             self.partition_deadlines.release(&run, key);
-            self.kept.insert(run, Some(key.clone()));
+            self.kept.insert(aside(run), Some(key.clone()));
         }
         if partition.is_empty() {
             self.partitioned_runs.remove(key);
@@ -4236,18 +4767,21 @@ impl SaseEngine {
         }
     }
 
-    /// Whether there is room for one more run, in the partition `key` or in
+    /// Whether there is room for one more run, `what_comes`, in the partition `key` or in
     /// the pattern without one, where the cap was reached: runs past their
-    /// end make it, but for those that are awaited ([`Steps::awaited_from`]).
+    /// end make it, but for those that are awaited ([`Steps::awaited_from`]); for a copy,
+    /// those that are over alone do, and no wait ends ([`RoomFor`]).
     /// Those are the kept ones, in a pattern whose cap they are under too; and
     /// in one that time completes, whose clock can be far behind the latest
     /// time read, those that wait for a step and that this time has passed,
-    /// less the pattern's `.watermark()`. A run that waits for time leaves
+    /// less the pattern's `.watermark()`; and under `.latest()`, runs that others
+    /// outdo ([`Self::make_room_among_the_first`]). A run that waits for time leaves
     /// with its match: before all of them, one that is over later than its
     /// deadline says ([`Self::end_late_waits`]).
     #[cold]
     fn make_room(
         &mut self,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
@@ -4266,40 +4800,50 @@ impl SaseEngine {
             if held + kept < self.max_runs {
                 return true;
             }
-            let made = self.end_late_waits(key, completed)
-                || (kept > 0 && self.make_room_among_the_kept(clocks))
-                || self.make_room_among_the_passed(key, clocks);
+            let made = self.end_late_waits(what_comes, key, completed)
+                || (kept > 0 && self.make_room_among_the_kept(what_comes, clocks))
+                || self.make_room_among_the_passed(what_comes, key, clocks)
+                || (self.latest && self.make_room_among_the_first(key));
             if !made {
                 return false;
             }
         }
     }
 
-    /// Make room among the runs kept past their end ([`KeptRuns::make_room`]).
-    /// Whether any left.
-    fn make_room_among_the_kept(&mut self, clocks: &StepClocks<'_>) -> bool {
+    /// Make room for `what_comes` among the runs kept past their end
+    /// ([`KeptRuns::make_room`]). Whether any left.
+    fn make_room_among_the_kept(
+        &mut self,
+        what_comes: RoomFor<'_>,
+        clocks: &StepClocks<'_>,
+    ) -> bool {
         let (Some(steps), Some(own)) = (&self.steps, self.read_past()) else {
             return false;
         };
-        let awaited_from = |state| steps.awaited_from(state, own, clocks);
+        let stay_from = |state| steps.stay_from(what_comes, state, own, clocks);
         let over = |run: &Run| steps.is_over(run, clocks);
-        let left = self.kept.make_room(awaited_from, over, self.max_runs);
+        let left = self
+            .kept
+            .make_room(what_comes, stay_from, over, self.max_runs);
         self.count_what_left(&left, clocks);
         !left.is_empty()
     }
 
-    /// Make room among the runs of the partition `key` (among all runs without
-    /// one) that time completes, that are over later than their deadline says
+    /// Make room for `what_comes` among the runs of the partition `key` (among all runs
+    /// without one) that time completes, that are over later than their deadline says
     /// ([`Self::earliest_end`]), and whose deadline the pattern's clock has
     /// passed. At the cap they wait no longer than the others do: an eighth of
-    /// them ([`Room`]) leaves with the match its deadline gives. Whether any
-    /// left.
+    /// them ([`Room`]) leaves with the match its deadline gives. None does for a copy,
+    /// whose run goes on with the event: one read late can still forbid that match.
+    /// Whether any left.
     fn end_late_waits(
         &mut self,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         completed: &mut Vec<Completed>,
     ) -> bool {
-        let Some(watermark) = self.watermark.filter(|_| self.has_late_waits()) else {
+        let end = self.has_late_waits() && !matches!(what_comes, RoomFor::Copy);
+        let Some(watermark) = self.watermark.filter(|_| end) else {
             return false;
         };
         let ending = Ending {
@@ -4319,7 +4863,8 @@ impl SaseEngine {
         let waits = |run: &Run| steps.is_none_or(|of| !of.waits_for_a_step(run.current_state));
         let mut room = Room::default();
         for (at, run) in runs.iter().enumerate() {
-            if !run.late.is_zero() && run.is_timed_out_event_time(watermark) && waits(run) {
+            let ends = !run.late.is_zero() && run.is_timed_out_event_time(watermark);
+            if ends && waits(run) && !what_comes.spares(run.seq) {
                 room.offer(run, false, at);
             }
         }
@@ -4340,15 +4885,26 @@ impl SaseEngine {
         in_creation_order(&mut given);
         given.sort_by_key(Completed::completed_at);
         completed.extend(given);
+        self.count_cut(leave.len());
         !leave.is_empty()
     }
 
-    /// Make room among the runs of the partition `key` (among all runs without
-    /// one) that wait for a step, in a pattern that time completes, and that
+    /// Count `waits` that ended before the events that were still to come to them
+    /// ([`Self::late_runs_cut`]).
+    #[inline]
+    fn count_cut(&self, waits: usize) {
+        if waits > 0 {
+            self.late_runs_cut.note(waits as u64);
+        }
+    }
+
+    /// Make room for `what_comes` among the runs of the partition `key` (among all runs
+    /// without one) that wait for a step, in a pattern that time completes, and that
     /// the pattern has read past ([`Self::read_past`]): as among the kept runs
     /// ([`Room`]). Whether any left.
     fn make_room_among_the_passed(
         &mut self,
+        what_comes: RoomFor<'_>,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
     ) -> bool {
@@ -4356,41 +4912,101 @@ impl SaseEngine {
         else {
             return false;
         };
-        // From which end on a run is awaited, worked out once for each state: at
+        // From which end on a run stays, worked out once for each state: at
         // no time for one that waits for no step, so no run there has passed it.
         let from: Vec<DateTime<Utc>> = (0..self.nfa.states.len())
             .map(|state| {
                 if steps.waits_for_a_step(state) {
-                    steps.awaited_from(state, own, clocks).min(own)
+                    steps.stay_from(what_comes, state, own, clocks).min(own)
                 } else {
                     DateTime::<Utc>::MIN_UTC
                 }
             })
             .collect();
-        let (runs, mut index) = match key {
-            Some(key) => match self.partitioned_runs.get_mut(key) {
-                Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
-                None => return false,
-            },
-            None => (&mut self.runs, self.run_index.as_deref_mut()),
+        let Some((runs, index)) = self.runs_of(key) else {
+            return false;
         };
-        // The listed runs by their positions, the filed ones by their slots
-        // after them.
-        let listed = runs.len();
-        let mut room = Room::default();
+        let mut room = Room::new(what_comes);
         for (at, run) in runs.iter().enumerate() {
-            if run.is_timed_out_event_time(from[run.current_state]) {
+            let passed = run.is_timed_out_event_time(from[run.current_state]);
+            if passed && !what_comes.spares(run.seq) {
                 room.offer(run, steps.is_over(run, clocks), at);
             }
         }
         // Each waits for a step.
         let filed = index
             .iter()
-            .flat_map(|index| index.passed_by(|state| from[state]));
+            .flat_map(|index| index.passed_by(|state| from[state]))
+            .filter(|(_, run)| !what_comes.spares(run.seq));
         for (slot, run) in filed {
-            room.offer(run, steps.is_over(run, clocks), listed + slot as usize);
+            room.offer(run, steps.is_over(run, clocks), runs.len() + slot as usize);
         }
-        let mut leave = room.leave(self.max_runs);
+        let left = self.take_out(key, room.leave(self.max_runs));
+        self.count_what_left(&left, clocks);
+        !left.is_empty()
+    }
+
+    /// Under `.latest()`, make room among the runs of the partition `key` (among
+    /// all runs without one). Of those that have come as far, an event completes
+    /// for the one that began last: where the most of them are, the first to have
+    /// begun leave, an eighth of these ([`Room`]). A run that is alone there stays.
+    /// Whether any left.
+    fn make_room_among_the_first(&mut self, key: Option<&PartitionKey>) -> bool {
+        let Some((runs, index)) = self.runs_of(key) else {
+            return false;
+        };
+        let filed = index.iter().flat_map(|index| index.runs_by_slot());
+        let filed = filed.map(|(slot, run)| (runs.len() + slot as usize, run));
+        // How far a run has come: its step, and which operands of an `and` it has. A closure
+        // that an event has ended is a step further.
+        let mut come: FxHashMap<(usize, &[bool]), Room> = FxHashMap::default();
+        for (at, run) in runs.iter().enumerate().chain(filed) {
+            let has = run.and_state.as_ref().map_or(&[][..], |and| &and.completed);
+            let as_far = come.entry((run.current_state, has));
+            as_far.or_default().began(run, at);
+        }
+        let most = come.into_iter().map(|(far, room)| (room.len(), far, room));
+        let most = most.max_by_key(|&(runs, far, _)| (runs, far));
+        let Some((2.., _, room)) = most else {
+            return false;
+        };
+        let left = self.take_out(key, room.leave(self.max_runs));
+        let mut released = Vec::new();
+        for run in &left {
+            released_alternatives(&self.nfa, run, &mut released);
+        }
+        let runs = match key {
+            Some(key) => self.partitioned_runs.get_mut(key).map(|of| &mut of.runs),
+            None => Some(&mut self.runs),
+        };
+        reopen_alternatives(&self.nfa, runs.map_or(&mut [], |runs| runs), &[], &released);
+        self.total_runs_evicted += left.len() as u64;
+        true
+    }
+
+    /// The runs of the partition `key` (all runs without one): the listed ones, and
+    /// the index that holds the others.
+    fn runs_of(&self, key: Option<&PartitionKey>) -> Option<(&[Run], Option<&RunIndex>)> {
+        match key {
+            Some(key) => {
+                let partition = self.partitioned_runs.get(key)?;
+                Some((&partition.runs, partition.index.as_deref()))
+            }
+            None => Some((&self.runs, self.run_index.as_deref())),
+        }
+    }
+
+    /// Take out the runs at `leave` among those of [`Self::runs_of`]: the listed ones
+    /// by their positions, the filed ones by their slots after them.
+    fn take_out(&mut self, key: Option<&PartitionKey>, mut leave: Vec<usize>) -> Vec<Run> {
+        let (runs, mut index) = match key {
+            Some(key) => match self.partitioned_runs.get_mut(key) {
+                Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
+                None => return Vec::new(),
+            },
+            None => (&mut self.runs, self.run_index.as_deref_mut()),
+        };
+        let listed = runs.len();
         leave.sort_unstable();
         let mut leaving = Leaving::default();
         let mut left = Vec::with_capacity(leave.len());
@@ -4412,8 +5028,7 @@ impl SaseEngine {
             }
             left.push(run);
         });
-        self.count_what_left(&left, clocks);
-        !left.is_empty()
+        left
     }
 
     /// BP-01: Handle backpressure for non-partitioned runs
@@ -4426,7 +5041,7 @@ impl SaseEngine {
     ) -> (bool, Option<ProcessWarning>) {
         let held = self.runs.len() + self.listed_parked_count() + self.kept.len();
         self.look_near_the_bound(held);
-        if held < self.max_runs || self.make_room(None, clocks, completed) {
+        if held < self.max_runs || self.make_room(RoomFor::Start, None, clocks, completed) {
             // IDX-02: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
             self.file_run(run);
@@ -4534,7 +5149,8 @@ impl SaseEngine {
         let listed = listed
             .filter(|(_, run)| !spared(run))
             .map(|(at, run)| (key(run), At::Listed(at)));
-        let parked = self.run_index.as_ref().and_then(|ix| ix.min_by_key(&key));
+        let parked = self.run_index.as_ref();
+        let parked = parked.and_then(|ix| ix.min_by_key_except(&key, &spared));
         let kept = self.kept.min_by_key_except(&key, &spared);
         let (_, first) = listed
             .chain(parked.map(|(key, slot)| (key, At::Parked(slot))))
@@ -4551,7 +5167,7 @@ impl SaseEngine {
         if !victim.or_families.is_empty() {
             let mut released = Vec::new();
             released_alternatives(&self.nfa, &victim, &mut released);
-            reopen_alternatives(&mut self.runs, &released);
+            reopen_alternatives(&self.nfa, &mut self.runs, &[], &released);
         }
         Some(victim.started_at.elapsed())
     }
@@ -4568,7 +5184,8 @@ impl SaseEngine {
         let held = self.partitioned_runs.get(partition_key);
         let held = held.map_or(0, Partition::len);
         self.look_near_the_bound(held);
-        if held < self.max_runs || self.make_room(Some(partition_key), clocks, completed) {
+        let key = Some(partition_key);
+        if held < self.max_runs || self.make_room(RoomFor::Start, key, clocks, completed) {
             // IDX-03: the event that started this run has already been
             // looked up, so filing it now cannot offer it that event again.
             let partitions = &mut self.partitioned_runs;
@@ -4683,6 +5300,7 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> (Vec<Completed>, Offered) {
+        let mut woken = Vec::new();
         let late = if self.kept.is_empty() {
             Vec::new()
         } else {
@@ -4712,6 +5330,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         let processing_time = self.time_semantics == TimeSemantics::ProcessingTime;
@@ -4727,7 +5346,6 @@ impl SaseEngine {
         let mut effects = Effects::default();
         let nfa = &self.nfa;
         let trends = &self.trends;
-        let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
         let ahead = Ahead::after_the_event(&self.ahead);
         let deadlines = &mut self.partition_deadlines;
@@ -4740,9 +5358,11 @@ impl SaseEngine {
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
-            let indexed = partition.is_indexed();
-            let wanted = usable && self.index_mode.wants(partition.len(), indexed);
-            if wanted != indexed {
+            let index = partition.index.as_deref();
+            let by_value = (self.index_plan.as_ref()).is_none_or(|plan| plan.by_value);
+            let wants = |mode: IndexMode| mode.wants(partition.runs.len(), index, by_value);
+            let wanted = usable.then(|| wants(self.index_mode)).flatten();
+            if wanted != index.map(RunIndex::files) {
                 sync_index(
                     partition,
                     wanted,
@@ -4783,7 +5403,6 @@ impl SaseEngine {
             // The parked runs this event may advance, and those past their
             // end, judged where they are after the listed runs.
             let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
-            let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
                 index.candidates(&event, refuses, before.as_ref(), &mut woken);
             }
@@ -4810,7 +5429,6 @@ impl SaseEngine {
                 let was = run.held();
                 let advanced = offer(
                     nfa,
-                    strategy,
                     run,
                     Arc::clone(&event),
                     limits,
@@ -4826,14 +5444,14 @@ impl SaseEngine {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
                 }
-                let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
+                let unmoved = is_unmoved(&advanced);
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
                 if let Some(deadlines) = deadlines.filter(|_| !unmoved) {
                     deadlines.moved(was, run, partition_key);
                 }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
-                    pass.release(nfa, run);
+                    pass.release(nfa, was.state, run);
                 }
                 // Cancelled by an event a `.not()` clause let pass.
                 if run.invalidated {
@@ -4852,10 +5470,14 @@ impl SaseEngine {
             // they were created, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
             // The runs of a trend's other groups are left alone.
-            fingerprints.start_pass(strategy, partition.runs.len());
+            fingerprints.start_pass(partition.runs.len());
             let mut next = 0;
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
+                #[cfg(test)]
+                {
+                    self.visited += 1;
+                }
                 let run = &mut partition.runs[i];
                 if run.is_timed_out() || run.invalidated {
                     leaving.end(i);
@@ -4885,16 +5507,16 @@ impl SaseEngine {
                         ending.end(run, &mut ended);
                         offered.ended += 1;
                         if !run.or_families.is_empty() {
-                            pass.release(nfa, run);
+                            pass.release(nfa, run.current_state, run);
                         }
                         leaving.end(i);
                     }
                     continue;
                 }
-                if passes_over(nfa, strategy, run, &event) {
+                if passes_over(nfa, run, &event) {
                     if let Some(site) = trends.site(run.current_state) {
                         if ordered && run.hides(event.timestamp) {
-                            offered.hidden(trends, nfa, run, &event, evaluator);
+                            offered.hidden(trends, nfa, run, &event, evaluator, parts);
                         } else {
                             offered.not_taken(trends, site, nfa, run, &event, evaluator, parts);
                         }
@@ -4907,22 +5529,36 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered && run.hides(event.timestamp) {
-                    if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
-                        if !run.or_families.is_empty() {
-                            pass.release(nfa, run);
+                let visit = if ordered
+                    && run.hides(event.timestamp)
+                    && !Ahead::hides_no_more(&self.ahead, run)
+                    && !ends_late(nfa, run, &event, evaluator, parts)
+                {
+                    let then = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
+                    let AtItsTime::Takes(after) = then else {
+                        if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
+                            if !run.or_families.is_empty() {
+                                pass.release(nfa, run.current_state, run);
+                            }
+                            leaving.end(i);
+                            continue;
                         }
-                        leaving.end(i);
+                        if trend {
+                            offered.hidden(trends, nfa, run, &event, evaluator, parts);
+                        }
+                        hidden = hidden
+                            || matches!(then, AtItsTime::NotAsked)
+                                && could_take(nfa, run, &event, evaluator, parts);
                         continue;
-                    }
-                    if trend {
-                        offered.hidden(trends, nfa, run, &event, evaluator);
-                    }
-                    hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
-                    continue;
-                }
-
-                if advance(run, &mut pass, Some(deadlines), &mut offered) == Visit::Ended {
+                    };
+                    let copies = pass.forks.len();
+                    let visit = advance(run, &mut pass, Some(deadlines), &mut offered);
+                    after.goes_on(nfa, run, &mut pass.forks[copies..]);
+                    visit
+                } else {
+                    advance(run, &mut pass, Some(deadlines), &mut offered)
+                };
+                if visit == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -4953,6 +5589,10 @@ impl SaseEngine {
                 kept,
             };
             for &(_, at) in &woken {
+                #[cfg(test)]
+                {
+                    self.visited += 1;
+                }
                 let run = apart.run_mut(at);
                 if run.is_timed_out() || run.invalidated {
                     let run = apart.remove(at);
@@ -4961,12 +5601,12 @@ impl SaseEngine {
                     }
                     continue;
                 }
-                if run.event_time_excludes(event.timestamp)
-                    || passes_over(nfa, strategy, run, &event)
-                {
+                if run.event_time_excludes(event.timestamp) || passes_over(nfa, run, &event) {
                     continue;
                 }
-                if ordered && run.hides(event.timestamp) {
+                // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
+                if ordered && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run)
+                {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
@@ -4997,20 +5637,19 @@ impl SaseEngine {
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
             // visited runs.
-            pass.reopen(strategy, &mut partition.runs);
+            pass.reopen(&self.nfa, &mut partition.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
-                kept.end_families(&self.nfa, &pass.left);
-                let losers = pass.settle(&self.nfa, &mut partition.runs);
+                let winners = pass.winners();
+                kept.end_families(&self.nfa, &winners);
+                let completed = &mut effects.completed;
+                pass.settle(&self.nfa, &mut partition.runs, &winners, completed);
                 partition.runs.retain(|r| {
                     if r.invalidated {
                         deadlines.release(r, partition_key);
                     }
                     !r.invalidated
                 });
-                if !losers.is_empty() {
-                    effects.completed.retain(|run| !losers.contains(&run.seq()));
-                }
                 // IDX-03: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
                 if let Some(index) = partition.index.as_deref_mut() {
@@ -5025,11 +5664,8 @@ impl SaseEngine {
         }
         self.parts.end_pass();
         if !pass.forks.is_empty() {
-            let numbers = self.nfa.numbers_a_run(self.max_kleene_events);
-            for fork in in_parent_order(std::mem::take(&mut pass.forks), numbers) {
-                let given = &mut effects.completed;
-                self.admit_fork(fork, Some(partition_key), clocks, given);
-            }
+            let (copies, given) = (std::mem::take(&mut pass.forks), &mut effects.completed);
+            self.admit_copies(copies, Some(partition_key), &woken, clocks, given);
             if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
                 back_in_creation_order(&mut partition.runs);
             }
@@ -5039,120 +5675,404 @@ impl SaseEngine {
         // Emit in run creation order, as `process_runs_shared` does.
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 
         (completed, offered)
     }
 
-    /// File a copy that a run forked into an `or` alternative, or that waits for
-    /// the events of its closure that the event did not fit. Within the run cap
-    /// it is simply filed. At the cap, under an evicting strategy it evicts a run
-    /// outside its own family; when it cannot (a strategy that does not evict, or
-    /// only its family to evict), the parent commits to the alternative itself:
-    /// the copy takes its place, and the alternatives the parent still held open
-    /// are lost, counted as a dropped run. A copy that waits is lost itself, and
-    /// counted so: the parent has taken the event. The matches of the waits that
-    /// make room for the copy go to `completed`, numbered after those that the event
-    /// gives.
-    fn admit_fork(
+    /// File the copies that runs made of themselves for the event at hand, in their order
+    /// ([`in_parent_order`]). One that goes into an alternative of an `or`, or that waits for
+    /// the events of a closure that this one did not fit, finds its place as a start does
+    /// ([`Self::finds_a_place`]). Where there is none, the run commits to the alternative
+    /// itself: the copy takes its place, and the alternatives that the run still held open are
+    /// lost, counted as a dropped run. A copy that waits is lost itself, and counted so: the
+    /// run has taken the event.
+    ///
+    /// One for a step after `each` takes a free place under the run cap, or that of a run
+    /// that nothing can complete any more ([`Self::has_place`]). Else it takes the place of
+    /// the run it was made from, which leaves ([`Self::take_the_places`]): with no room left
+    /// the run itself takes the event, as it does without the word, so such a copy never
+    /// costs a match that another run would give. Once one has found no place, no later one
+    /// does, and none looks again before a run leaves for another reason.
+    ///
+    /// Where no run could leave for a start, none can for a later copy of the same event, before
+    /// one takes a place that could itself leave ([`Self::can_leave`]): the open runs are not
+    /// looked over again for it. The copies that take the place of their run take it together,
+    /// before the next look.
+    ///
+    /// Where runs leave for others, under `.latest()` and the evicting strategies, each of
+    /// these looks for itself ([`RoomFor::Evicting`]), and an evicting strategy evicts a run
+    /// outside its own family before it takes the place of its run. The matches of the waits
+    /// that make room so go to `completed`, numbered after those that the event gives.
+    ///
+    /// `woken`: where the event found the runs that it visited after the list.
+    fn admit_copies(
         &mut self,
-        fork: Fork,
-        partition_key: Option<&PartitionKey>,
+        forks: Vec<Fork>,
+        key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
     ) {
-        let Fork {
-            run: fork,
-            of: parent,
-            waits,
-        } = fork;
+        let numbers = self.nfa.numbers_a_run(self.max_kleene_events);
+        let mut copies = in_parent_order(forks, numbers);
         // Cancelled as it was copied (`Run::let_pass`).
-        if fork.invalidated {
-            return;
+        copies.retain(|copy| !copy.run.invalidated);
+        let evicting = self.evicts();
+        // Where runs leave for others, each copy looks for itself.
+        let each_looks = self.latest || evicting;
+        let one_by_one = each_looks && copies.iter().any(|copy| copy.each);
+        let mut taken = FxHashSet::default();
+        let held = self.runs_of(key).map_or(0, |(runs, index)| {
+            debug_assert!(
+                runs.iter().all(|run| !run.invalidated),
+                "a cancelled run leaves with its event"
+            );
+            runs.len() + index.map_or(0, RunIndex::len) + self.kept.len()
+        });
+        if one_by_one && held + copies.len() > self.max_runs {
+            taken.extend(copies.iter().flat_map(|copy| [copy.of, copy.run.seq]));
         }
-        let families: Vec<u64> = fork.or_families.iter().map(|m| m.family).collect();
-        let kin =
-            |r: &Run| r.seq == parent || r.or_families.iter().any(|m| families.contains(&m.family));
-        let held = match partition_key {
-            Some(key) => self.partitioned_runs.get(key).map_or(0, Partition::len),
-            None => self.runs.len() + self.listed_parked_count() + self.kept.len(),
+        let what_comes = if one_by_one {
+            RoomFor::Evicting(&taken)
+        } else {
+            RoomFor::Copy
         };
-        let evicting = matches!(
-            self.backpressure,
-            BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
-        );
-        let given = completed.len();
+        // Whether a look over the runs would find none to leave: the last one, for a start,
+        // found none, and no copy that has a place since can leave.
+        let mut in_vain = false;
+        // By whether the copy is past its end, where these are counted apart.
+        let mut full = [false; 2];
+        // The copies that have found no place, each to take that of its run. The first `placed`
+        // have it already for a look over the runs, which they are to take before it.
+        let mut without = Vec::new();
+        let mut placed = 0;
+        for copy in copies {
+            if !copy.each {
+                full = [false; 2];
+                if !in_vain {
+                    // It looks over the runs as the copies before it leave them.
+                    self.take_the_places(std::mem::take(&mut without), key, woken);
+                    if self.finds_a_place(&copy, key, clocks, completed) {
+                        self.file_copy(copy.run, key);
+                        self.total_runs_created += 1;
+                        placed = 0;
+                        continue;
+                    }
+                    in_vain = !each_looks;
+                }
+                if copy.waits {
+                    self.total_runs_dropped += 1;
+                } else {
+                    in_vain = in_vain && !self.can_leave(&copy.run, key, clocks);
+                    without.push(copy);
+                }
+                placed = without.len();
+                continue;
+            }
+            let past = usize::from(key.is_some() && self.is_past_its_end(&copy.run));
+            let given = completed.len();
+            let mut place = if full[past] || past == 0 && in_vain {
+                false
+            } else {
+                self.take_the_places(without.drain(..placed).collect(), key, woken);
+                placed = 0;
+                in_vain = false;
+                self.has_place(what_comes, past == 1, key, clocks, completed)
+            };
+            for wait in &mut completed[given..] {
+                wait.comes_with(copy.run.seq);
+            }
+            if !place && evicting {
+                place = self.evict_for(&copy, key);
+            }
+            if place {
+                self.file_copy(copy.run, key);
+                self.total_runs_created += 1;
+                continue;
+            }
+            in_vain = in_vain && !self.can_leave(&copy.run, key, clocks);
+            without.push(copy);
+            if one_by_one {
+                self.take_the_places(std::mem::take(&mut without), key, woken);
+            } else {
+                full[past] = true;
+            }
+        }
+        self.take_the_places(without, key, woken);
+    }
+
+    /// Whether there is a place for `copy`, which a run forked into an `or` alternative, or
+    /// which waits for the events of its closure that the event did not fit: free under the
+    /// run cap, or that of a run that leaves for it ([`Self::make_room`]), or that an evicting
+    /// strategy evicts outside its own family. The matches of the waits that make room for
+    /// the copy go to `completed`, numbered after those that the event gives.
+    fn finds_a_place(
+        &mut self,
+        copy: &Fork,
+        key: Option<&PartitionKey>,
+        clocks: &StepClocks<'_>,
+        completed: &mut Vec<Completed>,
+    ) -> bool {
+        let held = self.held_with(key);
         self.look_near_the_bound(held);
-        let mut room = held < self.max_runs || self.make_room(partition_key, clocks, completed);
+        if held < self.max_runs {
+            return true;
+        }
+        self.count_a_look_for_room();
+        let given = completed.len();
+        let room = self.make_room(RoomFor::Start, key, clocks, completed);
         if completed.len() > given {
-            let after = if waits { Run::next_seq() } else { fork.seq };
+            let after = if copy.waits {
+                Run::next_seq()
+            } else {
+                copy.run.seq
+            };
             for wait in &mut completed[given..] {
                 wait.comes_with(after);
             }
         }
-        if !room && evicting {
-            let oldest = matches!(self.backpressure, BackpressureStrategy::EvictOldest);
-            let evicted = match partition_key {
-                None if oldest => self.evict_min_by_key_except(|r| (r.started_at, r.seq), kin),
-                None => self.evict_min_by_key_except(|r| (r.stack.len(), r.seq), kin),
-                Some(key) => {
-                    let nfa = &self.nfa;
-                    let deadlines = &mut self.partition_deadlines;
-                    self.partitioned_runs.get_mut(key).and_then(|partition| {
-                        let victim = if oldest {
-                            partition.remove_min_by_key_except(|r| (r.started_at, r.seq), kin)
-                        } else {
-                            partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), kin)
-                        }?;
-                        deadlines.release(&victim, key);
-                        release_evicted(nfa, &mut partition.runs, &victim);
-                        Some(victim.started_at.elapsed())
-                    })
-                }
-            };
-            if evicted.is_some() {
-                self.total_runs_evicted += 1;
-                room = true;
+        room || (self.evicts() && self.evict_for(copy, key))
+    }
+
+    /// Whether `run`, which takes a place at the bound in the partition `key` (in the pattern
+    /// without one), can leave it for the next that comes with the same event: whether
+    /// [`Self::make_room`] finds it. That is a wait for time that is late and past its
+    /// deadline, or one for a step that the pattern has read past and that is not awaited.
+    /// With a key, one that the clock has passed goes under another cap, awaited or not
+    /// ([`Self::keep_the_passed`]).
+    fn can_leave(&self, run: &Run, key: Option<&PartitionKey>, clocks: &StepClocks<'_>) -> bool {
+        let passed = |at: DateTime<Utc>| run.is_timed_out_event_time(at);
+        let by_the_clock = self.watermark.is_some_and(passed);
+        let steps = self.steps.as_ref();
+        let Some(steps) = steps.filter(|steps| steps.waits_for_a_step(run.current_state)) else {
+            return by_the_clock && !run.late.is_zero();
+        };
+        let kept = self.leaves_the_passed(clocks).is_some() || self.behind_from.is_some();
+        if by_the_clock && kept && key.is_some() {
+            return true;
+        }
+        let read = self.read_past();
+        let awaited_from = |read| steps.awaited_from(run.current_state, read, clocks);
+        (by_the_clock || read.is_some_and(passed))
+            && read.is_none_or(|read| passed(awaited_from(read)))
+    }
+
+    /// Whether a run is evicted for another that finds no room.
+    const fn evicts(&self) -> bool {
+        matches!(
+            self.backpressure,
+            BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
+        )
+    }
+
+    /// How many runs are under the cap that the partition `key` has, or the pattern
+    /// without one, whose runs kept past their end are under it too.
+    fn held_with(&self, key: Option<&PartitionKey>) -> usize {
+        match key {
+            Some(key) => self.partitioned_runs.get(key).map_or(0, Partition::len),
+            None => self.runs.len() + self.listed_parked_count() + self.kept.len(),
+        }
+    }
+
+    /// Whether the clock of the pattern has passed the end of `run`, which waits for a step.
+    fn is_past_its_end(&self, run: &Run) -> bool {
+        let clock = self.steps.as_ref().zip(self.watermark);
+        clock.is_some_and(|(steps, own)| is_passed(run, steps, own))
+    }
+
+    /// Whether there is a place for the copy `what_comes` under the run cap, free or made
+    /// ([`Self::make_room`]). Under `partition by`, the runs `past` their end have one cap
+    /// over all the keys ([`Self::sweep`]), and room is made for one among those.
+    fn has_place(
+        &mut self,
+        what_comes: RoomFor<'_>,
+        past: bool,
+        key: Option<&PartitionKey>,
+        clocks: &StepClocks<'_>,
+        completed: &mut Vec<Completed>,
+    ) -> bool {
+        let Some(own) = self.watermark.filter(|_| past) else {
+            let held = self.held_with(key);
+            self.look_near_the_bound(held);
+            if held < self.max_runs {
+                return true;
+            }
+            self.count_a_look_for_room();
+            return self.make_room(what_comes, key, clocks, completed);
+        };
+        let places = self.max_runs.saturating_sub(self.kept.len());
+        if places > 0 && !self.partition_deadlines.more_passed_than(places - 1, own) {
+            return true;
+        }
+        self.count_a_look_for_room();
+        // Those of all the keys are kept then, but for those that are over.
+        self.keep_the_passed(None, Some(clocks), false);
+        self.look_near_the_bound(self.kept.len());
+        if self.kept.len() >= self.max_runs {
+            self.make_room_among_the_kept(what_comes, clocks);
+        }
+        self.kept.len() < self.max_runs
+    }
+
+    /// For the tests: the open runs are looked over, for a copy that finds no free place.
+    #[inline]
+    fn count_a_look_for_room(&mut self) {
+        #[cfg(test)]
+        {
+            self.looks_for_room += 1;
+        }
+    }
+
+    /// Under an evicting strategy, evict a run for `copy`, outside its own family. Whether
+    /// there was one.
+    fn evict_for(&mut self, copy: &Fork, key: Option<&PartitionKey>) -> bool {
+        let families: Vec<u64> = copy.run.or_families.iter().map(|m| m.family).collect();
+        let kin = |r: &Run| {
+            r.seq == copy.of || r.or_families.iter().any(|m| families.contains(&m.family))
+        };
+        let oldest = matches!(self.backpressure, BackpressureStrategy::EvictOldest);
+        let evicted = match key {
+            None if oldest => self.evict_min_by_key_except(|r| (r.started_at, r.seq), kin),
+            None => self.evict_min_by_key_except(|r| (r.stack.len(), r.seq), kin),
+            Some(key) => {
+                let nfa = &self.nfa;
+                let deadlines = &mut self.partition_deadlines;
+                self.partitioned_runs.get_mut(key).and_then(|partition| {
+                    let victim = if oldest {
+                        partition.remove_min_by_key_except(|r| (r.started_at, r.seq), kin)
+                    } else {
+                        partition.remove_min_by_key_except(|r| (r.stack.len(), r.seq), kin)
+                    }?;
+                    deadlines.release(&victim, key);
+                    release_evicted(nfa, &mut partition.runs, &victim);
+                    Some(victim.started_at.elapsed())
+                })
+            }
+        };
+        self.total_runs_evicted += u64::from(evicted.is_some());
+        evicted.is_some()
+    }
+
+    /// The `copies` that have found no place, those of a run one after the other: the first of
+    /// each run takes that of the run, which so goes on with the event itself. One for a step
+    /// after `each` takes it wherever the run waits, and the later events of the step are lost.
+    /// One that went into an alternative of an `or` takes it in the list, where such a run
+    /// stays, and the other alternatives are lost. Each counts as a dropped run, and so does
+    /// each other copy.
+    fn take_the_places(
+        &mut self,
+        mut copies: Vec<Fork>,
+        key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        self.total_runs_dropped += copies.len() as u64;
+        // Of those that take it in the list, the first copy of the run alone can.
+        copies.dedup_by(|copy, before| !copy.each && copy.of == before.of);
+        let (copies, into_or): (Vec<Fork>, Vec<Fork>) =
+            copies.into_iter().partition(|copy| copy.each);
+        self.commit_to(into_or, key);
+        if copies.is_empty() {
+            return;
+        }
+        let of: FxHashSet<u64> = copies.iter().map(|copy| copy.of).collect();
+        let gone = self.take_numbered(&of, key, woken);
+        let gone = gone.iter().filter(|run| !run.invalidated);
+        let mut free: FxHashSet<u64> = gone.map(|run| run.seq).collect();
+        for copy in copies {
+            if free.remove(&copy.of) {
+                self.file_copy(copy.run, key);
             }
         }
-        if room {
-            // A member of an `or` family, or a run that holds a closure: never
-            // parked.
-            let runs = match partition_key {
-                Some(key) => {
-                    self.partition_deadlines.hold(&fork, key);
-                    &mut self.partitioned_runs.entry(key.clone()).or_default().runs
-                }
-                None => {
-                    self.listed_deadlines.hold(&fork);
-                    &mut self.runs
-                }
-            };
-            runs.push(fork);
-            self.total_runs_created += 1;
+    }
+
+    /// The runs that `copies` were made from, one each, commit to the alternatives of an `or`
+    /// that these went into: a copy takes the place of its run where the list still has it. One
+    /// walk of the list puts them all in.
+    fn commit_to(&mut self, mut copies: Vec<Fork>, key: Option<&PartitionKey>) {
+        if copies.is_empty() {
             return;
         }
-        if waits {
-            self.total_runs_dropped += 1;
-            return;
-        }
-        // No room: the parent commits to this alternative.
-        let runs = match partition_key {
+        let runs = match key {
             Some(key) => &mut self.partitioned_runs.entry(key.clone()).or_default().runs,
             None => &mut self.runs,
         };
-        if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
-            let was = runs[slot].held();
-            match partition_key {
-                Some(key) => self.partition_deadlines.moved(was, &fork, key),
-                None => self.listed_deadlines.moved(was, &fork),
+        let copy_of = copies.iter().enumerate().map(|(at, copy)| (copy.of, at));
+        let copy_of: FxHashMap<u64, usize> = copy_of.collect();
+        let mut moved = false;
+        for run in runs.iter_mut().filter(|run| !run.invalidated) {
+            let Some(&at) = copy_of.get(&run.seq) else {
+                continue;
+            };
+            let was = run.held();
+            std::mem::swap(run, &mut copies[at].run);
+            match key {
+                Some(key) => self.partition_deadlines.moved(was, run, key),
+                None => self.listed_deadlines.moved(was, run),
             }
-            runs[slot] = fork;
+            moved = true;
+        }
+        if moved {
             back_in_creation_order(runs);
         }
-        self.total_runs_dropped += 1;
+    }
+
+    /// Take the runs numbered `seqs`, which the event visited, out of where they wait: in the
+    /// list, or where it found them after the list (`woken`). One that has moved since, to
+    /// make room or as it left an `or`, is looked for among all.
+    fn take_numbered(
+        &mut self,
+        seqs: &FxHashSet<u64>,
+        key: Option<&PartitionKey>,
+        woken: &[(u64, Woken)],
+    ) -> Vec<Run> {
+        let mut places = Vec::new();
+        let mut kept = Vec::new();
+        if let Some((runs, index)) = self.runs_of(key) {
+            let listed = runs.iter().enumerate();
+            let listed = listed.filter(|(_, run)| seqs.contains(&run.seq));
+            places.extend(listed.map(|(at, _)| at));
+            for &(seq, at) in woken.iter().filter(|(seq, _)| seqs.contains(seq)) {
+                match at {
+                    Woken::Filed(slot) if index.is_some_and(|index| index.is_at(slot, seq)) => {
+                        places.push(runs.len() + slot as usize);
+                    }
+                    Woken::Kept(slot) if self.kept.is_at(slot, seq) => kept.push(slot),
+                    _ => {}
+                }
+            }
+        }
+        let mut gone = self.take_out(key, places);
+        gone.extend(kept.into_iter().map(|slot| self.kept.remove(slot)));
+        if gone.len() < seqs.len() {
+            let filed = self.runs_of(key).and_then(|(runs, index)| {
+                let filed = index?.runs_by_slot();
+                let filed = filed.filter(|(_, run)| seqs.contains(&run.seq));
+                Some(filed.map(|(slot, _)| runs.len() + slot as usize).collect())
+            });
+            gone.extend(self.take_out(key, filed.unwrap_or_default()));
+            gone.extend(self.kept.take_numbered(seqs));
+        }
+        gone
+    }
+
+    /// File `copy`, as the end of a pass files a run that moved: in the index when it waits
+    /// on a step that this one plans, which no member of an `or` family does, nor a run
+    /// that holds a closure.
+    fn file_copy(&mut self, copy: Run, partition_key: Option<&PartitionKey>) {
+        match partition_key {
+            Some(key) => {
+                self.partition_deadlines.hold(&copy, key);
+                let partition = self.partitioned_runs.entry(key.clone()).or_default();
+                partition.file_run(copy);
+            }
+            None => self.file_run(copy),
+        }
     }
 
     fn process_runs_shared(
@@ -5189,6 +6109,7 @@ impl SaseEngine {
         let arrival = Arrival {
             now,
             late: clocks.late(),
+            place: Ahead::place_at_hand(&self.ahead),
         };
         let mode = self.resolved_emission_mode();
         // H45: whether some run hid the event, one that could have taken
@@ -5242,7 +6163,7 @@ impl SaseEngine {
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
         // The runs of a trend's other groups are left alone.
-        self.fingerprints.start_pass(self.strategy, self.runs.len());
+        self.fingerprints.start_pass(self.runs.len());
         let leaving = &mut self.leaving;
         let mut next = 0;
         while let Some(i) = self
@@ -5250,6 +6171,10 @@ impl SaseEngine {
             .next_run(&self.nfa, &mut self.runs, next, &event)
         {
             next = i + 1;
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
                 // An absence, or a closure, that ends the pattern gives its
@@ -5292,13 +6217,13 @@ impl SaseEngine {
                     ending.end(run, &mut effects.completed);
                     offered.ended += 1;
                     if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run);
+                        pass.release(&self.nfa, run.current_state, run);
                     }
                     leaving.end(i);
                 }
                 continue;
             }
-            if passes_over(&self.nfa, self.strategy, run, &event) {
+            if passes_over(&self.nfa, run, &event) {
                 if let Some(site) = self.trends.site(run.current_state) {
                     if event_time && run.hides(event.timestamp) {
                         offered.hidden(
@@ -5307,6 +6232,7 @@ impl SaseEngine {
                             run,
                             &event,
                             self.evaluator.as_deref(),
+                            &self.parts,
                         );
                     } else {
                         offered.not_taken(
@@ -5330,63 +6256,99 @@ impl SaseEngine {
             // after it in time. Hidden from the run, it neither extends nor
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
-            // group of a run at a trend, and may open one elsewhere.
-            if event_time && run.hides(event.timestamp) {
-                if run.absence_ends_with(
+            // group of a run at a trend, and may open one elsewhere. One that
+            // ends the closure of the run does so at its time (`ends_late`),
+            // and so does one that a step after it takes (`back_to_its_time`).
+            let seq = run.seq;
+            let was = run.held();
+            let advanced = if event_time
+                && run.hides(event.timestamp)
+                && !Ahead::hides_no_more(&self.ahead, run)
+                && !ends_late(
                     &self.nfa,
+                    run,
                     &event,
-                    limits,
                     self.evaluator.as_deref(),
                     &self.parts,
                 ) {
-                    if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run);
-                    }
-                    leaving.end(i);
-                    continue;
-                }
-                if trend {
-                    offered.hidden(
-                        &self.trends,
+                let then = back_to_its_time(
+                    &self.nfa,
+                    run,
+                    &event,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    &mut hidden,
+                );
+                let AtItsTime::Takes(after) = then else {
+                    if run.absence_ends_with(
                         &self.nfa,
-                        run,
                         &event,
-                        self.evaluator.as_deref(),
-                    );
-                }
-                hidden = hidden
-                    || could_take(
-                        &self.nfa,
-                        run,
-                        &event,
+                        limits,
                         self.evaluator.as_deref(),
                         &self.parts,
-                    );
-                continue;
-            }
-
-            let seq = run.seq;
-            let was = run.held();
-            let advanced = offer(
-                &self.nfa,
-                self.strategy,
-                run,
-                Arc::clone(&event),
-                limits,
-                &arrival,
-                self.evaluator.as_deref(),
-                &self.parts,
-                mode,
-                &mut effects,
-                ahead,
-                None,
-            );
+                    ) {
+                        if !run.or_families.is_empty() {
+                            pass.release(&self.nfa, run.current_state, run);
+                        }
+                        leaving.end(i);
+                        continue;
+                    }
+                    if trend {
+                        offered.hidden(
+                            &self.trends,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    }
+                    hidden = hidden
+                        || matches!(then, AtItsTime::NotAsked)
+                            && could_take(
+                                &self.nfa,
+                                run,
+                                &event,
+                                self.evaluator.as_deref(),
+                                &self.parts,
+                            );
+                    continue;
+                };
+                // A pattern with a closure holds nothing ahead.
+                let advanced = advance_run_shared(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                );
+                after.goes_on(&self.nfa, run, &mut effects.forks);
+                advanced
+            } else {
+                offer(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                    ahead,
+                    None,
+                )
+            };
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
             if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
-                pass.release(&self.nfa, run);
+                pass.release(&self.nfa, was.state, run);
             }
             // Cancelled by an event a `.not()` clause let pass.
             if run.invalidated {
@@ -5406,7 +6368,7 @@ impl SaseEngine {
             }
             // An `and` that takes an event stamped before the run's start
             // moves the run's window, deadline included, earlier.
-            if !matches!(advanced, RunAdvanceResult::NoMatch) {
+            if !is_unmoved(&advanced) {
                 self.listed_deadlines.moved(was, run);
             }
             let keep = Self::apply_advance(advanced, &mut offered.consumed);
@@ -5441,17 +6403,20 @@ impl SaseEngine {
             kept: &mut self.kept,
         };
         for &(_, at) in &woken {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             let run = apart.run_mut(at);
             if run.is_timed_out() || run.invalidated {
                 drop(apart.remove(at));
                 continue;
             }
-            if run.event_time_excludes(event.timestamp)
-                || passes_over(&self.nfa, self.strategy, run, &event)
-            {
+            if run.event_time_excludes(event.timestamp) || passes_over(&self.nfa, run, &event) {
                 continue;
             }
-            if event_time && run.hides(event.timestamp) {
+            // A run not woken may keep its `and_after_ns` (snapshot); it is asked here before use.
+            if event_time && run.hides(event.timestamp) && !Ahead::hides_no_more(&self.ahead, run) {
                 hidden = hidden
                     || could_take(
                         &self.nfa,
@@ -5465,7 +6430,6 @@ impl SaseEngine {
             let before = run.current_state;
             let advanced = offer(
                 &self.nfa,
-                self.strategy,
                 run,
                 Arc::clone(&event),
                 limits,
@@ -5496,7 +6460,7 @@ impl SaseEngine {
                     &self.parts,
                 );
             }
-            let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
+            let unmoved = is_unmoved(&advanced);
             let keep = Self::apply_advance(advanced, &mut offered.consumed);
             match Visit::of(keep, unmoved) {
                 Visit::Unmoved => {}
@@ -5514,16 +6478,15 @@ impl SaseEngine {
         // Runs of an `or` family stay listed (the index does not park them),
         // so ending a family's other members is a sweep of the list.
         if !self.nfa.or_groups.is_empty() {
-            pass.reopen(self.strategy, &mut self.runs);
+            pass.reopen(&self.nfa, &mut self.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
-                self.kept.end_families(&self.nfa, &pass.left);
-                let losers = pass.settle(&self.nfa, &mut self.runs);
+                let winners = pass.winners();
+                self.kept.end_families(&self.nfa, &winners);
+                let completed = &mut effects.completed;
+                pass.settle(&self.nfa, &mut self.runs, &winners, completed);
                 for run in self.runs.extract_if(.., |r| r.invalidated) {
                     self.listed_deadlines.release(&run);
-                }
-                if !losers.is_empty() {
-                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -5534,11 +6497,8 @@ impl SaseEngine {
             }
         }
         if !pass.forks.is_empty() {
-            let numbers = self.nfa.numbers_a_run(self.max_kleene_events);
-            for fork in in_parent_order(std::mem::take(&mut pass.forks), numbers) {
-                let given = &mut effects.completed;
-                self.admit_fork(fork, None, clocks, given);
-            }
+            let (copies, given) = (std::mem::take(&mut pass.forks), &mut effects.completed);
+            self.admit_copies(copies, None, &woken, clocks, given);
             back_in_creation_order(&mut self.runs);
         }
         self.parts.end_pass();
@@ -5550,7 +6510,7 @@ impl SaseEngine {
         // matches keep their order (stable sort).
         let mut completed = effects.completed;
         in_creation_order(&mut completed);
-        if hidden {
+        if hidden || effects.hidden {
             self.total_steps_out_of_order += 1;
         }
 
@@ -5561,8 +6521,11 @@ impl SaseEngine {
     /// event.
     const fn apply_advance(advanced: RunAdvanceResult, consumed: &mut bool) -> bool {
         match advanced {
-            // `.each()` gives a match of a run that goes on.
-            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue => {
+            // `.each()` gives a match of a run that goes on, and a step after `each`
+            // takes the event on a copy.
+            RunAdvanceResult::Continue
+            | RunAdvanceResult::CompleteAndContinue
+            | RunAdvanceResult::Stays => {
                 *consumed = true;
                 true
             }
@@ -5648,22 +6611,35 @@ impl SaseEngine {
     }
 
     /// A run opened by `event` in the AND state `and_id`, if a branch takes it.
+    ///
+    /// Where the pattern holds what it reads ahead of a source that lags, the run
+    /// takes nothing stamped before that event: what does opens a run of its own,
+    /// which reads on ([`ReadingOn`]).
     fn start_in_and(&self, and_id: usize, event: &SharedEvent) -> Option<Run> {
         let mut run = self.new_run_at(and_id, event);
         let step = Step {
             nfa: &self.nfa,
             event,
             limits: self.kleene_limits(),
-            arrival: &Arrival::in_time(),
+            arrival: &Arrival {
+                place: Ahead::place_at_hand(&self.ahead),
+                ..Arrival::in_time()
+            },
             evaluator: self.evaluator.as_deref(),
             parts: &self.parts,
             mode: self.resolved_emission_mode(),
-            strict: self.strategy == SelectionStrategy::StrictContiguous,
+            strict: self.nfa.states[and_id].strict,
         };
         match offer_to_and(&step, &mut run, and_id, None) {
-            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => Some(run),
-            AndOffer::NotTaken | AndOffer::Refuted => None,
+            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => {}
+            AndOffer::NotTaken | AndOffer::Refuted => return None,
         }
+        if self.ahead.is_some() && !event.time_unreadable() {
+            if let Some(and) = &mut run.and_state {
+                and.after = Some(event.timestamp);
+            }
+        }
+        Some(run)
     }
 
     /// The run `event` opens at `next_id`, a transition of the start state.
@@ -5706,7 +6682,12 @@ impl SaseEngine {
                 true,
             )
         };
-        if !matches {
+        // The event that ends the closure is not its first.
+        let until = next_state.until.as_ref();
+        let can_end = until.is_some_and(|until| !until.reads_the_closure);
+        let is_its_end =
+            || next_state.ends_at(event, &EMPTY_CAPTURED, evaluator, &self.parts, true);
+        if !matches || (can_end && is_its_end()) {
             return None;
         }
         let mut run = self.new_run_at(next_id, event);
@@ -5760,15 +6741,17 @@ impl SaseEngine {
         if let Some((_, mut first)) = family {
             if !rest.is_empty() {
                 let id = OrFamily::next_id();
-                let mut pass = OrPass::default();
+                let (mut pass, mut effects) = (OrPass::default(), Effects::default());
                 rest.insert(0, first);
                 for run in rest.iter_mut() {
                     for m in &mut run.or_families {
                         m.family = id;
                     }
-                    leave_or_families(&self.nfa, run, &mut pass.left);
+                    leave_or_families(&self.nfa, run, &mut effects);
                 }
-                pass.settle(&self.nfa, rest);
+                pass.take(&mut effects);
+                let winners = pass.winners();
+                pass.settle(&self.nfa, rest, &winners, &mut effects.completed);
                 rest.retain(|run| !run.invalidated);
                 first = rest.remove(0);
             }
@@ -5931,13 +6914,17 @@ impl SaseEngine {
             mode: self.resolved_emission_mode(),
         };
         // The `or` families a run completed here has left: no other member
-        // of them gives a match.
-        let mut settled: Vec<OrLeft> = Vec::new();
+        // of them gives a match, but for an event of a closure that it had let go.
+        let mut settled = OrPass::default();
         let mut end = |mut run: Run, completed: &mut Vec<Completed>| {
             let given = completed.len();
             ending.end(&mut run, completed);
-            if completed.len() > given {
-                settled.extend(run.or_families.iter().map(|m| m.left_by(run.seq)));
+            if completed.len() > given && !run.or_families.is_empty() {
+                let left = run.or_families.iter().map(|m| m.left_by(run.seq));
+                settled.left.extend(left);
+                if let Some(waited) = self.nfa.waited_in(&run) {
+                    waited.list(&run, &mut settled.listed);
+                }
             }
         };
         let ends = |r: &Run| {
@@ -6038,8 +7025,8 @@ impl SaseEngine {
                 by_key.push((key, of_key));
             }
         }
-        if !settled.is_empty() {
-            self.kept.end_families(&self.nfa, &settled);
+        if !settled.left.is_empty() {
+            self.kept.end_families(&self.nfa, &settled.winners());
         }
         if visited {
             self.check_deadlines();
@@ -6131,7 +7118,7 @@ impl SaseEngine {
                     Some(waited) => {
                         let look = waited.before_clause(clause);
                         judge_not_of_each(
-                            waited, look, run, rest, event, ordered, limits, evaluator,
+                            nfa, waited, look, run, rest, event, ordered, limits, evaluator,
                         );
                     }
                 }
@@ -6282,6 +7269,7 @@ fn judge_not(
 /// `look`, read first, says of most runs that the clause fits none of their events.
 #[allow(clippy::too_many_arguments)]
 fn judge_not_of_each(
+    nfa: &Nfa,
     waited: &Waited,
     look: Option<&Look>,
     run: &mut Run,
@@ -6314,7 +7302,7 @@ fn judge_not_of_each(
         });
         waited.let_go(run, &answers.yes);
     }
-    if waited.is_over(run, limits.max_events) {
+    if waited.is_over(nfa, run, limits.max_events) {
         run.invalidated = true;
     }
 }
@@ -6396,6 +7384,382 @@ mod tests {
         assert!(engine.process(&ev("B")).is_empty());
         assert_eq!(engine.runs.len(), 2, "the run forked into B again");
         assert_eq!(engine.process(&ev("C")).len(), 1);
+    }
+
+    /// The members that win the `or`s left on one event, and those that this ends, are found
+    /// by family: they are those that a walk over all of them finds.
+    #[test]
+    fn families_are_settled_as_a_walk_over_all_settles_them() {
+        let mut state = 1u64;
+        let mut draw = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005);
+            state = state.wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let mut ended = 0;
+        for _ in 0..3000 {
+            // Each member leaves an `or`, or the one inside it too, the outer one first.
+            let mut pass = OrPass::default();
+            for seq in 0..draw(9) {
+                let (family, way) = (draw(3), draw(3));
+                for group in 0..=draw(2) as usize {
+                    let rank = draw(3) as usize;
+                    pass.left.push(OrLeft {
+                        family,
+                        group,
+                        seq,
+                        rank,
+                        way,
+                    });
+                }
+            }
+            let all = &pass.left;
+            let or = |l: &OrLeft| (l.family, l.group);
+            let turn = |l: &OrLeft| -> (Vec<usize>, u64) {
+                let inwards = all.iter().filter(|o| o.seq == l.seq && o.group >= l.group);
+                (inwards.map(|o| o.rank).collect(), l.seq)
+            };
+            let is_first = |l: &OrLeft| {
+                let mut same = all.iter().filter(|o| or(o) == or(l) && o.way == l.way);
+                same.all(|o| turn(o) >= turn(l))
+            };
+            let wins = |l: &OrLeft| {
+                let mut first = all.iter().filter(|o| or(o) == or(l) && is_first(o));
+                is_first(l) && first.all(|o| o.rank >= l.rank)
+            };
+            let winners = pass.winners();
+            assert!(all.iter().all(|l| winners.holds(l) == wins(l)), "{all:?}");
+            let won: Vec<OrLeft> = all.iter().filter(|l| wins(l)).copied().collect();
+            for (left, found) in [(&won, &winners), (all, &OrsLeft::new(all.clone()))] {
+                for n in 0..4 * 2 * 3 * 4 * 2 {
+                    let member = OrFamily {
+                        family: n % 4,
+                        group: (n / 4 % 2) as usize,
+                        rank: (n / 8 % 3) as usize,
+                        way: n / 24 % 4,
+                        forked: vec![7; (n / 96) as usize],
+                    };
+                    let beside = |l: &OrLeft| {
+                        member.forked.is_empty() && l.rank == member.rank && l.way != member.way
+                    };
+                    let own = |l: &&OrLeft| or(l) == (member.family, member.group);
+                    let ends = left.iter().filter(own).any(|l| !beside(l));
+                    assert_eq!(member.is_left(found, None), ends, "{member:?} {left:?}");
+                    ended += u32::from(ends);
+                }
+            }
+        }
+        assert!(ended > 100_000, "{ended} members end");
+    }
+
+    /// At the bound, the copies of one event have the open runs looked over once for them all:
+    /// where they wait in time, and past their end, with a key a run or without.
+    #[test]
+    fn the_copies_of_an_event_look_for_room_once() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A"),
+                SasePattern::Each(Box::new(step("B"))),
+                step("C"),
+            ])),
+            Duration::from_secs(10),
+        );
+        for index in [false, true] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let mut engine = engine.with_predicate_index(index).with_max_runs(8);
+            let ev = |ty: &str, at| {
+                let at = DateTime::from_timestamp(at, 0).unwrap();
+                varpulis_core::Event::new(ty).with_timestamp(at)
+            };
+            for _ in 0..8 {
+                assert!(engine.process(&ev("A", 1)).is_empty());
+            }
+            assert!(engine.process(&ev("B", 2)).is_empty());
+            assert_eq!(engine.looks_for_room, 1, "index {index}");
+            let stats = engine.extended_stats();
+            assert_eq!((stats.active_runs, stats.total_runs_dropped), (8, 8));
+            assert_eq!(engine.process(&ev("C", 3)).len(), 8);
+        }
+    }
+
+    /// At the bound, the copies that go into an alternative of an `or` have the open runs looked
+    /// over once for them all, however many they are, and each goes on in the place of its run.
+    #[test]
+    fn the_copies_into_an_or_look_for_room_once() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let into = SasePattern::Seq(vec![step("C"), step("D")]);
+        let or = SasePattern::Or(Box::new(step("B")), Box::new(into));
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![step("A"), or])),
+            Duration::from_secs(10),
+        );
+        for (most, by_key) in [(8, false), (8, true), (64, false), (64, true)] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let mut engine = engine.with_max_runs(most);
+            if by_key {
+                engine = engine.with_partition_by("k".to_string());
+            }
+            for _ in 0..most {
+                assert!(engine.process(&keyed("A", "k", 1)).is_empty());
+            }
+            assert!(engine.process(&keyed("C", "k", 2)).is_empty());
+            assert_eq!(engine.looks_for_room, 1, "{most} runs, by key: {by_key}");
+            let stats = engine.extended_stats();
+            assert_eq!(stats.active_runs, most);
+            assert_eq!(stats.total_runs_dropped, most as u64);
+            // Each has left the alternative that waits for a B.
+            assert!(engine.process(&keyed("B", "k", 3)).is_empty());
+            assert_eq!(engine.process(&keyed("D", "k", 4)).len(), most);
+        }
+    }
+
+    /// Where the runs past their end are at their bound, a copy that is past its own has the
+    /// partitions looked over that hold one, and none of the others.
+    #[test]
+    fn a_copy_past_its_end_looks_over_no_partition_in_time() {
+        let step = |ty: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(ty.to_lowercase()),
+        };
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A"),
+                SasePattern::Each(Box::new(step("B"))),
+                step("C"),
+            ])),
+            Duration::from_secs(10),
+        );
+        let at = |secs: i64| keyed("A", "k", secs).timestamp;
+        for index in [false, true] {
+            let engine = SaseEngine::new(pattern.clone()).with_event_time();
+            let engine = engine.with_partition_by("k".to_string());
+            let mut engine = engine.with_predicate_index(index).with_max_runs(8);
+            engine.follow_step_clocks(&HeldAhead::default());
+            // The source of the Bs and the Cs is read a hundred seconds behind.
+            let mut give = |ty: &str, key: &str, secs: i64| {
+                let clock = |_| Some(at(secs.min(100)));
+                let clocks = StepClocks::new(&clock);
+                let event = Arc::new(keyed(ty, key, secs));
+                engine.process_shared_by(event, &clocks).count()
+            };
+            for n in 0..8 {
+                give("A", &format!("old {n}"), 100);
+            }
+            for n in 0..50 {
+                give("A", &format!("in time {n}"), 200);
+            }
+            assert_eq!(give("B", "old 0", 101), 0);
+            assert_eq!(give("B", "old 1", 102), 0);
+            // Neither copy finds a place: each takes that of its run, in the partition, where
+            // the second finds the first.
+            let looks = (engine.looks_for_room, engine.partitions_looked_over);
+            assert_eq!(looks, (2, 1), "index {index}");
+            assert_eq!(engine.extended_stats().total_runs_dropped, 2);
+        }
+    }
+
+    /// Where many runs are open, an event visits those that wait for its type: a step
+    /// that compares nothing, an `and` or the operands that they lack of the one they
+    /// are in. The same in a partition.
+    #[test]
+    fn an_event_visits_the_runs_that_wait_for_its_type() {
+        use crate::builder::PatternBuilder;
+        const OPEN: u64 = INDEX_BY_TYPE_ON_RUNS as u64;
+        // A pattern, the type that opens its runs, and each event after those with
+        // the runs that it visits.
+        type Row = (SasePattern, &'static str, &'static [(&'static str, u64)]);
+
+        let step = |ty: &str| PatternBuilder::event_as(ty, &ty.to_lowercase());
+        let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+        let steps = PatternBuilder::seq(vec![step("A"), step("B"), step("C")]);
+        let before = PatternBuilder::seq(vec![step("X"), and(step("A"), step("B"))]);
+        let three = and(and(step("A"), step("B")), step("C"));
+        let rows: [Row; 3] = [
+            // The second `B` comes once no run waits for it.
+            (
+                steps,
+                "A",
+                &[
+                    ("A", 0),
+                    ("C", 0),
+                    ("B", OPEN + 1),
+                    ("B", 0),
+                    ("A", 0),
+                    ("C", OPEN + 1),
+                ],
+            ),
+            // The last visits those that have an `A`, and the one that waits for the `and`.
+            (
+                before,
+                "X",
+                &[
+                    ("X", 0),
+                    ("A", OPEN + 1),
+                    ("A", 0),
+                    ("X", 0),
+                    ("B", OPEN + 2),
+                ],
+            ),
+            // Each `B` opens a run as well, which lacks an `A`.
+            (
+                three,
+                "A",
+                &[
+                    ("A", 0),
+                    ("B", OPEN + 1),
+                    ("B", 0),
+                    ("A", 2),
+                    ("C", OPEN + 4),
+                ],
+            ),
+        ];
+        for (pattern, first, events) in rows {
+            for keyed_by in [None, Some("k")] {
+                let mut engine = SaseEngine::new(pattern.clone());
+                if let Some(key) = keyed_by {
+                    engine = engine.with_partition_by(key.to_string());
+                }
+                let mut at = 0;
+                let mut visits = |ty: &str| {
+                    at += 1;
+                    let before = engine.visited;
+                    engine.process(&keyed(ty, "one", at));
+                    engine.visited - before
+                };
+                // One at a time until they are many.
+                for already in 0..OPEN {
+                    assert_eq!(visits(first), already, "{pattern:?}, by {keyed_by:?}");
+                }
+                for (nth, &(ty, expected)) in events.iter().enumerate() {
+                    let which = format!("{pattern:?}, by {keyed_by:?}: event {nth}, {ty}");
+                    assert_eq!(visits(ty), expected, "{which}");
+                }
+            }
+        }
+    }
+
+    /// The runs that a value finds are filed from a few on, those that a type alone finds
+    /// once many are listed, and as long as they are not few again.
+    #[test]
+    fn the_runs_that_a_type_alone_finds_are_filed_once_they_are_many() {
+        use crate::builder::PatternBuilder;
+        let same_key = Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "k".into(),
+        };
+        let mut engine = SaseEngine::new(PatternBuilder::seq(vec![
+            PatternBuilder::event_as("A", "a"),
+            PatternBuilder::event_where("B", same_key),
+            PatternBuilder::event("C"),
+        ]));
+        let mut at = 0;
+        // Which runs are filed once the event has come, how many, and how many are listed.
+        let mut after = |ty: &str, key: usize| {
+            at += 1;
+            engine.process(&keyed(ty, &format!("key {key}"), at));
+            let files = engine.run_index.as_deref().map(RunIndex::files);
+            (files, engine.parked_run_count(), engine.runs.len())
+        };
+        let (many, few) = (INDEX_BY_TYPE_ON_RUNS, INDEX_BY_TYPE_OFF_RUNS);
+        for open in 1..=2 * many {
+            let filed = open > INDEX_ON_RUNS;
+            let expected = (
+                filed.then_some(Files::ByValue),
+                if filed { open } else { 0 },
+            );
+            let (files, parked, listed) = after("A", open);
+            assert_eq!((files, parked), expected, "{open} open");
+            assert_eq!(parked + listed, open);
+        }
+        // Each `B` moves the run of its key on, to wait for any `C`.
+        for moved in 1..=many {
+            let expected = (Some(Files::ByValue), 2 * many - moved, moved);
+            assert_eq!(after("B", moved), expected, "{moved} moved on");
+        }
+        assert_eq!(after("B", many + 1), (Some(Files::All), 2 * many, 0));
+        // The `C` completes those that wait for it: the next are few, and listed.
+        assert_eq!(after("C", 0), (Some(Files::All), many - 1, 0));
+        assert_eq!(
+            after("B", many + 2),
+            (Some(Files::ByValue), many - 2, 1),
+            "under {few}"
+        );
+    }
+
+    /// Of the runs that leave one `or` at one event, the one in the leftmost
+    /// alternative wins, those of the `or`s inside it told apart by these, then the
+    /// one created first: the others lose, in whichever order they are noted.
+    #[test]
+    fn one_run_wins_each_or_that_is_left() {
+        let mut drawn = 1_u64;
+        let mut below = |most: u64| {
+            drawn = drawn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (drawn >> 33) % most
+        };
+        let mut lost = 0;
+        for _ in 0..500 {
+            // Each run leaves the `or` of its family, and one inside it or not.
+            let mut runs: Vec<Vec<OrLeft>> = Vec::new();
+            for seq in 0..=below(8) {
+                let (family, inside) = (below(3), below(2));
+                let or = |group: u64, rank: u64| OrLeft {
+                    family,
+                    group: group as usize,
+                    seq,
+                    rank: rank as usize,
+                    way: 0,
+                };
+                runs.push((0..=inside).map(|group| or(group, below(2))).collect());
+            }
+            let place = below(runs.len() as u64) as usize;
+            runs.rotate_left(place);
+            let ranks = |of: &[OrLeft]| of.iter().map(|l| l.rank).collect::<Vec<_>>();
+            let beaten = |(at, left): (usize, &OrLeft)| {
+                let of = |run: &Vec<OrLeft>, from: usize| (ranks(&run[from..]), run[0].seq);
+                let same = |l: &OrLeft| (l.family, l.group) == (left.family, left.group);
+                let one = |run: &&Vec<OrLeft>| run[0].seq == left.seq;
+                let own = of(runs.iter().find(one).unwrap(), at);
+                let there = |run: &Vec<OrLeft>| run.iter().position(same).map(|at| of(run, at));
+                runs.iter().filter_map(there).any(|other| other < own)
+            };
+            let each = |run: &Vec<OrLeft>| run.clone().into_iter().enumerate();
+            let all: Vec<(usize, OrLeft)> = runs.iter().flat_map(each).collect();
+            let expected = all.iter().filter(|(at, left)| beaten((*at, left)));
+            let expected: FxHashSet<u64> = expected.map(|(_, left)| left.seq).collect();
+            let mut pass = OrPass {
+                left: all.iter().map(|&(_, left)| left).collect(),
+                ..OrPass::default()
+            };
+            let of = |run: &Vec<OrLeft>| {
+                Completed::whole(&mut Run {
+                    seq: run[0].seq,
+                    ..Run::default()
+                })
+            };
+            let mut completed: Vec<Completed> = runs.iter().map(of).collect();
+            let winners = pass.winners();
+            pass.settle(&Nfa::new(), &mut [], &winners, &mut completed);
+            let stays = |left: &OrLeft| completed.iter().any(|run| run.seq() == left.seq);
+            let settled = all.iter().filter(|(_, left)| !stays(left));
+            let settled: FxHashSet<u64> = settled.map(|(_, left)| left.seq).collect();
+            assert_eq!(settled, expected, "{runs:?}");
+            lost += expected.len();
+        }
+        assert!(lost > 500, "{lost} lost");
     }
 
     /// A base moves in place where the pattern starts with single steps
@@ -6599,6 +7963,87 @@ mod tests {
             assert_eq!(engine.earliest_wait(), at(80));
             assert!(engine.process(&keyed("C", "k", 63)).is_empty());
             assert_eq!(engine.earliest_wait(), None);
+        }
+    }
+
+    /// `X as x`, then or not, `A as a and B where k == a.k as b and C as c`, within a
+    /// minute, with the clock of each type.
+    fn an_and(after_a_step: bool) -> SaseEngine {
+        let of = |ty: &str, predicate| SasePattern::Event {
+            event_type: ty.into(),
+            predicate,
+            alias: Some(ty.to_lowercase()),
+        };
+        let same_key = Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "k".into(),
+        };
+        let and = |one, other| SasePattern::And(Box::new(one), Box::new(other));
+        let all = and(and(of("A", None), of("B", Some(same_key))), of("C", None));
+        let steps = after_a_step.then(|| of("X", None)).into_iter().chain([all]);
+        let pattern = SasePattern::Within(
+            Box::new(SasePattern::Seq(steps.collect())),
+            Duration::from_mins(1),
+        );
+        let mut engine = SaseEngine::new(pattern);
+        engine.follow_step_clocks(&HeldAhead::default());
+        engine
+    }
+
+    /// The time from which each open run of `engine` takes an event of its `and`.
+    fn takes_after(engine: &SaseEngine) -> Vec<Option<i64>> {
+        let after = |run: &Run| run.and_state.as_ref().unwrap().after;
+        let secs = |at: DateTime<Utc>| at.timestamp() - 1_790_000_000;
+        engine.runs.iter().map(|run| after(run).map(secs)).collect()
+    }
+
+    /// A run that an `and` opens takes nothing stamped before the event that opened it,
+    /// whether that one is taken or waits: what comes from before it opens a run of its
+    /// own. An event with no usable time opens one that takes what comes.
+    #[test]
+    fn a_run_that_an_and_opens_takes_nothing_from_before_its_first_event() {
+        let mut engine = an_and(false);
+        assert!(engine.process(&keyed("A", "x", 50)).is_empty());
+        assert!(engine.process(&keyed("B", "x", 40)).is_empty());
+        assert_eq!(takes_after(&engine), [Some(50), Some(40)]);
+        let taken = engine.runs.iter().map(|run| run.stack.len());
+        assert_eq!(taken.collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(engine.process(&keyed("C", "x", 60)).len(), 1);
+        let given = engine.process(&keyed("B", "x", 70));
+        let of_a = given.iter().map(|one| one.captured["a"].timestamp);
+        assert_eq!(of_a.collect::<Vec<_>>(), [keyed("A", "x", 50).timestamp]);
+
+        let mut engine = an_and(false);
+        let mut unreadable = keyed("A", "x", 50);
+        let mark = varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let marked = varpulis_core::Value::Bool(true);
+        unreadable.data.insert(Arc::from(mark), marked);
+        engine.process(&unreadable);
+        assert_eq!(takes_after(&engine), [None]);
+        engine.process(&keyed("B", "x", 40));
+        assert_eq!(engine.runs[0].stack.len(), 2);
+    }
+
+    /// A run comes back to its `and` with what its snapshot says: from when it takes the
+    /// events, or that it takes what comes, as the engine that wrote it did.
+    #[test]
+    fn a_restored_run_of_an_and_takes_what_it_took() {
+        for after in [Some(50), None] {
+            let mut engine = an_and(false);
+            engine.process(&keyed("A", "x", 50));
+            assert_eq!(takes_after(&engine), [Some(50)]);
+            if after.is_none() {
+                engine.runs[0].and_state.as_mut().unwrap().after = None;
+                engine.restore_read_ahead(None);
+            }
+            engine.resume_after_restore();
+            assert_eq!(takes_after(&engine), [after]);
+            engine.process(&keyed("B", "x", 40));
+            let taken = engine.runs.iter().map(|run| run.stack.len());
+            let expected = if after.is_some() { [1, 2] } else { [2, 0] };
+            assert_eq!(taken.collect::<Vec<_>>(), expected);
         }
     }
 

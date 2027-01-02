@@ -1016,6 +1016,67 @@ stream S = P
     assert_eq!(gives(&snapshot), [1, 4, 3]);
 }
 
+/// A match that waits for its trend keeps its base through a restart, once what an absence
+/// before the base forbids has come: one that waits longer for its late event too. A snapshot
+/// that an earlier release took does not say that it has come, and the base moves on.
+#[test]
+fn a_base_that_an_absence_holds_stays_after_a_restart() {
+    let vpl = "\
+pattern P = A as a -> NOT X -> B as b -> all C.increasing(n) as c within 10s
+
+stream S = P
+    .each()
+    .emit(a: a.n, b: b.n, c: c.n)
+";
+    // The second `A` comes two seconds behind the first.
+    let events = [
+        ("A", 4, 4),
+        ("A", 2, 2),
+        ("B", 5, 0),
+        ("X", 6, 0),
+        ("B", 7, 1),
+        ("C", 8, 3),
+    ];
+    let of = |given: Vec<String>| {
+        let fields = |text: String| {
+            let mut result: Value = serde_json::from_str(&text).unwrap();
+            ["a", "b", "c"].map(|name| result[name].take())
+        };
+        given.into_iter().map(fields).collect::<Vec<_>>()
+    };
+    let matches_from = |base: i64| [4, 2].map(|first| [first, base, 3].map(Value::from));
+    for cut in 0..events.len() {
+        let (before, after) = events.split_at(cut);
+        let mut program = compile(vpl);
+        assert!(feed_each(&mut program, before).is_empty());
+        let mut again = compile(vpl);
+        again.restore(&program.snapshot().unwrap()).unwrap();
+        let given = of(feed_each(&mut again, after));
+        assert_eq!(given, matches_from(0), "restarted after {before:?}");
+    }
+
+    let mut snapshot = taken_after(vpl, &events[..4]);
+    let runs = &mut snapshot["sase_states"]["S"]["active_runs"];
+    let runs = runs.as_array_mut().unwrap();
+    let said = |run: &Value| ["late_ns", "in_a_trend"].map(|name| run[name].clone());
+    let stays = json!({ "base_stays": true, "aside": false });
+    assert_eq!(
+        runs.iter().map(said).collect::<Vec<_>>(),
+        [[Value::Null, stays.clone()], [json!(2_000_000_000), stays]]
+    );
+    for run in runs {
+        run.as_object_mut().unwrap().remove("in_a_trend");
+    }
+    let given = of(feed_each(&mut restored(vpl, &snapshot), &events[4..]));
+    assert_eq!(given, matches_from(1));
+
+    // In its trend a run has no base to keep.
+    let past = taken_after(vpl, &events);
+    let runs = past["sase_states"]["S"]["active_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.get("in_a_trend").is_none()));
+}
+
 /// A snapshot has the events that a step's condition lets through, and says the
 /// same whether the step had been asked of them or not.
 #[test]
@@ -1133,6 +1194,7 @@ stream S = P
         (PATTERN, 4, "or_families/0/rank", json!(2)),
         (PATTERN, 4, "or_families/0/forked", json!([0])),
         (PATTERN, 4, "or_families/0/family", json!(u64::MAX)),
+        (PATTERN, 4, "or_families/0/way", json!(u64::MAX)),
     ] {
         let mut snapshot = taken(vpl, seconds);
         let runs = snapshot["sase_states"]["S"]["active_runs"].as_array_mut();
@@ -1145,6 +1207,15 @@ stream S = P
         let refused = refusal(vpl, &snapshot);
         assert!(refused.contains(RUN), "{path}: {refused}");
     }
+
+    // What one closure took is there once.
+    let mut twice = taken(CLOSURE, 4);
+    let runs = &mut twice["sase_states"]["S"]["active_runs"];
+    let run = runs.as_array_mut().unwrap().last_mut().unwrap();
+    let closures = run["closures"].as_array_mut().unwrap();
+    closures.push(closures[0].clone());
+    let refused = refusal(CLOSURE, &twice);
+    assert!(refused.contains(RUN), "{refused}");
 
     let mut listed_twice = taken(CLOSURE, 4);
     let runs = &mut listed_twice["sase_states"]["S"]["active_runs"];
@@ -1194,6 +1265,97 @@ stream S = P
         *changed.pointer_mut(before).unwrap() = json!(number);
         let refused = refusal(absence, &changed);
         assert!(refused.contains(RUN), "{number}: {refused}");
+    }
+
+    // Of the events that wait in the `and` after a closure, how many of its events it had
+    // taken as each was read, up to the last that it had not taken all of them for, and the last
+    // of them where it is past its list. One read late had seen less than one before it.
+    let closure = "pattern P = A as a -> all B as b -> (E as c and D where n == c.n as d)
+            within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let input = [
+        ("A", 0, 0),
+        ("B", 1, 1),
+        ("D", 2, 9),
+        ("B", 3, 2),
+        ("D", 4, 8),
+    ];
+    let held = taken_after(closure, &[&input[..], &[("B", 5, 3)]].concat());
+    let had = "/sase_states/S/active_runs/0/and_had_taken";
+    let counts = |of: &[u32]| of.iter().map(|count| json!({ "count": count })).collect();
+    assert_eq!(held.pointer(had), Some(&counts(&[1, 2])));
+    let types: Vec<&Value> = held["events"].as_array().unwrap().iter().collect();
+    let of_type = |ty: &str| types.iter().position(|event| event["event_type"] == ty);
+    let past = |ty: &str| json!([{ "count": 1, "past": of_type(ty).unwrap() }]);
+    for (said, fits) in [
+        (counts(&[1, 2]), true),
+        (counts(&[1]), true),
+        (counts(&[2, 2]), true),
+        (counts(&[2, 1]), true),
+        (counts(&[3, 1]), true),
+        (past("B"), true),
+        (past("A"), false),
+        (counts(&[0, 2]), false),
+        (counts(&[1, 3]), false),
+        (counts(&[4, 1]), false),
+        (counts(&[1, 1, 1]), false),
+    ] {
+        let mut changed = held.clone();
+        *changed.pointer_mut(had).unwrap() = said;
+        if fits {
+            restored(closure, &changed);
+        } else {
+            assert!(refusal(closure, &changed).contains(RUN), "{changed}");
+        }
+    }
+    // A closure that lists none of its events, though it counts some past its list.
+    let mut listless = held.clone();
+    let its = "/sase_states/S/active_runs/0/closures/0";
+    let its = listless.pointer_mut(its).unwrap();
+    assert_eq!(its["events"].as_array().unwrap().len(), 3);
+    its["events"] = json!([]);
+    its["truncated"] = json!(3);
+    *listless.pointer_mut(had).unwrap() = past("B");
+    assert!(refusal(closure, &listless).contains(RUN));
+
+    // Whether that closure is over, of a run alone that only holds events at the `and` right after
+    // it. A run that says nothing of it writes nothing.
+    let ends = "pattern P = A as a -> all B as b until X
+            -> (E as c and F as f and D where n == c.n as d) within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let between = "pattern P = A as a -> all B as b -> X as x
+            -> (E as c and F as f and D where n == c.n as d) within 60s
+        stream S = P.longest().emit(b: collect(b.n), c: c.n)";
+    let [a, b, d, x] = [("A", 0, 0), ("B", 1, 1), ("D", 2, 9), ("X", 3, 3)];
+    let of_the_run = |held: &mut Value| held["sase_states"]["S"]["active_runs"][0].take();
+    let held = taken_after(ends, &[a, b, d, x]);
+    let run = of_the_run(&mut held.clone());
+    assert_eq!(run["and_closure_is_over"], true);
+    assert_eq!(run["and_had_taken"], json!([]));
+    assert_eq!(held["version"], 4);
+    let rest = [("B", 4, 2), ("F", 5, 5), ("E", 6, 9)];
+    let given = feed_each(&mut restored(ends, &held), &rest);
+    let [only] = &given[..] else {
+        panic!("one match: {given:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(only).unwrap()["b"],
+        json!([1])
+    );
+    for (vpl, events) in [
+        (ends, &[a, b][..]),
+        (ends, &[a, b, d, ("F", 3, 3)]),
+        (between, &[a, b, x, ("D", 4, 9)]),
+        (absence, &[a, ("C", 1, 5)]),
+    ] {
+        let mut held = taken_after(vpl, events);
+        let run = of_the_run(&mut held.clone());
+        let written = run.as_object().unwrap();
+        assert!(!written.contains_key("and_closure_is_over"), "{events:?}");
+        assert!(!written.contains_key("and_had_taken"), "{events:?}");
+        restored(vpl, &held);
+        held["sase_states"]["S"]["active_runs"][0]["and_closure_is_over"] = json!(true);
+        assert!(refusal(vpl, &held).contains(RUN), "{events:?}");
     }
 
     let count =

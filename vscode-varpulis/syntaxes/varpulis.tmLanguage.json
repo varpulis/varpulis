@@ -122,6 +122,11 @@
                     "match": "(?<=[a-zA-Z_0-9)])([+*?])(?![a-zA-Z_0-9])"
                 },
                 {
+                    "comment": "Before the event of a step, -> all B, -> each B, -> strict B, and of the end of a closure, all B until C",
+                    "name": "keyword.control.step.varpulis",
+                    "match": "\\b(all|each|strict|until)\\b(?=\\s+[A-Za-z_])(?!\\s+(as|where|within|partition|and|or)\\b)"
+                },
+                {
                     "name": "keyword.control.within.varpulis",
                     "match": "\\bwithin\\b"
                 }

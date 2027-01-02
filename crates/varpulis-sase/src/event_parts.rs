@@ -31,12 +31,13 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
-use crate::advance::{waits_at, Uncounted, Waiting};
+use crate::advance::{filed_waits_at, waits_at, Uncounted, Waiting};
 use crate::and_op::{AndBranch, AndOption, EqualFields};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
 use crate::nfa::{
-    aliases_before, all_aliases, operand_aliases, operand_names, sibling_refs, Nfa, StateType,
+    aliases_before, all_aliases, operand_aliases, operand_names, sibling_refs, Nfa, Place,
+    StateType,
 };
 use crate::predicate::{quietly, takes};
 use crate::run::Run;
@@ -95,6 +96,8 @@ pub(crate) struct SiteMap {
     /// (`NegationInfo::continue_state`, `NegationConstraint::next_state`):
     /// the site of the negated step's condition.
     absence: Vec<Option<usize>>,
+    /// By closure: the site of the condition of the event that ends it.
+    until: Vec<Option<usize>>,
     /// By AND state, branch and option: the site of the option's `where`.
     options: Vec<Vec<Vec<Option<usize>>>>,
     /// By AND state, branch and option: the conditions of the option's `where`
@@ -160,6 +163,7 @@ impl EventParts {
             step: vec![None; states],
             of_a_start: vec![None; states],
             absence: vec![None; states],
+            until: vec![None; states],
             options: vec![Vec::new(); states],
             conditions: vec![Vec::new(); states],
             equal: vec![EqualFields::default(); states],
@@ -199,6 +203,12 @@ impl EventParts {
                         *slot = site;
                     }
                 }
+            }
+            if let Some(until) = &state.until {
+                parts.until[id] = until.predicate.as_ref().and_then(|predicate| {
+                    let read_for = Some(Some(&*until.event_type));
+                    parts.site(predicate, &before[id], evaluator, read_for, true)
+                });
             }
             if let Some(config) = &state.and_config {
                 let names = operand_names(&before[id], config);
@@ -250,7 +260,8 @@ impl EventParts {
             })
             .collect();
         parts.waits = parts.every_type > 0 || parts.types.iter().any(|&(_, count)| count > 0);
-        parts.sited = parts.step.iter().chain(&parts.absence).any(Option::is_some)
+        let mut of_a_state = parts.step.iter().chain(&parts.absence).chain(&parts.until);
+        parts.sited = of_a_state.any(Option::is_some)
             || parts
                 .options
                 .iter()
@@ -279,12 +290,14 @@ impl EventParts {
         }
     }
 
-    /// The next event is held for the step at `state`: what its condition reads
+    /// The next event is held for each of `places`: what the condition there reads
     /// of the event alone lets it pass ([`SiteMap::may_take`]).
-    pub(crate) fn hold(&mut self, state: usize) {
+    pub(crate) fn hold(&mut self, places: impl Iterator<Item = Place>) {
         self.generation += 1;
-        if let Some(site) = self.step[state] {
-            self.verdicts[site] = self.generation << 1 | 1;
+        for place in places {
+            if let Some(site) = self.site_at(place) {
+                self.verdicts[site] = self.generation << 1 | 1;
+            }
         }
     }
 
@@ -295,12 +308,12 @@ impl EventParts {
         !self.marked.is_empty()
     }
 
-    /// Whether the step at `state` has refused the event being processed, on the
-    /// parts of its condition that read the event alone. One that no run waited
-    /// at has refused none.
+    /// Whether the condition at `place` has refused the event being processed, on
+    /// its parts that read the event alone. One that no run waited at has refused
+    /// none.
     #[inline]
-    pub(crate) fn has_refused(&self, state: usize) -> bool {
-        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
+    pub(crate) fn has_refused(&self, place: Place) -> bool {
+        self.site_at(place).and_then(|site| self.verdict(site)) == Some(false)
     }
 }
 
@@ -422,6 +435,7 @@ impl EventParts {
             waited: can_wait,
             step,
             absence,
+            until,
             options,
             ..
         } = &**of;
@@ -435,6 +449,7 @@ impl EventParts {
                 .copied()
                 .flatten(),
             Waiting::Absence(next) => absence.get(next).copied().flatten(),
+            Waiting::Until(closure) => until.get(closure).copied().flatten(),
         };
         let found = Cell::new(0);
         let mut mark = |site: usize| {
@@ -496,15 +511,16 @@ impl EventParts {
         }
         let filed = index.into_iter();
         let filed = filed.flat_map(|index| index.filed_states(event, left));
-        for state in filed.chain(late.iter().map(|late| late.state)) {
+        // None of those kept past their end is in an `and`.
+        for (state, lacked) in filed.chain(late.iter().map(|late| (late.state, 0))) {
             if found.get() == waited {
                 break;
             }
-            if let [next] = nfa.states[state].transitions[..] {
-                if let Some(site) = site_of(Waiting::Step(next)) {
+            filed_waits_at(nfa, state, lacked, ty, &mut |waiting| {
+                if let Some(site) = site_of(waiting) {
                     mark(site);
                 }
-            }
+            });
         }
         marked.sort_unstable();
         let nothing: FxHashMap<String, SharedEvent> = FxHashMap::default();
@@ -649,6 +665,14 @@ impl EventParts {
 }
 
 impl SiteMap {
+    #[inline]
+    fn site_at(&self, place: Place) -> Option<usize> {
+        match place.option {
+            None => self.step[place.state],
+            Some((branch, option)) => self.site_of_option(place.state, branch, option),
+        }
+    }
+
     fn site_of_option(&self, state: usize, branch: usize, option: usize) -> Option<usize> {
         let options = self.options.get(state)?.get(branch)?;
         options.get(option).copied().flatten()
@@ -682,30 +706,17 @@ fn lets(parts: Option<&Predicate>, event: &Event, evaluator: Option<&dyn ExprEva
 }
 
 impl SiteMap {
-    /// Whether the step at `state` does not refuse `event`, on the parts of its
-    /// condition that read the event alone. They are read now, and count nothing.
+    /// Whether the condition at `place` does not refuse `event`, on its parts that
+    /// read the event alone. They are read now, and count nothing.
     pub(crate) fn may_take(
         &self,
-        state: usize,
+        place: Place,
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        let parts = self.step[state].map(|site| &self.sites[site].event);
-        lets(parts.or(self.of_a_start[state].as_ref()), event, evaluator)
-    }
-
-    /// Whether an option does not refuse `event`, which a snapshot holds
-    /// waiting, on the parts of its `where` that read the event alone.
-    pub(crate) fn option_may_take(
-        &self,
-        state: usize,
-        branch: usize,
-        option: usize,
-        event: &Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        let site = self.site_of_option(state, branch, option);
-        lets(site.map(|site| &self.sites[site].event), event, evaluator)
+        let parts = self.site_at(place).map(|site| &self.sites[site].event);
+        let of_a_start = self.of_a_start[place.state].as_ref();
+        lets(parts.or(of_a_start), event, evaluator)
     }
 
     /// What is left to read of the `where` of `option`, the one at `(state,
@@ -764,6 +775,24 @@ impl EventParts {
             return Some(whole);
         }
         let site = self.absence.get(next).copied().flatten();
+        self.reading(site, whole, event, evaluator, checked)
+    }
+
+    /// [`EventParts::reading`] of the condition of the event that ends the closure at
+    /// `state`, `whole`.
+    #[inline]
+    pub(crate) fn until<'a>(
+        &'a self,
+        state: usize,
+        whole: Option<&'a Predicate>,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+        checked: bool,
+    ) -> Reading<'a> {
+        if !self.sited {
+            return Some(whole);
+        }
+        let site = self.until.get(state).copied().flatten();
         self.reading(site, whole, event, evaluator, checked)
     }
 

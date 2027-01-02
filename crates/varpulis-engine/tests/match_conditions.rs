@@ -250,8 +250,11 @@ fn check_says_nothing_of_a_filter_that_loses_no_event() {
         "stream S = Login as l -> all Transfer where amount < t.amount as t\n    .within(1h)\n    \
          .where(600 >= t_amount)",
         "pattern P = Login as l or Logout as t within 1h\nstream S = P\n    .where(l.lim == 1)",
-        // Under `.strict()` a run takes the next event, or ends.
+        // Under `.strict()`, and at a step after `strict`, a run takes the next event, or ends.
         "stream S = Login as l -> Transfer as t\n    .strict()\n    .where(first(t).user == l.user)",
+        "stream S = Login as l -> strict Transfer as t\n    .where(first(t).user == l.user)",
+        "pattern P = Login as l -> Logout -> strict Transfer as t within 1h\nstream S = P\n    \
+         .where(first(t).user == l.user)",
         "stream S = Login as l -> Transfer as t\n    .stnm()\n    .where(l.lim > 200)",
         "stream S = Transfer as f -> Transfer as t\n    .stnm()\n    \
          .where(f.amount > 600 and t.user == \"ann\")",

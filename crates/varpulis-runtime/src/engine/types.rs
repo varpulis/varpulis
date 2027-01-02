@@ -101,8 +101,11 @@ pub struct LossCounters {
     /// So does one that is awaited, where the runs past their deadline are more
     /// than the maximum over all the keys of a `.partition_by()`.
     pub runs_dropped: u64,
-    /// Open pattern runs closed early to make room for a new one, under an
-    /// eviction backpressure strategy. Not used by the default strategy.
+    /// Open pattern runs closed early to make room for a new one: under
+    /// `.latest()`, the first to have begun of those that wait for the same step,
+    /// since an event that completes them all is for the last; and under an
+    /// eviction backpressure strategy. A pattern without either refuses the new
+    /// run instead (`runs_dropped`).
     pub runs_evicted: u64,
     /// Events a join let go of while a match could still take them. It holds
     /// at most 1,000 events of a key for each of its sources: past them, it
@@ -367,8 +370,10 @@ pub struct LossCounters {
     /// taken them in a step: a `B` stamped before its run's `A` does not
     /// follow it. Such an event can still start a run, and be taken by a
     /// run whose latest event is not later than it, so a count here is a
-    /// match the sequence may have missed because its events came out of
-    /// order.
+    /// sign that events came out of order. Where the pattern holds what it
+    /// has read, the run that begins with such an event, or one that comes
+    /// behind it, finds what it is to follow; in the other forms a match may
+    /// be missing.
     ///
     /// Counted once per event at each pattern that hid it, however many of
     /// its runs did. An event that a run hid only as an absence it is
@@ -413,20 +418,50 @@ pub struct LossCounters {
     /// does one under `.longest()` or `.subsets()`: its matches say in
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
-    /// Runs of a sequence that may miss an event which had left for want of room.
-    /// A sequence whose steps each take one event keeps what it reads for a later
-    /// step, or that an absence at its end forbids, until the sources of the steps
-    /// before that one have come to its time: about 100,000 events for a program,
-    /// and 10,000 for a step. The bound is counted as each step takes an event, so
+    /// Runs of a sequence that went on, or ended, without all that was to come to them,
+    /// for want of room: their match can be missing, be one that an event forbids, or have
+    /// other events than it should.
+    ///
+    /// A sequence whose steps each take one event, or are an `and` of such steps,
+    /// keeps what it reads for a later step, or that an absence at its end forbids,
+    /// until the sources of the steps before that one, and of the other operands of an
+    /// `and`, have come to its time: about 100,000 events for a program, and 10,000 for
+    /// a step or an operand. The bound is counted as each step takes an event, so
     /// where the types are read one after another several times that can be held.
     /// Past it the earliest leave. An event stamped before one that left opens or
     /// moves on a run that no longer finds it: its match takes a later event, or is
-    /// not found, and an absence is reported though the event has come.
-    ///
-    /// Counted once per run for each such event that it takes, whether one that
+    /// not found, and an absence is reported though the event has come. It counts
+    /// once for each such event that it takes, whether one that
     /// left was for that run or not. An event leaves uncounted once the sources of
     /// the steps before have come to its time: none of theirs can come before it.
+    ///
+    /// A run whose events came behind others of their type waits on past its deadline
+    /// for as long, for an absence at the end of its pattern, or in a closure that ends
+    /// it under `.longest()` or `.subsets()`. At the maximum of open runs, those with the
+    /// earliest deadlines end for others; over all the keys of a `partition by`, no more
+    /// than that maximum wait on. A run that ends so gives the match of its deadline
+    /// then, though an event still to come could have forbidden it, or have been for its
+    /// closure. It counts once.
+    ///
+    /// Past the events that it lists, a closure knows the last alone. Where one that comes
+    /// late ends it, that last one leaves, and others that came after the late one can stay:
+    /// its run counts at each such event, and at one that a step refuses there by what it
+    /// reads of the closure. So does one whose closure ends at the event of its `until`, read
+    /// late, where an event that a run has taken opens none (`.stnm()`, or a pattern that is
+    /// one closure): what came after it is in no run.
     pub late_runs_cut: u64,
+    /// Events that streams of the program read by another name than the one they took.
+    ///
+    /// A Windows event that names no type has two names: its own, `WinEvent5145`, and
+    /// that of its log, `WindowsSecurity`. Where the program reads both, it takes its
+    /// own, and the streams on the name of its log do not see it. A log with two names
+    /// gives its events to the streams on one of them in the same way. To read the log
+    /// whole, read it by its name everywhere, with a condition on `EventID`.
+    ///
+    /// Counted where a payload is given a name: `varpulis-engine`'s `Program` gives the
+    /// count of its `read_json`, and `varpulis simulate` that of its event file. An
+    /// [`crate::Engine`] is given events, and leaves it at 0.
+    pub events_by_one_name: u64,
 }
 
 impl LossCounters {
@@ -460,6 +495,7 @@ impl LossCounters {
             inputs_cut,
             closure_events_unasked,
             late_runs_cut,
+            events_by_one_name,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -482,6 +518,7 @@ impl LossCounters {
             ("inputs_cut", inputs_cut),
             ("closure_events_unasked", closure_events_unasked),
             ("late_runs_cut", late_runs_cut),
+            ("events_by_one_name", events_by_one_name),
         ]
         .into_iter()
     }
@@ -511,6 +548,7 @@ impl LossCounters {
             inputs_cut,
             closure_events_unasked,
             late_runs_cut,
+            events_by_one_name,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -539,6 +577,7 @@ impl LossCounters {
             inputs_cut: f(inputs_cut, other.inputs_cut),
             closure_events_unasked: f(closure_events_unasked, other.closure_events_unasked),
             late_runs_cut: f(late_runs_cut, other.late_runs_cut),
+            events_by_one_name: f(events_by_one_name, other.events_by_one_name),
         }
     }
 }
@@ -1723,6 +1762,7 @@ mod loss_counters_tests {
             inputs_cut: 18,
             closure_events_unasked: 19,
             late_runs_cut: 20,
+            events_by_one_name: 21,
         }
     }
 
@@ -1743,9 +1783,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=21).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 20);
+        assert_eq!(LossCounters::default().iter().count(), 21);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1764,7 +1804,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19, 20]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19, 20, 21]
         );
     }
 }

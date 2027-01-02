@@ -145,10 +145,11 @@ pub(super) fn of_functions<'p>(
                 }
                 let reads = shapes.stream(v, name, source, ops);
                 let of_the_source = reads.source.iter().map(|(e, reads)| (*e, reads, stmt.span));
-                let of_the_ops = ops.iter().zip(&reads.ops).enumerate();
-                let of_the_ops = of_the_ops.flat_map(|(i, (op, reads))| {
+                let reads = &reads;
+                let of_the_ops = ops.iter().enumerate().flat_map(|(i, op)| {
                     let span = op_spans.get(i).copied().unwrap_or(stmt.span);
-                    op.expressions().into_iter().map(move |e| (e, reads, span))
+                    let all = op.expressions().into_iter();
+                    all.map(move |e| (e, reads.of_the(e, i), span))
                 });
                 for (e, reads, span) in of_the_source.chain(of_the_ops) {
                     let call = match reads {

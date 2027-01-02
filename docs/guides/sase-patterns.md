@@ -297,7 +297,7 @@ stream Strict = AdjacentAB.strict().emit(...)
 
 If events arrive `A, X, B` and `X` is of a type the pattern names but does not match the step, it breaks contiguity and the run fails. Useful for parsing log lines, network protocol parsing, DNA sequence matching.
 
-An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds.
+An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds. An event stamped past the run's `within` breaks nothing either: it is hidden from the run too.
 
 In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does. A closure that ends the pattern under `.longest()` or `.subsets()` gives its matches at the `within` once the clock of every type of the pattern has passed it, since an event of any of them ends the closure.
 
@@ -403,7 +403,7 @@ stream Transfers = Login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, which can be of any type the pattern reads: there, the `within` passes on the slowest clock of all these types. The match also comes out with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
+Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, which can be of any type the pattern reads: there, the `within` passes on the slowest clock of all these types. With [`strict` after its `all`](#in-a-closure), the match also comes out at the first event that the closure does not take, and there too the `within` passes on the slowest clock of all these types. The match also comes out with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of these nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
@@ -437,6 +437,36 @@ filters each match by the last event of its subset.
 **Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use it only when you need every subset.
 
 > **Warning**: unless you need every subset, prefer `.each()` (linear) or `.longest()` (constant).
+
+### `.latest()`: One Match per Event
+
+Runs that wait for the same event each give a match with it: with `A -> B` and events A1, A2, B1, both complete with B1. Under `.latest()`, an event gives one match at most: of those that it completes, the one that began last, here (A2, B1).
+
+```vpl
+# One alert for each remote execution, with the last logon before it
+stream RemoteExecution = Logon as logon
+    -> ServiceInstall where host == logon.host as service
+    .within(10m)
+    .partition_by(host)
+    .latest()
+    .emit(host: logon.host, user: logon.user, service: service.name)
+```
+
+Three logons on a host and a service give one alert, with the user of the third; a logon more and another service give a second one. Without `.latest()` the first service gives three alerts.
+
+It goes with every selection and emission mode. It chooses among the runs that one event completes, and the one that it keeps gives its matches as the emission mode tells. For `A -> all B as b -> C` with events A1, A2, B1, B2, C1, the run that began last is that of A2, and `.each()` gives its two matches, one per B. A step that reads the event of the closure, as `C where j == b.j` does, leaves the others to a run of their own: an event that completes both runs gives the matches of the one that was opened last. Of the copies that [`each`](#every-event-that-follows-each) makes of one run, the last one made gives.
+
+The event that completes a match is the latest of its events, whichever was read last: in `A and B`, an A that comes behind a B gives the match that this B completes. Where an `and` ends a pattern that does not [keep what it reads](#timeout-handling), an operand that is read behind the event which completed a match can give that event a second one. A start whose time cannot be read gives way to the others.
+
+Where the source of an earlier step lags, an event gives its match with the first run that takes it, as soon as it can, and none to those that come behind. So in a sequence whose steps each take one event, without [`each`](#every-event-that-follows-each) or [`strict`](#the-very-next-event-strict), or are an `and` of such steps, and that [keeps what it reads](#timeout-handling), the events that end a match are the same however late each source is, each once; which A the match shows can differ.
+
+A flood of logons on one host opens a run for each, and a pattern holds 10,000 open runs for a key. At that number, under `.latest()`, the first to have begun make room, among those that wait for the same step: the event that completes them all is for the last. They count in `runs_evicted`. A match can be missing by it where a step asks something else of an earlier event than its key, as `B where user == a.user` does under `.partition_by(host)`, or where the source of a later step lags: the runs that wait for it past their end keep their place, and new ones are not opened (`runs_dropped`).
+
+It is refused (E094) where it cannot keep the match that is meant:
+
+- on a pattern that ends with an absence, or with a closure under `.longest()` or `.subsets()`: time can complete the matches, each at its own deadline, where there is nothing to choose from;
+- on a pattern that starts with a closure (`all A as a -> B`), but under `.stnm()`, where an A that a match holds begins no other: each A begins a match, with those that follow it, and the last to begin has the last A alone;
+- beside a `.where()` that filters the match, as `count(b) > 3` does, or one after a `.select()`, a `.window()` or a `.process()`: it would judge the match that began last alone. Write it in a stream that reads this one.
 
 ### Combining Modes
 
@@ -575,6 +605,9 @@ than it, but it opens no run in the group of a run at a trend or waiting
 for its first point, when that run's latest event is later (see
 [One run per trend](#one-run-per-trend)). A closure takes its events in time order too, and the operands
 of an `and` come in any order, all at or after the step before the `and`.
+The step after a closure is not hidden by what the closure took after it. It ends the closure
+at its own time, and those events leave the run. [Timeout Handling](#timeout-handling) has the
+exceptions.
 An absence after a closure is watched from the closure's first event, and
 a `.not()` from the run's earliest event: a forbidden event stamped inside
 the run cancels it, even when it arrives after a later step. One stamped
@@ -587,9 +620,13 @@ time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
 An input event is read as it comes. Where the source of an earlier step lags, a
-sequence whose steps each take one event finds the steps that arrived before the
-run that needs them, and the events that an absence at its end forbids ([Timeout
-Handling](#timeout-handling)). In any other form, what arrives before that run is
+sequence whose steps each take one event, without `each` or `strict`, or are an `and` of such
+steps, finds the steps that arrived before the run that needs them, and the events
+that an absence at
+its end forbids ([Timeout Handling](#timeout-handling)). Under
+[`.latest()`](#latest-one-match-per-event), one that has completed a match completes
+no other, but for one that the program has let go for want of room, which can
+complete a second (`late_runs_cut` counts the run that reads on past it). In any other form, what arrives before that run is
 opened is neither matched nor forbidden, and an absence the run has already passed
 is not cancelled by an event that arrives after. The
 results of a window, of an absence or of an outer join above the pattern take
@@ -598,8 +635,9 @@ before it, and what waits is read in time order, whatever order it came in
 ([What a stream reads
 first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
-and could have taken in a step, counts once in the
-`sequence_steps_out_of_order` loss counter; one hidden only from an
+and could have taken in a step, counts once in
+`sequence_steps_out_of_order`, a sign that events came out of order: a match may be
+missing where the pattern does not hold what it reads. One hidden only from an
 absence is no step, and is not counted.
 
 ```vpl
@@ -637,10 +675,194 @@ step after the first, an absence or a `.not()` that has no run to read for
 reads nothing and counts nothing. The first step reads its condition for
 each event that could open a run.
 
+### Every Event That Follows (`each`)
+
+`A -> B` goes on with the first B that follows. With `each` before the step, every B
+that follows continues the match, by itself:
+
+```vpl
+# One alert for each large transfer in the ten minutes after a login
+stream Outgoing = Login as l
+    -> each Transfer where user == l.user and amount > 1000 as t
+    .within(10m)
+    .emit(user: l.user, amount: t.amount)
+```
+
+A login and three such transfers of its user in the ten minutes give three alerts, one as
+each transfer comes. Without the word they give one, with the first transfer.
+
+What follows the step waits for each by itself. Here a login and two downloads give one
+alert, for the file that is sent out, whichever of the two it is:
+
+```vpl
+# A file downloaded after a login, then sent out
+pattern SentOut =
+    Login as l
+    -> each Download where user == l.user as d
+    -> Upload where file == d.file as u
+    within 1h
+
+stream Exfiltration = SentOut
+    .emit(user: l.user, file: d.file, site: u.site)
+```
+
+| Written | A1, B1, B2, C1 give |
+|---|---|
+| `A -> B -> C` | (A1, B1, C1): the first B that follows |
+| `A -> each B -> C` | (A1, B1, C1) and (A1, B2, C1): every B that follows |
+| `A -> all B -> C` | one match for each B, which holds [the closure](#kleene-plus-all) up to it, or under `.longest()` one with the two Bs |
+| `A -> B -> C` under `.strict()` | nothing: B2 comes between B1 and C1 |
+| `A -> strict B -> C` | (A1, B1, C1): the event [right after](#the-very-next-event-strict) A1 is a B |
+| `A -> B -> strict C` | nothing: the event right after B1 is not a C |
+
+- **A copy goes on, the run stays.** An event that the step takes is taken by a copy of the
+  run. The copy holds that event with those that the run had taken, and waits for the step
+  that follows; the run stays where it was and waits for the next event. A copy ends as a run
+  does: with its match, at an event that an absence forbids, or once the `within` has passed.
+  The `within` is counted from the start, for the run and for its copies.
+- **One match for each event that the step takes.** At the end of the pattern, the match comes
+  with the event. Before other steps, each copy gives its own once they are complete: with
+  `A -> each B -> C` and A1, B1, B2, C1, B3, C2, the two of B1 and B2 come at C1, and that of
+  B3 at C2.
+- **An absence before the step** is watched by the run that stays: in
+  `A -> NOT X -> each B -> C`, an X ends that run, and not the copies that went on. So
+  `A -> NOT B -> each B` takes the first B alone. An absence after the step, or at the end of
+  the pattern, is watched by each copy.
+- **After a closure**, `A -> all B -> each C`, the closure goes on past each C, and each C
+  gives its matches with the Bs read before it. In the run that stays, an event that the step
+  takes is still the closure's when its condition fits it.
+- **In an alternative of an `or`**, the word goes past the first step:
+  `A -> ((B -> each C) or D) -> E`. The first alternative to be complete ends the others, and
+  every way through it goes on: with A1, B1, C1, C2, D1, E1, one match for C1 and one for C2.
+- **Order.** The matches of one event come in the order the copies were made. With
+  `A -> each B -> C` and A1, A2, B1, B2, C1, they are those of (A1, B1), (A2, B1), (A1, B2) and
+  (A2, B2). Under [`.latest()`](#latest-one-match-per-event) a copy began when its run did: C1
+  gives the match of the run that began last and, of its copies, the last one made, here
+  (A2, B2).
+- **Write a `within`.** But for an absence or a `.not()`, only the `within` ends the run that
+  stays: `A -> each B` without one keeps every run open, and `varpulis check` says so (W045).
+- **Each copy is an open run**, and counts among the
+  [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open for a
+  key. It takes a free place, or that of a run that nothing can complete any more, and ends no
+  other's wait. Where there is none, the run itself takes the event and goes on, as without
+  the word: that start finds no later event of the step, and `runs_dropped` counts it. Under
+  `.latest()` the runs that began first make room for a copy, as they do for a start.
+- **Where a log lags**, a run takes what is read after the event that opened it. A B read
+  before its A, by a source ahead of the other, is not found, and a B read after the C that
+  follows it finds no C but a later one. No counter tells of it. Without the word, a sequence
+  finds both ([Timeout Handling](#timeout-handling)).
+
+The word stands before a step that takes an event after another. It is refused (E095) on the
+first event of a pattern, on the first step of an alternative, on an operand of an `and`, on
+an absence, a closure or a trend, in `.not()`, and under `.strict()` and `.stnm()`, where a
+step takes one event. It stands before one event, and once: `A -> each (B -> C)` is written
+`A -> each B -> C`, and `A -> each (B or C)` is two patterns, `A -> each B` and `A -> each C`.
+An event type called `each` is still one.
+
+### The Very Next Event (`strict`)
+
+`->` waits for the next event that fits the step, and passes over the others. `strict` before
+the step does not: the event that comes right after the one just taken fits the step, or the
+match is over.
+
+```vpl
+# A sensor whose next reading is more than 20 degrees above the one before it
+stream Jump = Reading as before
+    -> strict Reading where celsius > before.celsius + 20.0 as after
+    .partition_by(sensor)
+    .within(10m)
+    .emit(sensor: before.sensor, from: before.celsius, to: after.celsius)
+```
+
+Readings of 20, 25 and 50 give one alert, from 25 to 50. Without the word they give a second
+one, from 20 to 50, which two readings that follow each other never made. The
+[table of `each`](#every-event-that-follows-each) sets the word beside the other ways to write
+three steps.
+
+- **What comes next is counted among the events that the pattern reads**: the types that it
+  names, those of its `.not()` too, in the run's own key. An event of another type, or of
+  another key, passes unseen. To have one end the match, name it in an absence: in
+  `A -> NOT X -> strict B`, neither an X nor anything else that the pattern names comes between.
+  A B that the condition refuses ends the match, whether the condition is written in the step or
+  in [a stream that only filters](#steps-that-name-streams).
+- **A key keeps matches apart, a condition does not.** `A as a -> strict B where user == a.user`
+  ends at a B of another user. Write `.partition_by(user)`.
+- **An event that ends a run can open its own**: with `A -> strict B` and A1, A2, B1, the match
+  is (A2, B1).
+- **It is said of one step, or of one closure.** The others take the next event that fits them.
+  [`.strict()`](#strict-strict-contiguity) says it of every step, of the events that a closure
+  takes and of the operands of an `and` too.
+- **After an `and`**, it is the event right after the one that completes it. **After a
+  closure**, the one right after the last event that the closure took: an event that neither
+  takes ends the run. **After `each B`**, the word binds each copy, and not the run that stays.
+- **In an alternative of an `or`**, it stands past the first step.
+- **The order is that of arrival**, as under `.strict()`: the pattern holds nothing for a source
+  that lags. An event stamped before the last one that the run took, or past its `within`, is
+  hidden from the run and is not the one that comes next. Write the word for events of one log,
+  or of logs that keep the same pace.
+
+#### In a closure
+
+`A -> all B` takes each B that fits, whatever comes between two of them, and `strict` on either
+side of its `all` says what must come without a gap:
+
+| Written | What must come without a gap |
+|---|---|
+| `A -> strict all B` | the A and the first B |
+| `A -> all strict B` | the Bs, one after the other; the first may come later |
+| `A -> strict all strict B` | the A and all the Bs |
+
+```vpl
+# How many hot readings a machine gave between its start and its stop
+stream Hot = Started as start
+    -> all strict Reading where celsius > 90.0 as hot
+    -> Stopped
+    .partition_by(machine)
+    .within(1h)
+    .longest()
+    .emit(readings: count(hot))
+```
+
+A machine starts, gives the readings below, in degrees Celsius, and stops. Each writing put
+before `Reading` gives these `readings`:
+
+| Written | 40, 95, 96, 80, 97 | 95, 96, 80, 97 |
+|---|---|---|
+| `all` | 3 | 3 |
+| `all strict` | 2 | 2 |
+| `strict all` | no match | 3 |
+| `strict all strict` | no match | 2 |
+
+- **After `all strict`, an event can end the closure without ending the match.** Once a B is
+  taken, the first event that the closure does not take ends it: the run keeps its Bs, takes no
+  more, and waits for what the pattern asks next. That event is offered to the next step first:
+  `A -> all strict B -> C` gives its match at the next C, right after the Bs or later. An event
+  that an `and` only keeps waiting ends the closure too. In `A -> all strict B -> each C`, the
+  first C ends it: the run goes on past each C with the Bs that it has.
+- **At the end of a pattern**, `all strict B` gives a match at each B under `.each()`, the
+  default, as without the word. Under `.longest()` and `.subsets()` the closure gives its match
+  as soon as an event ends it, and otherwise when the `within` passes.
+- **Before an absence that ends the pattern**, `A -> all strict B -> NOT C`, a run whose
+  closure has ended waits for the deadline. As without the word, the deadline has passed once
+  both B and C have been read past it.
+- **With `strict C` after `all strict B`**, the C comes right after the last B taken, or the
+  match is over.
+
+Before a step or before `all`, `strict` is refused (E095, or by the parser) on the first event
+of a pattern, on the first step of an alternative, on an operand of an `and`, on an absence or a
+trend, in `.not()` and `sequence(…)`, beside `each`, and under `.strict()`, which says it
+already. After `all` it is refused under `.strict()`, beside `each` and on a trend, so
+`all strict B -> C` may open a pattern, where `strict all B -> C` may not. A pattern that ends
+with `all strict B` is refused (E045) when nothing could end the closure: no `within`, no
+condition on B, and no other type than B read. `strict` stands before one event, and once on
+each side of `all`: `A -> strict (B or C)` is written as two patterns,
+`A -> NOT C -> strict B` and `A -> NOT B -> strict C`. An event type called `strict` is still
+one.
+
 ### Kleene Plus (`all`)
 
 One or more occurrences of an event type. `all X` is the only closure: there is
-no postfix `X+` or `X*`.
+no postfix `X+` or `X*`. To ask for Bs in a row, write [`all strict B`](#in-a-closure).
 
 ```vpl
 # Named pattern syntax
@@ -702,6 +924,106 @@ result at the first `ok`, with `failures: 2`.
   `.decreasing()`, or a condition that reads the closure's own alias
   (see [One run per trend](#one-run-per-trend)). The next step has what the trend
   refuses.
+
+**Before an `and`, an event that waits ends nothing.** An operand that reads a sibling
+holds its event until the sibling comes ([Both, in any order](#both-in-any-order-and)).
+The closure goes on beside it, and in the end holds what came before the first event
+that the `and` takes:
+
+```vpl
+# How many files a user read before an upload and its ticket, whichever comes first
+pattern Covered = Login as l
+    -> all FileRead where user == l.user as read
+    -> (Ticket where user == l.user as t and Upload where ticket == t.number as up)
+    within 1h
+
+stream Exports = Covered
+    .longest()
+    .emit(user: l.user, files: count(read), ticket: t.number)
+```
+
+| Events, as they come | `files` |
+|---|---|
+| login, file, upload for ticket 7, file, ticket 7 | 1: the `and` began at the upload |
+| login, file, upload for ticket 8, file, upload for ticket 7, file, ticket 7 | 2: the upload for ticket 8 waits, and is not taken |
+
+- Under `.each()`, each event that the closure holds in the end gives its match: here one,
+  then two.
+- An operand can be of the closure's type, as `FileRead where ticket == t.number` would
+  be. While nothing waits in the `and`, a file that it could take later is the closure's
+  alone. Beside one that waits, that file waits too, and leaves the closure if the `and`
+  takes it. Under `.stnm()` it opens a run of its own there, as any event that waits.
+- A trend, `all strict B` and any closure under `.strict()` end at the first event that
+  waits. So does a closure where a field that can [differ](#each-event-waits-for-its-own)
+  from one of its events to the next is read by an operand, as in
+  `Upload where size > read.size`, by an absence before the `and`, or by a `.not()`. Of
+  two closures, the first does where one of these reads any field of its events but the
+  key of `partition by`.
+
+#### Until an event (`until`)
+
+A closure takes every event that fits it until the next step comes. `until` names an event
+after which it takes no more:
+
+```vpl
+# What a user read before the screen was locked, when an upload follows
+stream Sent = Login as l
+    -> all FileRead where user == l.user as read until ScreenLocked where user == l.user
+    -> Upload where user == l.user as up
+    .within(8h)
+    .longest()
+    .emit(user: l.user, files: count(read))
+```
+
+A user logs in, reads two files, locks the screen, comes back, reads a third file and
+uploads. The result has `files: 2`. Without the `until`, it has 3.
+
+- **After the event, the run goes on without the closure.** It keeps what it holds and waits
+  for what the pattern asks next.
+- **The next step is asked first.** An event that both the next step and the `until` name is
+  taken by the step.
+- **When it comes before the first B, there is no match**: a closure holds one event at least.
+- **Its condition** reads the steps before the closure, and the closure's own event:
+  `until Reading where celsius < hot.celsius - 20` reads the last one that the closure took.
+  One that reads the closure is asked once it holds an event: what comes before the first B
+  ends nothing then.
+  The event of an `until` has no name of its own; to use its fields, write it as the next
+  step: `-> C as c`.
+- **At the end of a pattern**, `A -> all B until C` gives a match at each B under `.each()`,
+  the default. Under `.longest()` and `.subsets()` it gives its match at the C, or when the
+  `within` passes, whichever comes first. It needs no `within`. The `within` has passed once
+  the Bs and the Cs are both read past it: a C that lags behind the Bs still ends the closure.
+- **Before an absence that ends the pattern**, `A -> all B until C -> NOT D`, a run whose
+  closure is over waits for the deadline. It has passed once the Bs, the Cs and the Ds are all
+  read past it.
+- **Two closures, each with its end, are two phases**: `A -> all P until S -> all Q until S`
+  gives the Ps up to the first S and the Qs between it and the second. Nothing between the
+  first S and the first Q may end the second phase: an S there ends the run. Where the second
+  phase has another end, `all P until S -> all Q until T`, a T says nothing while the first
+  lasts, and neither does one stamped before the S that is read later.
+- **Before an `and`**, the event ends the closure while an operand waits for its sibling too,
+  and what waits goes on waiting.
+- **Beside `strict`**: `strict all B until C` asks that the first B come right after the A.
+  `all strict B until C` ends at a C too, one between two Bs included, which `all strict B`
+  alone does not see when no step of the pattern reads the Cs.
+- **An event read late ends the closure at its own time**: the Bs stamped after it leave, and
+  the run goes on from there. What `.each()` has given by then stays given. A B stamped
+  before the C and read after it is not taken, and a C stamped before the first B, or read
+  once the closure is over, changes nothing. Under `.stnm()` where the pattern begins with a
+  B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
+  [Past its twentieth B](../language/operators.md#the-kleene-event-cap) a closure knows the
+  last alone, and that one leaves.
+
+`until` is refused (E096, or by the parser) on a step that is no closure, on an absence, on a
+trend, beside `each`, under `.strict()`, in a `.not()`, in `sequence(…)`, after a group, and
+twice on one closure. So is `all B until B`, which every B ends, without a condition that says
+which of them does. Each condition stands after its event, `all B where … until C where …`: a
+`.where()` after the `until` and before the next step could be that of either, and is refused
+too. Under `.subsets()` the condition of an `until` can read the closure that it ends, and no
+other (E056). `until` stands before one event: to end a closure at whichever of several
+comes first, name a stream of them, `stream End = merge(C, D)`, and write `until End`. An
+event type, a field or an alias called `until` is still one.
 
 **NFA Structure:**
 ```
@@ -819,7 +1141,8 @@ first event; before an `or` or an `and` it ends with the first event of
 the alternative or operand the run takes. An event that an `and` holds until
 a sibling comes ([below](#both-in-any-order-and)) ends it if an operand takes it
 then: a B read after it cancels the run when none does. A pattern that starts
-with `NOT B`, and `all NOT B`, are refused (E038).
+with `NOT B`, and `all NOT B`, are refused (E038). To keep Bs out of a closure once an event
+has come, write [`until`](#until-an-event-until) on the closure.
 
 **Implementation:** See `NegationInfo` in `crates/varpulis-sase/src/and_op.rs`
 and `follow_past_negation` in `crates/varpulis-sase/src/advance.rs`
@@ -869,8 +1192,9 @@ and a run fires once at most. When one of the events comes twice, for one user:
   only the siblings written before it (E039).
 - **An event waits in the run it opens and in those already open**, so the
   three match also when the login, which the two others read, comes last. An
-  event that waits is in no operand yet: an absence before the `and` goes on,
-  and under `.stnm()` the event opens a run of its own.
+  event that waits is in no operand yet: an absence or a
+  [closure](#kleene-plus-all) before the `and` goes on, and under `.stnm()` the
+  event opens a run of its own.
 - **A run holds at most 20 waiting events.** Past that the oldest leaves, but
   for the one that opened the run, and may miss its match. The log says so once
   for each `and`, and [`and_events_evicted`](../language/syntax.md#conditions-without-a-value)
@@ -884,8 +1208,9 @@ and a run fires once at most. When one of the events comes twice, for one user:
 - **The window** counts from the earliest of the events, whichever came first.
   Under event time an operand may arrive after a later-stamped sibling and
   still match, as long as all the events fit in the `within`. Where one log
-  lags behind another, an event may be stamped before the one that opened the
-  run ([Timeout Handling](#timeout-handling)).
+  lags behind another, an event stamped before the one that opened a run opens a
+  run of its own, which finds the events after it that were read before it
+  ([Timeout Handling](#timeout-handling)).
 - **Each run completes once**, with the first partner read after it, and its
   match holds the event that opened it, as `A -> B` does: A1, A2, B gives two
   matches, (A1, B) and (A2, B); A, B1, B2 gives one, (A, B1). `.stnm()` and
@@ -961,7 +1286,8 @@ stream Delivered = Paid
   alternative and the run stays open to the others. In
   `A -> ((B -> C) or D) -> E`, the events A, B, D, E match through D while
   the copy still waits for C. The first copy to complete its alternative ends
-  the others, so a run gives at most one match through an `or`; with
+  the others, so a run gives at most one match through an `or`, but for one that holds
+  [`each`](#every-event-that-follows-each); with
   `X -> ((B -> C) or (B -> D))`, X, B, D matches through the second. When
   one event completes several alternatives at once, the leftmost in the
   source wins. An `or` inside an `or` goes by the same two rules, and the
@@ -969,6 +1295,17 @@ stream Delivered = Paid
   inner `or`, and an E or a D is next. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
+- **After a closure, under `.each()`, an event that one alternative has let go goes
+  on in the others**, until the `within` passes. The first alternative to complete
+  ends the run before the `or`. It ends the other alternatives for the events that
+  waited in it, and for those that the closure took after it began. In
+  `A -> all B as b -> NOT X where v == b.v -> ((D -> E) or F)`, take an
+  A, a B with `v: 1`, a B with `v: 2`, a D, an X with `v: 1`, then an F and an E.
+  The F gives the second B its match. The X had forbidden the first B to the
+  alternative of F, not to that of the D read before it: the E gives it its match.
+  One event can complete two of them, the second for an event that the first had let
+  go: both give their match. Which comes first is not promised, nor which one
+  [`.latest()`](#latest-one-match-per-event) keeps.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.
@@ -1139,12 +1476,19 @@ a login stamped 10:25 has been read by then.
   `B and C`. In `all A -> B` under `.stnm()`, an A that an open run takes opens
   none: the run ends once the clocks of B and of A both have, so an A that comes
   late, but inside its `within`, is still taken by it.
+- In a pattern with a trend that time completes, a run that no event of its
+  [group](#one-run-per-trend) has come past stays open, whichever step it is at,
+  until the clocks that its match waits for have passed its deadline too: in
+  `A -> B -> all T.increasing(v) -> NOT Z`, those of T and of Z. A B or a T that
+  comes late, but inside its `within`, is still taken.
 - An event that comes behind another of its own type gives its run as much
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes
   behind the latest login, keeps its run for eight more minutes by the clock of
   the uploads. Of the events a run holds, the one furthest behind decides. One
   that was read before the run began (below) gives it no more time.
+  A match that time gives, that of an absence or of a closure that ends the
+  pattern, comes as much later, and is dated at the deadline all the same.
   Whether an event is inside the `within` is still judged by its own time. What
   a window, an absence or a timer gives, and an event that an outer join gives
   alone, come behind nothing: a run that one of them starts waits no longer.
@@ -1194,27 +1538,46 @@ a login stamped 10:25 has been read by then.
   latest.
 - Each run that is not opened, and each that is let go of and whose source then gives
   an event from between its start and its end, counts in `runs_dropped`: the matches of
-  those runs may be missing. For an `and` that opens the pattern, whose events come in
-  any order, such an event can be stamped up to the `within` before the start. That
+  those runs may be missing. For an `and` that opens the pattern and for which nothing
+  stays, such an event can be stamped up to the `within` before the start. That
   event may have been for another run: this number can be far above that of the matches
   missed, and says that the pattern is at its maximum while a source lags. `max_runs`
   is what to raise.
 - Before all these go the waits of an absence, or of a closure that ends the
   pattern, whose deadline the clock has passed and that wait on for a slow key:
-  each gives its match then.
+  each gives its match then, though an event of that key still to come could have
+  forbidden it, or gone into the closure, and counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
 - With `partition by`, each key has a maximum of its own. Over all the keys, the
   runs that wait for a step past their deadline are at most as many: they make
   room in the same way, and where more than that wait for an event on its way, those
   with the latest deadlines go too, and count at once. The waits that wait on past
   theirs are at most as many as well: beyond that, those with the earliest deadlines
-  go, with their match.
+  go, with their match, and count in `late_runs_cut`.
 
-A sequence whose steps each take one event gives the matches of time order
+A sequence whose steps each take one event, without `each`, or are an
+[`and`](#both-in-any-order-and) of such steps, gives the matches of time order
 whichever source lags, where each source comes in its own order. What it reads
-for a step stays until the clocks of the steps before have passed it. In
-`A -> B` where the As lag behind the Bs, an A takes the first B after it by their
-times, already read or still to come. Where the logins of the rule above are read
-fifteen minutes behind the uploads, each alert comes with its login.
+for a step stays until the clocks of the steps before have passed it, and for an
+operand of an `and`, those of the other operands too, with that of its own type where
+the `and` opens the pattern. In `A -> B` where the As lag
+behind the Bs, an A takes the first B after it by their times, already read or
+still to come. Where the logins of the rule above are read fifteen minutes behind
+the uploads, each alert comes with its login. In `A and B` each A takes the first B
+after it, and each B the first A after it, whichever of the two is read behind the
+other. Here a failed logon and an alert of the antivirus on one host make a match, in
+either order:
+
+```vpl
+pattern Infected = (Logon where ok == false as l and Virus as v)
+    within 10m partition by host
+
+stream Suspect = Infected
+    .emit(host: l.host, user: l.user, file: v.file)
+```
+
+With the logons read an hour behind the alerts of the antivirus, a logon at 9:02
+finds, as it is read, the alert of 9:05 that was read before it.
 
 An absence at the end of such a sequence, or several in a row, is judged the same
 way. What it forbids stays too, until the clocks of all the steps before have passed
@@ -1223,14 +1586,14 @@ gives no match for, and for no other. Where the As lag behind the Bs, an A that 
 follows is cancelled as it is read, and the alert of one that no B follows comes with
 it if its deadline has passed.
 
-- About 100,000 events are held for a program, and 10,000 for a step or an absence
-  over all the keys. The bound is counted as each step takes an event, so where the
-  types are read one after another a program can hold several times that: some three
-  times for 100 rules, five and a half for a thousand. Past the bound, the earliest
-  go. A run that comes from before one that has gone takes a later one, if any, or
-  gives the alert of its absence if none of the rest cancels it, and counts in
-  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under an
-  idle grace, what waits for a type that is silent for longer goes too. An absence
+- About 100,000 events are held for a program, and 10,000 for a step, an operand of an
+  `and` or an absence, over all the keys. The bound is counted as each step takes an
+  event, so where the types are read one after another a program can hold several
+  times that: some three times for 100 rules, five and a half for a thousand. Past the
+  bound, the earliest go. A run that comes from before one that has gone takes a later
+  one, if any, or gives the alert of its absence if none of the rest cancels it, and
+  counts in [`late_runs_cut`](../language/syntax.md#conditions-without-a-value). Under
+  an idle grace, what waits for a type that is silent for longer goes too. An absence
   that forbids what a `merge()` gives keeps it until the slowest of its sources has
   passed it, so until the grace where one of them falls silent.
 - An event that several patterns keep counts for each of them, and is in memory
@@ -1241,7 +1604,7 @@ it if its deadline has passed.
   run that waits there does: eighty rules whose first source is 2,000 events behind
   cost about 30 % more instructions an event than if nothing were held. A late
   event asks each event held where the condition has no equality: with 10,000
-  held, some 20 million instructions.
+  held, up to some 20 million instructions.
 - In one call, the event of a source that lagged can take as long as the kept
   events would have taken one by one.
 - Time order is what you get where the type of each step after the first comes
@@ -1255,37 +1618,80 @@ it if its deadline has passed.
   `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
   sequence or on the one that the step reads, keeps the right one for it. A run
   takes the first event after its last among those read, and does not go back for
-  one that comes behind it.
-- Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
-  the type of the first, nor in a pattern with a `.not()`, an absence that a step
-  follows, an `and`, an `or` or a closure. There only what is read after the event
-  that opens a run counts for it. In `A -> NOT B -> C` where the As lag behind the
-  Cs, the matches whose C is read first are missed. In `A -> all B -> NOT C` where
-  the Bs lag behind the Cs, a C read before the first B cancels nothing. No counter
-  tells of either. Nothing stays under `VARPULIS_SASE_TIME=processing`.
+  one that comes behind it. In an `and` that opens a pattern, a run whose first event
+  has gone takes what comes from before that one, as the run of what comes no longer
+  finds it.
+- Where one type stands at several places of a pattern, as in `A -> A`,
+  `A -> A -> B` or `A as p and A as q`, alone or before another step, its events
+  are read as they come: a `.watermark()` does not put them in order for the later
+  place.
+- Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes the
+  type of the first or where an `and` starts the pattern, nor in a pattern with a
+  `.not()`, an absence that a step follows, a step after `each` or `strict`, an `or` of
+  steps or a closure. Nor where
+  the type that comes first decides what an operand of an `and` takes: one that takes
+  either of two types, `(B as b or C as c)`; two operands for one type, the first of
+  which reads a sibling that the second does not wait for and does not wait for the
+  second, as in `B as b and A where k == b.k as p and A as q`; or two such options
+  of one operand.
+  There only what is read after the event that opens a run counts for it. In
+  `A -> NOT B -> C` where the As lag behind the Cs, the matches whose C is read first
+  are missed. In `A -> all B -> NOT C` where the Bs lag behind the Cs, a C read before
+  the first B cancels nothing. No counter tells of either. Nothing stays under
+  `VARPULIS_SASE_TIME=processing`.
 
 A program put back from a snapshot finds what the one that never stopped finds
 while the program holds fewer than 100,000 events, and each pattern fewer runs than
 its maximum.
 
-Where one source lags behind another, five forms can also find other matches than
+Where one source lags behind another, six forms can also find other matches than
 the same events in time order:
 
+- A closure with an [`until`](#until-an-event-until) ends as the events are read. Where the
+  Cs lag behind the Bs, a C read once the run has its D changes nothing, what `.each()` has
+  given stays given, and a C stamped before the first B and read after it changes nothing.
+  The Bs that leave for a C read late are not read again: in
+  `A -> all B until C -> D -> B`, the last step takes a B read after the D.
+  Where the Bs lag behind the Cs, a B stamped before the C and read after it is not taken.
 - An absence between two steps is judged as the events come. In
   `A -> NOT B -> C`, where the Cs lag behind the Bs, a B stamped after a C cancels
   the run when it is read before that C.
-- A closure or a trend that has taken an event stamped after the step that
-  follows it hides that step, which counts in `sequence_steps_out_of_order`; that
-  count also takes an event that came behind where no match is lost for it.
+- A closure ends at the step after it as the events are read. In `A -> all B -> C`,
+  where the Cs lag behind the Bs, a C ends the closure at its own time: the Bs
+  stamped after it leave, and the match is that of time order. What was read
+  meanwhile is not read again. So the C stays hidden, and counts in
+  `sequence_steps_out_of_order`, where the pattern makes something of those events:
+  - past the C stands an absence, the event of an `until`, or a step that takes Bs
+    again, as in `A -> all B -> C -> NOT X -> D` and `A -> all B -> C -> B`;
+  - the closure is `all strict`, or the C or a step past it is to take the next event, by
+    `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;
+  - the step is for more than one event and takes Bs itself, as `each B` and `(C or B)`;
+  - an absence before the C, or a `.not()`, reads the last B. Under `.each()`, one that
+    asks each B of the last closure has asked those that stay, and hides nothing;
+  - a `.not()` reads the C, or an event past it.
+
+  It stays hidden too after a trend; under `.stnm()` where the pattern begins with a B,
+  as `all B -> C` does; and once the closure is over, by the event of its `until`, or by
+  another operand where the C is one of an `and`.
+  That count also takes an event that came behind where no match is lost for it.
+  Where the Bs lag behind the Cs, a B stamped before the C and read after it is not
+  taken. In `A -> all B -> C -> D`, where the Cs lag behind the Ds too, a D read
+  before the C that it follows is passed over. No counter tells of these two.
 - A trend after a step rises from the last event of that step read before its
   first point ([One run per trend](#one-run-per-trend)). Where the step's log is
   ahead, that event can be stamped after the trend's first points, and hides
-  them.
-- An `and` that starts the pattern takes the first partner read, though it may be
-  stamped before the run's own first event, and has no room for the next one.
-- Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
-  An event of the closure that lags behind others of its own type, read once the
-  run it belongs to is over, opens the next one, sooner than in time order.
+  them. Where an absence comes before the step, an event that it forbids, stamped
+  after the step before the absence, holds the base as soon as it is read, though
+  it may be stamped before that base or after the next event of the step.
+- An `and` that starts the pattern, where nothing stays, takes the first partner
+  read, though it may be stamped before the run's own first event, and has no room
+  for the next one.
+- Under `.stnm()`, a pattern that starts with a closure holds one run at a time,
+  and beside it, with `all strict`, those whose closure has ended. An event of the
+  closure that lags behind others of its own type, read once the run it belongs to
+  takes no more, opens the next one, sooner than in time order. In `all B -> NOT X`,
+  an X read late ends the run, and the Bs stamped after it are in no run. No counter
+  tells of either.
 
 Two runs are matches when their `within` passes:
 
@@ -1357,18 +1763,20 @@ Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `st
 A trend lasts to its own first fall, however many points it has. Past the twenty events a closure lists, `peak` is still its last point, and `steps` stays at 20, with the rest counted in `_kleene_truncated` ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)).
 
 1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through a place in a list (`tags[0]`) is a condition like any other, and so is one of `timestamp` or `event_type`, which are no fields. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
-2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. An absence between the anchor and the trend changes nothing, and is watched from the new anchor. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
-3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
-4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.
+2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. Past an absence, as in `A -> NOT X -> B -> all C.increasing(v)`, a B completes the anchor step only when no X that the absence forbids has come since the A: from the first such X on, the base stays where it is, and the run goes on. Absences between the anchor and the trend, one or several, change nothing, and are watched from the new anchor; but where one of them forbids an event that would take the anchor step, that event cancels the run instead of moving its base. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
+3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. For the trend, so is one that the next step takes beside it, after [`each`](#every-event-that-follows-each) or to begin an alternative of an [`or`](#either-or) that needs others: a copy of the run goes on with it, and the trend goes on, until each alternative has begun. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
+4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)), though one that an absence before the anchor step forbids holds the base (point 2). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. Under `.strict()`, an event of the trend's type that the condition does not take ends the trend whatever it lacks, unless it is hidden from the run. In a group that has no run, such an event is read as any other.
 5. **An event of another group** goes to its group's run, or opens one.
 6. **At most one run per group is past its anchor step inside its `within`,** and it stays until it completes, its `within` passes or the run cap drops it. Runs inside the anchor step and in the steps before it follow the selection and its bounds (`within`, the clock, the run cap), as in a pattern without a trend. A run's `within` starts at its first event: a run that takes another's place starts its own.
 7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run counts as if the group had no run, and may open the next one; so does an event so stamped that completes the anchor step for a run of the group. A trend that ends the pattern gives its match at such an event of the trend's type, dated at the end of the `within`, or once the clock of that type has passed it. An event of another type does not end it: a login, say, can be read before the readings that precede it, and a reading that comes late, but inside the `within`, goes on with the trend. A match that an event completes comes at once, and a forbidden event read after it cancels nothing; one that time completes waits for the clock of each type that can still cancel it or cut the trend short (that of a `.not()`, or under `.strict()` any the pattern reads). A trend that an absence follows waits for time, and for the clock of the type that the absence forbids. A run waiting for its trend, or a trend followed by a step, is over for that event in the same way, but stays open for the events it still needs, while they can come ([Timeout Handling](#timeout-handling)). Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
 
 A step before the anchor step follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection: each such run is a group of its own, and moves its anchor in place until its trend's first point.
 
+With [`each`](#every-event-that-follows-each) before the step that begins a trend, each event that the step takes begins one: in `Start -> each TempReading as first -> all TempReading.increasing(temperature) as rising`, every reading is the base of a trend of its own. After a `Start`, readings 10, 9, 12, then 11 give two matches at the 11, the rises from 10 and from 9 to 12.
+
 Past the pattern's first step, an anchor step that is an `and`, or that holds a sequence, keeps the event that completed it first as the base: an event that completes it again moves nothing. In `A as a -> (B as p or (C as q -> D as r)) -> all T.increasing(v) as t`, over an A, a B whose `v` is 10, a C, a D whose `v` is 5, then T readings 7 and 0, the B completes the anchor step first and stays the base: the 7 is not above its 10, and there is no match, though the D completes the step after it. In `A as a -> (B as p and C as s) -> all T.increasing(v) as t`, over an A, a B at 10, a C at 1, a B at 4, a C at 5, then T readings 6 and 0, the first B and C complete the `and`, and the C at 1 stays the base: the match holds the first B as `p`, the first C as `s`, and the 6 as `t`.
 
-Each event passes every run of its partition. Without `.partition_by()`, a key in the condition keeps one run per sensor, all in one partition, and the cost of an event grows with the number of sensors. What the run of another sensor adds to it depends on how the key is written. When the key compares a field with the same field of an earlier event, the reading's own side first (`sensor_id == first.sensor_id`), and no other `==` with an earlier event is written before it, the engine tells the run apart by a hash of its key and does not read the condition for it. The condition is read for every run when the key is on a path (`meta.site == first.meta.site`), when it is written the other way round (`first.sensor_id == sensor_id`), or when the event holds no value for it, or `null`, a list, a map, a timestamp or a duration. It is also read for every run, whatever the key, when another step the run can take, or an absence it watches, reads events of the same type, and under `.strict()`. To have many groups, use `.partition_by()` on the key's field: it takes each event to its sensor's runs alone, when every event the pattern reads carries that field.
+Each event passes every run of its partition. Without `.partition_by()`, a key in the condition keeps one run per sensor, all in one partition, and the cost of an event grows with the number of sensors. What the run of another sensor adds to it depends on how the key is written. When the key compares a field with the same field of an earlier event, the reading's own side first (`sensor_id == first.sensor_id`), and no other `==` with an earlier event is written before it, the engine tells the run apart by a hash of its key and does not read the condition for it. The condition is read for every run when the key is on a path (`meta.site == first.meta.site`), when it is written the other way round (`first.sensor_id == sensor_id`), or when the event holds no value for it, or `null`, a list, a map, a timestamp or a duration. It is also read for every run, whatever the key, when another step the run can take, an absence it watches, or one before the anchor step while the run waits for its trend, reads events of the same type, under `.strict()`, and in a trend that a `strict` step follows. To have many groups, use `.partition_by()` on the key's field: it takes each event to its sensor's runs alone, when every event the pattern reads carries that field.
 
 A key inside a function (`where same_sensor(sensor_id, first.sensor_id) and temperature > rising.temperature`) makes no group: while a run waits for its trend, a reading of another sensor that the condition refuses becomes the base, as any refused reading does. Write the key at the top of the condition, or use `.partition_by()`.
 

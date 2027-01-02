@@ -352,7 +352,16 @@ impl<'a> EventList<'a> {
     /// is made of, when nothing had it so far.
     pub fn place(&mut self, event: &'a SharedEvent) -> usize {
         // What holds an event that nothing else does names it once.
-        let shared = Arc::strong_count(event) > 1;
+        self.place_as(event, Arc::strong_count(event) > 1)
+    }
+
+    /// The same for an event that is named twice, whether two parts hold it or one: a
+    /// run names what it has in its `and`, and so does what the pattern has read ahead.
+    pub(crate) fn place_named_twice(&mut self, event: &'a SharedEvent) -> usize {
+        self.place_as(event, true)
+    }
+
+    fn place_as(&mut self, event: &'a SharedEvent, shared: bool) -> usize {
         if shared {
             if let Some(place) = self.places.get(&Arc::as_ptr(event)) {
                 return *place;
@@ -1241,10 +1250,12 @@ pub enum StoreError {
 
 /// Current checkpoint schema version.
 ///
-/// A checkpoint is written in it when it holds what version 2 has no place for:
-/// an event, in [`EngineCheckpoint::events`], or an
-/// [`EngineCheckpoint::waiting`]. Any other is written in version 2.
-pub const CHECKPOINT_VERSION: u32 = 3;
+/// A checkpoint is written in the first version, from 2 on, that has a place for
+/// all it holds: 3 for an event, in [`EngineCheckpoint::events`], or an
+/// [`EngineCheckpoint::waiting`], and 4 for a run that says what its closure had
+/// taken as an event was read ([`RunCheckpoint::and_had_taken`]), or that it is over
+/// ([`RunCheckpoint::and_closure_is_over`]).
+pub const CHECKPOINT_VERSION: u32 = 4;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
 const fn default_checkpoint_version() -> u32 {
@@ -1463,11 +1474,21 @@ impl EngineCheckpoint {
     pub(crate) fn version_needed(&self) -> u32 {
         let waiting = self.waiting.as_ref();
         let of_version_3 = waiting.is_some_and(WaitingCheckpoint::is_of_version_3);
-        if self.events.is_empty() && !of_version_3 {
+        if self.runs().any(|run| run.and_had_taken.is_some()) {
+            4
+        } else if self.events.is_empty() && !of_version_3 {
             2
         } else {
             3
         }
+    }
+
+    /// The runs of its patterns.
+    fn runs(&self) -> impl Iterator<Item = &RunCheckpoint> {
+        self.sase_states.values().flat_map(|sase| {
+            let of_the_keys = sase.partitioned_runs.values().flatten();
+            sase.active_runs.iter().chain(of_the_keys)
+        })
     }
 
     /// Validate and migrate a checkpoint to the current schema version.
@@ -1496,6 +1517,8 @@ impl EngineCheckpoint {
         // migration step is bumping the stored version.
         // v2 → v3: each event has a place in one list, and what holds it names
         // the place.
+        // v3 → v4: a run at an `and` says what the closure before it had taken as
+        // each event that waits was read. One that does not had taken nothing since.
         self.list_whole_events();
         self.version = CHECKPOINT_VERSION;
         Ok(())
@@ -1851,6 +1874,9 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         and_waits_for: _,
         and_before_forbidden: _,
         late_ns: _,
+        in_a_trend: _,
+        and_had_taken,
+        and_closure_is_over: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1860,7 +1886,8 @@ fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<()
         .chain(captured.values())
         .chain(kleene_events.iter().flatten())
         .chain(listed_by_closures)
-        .chain(and_waiting);
+        .chain(and_waiting)
+        .chain((and_had_taken.iter().flatten()).filter_map(|had| had.past.as_ref()));
     listed.hold_each(name, held)?;
     partition_key.iter().try_for_each(value_within)
 }
@@ -1953,11 +1980,18 @@ pub struct SaseCheckpoint {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReadAheadCheckpoint {
-    /// Each event once, in time order, those of one time in the order they came.
+    /// Each event once, in time order, those of one time in the order they came. Those
+    /// that a run has in its `and` are among them where a step holds one of their time:
+    /// the run goes on from there after the last of its own.
     pub events: Vec<HeldEvent>,
     /// What each step that can hold some does, and each absence that ends the
     /// pattern, in its order.
     pub steps: Vec<StepAheadCheckpoint>,
+    /// Those of [`Self::events`] that have completed a match, by their places, in
+    /// order. Left out when there is none, as in a pattern without `.latest()`.
+    // The last field, as `SaseCheckpoint::read_ahead` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<usize>,
 }
 
 /// What a pattern holds for one step.
@@ -2079,9 +2113,11 @@ pub struct RunCheckpoint {
     #[serde(default)]
     pub latest_event_ns: Option<i64>,
     /// For a run inside an `and`: the time of the latest event it took
-    /// before the `and`, to the nanosecond, which the `and`'s events must
-    /// not be stamped before. Absent from older checkpoints, whose `and`
-    /// takes its events whatever their time.
+    /// before the `and`, or of the one that opened it there, to the
+    /// nanosecond, which the `and`'s events must not be stamped before.
+    /// Absent from older checkpoints, and where the pattern holds the one
+    /// that opened the run no more: the `and` takes its events whatever
+    /// their time.
     #[serde(default)]
     pub and_after_ns: Option<i64>,
     /// The time of the earliest event the run took whose time was read, to
@@ -2145,10 +2181,67 @@ pub struct RunCheckpoint {
     pub and_before_forbidden: Option<usize>,
     /// How far behind the clock of its type the latest of the run's events
     /// came, in nanoseconds, held at `u64::MAX`: the run is over that much
-    /// later than its deadline. Absent for a run whose events all came in
-    /// time, and from older checkpoints, whose runs are over at their deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// later than its deadline. `None` for a run whose events all came in
+    /// time, and absent from older checkpoints, whose runs are over at their
+    /// deadline.
+    #[serde(default)]
     pub late_ns: Option<u64>,
+    /// What a run at a trend, or that waits for one, holds beside its events and
+    /// its times. Left out when it holds nothing, and absent from older
+    /// checkpoints, whose runs go on as though they held nothing.
+    // Written too where the field after it is: a positional array leaves out no
+    // place but the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_a_trend: Option<TrendCheckpoint>,
+    /// What the closure right before the `and`, which goes on while the `and` only holds
+    /// events, had taken as each event of `and_waiting` was read, in its order, or by the time
+    /// of one read late. Left out past the last that an event of the closure followed, and when
+    /// there is none: it had taken all that it has. Absent from older checkpoints, whose runs
+    /// take the closure's next events from there.
+    // Written too where the field after it is, as `in_a_trend`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub and_had_taken: Option<Vec<HadTakenCheckpoint>>,
+    /// Whether that closure is over while the `and` still only holds events: an event has
+    /// ended it, or the run came to the `and` from past it. Left out when it goes on, and where
+    /// no closure would. Absent from older checkpoints, whose runs take its next events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub and_closure_is_over: bool,
+}
+
+/// What a closure had taken as an event was read, in a [`RunCheckpoint`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HadTakenCheckpoint {
+    /// How many events, those past its list among them.
+    pub count: u32,
+    /// The last of them, where it is past the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past: Option<HeldEvent>,
+}
+
+/// What a run at a trend, or that waits for one, holds in a [`RunCheckpoint`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TrendCheckpoint {
+    /// Whether an event that an absence before the trend's anchor step forbids has
+    /// come, so that the run, which waits for the trend's first point, keeps the
+    /// anchor that it has.
+    pub base_stays: bool,
+    /// Whether an event of its group came past its `within`, so that the run, which
+    /// waits on for the step that it needs, is of its group no more.
+    // New fields go last: a positional array, as `RunCheckpoint`.
+    pub aside: bool,
+}
+
+impl TrendCheckpoint {
+    /// `None` when there is nothing to say, unless it is `written` anyway.
+    pub(crate) fn of(run: &varpulis_sase::Run, written: bool) -> Option<Self> {
+        let of = Self {
+            base_stays: run.base_stays,
+            aside: run.aside,
+        };
+        (written || of != Self::default()).then_some(of)
+    }
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].
@@ -2189,6 +2282,11 @@ pub struct OrFamilyCheckpoint {
     /// a tie.
     #[serde(default)]
     pub rank: usize,
+    /// The number of the way that the run goes through the alternative, where it has one of
+    /// its own (`varpulis_sase::OrFamily::way`). Absent for the others, and from older
+    /// checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<u64>,
 }
 
 /// Checkpoint for a stack entry in a SASE+ run.

@@ -430,13 +430,24 @@ before the latest event the run holds counts in
 once per event at each pattern, however many of its runs hid it. See
 [Sequence](../guides/sase-patterns.md#sequence).
 
-What a sequence whose steps each take one event reads for a step, or for an absence
-at its end, stays until the sources of the steps before have come as far: about
-100,000 events for a program, and 10,000 for a step, several times the first where
-the types are read one after another. Past that, the earliest go. A run that comes
-from before one that has gone may take a later event, find none, or give the alert of
-an absence that was answered. It counts in `late_runs_cut`. See [Timeout
-Handling](../guides/sase-patterns.md#timeout-handling).
+What a sequence whose steps each take one event, or are an `and` of such steps, reads
+for a step, or for an absence at its end, stays until the sources of the steps before,
+and of the other operands of an `and`, have come as far: about 100,000 events for a
+program, and 10,000 for a step or an operand, several times the first where the types
+are read one after another. Past that, the earliest go. A run that comes from before
+one that has gone may take a later event, find none, or give the alert of an absence
+that was answered. It counts in `late_runs_cut`. So does a run that waits past its
+deadline, for an absence or in a closure that ends the pattern, because its events came
+behind others of their type, and that ends at the pattern's maximum of open runs: it
+gives its match though an event still to come could forbid it. See [Timeout
+Handling](../guides/sase-patterns.md#timeout-handling). And so does a run whose closure ends
+at an event that comes late, past the [twenty events](operators.md#the-kleene-event-cap) that
+it lists: of the others it knows the last alone, and can hold more that came after that event.
+So does one where the condition of that event reads the last event of the closure and does not
+hold. So does a run whose closure ends at the event of an
+[`until`](../guides/sase-patterns.md#until-an-event-until) that comes late, where what leaves the
+closure is in no run: under `.stnm()` where the pattern begins with an event of the closure's type,
+and in a pattern that is one closure.
 
 A statement of a function body that decides on a value it lacks counts in
 `statements_without_value`: an `if`, an `elif` or a `while` whose condition
@@ -455,6 +466,12 @@ A JSON event that holds more than an event can (a text of more than
 rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
+A Windows event that names no type has two names, its own (`WinEvent5145`) and
+that of its log (`WindowsSecurity`), and takes one. Where streams of the program
+read both, it takes its own, the streams on the name of its log do not see it,
+and it counts in `events_by_one_name`. See
+[JSON lines](../reference/cli-reference.md#json-lines).
+
 A pattern holds at most 10,000 open runs, for each key with
 `.partition_by()`, unless its host sets another number (`max_runs`). At that
 number it lets go first of the runs that nothing can complete any more, then of
@@ -463,11 +480,14 @@ time, or has been read over half of the `within` already. Where none can go, it
 opens no new run. Each run that is not opened, and each that is let go of and
 whose source then gives an event from between its start and its end, counts in
 `runs_dropped`: the matches of those runs may be missing, and `max_runs` is what to
-raise ([Timeout Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock
+raise ([Timeout Handling](../guides/sase-patterns.md#timeout-handling)). Under
+[`.latest()`](../guides/sase-patterns.md#latest-one-match-per-event), where none
+can go, the first to have begun of those that wait for the same step make room for
+the new run: they count in `runs_evicted` alone. A `timer()` whose clock
 jumps over several of its deadlines fires once, for the latest, and each of the
-others counts in `timer_periods_skipped`. Two counters stay at 0 under
-`varpulis simulate` and in a host of `Program`: `runs_evicted`, the open runs
-closed early to make room for others, and `streams_reset`, which nothing counts.
+others counts in `timer_periods_skipped`. One counter stays at 0 under
+`varpulis simulate` and in a host of `Program`: `streams_reset`, which nothing
+counts.
 
 A join holds at most 1,000 events of a key for each of its sources. Past
 it, each event it lets go of while a match could still take it counts in

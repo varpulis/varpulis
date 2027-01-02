@@ -30,10 +30,10 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use chrono::{DateTime, Utc};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashSet, FxHasher};
 use varpulis_core::{Event, PartitionKey};
 
-use super::advance::OrLeft;
+use super::advance::OrsLeft;
 use super::interval_tree::Slot;
 use super::nfa::Nfa;
 use super::run::Run;
@@ -118,12 +118,41 @@ const fn end_of(turn: u128) -> u64 {
     (turn >> 64) as u64
 }
 
+/// What needs a place at a bound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RoomFor<'a> {
+    /// A run that an event opens, or that goes into an alternative of an `or`: those that
+    /// are not awaited make room for it, and those that wait for time past their deadline.
+    Start,
+    /// The copy that takes the event for a step after `each`: those that nothing can
+    /// complete any more make room, and no other. With no room left the run itself takes
+    /// the event, as it does without the word, so such a copy never costs a match that
+    /// another run would give, nor gives one that an event read late can still forbid.
+    Copy,
+    /// Such a copy where runs leave for others, under `.latest()` and the evicting
+    /// strategies: room is made as for a start, but by none of these, the runs that the
+    /// event at hand was taken by and their copies.
+    Evicting(&'a FxHashSet<u64>),
+}
+
+impl RoomFor<'_> {
+    /// Whether the run numbered `seq` stays, awaited or not.
+    pub(crate) fn spares(self, seq: u64) -> bool {
+        matches!(self, Self::Evicting(taken) if taken.contains(&seq))
+    }
+}
+
 /// Of the runs past their end, those that make room at a bound. The awaited ones
 /// ([`Steps::awaited_from`]) are not among them. Of the others, those that are over
 /// leave, then the first to end, an eighth of them all: a pass over them would else
-/// come with each new run.
+/// come with each new run. For a step after `each`, those that are over leave alone
+/// ([`RoomFor`]).
+/// Under `.latest()`, runs that are not past their end make
+/// room too, the first to have begun before the others ([`Room::began`]).
 #[derive(Default)]
 pub(crate) struct Room {
+    /// Whether those that are over make room alone.
+    over_alone: bool,
     /// Where those that are over are, as their holder numbers them.
     over: Vec<usize>,
     /// Where the others are, each after its [`turn`].
@@ -131,6 +160,14 @@ pub(crate) struct Room {
 }
 
 impl Room {
+    /// Room for `what_comes`.
+    pub(crate) fn new(what_comes: RoomFor<'_>) -> Self {
+        Self {
+            over_alone: matches!(what_comes, RoomFor::Copy),
+            ..Self::default()
+        }
+    }
+
     /// Count in `run`, which is at `at`.
     pub(crate) fn offer(&mut self, run: &Run, is_over: bool, at: usize) {
         if let Some(end) = run.event_time_deadline {
@@ -138,11 +175,23 @@ impl Room {
         }
     }
 
+    /// Count in `run`, which is at `at`: the first to begin leave first.
+    pub(crate) fn began(&mut self, run: &Run, at: usize) {
+        let began = run.earliest_event_time;
+        let began = instant(began.unwrap_or(DateTime::<Utc>::MIN_UTC));
+        self.count(turn(began, run.seq), false, at);
+    }
+
+    /// How many runs are counted in.
+    pub(crate) const fn len(&self) -> usize {
+        self.over.len() + self.others.len()
+    }
+
     #[inline]
     fn count(&mut self, turn: u128, is_over: bool, at: usize) {
         if is_over {
             self.over.push(at);
-        } else {
+        } else if !self.over_alone {
             self.others.push((turn, at));
         }
     }
@@ -174,6 +223,9 @@ struct Gone {
     state: usize,
     /// None of them takes an event stamped before this ([`Run::takes_from`]).
     from: DateTime<Utc>,
+    /// Nor before this, once an event that opened one of them in an `and` is held no
+    /// more.
+    then_from: DateTime<Utc>,
     /// None of them is over later, how late its events came counted in.
     to: DateTime<Utc>,
     runs: u64,
@@ -188,17 +240,19 @@ impl LetGo {
         self.0.clear();
     }
 
-    /// Remember the runs that leave together, each by its state, the earliest time
-    /// of its events and by when it is over. Past [`ENTRIES`], the two oldest entries of one state become one.
+    /// Remember the runs that leave together, each by its state, the earliest times
+    /// of its events ([`Run::takes_from`]) and by when it is over. Past [`ENTRIES`], the
+    /// two oldest entries of one state become one.
     pub(crate) fn add(
         &mut self,
-        runs: impl Iterator<Item = (usize, DateTime<Utc>, DateTime<Utc>)>,
+        runs: impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)>,
     ) {
         let first = self.0.len();
-        for (state, from, to) in runs {
+        for (state, (from, then_from), to) in runs {
             let one = Gone {
                 state,
                 from,
+                then_from,
                 to,
                 runs: 1,
             };
@@ -229,15 +283,20 @@ impl LetGo {
 
     /// How many are lost for an event stamped `at` that a run at one of these
     /// states waits for (`waits`). Those go. One whose time could not be read
-    /// (`timed` not) was given a time: a run takes it whatever its start.
+    /// (`timed` not) was given a time: a run takes it whatever its start. `no_more`: in
+    /// that `and`, an event that opened a run may be held no more, up to that time.
     pub(crate) fn lost(
         &mut self,
         at: DateTime<Utc>,
         timed: bool,
+        no_more: Option<(usize, DateTime<Utc>)>,
         waits: impl Fn(usize) -> bool,
     ) -> u64 {
-        let found =
-            |gone: &mut Gone| (!timed || gone.from <= at) && at <= gone.to && waits(gone.state);
+        let found = |gone: &mut Gone| {
+            let is_held = no_more.is_none_or(|(and, to)| gone.state != and || gone.from > to);
+            let from = if is_held { gone.from } else { gone.then_from };
+            (!timed || from <= at) && at <= gone.to && waits(gone.state)
+        };
         self.0.extract_if(.., found).map(|gone| gone.runs).sum()
     }
 }
@@ -245,6 +304,7 @@ impl LetGo {
 impl Gone {
     fn take_in(&mut self, other: Self) {
         self.from = self.from.min(other.from);
+        self.then_from = self.then_from.min(other.then_from);
         self.to = self.to.max(other.to);
         self.runs += other.runs;
     }
@@ -389,8 +449,8 @@ impl KeptRuns {
     }
 
     /// Read how a late event finds the runs of `nfa`: by their next step when
-    /// `filed`, which a pattern where any event can end a run (`.strict()`,
-    /// `.not()`) does not allow. `expressions` as for the index
+    /// `filed`, which a pattern where an event can end a run wherever it waits
+    /// (`.not()`) does not allow. `expressions` as for the index
     /// ([`super::run_index::IndexPlan::new`]).
     pub(crate) fn plan(&mut self, nfa: &Nfa, expressions: bool, filed: bool) {
         debug_assert!(self.is_empty());
@@ -503,6 +563,23 @@ impl KeptRuns {
             self.free.push(slot);
         }
         kept.run
+    }
+
+    /// Whether the run numbered `seq` is at `slot`.
+    pub(crate) fn is_at(&self, slot: Slot, seq: u64) -> bool {
+        let turn = self
+            .turns
+            .get(slot as usize)
+            .filter(|turn| **turn != NO_RUN);
+        turn.is_some_and(|turn| *turn as u64 == seq)
+    }
+
+    /// Those of the runs numbered `seqs` that are here leave.
+    pub(crate) fn take_numbered(&mut self, seqs: &FxHashSet<u64>) -> Vec<Run> {
+        let turns = self.turns.iter().enumerate();
+        let those = turns.filter(|(_, turn)| **turn != NO_RUN && seqs.contains(&(**turn as u64)));
+        let those: Vec<Slot> = those.map(|(slot, _)| slot as Slot).collect();
+        those.into_iter().map(|slot| self.remove(slot)).collect()
     }
 
     /// No run is kept any more. The room of a few stays.
@@ -632,12 +709,13 @@ impl KeptRuns {
         self.sorted_out();
     }
 
-    /// Make room under a bound of `most` runs ([`Room`]). Those at a state that end
-    /// at `awaited_from` it or later are awaited; of the others, some are `over`.
-    /// Returns the runs that left.
+    /// Make room for `what_comes` under a bound of `most` runs ([`Room`]). Those at a
+    /// state that end at the time that `stay_from` gives for it or later stay, as those
+    /// that it spares do; of the others, some are `over`. Returns the runs that left.
     pub(crate) fn make_room(
         &mut self,
-        awaited_from: impl Fn(usize) -> DateTime<Utc>,
+        what_comes: RoomFor<'_>,
+        stay_from: impl Fn(usize) -> DateTime<Utc>,
         over: impl Fn(&Run) -> bool,
         most: usize,
     ) -> Vec<Run> {
@@ -647,16 +725,19 @@ impl KeptRuns {
             kept.filter_map(|((kept, &turn), slot)| Some((kept.as_ref()?.state, turn, slot)))
                 .collect()
         });
-        let mut room = Room::default();
+        let mut room = Room::new(what_comes);
         let states = self.lookups.as_ref().map_or(0, |lookups| lookups.len());
         for state in 0..states {
-            let awaited = (state, turn(instant(awaited_from(state)), 0), 0);
-            for &(_, turn, slot) in by_turn.range((state, 0, 0)..awaited) {
+            let stay = (state, turn(instant(stay_from(state)), 0), 0);
+            for &(_, turn, slot) in by_turn.range((state, 0, 0)..stay) {
+                if what_comes.spares(turn as u64) {
+                    continue;
+                }
                 room.count(turn, over(&self.kept(slot).run), slot as usize);
             }
         }
-        let awaited = self.len - room.over.len() - room.others.len();
-        let leave = room.leave(most.saturating_sub(awaited));
+        let stay = self.len - room.len();
+        let leave = room.leave(most.saturating_sub(stay));
         self.by_turn = Some(by_turn);
         self.take_out(leave)
     }
@@ -702,11 +783,11 @@ impl KeptRuns {
 
     /// Settle the families of the `or`s of `left`, which another member has
     /// left ([`Run::others_left`]), and drop the runs that this ends.
-    pub(crate) fn end_families(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+    pub(crate) fn end_families(&mut self, nfa: &Nfa, left: &OrsLeft) {
         if self.families.is_empty() {
             return;
         }
-        for &OrLeft { family, .. } in left {
+        for family in left.families() {
             let members = self.families.range((family, 0)..=(family, Slot::MAX));
             let members: Vec<Slot> = members.map(|&(_, slot)| slot).collect();
             for slot in members {
@@ -772,6 +853,7 @@ mod tests {
     use varpulis_core::Value;
 
     use super::*;
+    use crate::advance::OrLeft;
     use crate::nfa::NfaCompiler;
     use crate::run::OrFamily;
     use crate::types::{CompareOp, Predicate, SasePattern};
@@ -839,6 +921,7 @@ mod tests {
             family,
             forked: Vec::new(),
             rank: 0,
+            way: 0,
         });
         run
     }
@@ -957,14 +1040,36 @@ mod tests {
         for (family, end) in [(3, 30), (4, 40), (4, 41), (5, 50)] {
             kept.insert(member(&nfa, family, end), None);
         }
+        // Another way through the alternative that the one that leaves went through.
+        let mut beside = member(&nfa, 4, 42);
+        beside.or_families[0].way = 1;
+        kept.insert(beside, None);
         let left = [4, 9].map(|family| OrLeft {
             family,
             group: 0,
             seq: 0,
             rank: 0,
+            way: 0,
         });
-        kept.end_families(&nfa, &left);
-        assert_eq!(ends(&kept), [30, 50]);
+        kept.end_families(&nfa, &OrsLeft::new(left.to_vec()));
+        assert_eq!(ends(&kept), [30, 42, 50]);
+    }
+
+    /// For a copy of a run, those that are over make room, all of them, and no other does.
+    #[test]
+    fn a_copy_has_the_place_of_a_run_that_is_over_alone() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for end in 1..=8 {
+            kept.insert(waiting(&nfa, 1, end), None);
+        }
+        let from = |end| move |_: usize| at(end);
+        let odd = |run: &Run| end_of(run) % 2 == 1;
+        assert!(kept.make_room(RoomFor::Copy, from(9), none, 2).is_empty());
+        assert_eq!(kept.make_room(RoomFor::Copy, from(4), odd, 2).len(), 2);
+        assert_eq!(ends(&kept), [2, 4, 5, 6, 7, 8]);
+        assert_eq!(kept.make_room(RoomFor::Copy, from(9), odd, 2).len(), 2);
+        assert_eq!(ends(&kept), [2, 4, 6, 8]);
     }
 
     /// The count to the next walk starts from the runs left, whichever way
@@ -980,7 +1085,7 @@ mod tests {
         assert_eq!(to_the_next(&mut kept), FEW);
         kept.sort_out(None, none);
         assert_eq!(to_the_next(&mut kept), 25);
-        assert_eq!(kept.make_room(never, none, 100).len(), 12);
+        assert_eq!(kept.make_room(RoomFor::Start, never, none, 100).len(), 12);
         assert_eq!(kept.len(), 88);
         assert_eq!(to_the_next(&mut kept), 22);
         kept.sort_out(Some(at(99)), |run| end_of(run) < 99);
@@ -1007,26 +1112,26 @@ mod tests {
         };
         let odd = |run: &Run| end_of(run) % 2 == 1;
         let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
-        assert_eq!(kept.make_room(never, odd, 24).len(), 4);
+        assert_eq!(kept.make_room(RoomFor::Start, never, odd, 24).len(), 4);
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
-        assert_eq!(kept.make_room(never, odd, 24).len(), 1);
+        assert_eq!(kept.make_room(RoomFor::Start, never, odd, 24).len(), 1);
         assert_eq!(ends(&kept), [4, 6, 8], "none was");
         let mut many = filled(&[24, 22, 20, 18, 17, 16, 14, 12, 10, 8, 6, 4, 2, 0, 26, 28]);
-        assert_eq!(many.make_room(never, odd, 24).len(), 2);
+        assert_eq!(many.make_room(RoomFor::Start, never, odd, 24).len(), 2);
         assert_eq!(ends(&many)[..2], [2, 4], "one was, and one more leaves");
-        assert_eq!(kept.make_room(never, none, 1).len(), 2);
+        assert_eq!(kept.make_room(RoomFor::Start, never, none, 1).len(), 2);
         assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
         let mut kept = filled(&[5; 9]);
         let mut seqs: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         seqs.sort_unstable();
-        assert_eq!(kept.make_room(never, none, 9).len(), 1);
+        assert_eq!(kept.make_room(RoomFor::Start, never, none, 9).len(), 1);
         let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         left.sort_unstable();
         assert_eq!(left, seqs[1..]);
-        assert_eq!(kept.make_room(never, none, 0).len(), 8);
-        assert!(kept.is_empty() && kept.make_room(never, none, 0).is_empty());
+        assert_eq!(kept.make_room(RoomFor::Start, never, none, 0).len(), 8);
+        assert!(kept.is_empty() && kept.make_room(RoomFor::Start, never, none, 0).is_empty());
     }
 
     /// At each state the runs are awaited from an end of its own on. They stay:
@@ -1050,12 +1155,20 @@ mod tests {
             ends.sort_unstable();
             ends
         };
-        assert!(kept.make_room(from(0, 100), none, 40).is_empty());
-        assert_eq!(left(kept.make_room(from(16, 100), none, 40)), [0, 1]);
-        assert_eq!(left(kept.make_room(from(4, 103), none, 40)), [2]);
+        assert!(kept
+            .make_room(RoomFor::Start, from(0, 100), none, 40)
+            .is_empty());
+        assert_eq!(
+            left(kept.make_room(RoomFor::Start, from(16, 100), none, 40)),
+            [0, 1]
+        );
+        assert_eq!(
+            left(kept.make_room(RoomFor::Start, from(4, 103), none, 40)),
+            [2]
+        );
         let over = |run: &Run| end_of(run) > 99;
         assert_eq!(
-            left(kept.make_room(from(5, 103), over, 40)),
+            left(kept.make_room(RoomFor::Start, from(5, 103), over, 40)),
             [100, 101, 102]
         );
         assert_eq!(kept.len(), 34);
@@ -1067,10 +1180,17 @@ mod tests {
         kept.run_mut(moved).current_state = for_c;
         assert_eq!(end_of(&kept.remove(moved)), 3);
         kept.insert(waiting(&nfa, 1, 1), None);
-        assert_eq!(left(kept.make_room(from(5, 103), none, 40)), [1]);
-        assert_eq!(left(kept.make_room(from(5, 103), none, 32)), [4]);
+        assert_eq!(
+            left(kept.make_room(RoomFor::Start, from(5, 103), none, 40)),
+            [1]
+        );
+        assert_eq!(
+            left(kept.make_room(RoomFor::Start, from(5, 103), none, 32)),
+            [4]
+        );
         assert!(
-            kept.make_room(from(5, 103), none, 1).is_empty(),
+            kept.make_room(RoomFor::Start, from(5, 103), none, 1)
+                .is_empty(),
             "each is awaited"
         );
     }
@@ -1092,12 +1212,19 @@ mod tests {
         assert!(kept.is_empty() && kept.cut(0).is_empty());
     }
 
-    /// Runs that left, each with its state and its end, which take no event
-    /// stamped before second 0.
+    /// Runs that left, each with its state, its start and its end.
+    fn from<const N: usize>(
+        runs: [(usize, i64, i64); N],
+    ) -> impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)> {
+        let of = |(state, from, to)| (state, (at(from), at(from)), at(to));
+        runs.into_iter().map(of)
+    }
+
+    /// Those that take no event stamped before second 0.
     fn from_the_first<const N: usize>(
         runs: [(usize, i64); N],
-    ) -> impl Iterator<Item = (usize, DateTime<Utc>, DateTime<Utc>)> {
-        runs.into_iter().map(|(state, to)| (state, at(0), at(to)))
+    ) -> impl Iterator<Item = (usize, (DateTime<Utc>, DateTime<Utc>), DateTime<Utc>)> {
+        from(runs.map(|(state, to)| (state, 0, to)))
     }
 
     /// An event counts the runs it can have been for: none that left together
@@ -1105,17 +1232,31 @@ mod tests {
     #[test]
     fn an_event_counts_no_run_that_starts_after_it() {
         let mut gone = LetGo::default();
-        gone.add([(1, at(5), at(15)), (1, at(3), at(13))].into_iter());
-        gone.add(std::iter::once((1, at(20), at(30))));
-        assert_eq!(gone.lost(at(2), true, |_| true), 0, "before every start");
-        assert_eq!(
-            gone.lost(at(16), true, |_| true),
-            0,
-            "between the two passes"
-        );
-        assert_eq!(gone.lost(at(3), true, |_| true), 2);
-        assert_eq!(gone.lost(at(19), true, |_| true), 0);
-        assert_eq!(gone.lost(at(2), false, |_| true), 1);
+        gone.add(from([(1, 5, 15), (1, 3, 13)]));
+        gone.add(from([(1, 20, 30)]));
+        let mut lost = |secs, timed| gone.lost(at(secs), timed, None, |_| true);
+        assert_eq!(lost(2, true), 0, "before every start");
+        assert_eq!(lost(16, true), 0, "between the two passes");
+        assert_eq!(lost(3, true), 2);
+        assert_eq!(lost(19, true), 0);
+        assert_eq!(lost(2, false), 1);
+    }
+
+    /// A run in the `and` that opened it takes what is stamped before its start once the
+    /// event that opened it is held no more: such an event counts it from then on, up to
+    /// the `within` before, and counts none in another state.
+    #[test]
+    fn an_event_counts_a_run_of_an_and_that_hides_it_no_more() {
+        let mut gone = LetGo::default();
+        let ten_before = |(state, from, to)| (state, (at(from), at(from - 10)), at(to));
+        gone.add([(1, 20, 30), (2, 20, 30)].into_iter().map(ten_before));
+        let held_from = |secs: i64| Some((1, at(secs - 1)));
+        assert_eq!(gone.lost(at(15), true, None, |_| true), 0);
+        assert_eq!(gone.lost(at(15), true, held_from(20), |_| true), 0);
+        assert_eq!(gone.lost(at(9), true, held_from(21), |_| true), 0);
+        assert_eq!(gone.lost(at(15), true, held_from(21), |_| true), 1);
+        assert_eq!(gone.lost(at(20), true, held_from(21), |_| true), 1);
+        assert!(gone.is_empty());
     }
 
     /// The runs that made room count once, when an event that one of them waited
@@ -1126,20 +1267,24 @@ mod tests {
         gone.add(from_the_first([(2, 5), (1, 9), (2, 7), (1, 3)]));
         gone.add(from_the_first([(1, 20)]));
         assert_eq!(
-            gone.lost(at(10), true, |state| state == 2),
+            gone.lost(at(10), true, None, |state| state == 2),
             0,
             "after the last end"
         );
-        assert_eq!(gone.lost(at(1), true, |_| false), 0, "none waits for it");
-        assert_eq!(gone.lost(at(7), true, |state| state == 2), 2);
         assert_eq!(
-            gone.lost(at(7), true, |state| state == 2),
+            gone.lost(at(1), true, None, |_| false),
+            0,
+            "none waits for it"
+        );
+        assert_eq!(gone.lost(at(7), true, None, |state| state == 2), 2);
+        assert_eq!(
+            gone.lost(at(7), true, None, |state| state == 2),
             0,
             "counted once"
         );
         gone.sort_out(|_, to| to < at(10));
         assert_eq!(
-            gone.lost(at(1), true, |state| state == 1),
+            gone.lost(at(1), true, None, |state| state == 1),
             1,
             "two were over"
         );
@@ -1162,18 +1307,24 @@ mod tests {
         let oldest = Gone {
             state,
             from,
+            then_from: from,
             to,
             runs,
         };
         assert_eq!(gone.0[0], oldest);
         assert_eq!(gone.0[1].state, 2);
-        assert_eq!(gone.lost(at(0), true, |_| true), 402);
+        assert_eq!(gone.lost(at(0), true, None, |_| true), 402);
 
         // One for each state: they all stay.
-        gone.add((0..100).map(|state| (state, at(0), at(1))));
+        gone.add(from_the_first::<100>(std::array::from_fn(|state| {
+            (state, 1)
+        })));
         assert_eq!(gone.0.len(), 100);
-        gone.add((0..100).map(|state| (state, at(0), at(2))));
-        assert_eq!((gone.0.len(), gone.lost(at(2), true, |_| true)), (100, 200));
+        gone.add(from_the_first::<100>(std::array::from_fn(|state| {
+            (state, 2)
+        })));
+        assert_eq!(gone.0.len(), 100);
+        assert_eq!(gone.lost(at(2), true, None, |_| true), 200);
     }
 
     /// The room of a burst is given back, and what stays is found as before.

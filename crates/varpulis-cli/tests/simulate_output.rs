@@ -226,7 +226,7 @@ stream S = A
 "#;
     let text = "x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
     let written = r"x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
-    let event = json!({"event_type": "A", "s": text, "l": [text]});
+    let event = json!({"event_type": "A", "s": text, "l": [text], "ts": 0});
     let said = dir.simulate(program, format!("{event}\n"));
     assert_eq!(said.results()[0]["s"], text);
     assert!(said.losses().is_empty(), "{said:?}");
@@ -285,6 +285,34 @@ fn the_warning_of_a_cut_names_the_type() {
         let named = format!("event_type={event_type} ");
         assert!(warning.contains(&named), "{warning}");
     }
+}
+
+/// Events with no time field are said once, on stderr, and change nothing
+/// else. A file whose events have a time gets no such line.
+#[test]
+fn events_without_a_time_are_said() {
+    let dir = Dir::new("no-time");
+    let program = "stream S = A\n    .emit(v: v)\n";
+    let file = |field: &str| {
+        (1..=3).fold(String::new(), |mut file, v| {
+            let event = json!({"type": "A", "v": v, field: 0});
+            writeln!(file, "{event}").unwrap();
+            file
+        })
+    };
+    let said = |said: &Said| {
+        let lines = said.stderr.lines();
+        lines.filter(|l| l.contains("without a time")).count()
+    };
+    let without = dir.simulate(program, file("time"));
+    assert_eq!(said(&without), 1, "{}", without.stderr);
+    let line = "events without a time: 3 of 3 (none of the fields read for one: \
+                @timestamp, timestamp, ts, UtcTime, TimeCreated)";
+    assert!(without.stderr.contains(line), "{}", without.stderr);
+    let with = dir.simulate(program, file("ts"));
+    assert_eq!(said(&with), 0, "{}", with.stderr);
+    assert_eq!(without.results().len(), 3);
+    assert_eq!(without.stdout, with.stdout);
 }
 
 /// Each kind of loss a replay can have, on a program that has that one: a
@@ -631,4 +659,133 @@ fn the_end_of_the_input_reads_each_stream_in_time_order() {
         assert!(of("Stale").is_empty(), "{name}\n{stdout}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Windows event that names no type is read under the name of its log when
+/// the program reads that name and not the event's own.
+#[test]
+fn a_windows_event_is_read_by_the_name_of_its_log() {
+    let dir = Dir::new("logs");
+    let lines = concat!(
+        r#"{"ts": 1, "EventID": 5145, "Channel": "security"}"#,
+        "\n",
+        r#"{"ts": 2, "EventID": "5145", "Channel": "Security"}"#,
+        "\n",
+        r#"{"ts": 3, "EventID": 5145}"#,
+        "\n",
+        r#"{"ts": 4, "type": "Other", "EventID": 5145, "Channel": "Security"}"#,
+        "\n",
+    );
+    let read_by = |sources: &[&str]| {
+        let program = (sources.iter())
+            .map(|source| format!("stream Of{source} = {source}\n    .emit(at: ts)\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let said = dir.simulate(&program, lines);
+        (said.results().iter())
+            .map(|r| format!("{}{}", r["event_type"].as_str().unwrap(), r["at"]))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        read_by(&["WindowsSecurity"]),
+        "OfWindowsSecurity1 OfWindowsSecurity2"
+    );
+    let all = "OfWinEvent51451 OfWinEvent51452 OfWinEvent51453";
+    assert_eq!(read_by(&["WinEvent5145"]), all);
+    assert_eq!(read_by(&["WinEvent5145", "WindowsSecurity"]), all);
+
+    // An event takes one name. The two that a stream reads by the other count.
+    let both = "stream Share = WinEvent5145\n    .emit(at: ts)\n\
+                stream Log = WindowsSecurity\n    .emit(at: ts)\n";
+    let said = dir.simulate(both, lines);
+    assert_eq!(said.losses(), [("events_by_one_name", 2)], "{said:?}");
+    // It is the name that a stream reads, also when one of the program has it.
+    let named = "stream WinEvent5145 = Trigger\n    .emit(ts: ts)\n";
+    let said = dir.simulate(&format!("{named}{both}"), lines);
+    let given: Vec<_> = said
+        .results()
+        .iter()
+        .map(|r| r["event_type"].clone())
+        .collect();
+    assert_eq!(given, ["Share"; 3], "{said:?}");
+    assert_eq!(said.losses(), [("events_by_one_name", 2)], "{said:?}");
+    // What reads a stream that is called as a log reads that stream alone.
+    let called = "stream WindowsSecurity = WinEvent4624\n    .emit(at: ts)\n\
+                  stream Log = WindowsSecurity\n    .emit(at: at)\n";
+    let said = dir.simulate(called, lines);
+    assert!(said.results().is_empty(), "{said:?}");
+    assert!(said.losses().is_empty(), "{said:?}");
+}
+
+/// The types a program reads and no event had are said once, at the end, with
+/// the types of the file that the program does not read.
+#[test]
+fn the_types_that_never_came_are_said() {
+    let dir = Dir::new("never");
+    let sentence = |said: &Said| {
+        assert!(said.ok, "{said:?}");
+        let lines = said.stderr.lines();
+        let found: Vec<_> = lines.filter(|l| l.starts_with("event types")).collect();
+        assert!(found.len() < 2, "{said:?}");
+        found.concat()
+    };
+    // A stream that reads another and a timer are no types to be fed.
+    let program = "stream Fails = Login\n    .where(ok == false)\n\
+                   stream Then = Fails as f -> Logout as o\n    .emit(at: o.ts)\n\
+                   stream Tick = timer(1s)\n    .emit(at: timestamp)\n";
+    let came = "@1s Login { ok: false }\n@2s Logout { ts: 2 }\n@3s Extra { v: 1 }\n";
+    assert_eq!(sentence(&dir.simulate(program, came)), "");
+    let without = "@1s Login { ok: false }\n@2s Extra { v: 1 }\n";
+    assert_eq!(
+        sentence(&dir.simulate(program, without)),
+        "event types without an event: Logout (the program reads 2). \
+         In the file and not read: Extra (1)"
+    );
+    // A stream with the name of a type does not make that type one to be fed.
+    let derived = "stream Alert = Login\n    .emit(v: 1)\n\
+                   stream Next = Alert\n    .emit(v: v)\n";
+    assert_eq!(
+        sentence(&dir.simulate(derived, "")),
+        "event types without an event: Login (the program reads 1)"
+    );
+    // Nor does a type that a stream makes, or a timer, wherever it is read.
+    let made = "event Raw:\n    u: str\n\
+                event Login:\n    user: str\n\
+                stream Normal = Raw\n    .emit as Login(user: u)\n\
+                stream Seen = Login\n    .emit(user: user)\n";
+    let raw = "@5s Raw { u: \"ana\" }\n";
+    assert_eq!(sentence(&dir.simulate(made, raw)), "");
+    let timer = "stream Tick = timer(1s)\n    .emit(k: 1)\n\
+                 stream Then = Timer_Tick\n    .emit(k: 2)\n\
+                 stream Seen = Login\n    .emit(user: user)\n";
+    let login = "@5s Login { user: \"ana\" }\n";
+    assert_eq!(sentence(&dir.simulate(timer, login)), "");
+    // Past five names, the others are counted; the most frequent comes first.
+    let program = (1..=7)
+        .map(|i| format!("stream S{i} = R{i}\n    .emit(v: v)\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let events: String = (1..=6)
+        .flat_map(|i| std::iter::repeat_n(format!("U{i} {{ v: 1 }}\n"), i))
+        .collect();
+    assert_eq!(
+        sentence(&dir.simulate(&program, events)),
+        "event types without an event: R1, R2, R3, R4, R5 and 2 others (the program reads 7). \
+         In the file and not read: U6 (6), U5 (5), U4 (4), U3 (3), U2 (2) and 1 other"
+    );
+    // Whatever a file writes as a name stays on the line, cut at 200 bytes.
+    let long = "é".repeat(150);
+    let written = format!(
+        "{{\"type\": \"{long}\"}}\n{{\"type\": \"\"}}\n{{\"type\": \"a\\nb\"}}\n{{\"type\": \"{long}!\"}}\n\
+         {{\"type\": \"c:\\\\it's cafe\u{301}\"}}\n"
+    );
+    assert_eq!(
+        sentence(&dir.simulate("stream S = R\n    .emit(v: v)\n", written)),
+        format!(
+            "event types without an event: R (the program reads 1). \
+             In the file and not read: {}… (2), \"\" (1), a\\nb (1), c:\\it's cafe\u{301} (1)",
+            "é".repeat(100)
+        )
+    );
 }

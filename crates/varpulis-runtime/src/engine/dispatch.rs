@@ -1383,6 +1383,42 @@ impl Engine {
         self.made_unclocked.clear();
     }
 
+    /// The types the program's streams read, in the order each was first given
+    /// a stream: those that its streams and timers make too. For a host.
+    #[doc(hidden)]
+    pub fn types_read(&self) -> &[String] {
+        self.router.types()
+    }
+
+    /// The types the program reads and does not make, in the same order:
+    /// neither its streams, nor an `.emit as` of one, nor its timers. For a
+    /// host.
+    #[doc(hidden)]
+    pub fn types_from_outside(&self) -> Vec<String> {
+        let made: FxHashSet<&str> = (self.streams.iter())
+            .flat_map(|(name, stream)| {
+                let carried = stream.carries.iter().map(|ty| &**ty);
+                carried.chain([name.as_str()])
+            })
+            .collect();
+        let is_a_timer = |ty: &str| {
+            let of = ty
+                .strip_prefix("Timer_")
+                .and_then(|of| self.streams.get(of));
+            of.is_some_and(|stream| matches!(stream.source, RuntimeSource::Timer(_)))
+        };
+        (self.router.types().iter())
+            .filter(|ty| !made.contains(ty.as_str()) && !is_a_timer(ty))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a stream reads events of this type. For a host.
+    #[doc(hidden)]
+    pub fn reads_type(&self, event_type: &str) -> bool {
+        self.router.get_routes(event_type).is_some()
+    }
+
     /// Whether `event_type` is what a `timer()` source fires: a
     /// `Timer_<stream>` routed only to timer streams.
     fn is_timer_event(&self, event_type: &str) -> bool {

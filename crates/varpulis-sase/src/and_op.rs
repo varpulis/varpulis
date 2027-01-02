@@ -8,10 +8,12 @@ use rustc_hash::FxHashMap;
 use varpulis_core::{beside, Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
+use super::open_closure::HadTaken;
 use super::predicate::{are_equal, note_without_value};
 use super::run_index::{compared_with, CapturedRef, Earlier};
 use super::types::{CompareOp, Predicate, SharedEvent};
 use super::ExprEvaluator;
+use crate::ahead::When;
 
 thread_local! {
     /// Set when a run lets go, at the cap, of an event that an operand of its
@@ -66,6 +68,83 @@ pub struct AndConfig {
     /// Done once a run let go of a waiting event at the cap, which is said
     /// once for each AND of a program and not for each of its runs.
     pub cap_told: Arc<Once>,
+}
+
+impl AndConfig {
+    /// Its options, in the order written, each with its operand and its place there.
+    pub(crate) fn options(&self) -> impl Iterator<Item = ((usize, usize), &AndOption)> {
+        self.branches.iter().enumerate().flat_map(|(idx, branch)| {
+            let options = branch.options.iter().enumerate();
+            options.map(move |(at, option)| ((idx, at), option))
+        })
+    }
+
+    /// The types of the events that its operands take, each with those of them that
+    /// take it, a bit each by their places ([`AndState::matched`]). `None` when there
+    /// are more operands than bits.
+    pub(crate) fn types(&self) -> Option<Vec<(String, u64)>> {
+        if self.branches.len() > u64::BITS as usize {
+            return None;
+        }
+        let mut types: Vec<(String, u64)> = Vec::new();
+        for ((idx, _), option) in self.options() {
+            let operand = 1 << idx;
+            match types.iter_mut().find(|(ty, _)| *ty == option.event_type) {
+                Some((_, operands)) => *operands |= operand,
+                None => types.push((option.event_type.clone(), operand)),
+            }
+        }
+        Some(types)
+    }
+
+    /// Whether a run gives the same events to the same operands in whichever order it
+    /// reads the types, the events of each in their own.
+    ///
+    /// Not where an operand takes events of two types: it takes the first to come. An
+    /// option is judged once the operands that it reads have matched, so nor does it
+    /// where of two options for one type
+    /// - of one operand, either is judged before the other: the operand can take an
+    ///   event by the one while an earlier event waits for the other;
+    /// - of two operands, the second in the order written is judged before the first: it
+    ///   can take an event that is the first's.
+    pub(crate) fn takes_alike_in_any_order(&self) -> bool {
+        let options: Vec<_> = self.options().collect();
+        let mut pairs = options.iter().enumerate().flat_map(|(at, one)| {
+            let later = options[at + 1..].iter();
+            later.map(move |other| (one, other))
+        });
+        pairs.all(|(&((idx, _), one), &((other_idx, _), other))| {
+            let is_no_later = |one: &AndOption, other: &AndOption| {
+                let before = self.matched_before(other);
+                one.sibling_refs.iter().all(|read| before.contains(read))
+            };
+            let is_one_type = one.event_type == other.event_type;
+            if idx == other_idx {
+                return is_one_type && is_no_later(one, other) && is_no_later(other, one);
+            }
+            // The first may wait for the operand of the second: both are never judged
+            // for one event.
+            !is_one_type || is_no_later(one, other) || self.matched_before(one).contains(&other_idx)
+        })
+    }
+
+    /// The operands that have matched, in every run, once `option` is judged: those it
+    /// reads, and those that one of them waits for whichever option it takes.
+    fn matched_before(&self, option: &AndOption) -> Vec<usize> {
+        let mut matched = option.sibling_refs.clone();
+        let mut at = 0;
+        while let Some(&operand) = matched.get(at) {
+            let options = &self.branches[operand].options;
+            for read in options.iter().flat_map(|option| &option.sibling_refs) {
+                let is_always = options.iter().all(|o| o.sibling_refs.contains(read));
+                if is_always && !matched.contains(read) {
+                    matched.push(*read);
+                }
+            }
+            at += 1;
+        }
+        matched
+    }
 }
 
 /// A field that an `==` of an `and` compares: of the event that the operand
@@ -309,6 +388,19 @@ pub struct WaitingEvent {
     /// judged on the rest of its `where`. Empty in a run from a snapshot that
     /// does not hold them, until the engine resumes.
     pub options: Vec<(usize, usize)>,
+    /// Its place among the events that the pattern has read ([`super::run::Arrival::place`]).
+    pub place: u64,
+    /// What the closure right before the `and` had taken when it was read, where that one goes
+    /// on while the `and` only holds events. The closure of a run from a snapshot that does not
+    /// say so had taken all that it has: the engine says it as the run resumes.
+    pub had_taken: Option<HadTaken>,
+}
+
+impl WaitingEvent {
+    /// When it was read.
+    pub(crate) fn when(&self) -> When {
+        (self.event.timestamp, self.place)
+    }
 }
 
 /// Runtime state tracking for AND pattern completion
@@ -316,8 +408,9 @@ pub struct WaitingEvent {
 pub struct AndState {
     /// Which branches have been completed (indexed by branch position)
     pub completed: Vec<bool>,
-    /// Captured events for completed branches
-    pub branch_events: Vec<Option<SharedEvent>>,
+    /// When each event that a branch has taken was read, in the order that the run took
+    /// them. Not in a snapshot, whose events say it ([`super::ReadAhead`]).
+    pub(crate) taken: Vec<When>,
     /// Events of a branch's type that arrived before the siblings its
     /// predicate reads, oldest first: `B` in `A as a and B where id == a.id`
     /// arriving before any `A`. Each is judged when those siblings have
@@ -335,9 +428,16 @@ pub struct AndState {
     /// forbidden event has come, and once one of these is taken.
     pub before_forbidden: Option<usize>,
     /// The time of the latest event the run took before this `and`: its
-    /// branches come in any order, but after that event (`Run::hides`).
-    /// `None` for an `and` that starts the pattern.
+    /// branches come in any order, but after that event (`Run::hides`). For
+    /// an `and` that starts the pattern, that of the event that opened the
+    /// run, where the pattern holds what it reads ahead: one stamped before
+    /// opens a run of its own. `None` where it holds nothing, and where that
+    /// time was not read.
     pub after: Option<DateTime<Utc>>,
+    /// The closure right before the `and`, which could go on beside it, does not: the run came
+    /// from past that closure, or an event has ended it there, or the run is one that a restore
+    /// has set apart.
+    pub closure_is_over: bool,
 }
 
 impl AndState {
@@ -345,11 +445,12 @@ impl AndState {
     pub fn new() -> Self {
         Self {
             completed: Vec::new(),
-            branch_events: Vec::new(),
+            taken: Vec::new(),
             waiting: Vec::new(),
             anchor: None,
             before_forbidden: None,
             after: None,
+            closure_is_over: false,
         }
     }
 
@@ -365,6 +466,18 @@ impl AndState {
     /// Check whether the branch at position `idx` has been completed.
     pub fn is_branch_completed(&self, idx: usize) -> bool {
         self.completed.get(idx).copied().unwrap_or(false)
+    }
+
+    /// The branches that have been completed, a bit each by their places, where there are
+    /// no more than bits ([`AndConfig::types`]).
+    pub(crate) fn matched(&self) -> u64 {
+        let completed = self.completed.iter().enumerate();
+        completed.fold(0, |all, (idx, &is)| all | u64::from(is) << idx)
+    }
+
+    /// How many branches have been completed.
+    pub(crate) fn how_many_matched(&self) -> usize {
+        self.completed.iter().filter(|is| **is).count()
     }
 
     /// Whether every sibling that `option` reads has matched.
@@ -411,27 +524,21 @@ impl AndState {
         event
     }
 
-    /// Mark branch `idx` as completed with the given event.
-    pub fn complete_branch(&mut self, idx: usize, event: SharedEvent) {
+    /// Mark branch `idx` as completed with the event read at `when`.
+    pub(crate) fn complete_branch(&mut self, idx: usize, when: When) {
         while self.completed.len() <= idx {
             self.completed.push(false);
-            self.branch_events.push(None);
         }
         self.completed[idx] = true;
-        self.branch_events[idx] = Some(event);
+        self.taken.push(when);
     }
 
     /// Restore the completed branches of a checkpointed run. The events
     /// themselves are in the run's captures and stack.
     pub fn from_completed(completed: Vec<bool>) -> Self {
-        let branch_events = vec![None; completed.len()];
         Self {
             completed,
-            branch_events,
-            waiting: Vec::new(),
-            anchor: None,
-            before_forbidden: None,
-            after: None,
+            ..Self::new()
         }
     }
 
@@ -464,4 +571,8 @@ pub struct NegationInfo {
     /// ([`super::nfa::Nfa::let_each_wait`]): it ends the wait of those that it
     /// fits, and the run once none waits.
     pub(crate) asks_each: bool,
+    /// The step after it is a closure that such an event ends ([`super::nfa::Until`]): one that
+    /// it forbids is for no step. Where the step before is a closure with an end of its own, it
+    /// forbids nothing before that one is over ([`super::nfa::Nfa::closure_with_an_end`]).
+    pub(crate) ends_the_closure: bool,
 }

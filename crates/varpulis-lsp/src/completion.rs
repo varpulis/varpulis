@@ -602,6 +602,27 @@ fn get_pattern_completions() -> Vec<CompletionItem> {
             Some("-> all EventType"),
         ),
         completion_item(
+            "each",
+            CompletionItemKind::KEYWORD,
+            "Every event that follows continues the match",
+            "each ${1:EventType}",
+            Some("-> each EventType"),
+        ),
+        completion_item(
+            "strict",
+            CompletionItemKind::KEYWORD,
+            "The event right after, or the match is over",
+            "strict ${1:EventType}",
+            Some("-> strict EventType"),
+        ),
+        completion_item(
+            "until",
+            CompletionItemKind::KEYWORD,
+            "A closure that an event ends",
+            "all ${1:EventType} until ${2:EndType}",
+            Some("-> all EventType until EndType"),
+        ),
+        completion_item(
             "NOT",
             CompletionItemKind::KEYWORD,
             "Event must not occur",
@@ -1272,6 +1293,9 @@ mod tests {
         let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
         assert!(labels.contains(&"->"));
         assert!(labels.contains(&"all"));
+        assert!(labels.contains(&"each"));
+        assert!(labels.contains(&"strict"));
+        assert!(labels.contains(&"until"));
         assert!(labels.contains(&"NOT"));
     }
 

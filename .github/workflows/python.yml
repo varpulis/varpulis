@@ -1,0 +1,52 @@
+name: Python Package
+
+# The engine as a Python package: built from this commit, installed, and its
+# tests played on it. A quick build, on Linux. The wheels for each system, in
+# release, are python-release.yml:
+#
+#     gh workflow run python-release.yml --ref <branch>
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: python-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  package:
+    name: Python Package (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python
+      # The oldest Python that the package serves.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      # The workspace's clippy builds the package without its feature.
+      - name: Clippy on the module
+        run: cargo clippy --locked -p varpulis-python --features python -- -D warnings
+      - name: Build the package
+        run: |
+          python -m pip install maturin==1.17.1
+          maturin build --locked -m crates/varpulis-python/Cargo.toml --out dist
+      - name: Play its tests on the package as it installs
+        run: |
+          python -m pip install --no-index --find-links dist varpulis
+          python -m unittest discover -v crates/varpulis-python/tests

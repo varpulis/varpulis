@@ -1,5 +1,6 @@
 //! Active pattern run (partial match in progress)
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
-use super::advance::OrLeft;
+use super::advance::{OrLeft, OrsLeft};
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
@@ -16,6 +17,7 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::Nfa;
 use super::types::{SharedEvent, StackEntry, TimeSemantics};
+use crate::ahead::When;
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
 
@@ -52,6 +54,14 @@ pub struct Run {
     pub partition_key: Option<Value>,
     /// Is this run invalidated by negation?
     pub invalidated: bool,
+    /// Waiting for the first point of a trend whose anchor step follows an absence: an event
+    /// that the absence forbids has come since the step before it. No later event completes
+    /// the anchor step for the run, which keeps the anchor that it has.
+    pub base_stays: bool,
+    /// At a trend, or waiting for one: an event of its group came past its `within`, and the
+    /// step that it waits for can still come. It is of its group no more, and among
+    /// [`crate::SaseEngine::kept_runs`], whatever the pattern's clock says.
+    pub aside: bool,
     /// NEG-01: Pending negation constraints that must be confirmed
     pub pending_negations: Vec<NegationConstraint>,
     /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
@@ -75,6 +85,10 @@ pub struct Run {
     /// it moves no clock. A run restored from a checkpoint written before
     /// it was kept takes the latest time of its events.
     pub latest_event_time: Option<DateTime<Utc>>,
+    /// The place of that event among those that the pattern has read
+    /// ([`Arrival::place`]), the greatest of those of its time: a run that a late event
+    /// moves on goes on after it.
+    pub latest_event_place: u64,
     /// The time of the earliest event the run has taken whose time was
     /// read: a `.not()` clause does not cancel the run for an event stamped
     /// before it ([`Run::began_after`]). Kept as the latest is.
@@ -90,7 +104,9 @@ pub struct Run {
     /// ([`Run::pending_negations`]): its latest event's time when it began
     /// to watch them, the first event of the closure for an absence after a
     /// closure (`A -> all X -> NOT B -> C`). A forbidden event the run
-    /// hides is inside them when stamped at or after it.
+    /// hides is inside them when stamped at or after it. Where it watches
+    /// what ends the closure to come alone, after a closure with an end of
+    /// its own, the time of the event that ended that one.
     pub absences_from: Option<DateTime<Utc>>,
     /// At a trend, or waiting for it: the fingerprint of the run's group,
     /// once an event has asked for it. A checkpoint does not keep it.
@@ -112,14 +128,21 @@ pub struct Arrival {
     /// How far the clock of the event's type was past its time as it was read
     /// ([`crate::StepClocks::late_by`]).
     pub late: Duration,
+    /// Its place among the events that the pattern has read, where it holds some of
+    /// them: of two events of one time, the one with the greater comes after the other.
+    pub place: u64,
 }
 
 impl Arrival {
+    /// The place of an event that comes after all that was read at its time.
+    const LAST: u64 = u64::MAX;
+
     /// That of an event that comes behind no other, at this moment.
     pub fn in_time() -> Self {
         Self {
             now: Timestamp::now(),
             late: Duration::ZERO,
+            place: Self::LAST,
         }
     }
 }
@@ -136,7 +159,8 @@ pub(crate) struct Held {
 ///
 /// The family is the run before the `or` and the copies it forked into
 /// alternatives (see [`crate::nfa::OrGroup`]). The first of them to leave
-/// the `or` ends the others. A copy in an alternative that starts with an
+/// the `or` ends the others, but those that go another way through the same
+/// alternative ([`Self::way`]). A copy in an alternative that starts with an
 /// `or` of its own has a place in each of the two, under one number: the
 /// run before them has one in the outer `or` alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,16 +179,21 @@ pub struct OrFamily {
     /// the `or` on the same event, the lowest wins: the leftmost
     /// alternative. Meaningless for the run before the `or`.
     pub rank: usize,
+    /// Which way through its alternative this run goes: 0 for the run that started it, a
+    /// number of its own for a copy of it that has a match of its own there, made by a step
+    /// after `each`, or for the events of a closure that wait apart from the others. Of one
+    /// way, the first to leave the `or` ends the others.
+    pub way: u64,
 }
 
 /// Source of [`Run::seq`].
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Source of [`OrFamily::family`].
-static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(0);
+/// Source of [`OrFamily::family`] and of [`OrFamily::way`]. No way is 0.
+static NEXT_OR_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 impl OrFamily {
-    /// A family id no family has had yet.
+    /// A number that no family has had yet, nor a way.
     pub fn next_id() -> u64 {
         NEXT_OR_FAMILY.fetch_add(1, Ordering::Relaxed)
     }
@@ -182,27 +211,54 @@ impl OrFamily {
             group: self.group,
             seq,
             rank: self.rank,
+            way: self.way,
         }
     }
 
-    /// Whether a member has left this `or`, by `left`.
-    pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
-        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group))
+    /// Whether this `or` is over for the member, by those that have `left` it: all but
+    /// one that went another way through the alternative that the member follows. The run
+    /// before the `or`, which has forked into some, follows none: any that left ends it.
+    ///
+    /// For one `event` of its closure, by those that held it.
+    pub(crate) fn is_left(&self, left: &OrsLeft, event: Option<&SharedEvent>) -> bool {
+        let left = left.of_the_or(self.family, self.group, event);
+        if self.forked.is_empty() {
+            self.left_by(0).is_over(left)
+        } else {
+            !left.is_empty()
+        }
     }
 }
 
 impl Run {
+    /// This copy of a run has a match of its own, as it has where no `or` is: in an
+    /// alternative of an `or`, neither ends the other ([`OrFamily::way`]).
+    pub(crate) fn go_its_own_way(&mut self) {
+        if !self.or_families.is_empty() {
+            let way = OrFamily::next_id();
+            self.or_families.iter_mut().for_each(|m| m.way = way);
+        }
+    }
+
     /// Other members of the run's families left the `or`s of `left`. The run
-    /// ends if it is in one of them. Before an `or` whose alternative starts
-    /// with one, it starts no more alternatives of that one, and ends once
-    /// none is open to it.
-    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &[OrLeft]) {
-        if self.or_families.iter().any(|m| m.is_left(left)) {
-            self.invalidated = true;
+    /// ends if it is in one of them, or goes on for the events of its closure that they
+    /// had let go. Before an `or`, it starts no more alternatives of it, nor of one that
+    /// an alternative starts with, and ends once none is open to it, whatever they had
+    /// let go.
+    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &OrsLeft) {
+        let is_left = |m: &OrFamily| !left.of_the_or(m.family, m.group, None).is_empty();
+        if left.one_had_let_go() && self.or_families.iter().any(is_left) {
+            let families = std::mem::take(&mut self.or_families);
+            self.goes_on_without(nfa, |event| families.iter().any(|m| m.is_left(left, event)));
+            self.or_families = families;
+        } else {
+            self.invalidated |= self.or_families.iter().any(|m| m.is_left(left, None));
+        }
+        if self.invalidated {
             return;
         }
         for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
-            for inner in left.iter().filter(|l| l.family == m.family) {
+            for inner in left.of(m.family) {
                 let closed = &nfa.or_groups[inner.group].entries;
                 m.forked.retain(|e| !closed.contains(e));
                 m.forked.extend(closed);
@@ -210,6 +266,24 @@ impl Run {
                 self.invalidated |= m.forked.len() == all.len();
             }
         }
+    }
+
+    /// The events of the run's closure that are `over` wait no more, where each has a match
+    /// of its own, and the run ends once none waits. Any other run ends whole if it is `over`.
+    #[inline(never)]
+    pub(crate) fn goes_on_without(
+        &mut self,
+        nfa: &Nfa,
+        over: impl Fn(Option<&SharedEvent>) -> bool,
+    ) {
+        let mut ends = over(None);
+        if let Some(waited) = nfa.waited_in(self).filter(|waited| waited.each) {
+            let waiting = waited.waiting(self).filter(|(_, event)| over(Some(event)));
+            let places: Vec<u32> = waiting.map(|(place, _)| place).collect();
+            waited.let_go(self, &places);
+            ends = (ends || !places.is_empty()) && !waited.one_waits(self);
+        }
+        self.invalidated |= ends;
     }
 }
 
@@ -226,12 +300,15 @@ impl Default for Run {
             event_time_within: None,
             partition_key: None,
             invalidated: false,
+            base_stays: false,
+            aside: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            latest_event_place: 0,
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
@@ -268,12 +345,15 @@ impl Run {
             event_time_within: None,
             partition_key: None,
             invalidated: false,
+            base_stays: false,
+            aside: false,
             pending_negations: Vec::new(),
             and_state: None,
             kleene_capture: None,
             seq: Self::next_seq(),
             or_families: Vec::new(),
             latest_event_time: None,
+            latest_event_place: 0,
             earliest_event_time: None,
             forbidden_let_pass: None,
             absences_from: None,
@@ -294,7 +374,8 @@ impl Run {
     /// is taken in the order it arrives.
     ///
     /// Inside an `and`, whose events come in any order, the bound is the
-    /// latest event the run took before the `and`.
+    /// latest event the run took before the `and`, or the event that opened
+    /// the run there (`AndState::after`).
     #[inline]
     pub fn hides(&self, event_ts: DateTime<Utc>) -> bool {
         let latest = match &self.and_state {
@@ -302,6 +383,39 @@ impl Run {
             None => self.latest_event_time,
         };
         latest.is_some_and(|t| event_ts < t)
+    }
+
+    /// The events that it has in its `and`, those that wait there after those that it has
+    /// taken, each with when it was read.
+    pub(crate) fn of_its_and(&self) -> impl Iterator<Item = (When, &SharedEvent)> {
+        self.and_state.as_deref().into_iter().flat_map(|and| {
+            // They are the last that it took.
+            let taken = &self.stack[self.stack.len().saturating_sub(and.taken.len())..];
+            let taken = taken.iter().map(|entry| &entry.event);
+            let waiting = and.waiting.iter().map(|its| (its.when(), &its.event));
+            and.taken.iter().copied().zip(taken).chain(waiting)
+        })
+    }
+
+    /// After a restore: say when each event of its `and` was read, by the place that
+    /// `place_of` gives it.
+    pub(crate) fn read_again(&mut self, mut place_of: impl FnMut(&SharedEvent) -> u64) {
+        let Some(and) = &mut self.and_state else {
+            return;
+        };
+        for waiting in &mut and.waiting {
+            waiting.place = place_of(&waiting.event);
+        }
+        let first = self.stack.len().saturating_sub(and.how_many_matched());
+        and.taken.clear();
+        self.latest_event_place = 0;
+        for StackEntry { event, .. } in &self.stack[first..] {
+            let when = (event.timestamp, place_of(event));
+            and.taken.push(when);
+            if self.latest_event_time == Some(when.0) && !event.time_unreadable() {
+                self.latest_event_place = self.latest_event_place.max(when.1);
+            }
+        }
     }
 
     /// Whether `event`, which the run hides ([`Run::hides`]), still cancels
@@ -335,9 +449,13 @@ impl Run {
         let waited = nfa.waited_in(self).filter(|_| asked);
         let forbids =
             |n: &NegationConstraint, captured: &_| n.violated_in(event, captured, evaluator, parts);
+        // What ends the closure to come is watched from the end of the one before, where that one
+        // has an end of its own: nothing that the run hides comes after it.
+        let watched =
+            |n: &NegationConstraint| !n.ends_the_closure || nfa.closure_with_an_end(self).is_none();
         let of_the_run = |n: &&NegationConstraint| waited.is_none() || !n.asks_each;
         let mut of_the_run = self.pending_negations.iter().filter(of_the_run);
-        if of_the_run.any(|n| forbids(n, &self.captured))
+        if of_the_run.any(|n| forbids(n, &self.captured) && watched(n))
             && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
         {
             return true;
@@ -352,7 +470,25 @@ impl Run {
         });
         self.pending_negations = watched;
         waited.let_go(self, &answers.yes);
-        waited.is_over(self, limits.max_events)
+        waited.is_over(nfa, self, limits.max_events)
+    }
+
+    /// `event` has ended the closure before the one to come, which has an end of its own: what
+    /// ends that one is watched from here on, where the run watches nothing else.
+    pub(crate) fn watch_the_end_from(&mut self, event: &varpulis_core::Event) {
+        let mut watched = self.pending_negations.iter();
+        let in_time = self.event_time_started_at.is_some() && !event.time_unreadable();
+        if in_time && !self.pending_negations.is_empty() && watched.all(|n| n.ends_the_closure) {
+            self.absences_from = Some(event.timestamp);
+        }
+    }
+
+    /// Whether `event` is stamped before the time from which the run watches its absences
+    /// ([`Run::absences_from`]), under event time.
+    pub(crate) fn watches_from_after(&self, event: &varpulis_core::Event) -> bool {
+        self.event_time_started_at.is_some()
+            && !event.time_unreadable()
+            && (self.absences_from).is_some_and(|from| event.timestamp < from)
     }
 
     /// Whether the earliest event the run has taken whose time was read is
@@ -388,14 +524,16 @@ impl Run {
     /// time at or before an event a `.not()` clause let pass puts that event
     /// inside the run, which is cancelled ([`Run::let_pass`]).
     #[inline]
-    fn took(&mut self, event: &SharedEvent, late: Duration) {
-        self.late = self.late.max(late);
+    fn took(&mut self, event: &SharedEvent, arrival: &Arrival) {
+        self.late = self.late.max(arrival.late);
         let ts = event.timestamp;
-        let later = self.latest_event_time.is_none_or(|t| ts > t);
+        let follows = |t| ts > t || (ts == t && arrival.place > self.latest_event_place);
+        let later = self.latest_event_time.is_none_or(follows);
         let earlier = self.earliest_event_time.is_none_or(|t| ts < t);
         if (later || earlier) && !event.time_unreadable() {
             if later {
                 self.latest_event_time = Some(ts);
+                self.latest_event_place = arrival.place;
             }
             if earlier {
                 self.earliest_event_time = Some(ts);
@@ -404,6 +542,13 @@ impl Run {
                 }
             }
         }
+    }
+
+    /// Some of the events that it had taken have left it: read again the time of the latest.
+    pub(crate) fn read_its_latest_time(&mut self) {
+        let events = self.stack.iter().map(|entry| &entry.event);
+        let read = events.filter(|event| !event.time_unreadable());
+        self.latest_event_time = read.map(|event| event.timestamp).max();
     }
 
     /// Set event-time deadline based on timeout duration. A deadline past
@@ -476,7 +621,7 @@ impl Run {
         alias: Option<&str>,
         arrival: Arrival,
     ) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         self.fingerprint = Fingerprint::default();
         if let Some(entry) = self.stack.last_mut() {
             if entry.alias.as_deref() != alias {
@@ -499,6 +644,44 @@ impl Run {
         if !self.pending_negations.is_empty() {
             self.absences_from = self.latest_event_time;
         }
+    }
+
+    /// The time from which the run watched the absences before its trend's anchor, the last
+    /// event on its stack: that of the event before it, or of the first of a closure. It is
+    /// what [`Run::absences_from`] says until the run watches others.
+    pub(crate) fn began_before_the_anchor(&self) -> Option<DateTime<Utc>> {
+        let (_, before) = self.stack.split_last()?;
+        let last = &before.last()?.event;
+        let closures = self.kleene_capture.iter().flat_map(|of| of.by_closure());
+        let mut firsts = closures.filter_map(|(_, events, _)| {
+            let ends_there = events.last().is_some_and(|event| Arc::ptr_eq(event, last));
+            events.first().filter(|_| ends_there)
+        });
+        let first = firsts.next().unwrap_or(last);
+        let up_to = before
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.event, first))?;
+        let events = before[..=up_to].iter().map(|entry| &entry.event);
+        let read = events.filter(|event| !event.time_unreadable());
+        read.map(|event| event.timestamp).max()
+    }
+
+    /// What the run held by alias before it took its trend's anchor, the last event on its
+    /// stack, for a step that can give it one of the aliases `anchors`: what it holds, but
+    /// where a step before has that alias too.
+    pub(crate) fn captured_before_the_anchor<'a>(
+        &self,
+        anchors: impl Iterator<Item = &'a str>,
+    ) -> Cow<'_, FxHashMap<String, SharedEvent>> {
+        let mut captured = Cow::Borrowed(&self.captured);
+        let before = &self.stack[..self.stack.len().saturating_sub(1)];
+        for alias in anchors {
+            let mut under = before.iter().rev();
+            if let Some(held) = under.find(|entry| entry.alias.as_deref() == Some(alias)) {
+                (captured.to_mut()).insert(alias.to_string(), Arc::clone(&held.event));
+            }
+        }
+        captured
     }
 
     /// Become the run `event` opens at `state`, a step that takes it under
@@ -525,7 +708,8 @@ impl Run {
         };
         run.starts(semantics, event.timestamp, within);
         let now = run.started_at;
-        run.anchor_again(event, alias, Arrival { now, late });
+        let place = Arrival::LAST;
+        run.anchor_again(event, alias, Arrival { now, late, place });
         *self = run;
     }
 
@@ -554,7 +738,7 @@ impl Run {
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
     pub fn push_at(&mut self, event: SharedEvent, alias: Option<Arc<str>>, arrival: Arrival) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         self.fingerprint = Fingerprint::default();
         if let Some(ref a) = alias {
             self.captured.insert(a.to_string(), Arc::clone(&event));
@@ -571,7 +755,7 @@ impl Run {
         alias: &Option<Arc<str>>,
         arrival: Arrival,
     ) {
-        self.took(&event, arrival.late);
+        self.took(&event, &arrival);
         if let Some(ref a) = alias {
             if let Some(entry) = self.captured.get_mut(&**a) {
                 *entry = Arc::clone(&event);
@@ -589,9 +773,9 @@ impl Run {
         &mut self,
         event: SharedEvent,
         alias: Option<&str>,
-        late: Duration,
+        arrival: &Arrival,
     ) {
-        self.took(&event, late);
+        self.took(&event, arrival);
         let Some(alias) = alias else {
             return;
         };
@@ -644,23 +828,21 @@ impl Run {
         self.event_time_deadline.is_some_and(|d| event_ts > d)
     }
 
-    /// The earliest time an event can have and still be this run's: its start.
-    /// In an `and` that opens the pattern, whose events come in any order, its
-    /// `within` before that. The least time for a run without a start.
-    pub(crate) fn takes_from(&self) -> DateTime<Utc> {
+    /// The earliest time an event can have and still be this run's: its start, or its
+    /// `within` before that in an `and` that opens the pattern and that can take what is
+    /// stamped before the event that opened the run (no `AndState::after`). Then what
+    /// that time is in an `and` once it can. The least time for a run without a start.
+    pub(crate) fn takes_from(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+        let least = DateTime::<Utc>::MIN_UTC;
         let Some(start) = self.event_time_started_at else {
-            return DateTime::<Utc>::MIN_UTC;
+            return (least, least);
         };
-        if self
-            .and_state
-            .as_ref()
-            .is_none_or(|and| and.after.is_some())
-        {
-            return start;
-        }
+        let Some(and) = &self.and_state else {
+            return (start, start);
+        };
         let before = self.event_time_span().unwrap_or(TimeDelta::MAX);
-        let from = start.checked_sub_signed(before);
-        from.unwrap_or(DateTime::<Utc>::MIN_UTC)
+        let from = start.checked_sub_signed(before).unwrap_or(least);
+        (and.after.map_or(from, |_| start), from)
     }
 
     /// Check if run has timed out based on event-time watermark
@@ -740,6 +922,7 @@ mod tests {
                 next_state: 8,
                 until_next: true,
                 asks_each: false,
+                ends_the_closure: false,
             }],
             and_state: Some(Box::new(AndState::new())),
             kleene_capture: Some(Box::new(KleeneCapture::new())),
@@ -749,6 +932,7 @@ mod tests {
                 family: 10,
                 forked: vec![11],
                 rank: 12,
+                way: 0,
             }],
             latest_event_time: Some(at(13)),
             earliest_event_time: Some(at(14)),
@@ -767,6 +951,7 @@ mod tests {
         let now = Arrival {
             now: Timestamp::from_datetime(at(50)),
             late: Duration::ZERO,
+            place: 0,
         };
         let takes: [fn(&mut Run, SharedEvent, Arrival); 3] = [
             |run, event, _| run.push(event, None),

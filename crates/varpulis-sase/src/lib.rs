@@ -42,9 +42,11 @@ mod fits;
 mod interval_tree;
 mod kept;
 mod kleene;
+mod late_step;
 mod metrics;
 mod negation;
 mod nfa;
+mod open_closure;
 mod partition;
 pub(crate) mod predicate;
 mod run;
@@ -64,7 +66,9 @@ pub use backpressure::{
 pub use builder::PatternBuilder;
 pub use clock::Timestamp;
 pub use completed::Matches;
-pub use engine::{SaseEngine, INDEX_OFF_RUNS, INDEX_ON_RUNS};
+pub use engine::{
+    SaseEngine, INDEX_BY_TYPE_OFF_RUNS, INDEX_BY_TYPE_ON_RUNS, INDEX_OFF_RUNS, INDEX_ON_RUNS,
+};
 pub use event_index::EventTypeIndex;
 pub use event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 pub use fingerprint::Fingerprint;
@@ -74,6 +78,7 @@ pub use kleene::KleeneCapture;
 pub use metrics::{LatencyHistogram, MetricsSummary, SaseMetrics};
 pub use negation::NegationConstraint;
 pub use nfa::{is_unnamed_closure, Nfa, NfaCompiler, OrGroup, State, StateType, UNNAMED_CLOSURE};
+pub use open_closure::HadTaken;
 pub use partition::Partition;
 pub use predicate::{classify_predicate, PredicateClass};
 pub use run::{Arrival, OrFamily, Run};

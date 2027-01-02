@@ -81,7 +81,7 @@ use serde_json::value::RawValue;
 use varpulis_core::event::FxIndexMap;
 use varpulis_core::Value;
 use varpulis_engine::{
-    CompileOptions, DateTime, Emit, Error, PipelineGraph, Program, TimerClock, Utc,
+    CompileOptions, DateTime, Emit, Error, LossCounters, PipelineGraph, Program, TimerClock, Utc,
 };
 use wasm_bindgen::prelude::*;
 
@@ -138,9 +138,9 @@ pub fn last_panic() -> String {
 pub struct WasmEngine {
     /// The program loaded, with all that it holds.
     program: Option<Program>,
-    /// The events cut to the limits of an event in the arrays the program
-    /// took none of. It counts an event as it reads it.
-    cut_in_refused: u64,
+    /// What the program counted as it read the events of arrays that it then
+    /// took none of.
+    lost_in_refused: LossCounters,
     /// What `setTrace` said: it stands for the programs loaded after it too.
     trace: bool,
 }
@@ -228,7 +228,7 @@ impl WasmEngine {
         match compile(vpl) {
             Ok(mut program) => {
                 program.set_trace(self.trace);
-                self.cut_in_refused = 0;
+                self.lost_in_refused = LossCounters::default();
                 let program = self.program.insert(program);
                 json(&Checked {
                     ok: true,
@@ -274,13 +274,13 @@ impl WasmEngine {
     /// from 0) and what is wrong with it.
     #[wasm_bindgen(js_name = "processBatch")]
     pub fn process_batch(&mut self, events_json: &str) -> String {
-        let mut cut_in_refused = 0;
+        let mut lost_in_refused = LossCounters::default();
         let answer = self.outputs(|program| {
             // Each element as it is written: the program reads it as it reads
             // an event that comes alone.
             let elements: Vec<&RawValue> = serde_json::from_str(events_json)
                 .map_err(|e| format!("Invalid JSON array: {e}"))?;
-            let cut = program.losses().inputs_cut;
+            let before = program.losses();
             let events: Result<Vec<_>, _> = (elements.iter().enumerate())
                 .map(|(i, element)| {
                     let event = program.read_json(element.get().as_bytes());
@@ -288,11 +288,12 @@ impl WasmEngine {
                 })
                 .collect();
             if events.is_err() {
-                cut_in_refused = program.losses().inputs_cut - cut;
+                lost_in_refused = program.losses().zip_with(before, u64::saturating_sub);
             }
             program.feed_batch(events?).map_err(|e| e.to_string())
         });
-        self.cut_in_refused += cut_in_refused;
+        self.lost_in_refused =
+            (self.lost_in_refused).zip_with(lost_in_refused, u64::saturating_add);
         answer
     }
 
@@ -314,8 +315,8 @@ impl WasmEngine {
     /// that `processBatch` refuses counts nothing.
     pub fn losses(&self) -> String {
         let losses = self.program.as_ref().map(Program::losses);
-        let mut losses = losses.unwrap_or_default();
-        losses.inputs_cut -= self.cut_in_refused;
+        let losses = losses.unwrap_or_default();
+        let losses = losses.zip_with(self.lost_in_refused, u64::saturating_sub);
         json(&simulate::Losses::from(losses))
     }
 

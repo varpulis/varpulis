@@ -253,6 +253,17 @@ impl KleeneCapture {
         left_out
     }
 
+    /// The last `listed` events in the list of the closure `alias` leave it, and it has taken
+    /// `past` past its list.
+    pub(crate) fn leave_out(&mut self, alias: &str, listed: usize, past: u32) {
+        if let Some(closure) = self.position(Some(alias)).map(|at| &mut self.closures[at]) {
+            let left = closure.events.len().saturating_sub(listed);
+            closure.events.truncate(left);
+            closure.gone.retain(|&place| (place as usize) < left);
+            closure.truncated = past;
+        }
+    }
+
     /// Whether the run went through the closure `alias`.
     pub(crate) fn lists(&self, alias: &str) -> bool {
         self.position(Some(alias)).is_some()
@@ -271,10 +282,9 @@ impl KleeneCapture {
         self.named(alias).map_or(&[], |closure| &closure.events)
     }
 
-    /// The places of those that wait, in the list of the closure `alias`.
-    pub(crate) fn waiting_places(&self, alias: &str) -> Vec<u32> {
-        let waiting = self.named(alias).into_iter().flat_map(Closure::waiting);
-        waiting.map(|(place, _)| place).collect()
+    /// Those that wait, each with its place in the list of the closure `alias`.
+    pub(crate) fn waiting(&self, alias: &str) -> impl Iterator<Item = (u32, &SharedEvent)> {
+        self.named(alias).into_iter().flat_map(Closure::waiting)
     }
 
     /// How many events the closure `alias` lists.

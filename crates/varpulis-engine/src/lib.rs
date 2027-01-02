@@ -90,7 +90,7 @@ use varpulis_runtime::engine::graph::program_to_graph;
 pub use varpulis_runtime::engine::graph::{GraphEdge, GraphNode, PipelineGraph};
 pub use varpulis_runtime::engine::trace::TraceEntry;
 use varpulis_runtime::engine::Output;
-use varpulis_runtime::event_file::{other_event_type, NO_EVENT_TYPE_ERROR};
+use varpulis_runtime::event_file::{other_event_type, WindowsTypes, NO_EVENT_TYPE_ERROR};
 use varpulis_runtime::Engine;
 pub use varpulis_runtime::{
     EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding, Waiting,
@@ -198,6 +198,10 @@ impl CompileOptions {
 pub struct Program {
     engine: Engine,
     streams: Vec<String>,
+    /// See [`Program::event_types`].
+    event_types: Vec<String>,
+    /// How its streams read the events of Windows, for a payload with no type.
+    windows: WindowsTypes,
     connectors: Vec<Connector>,
     sources: Vec<SourceBinding>,
     sinks: Vec<SinkBinding>,
@@ -370,6 +374,8 @@ impl Program {
         let warnings = validation.format(vpl).lines().map(str::to_string).collect();
         let streams = program.statements.iter().filter_map(stream_name).collect();
         let connectors = program.statements.iter().filter_map(declared).collect();
+        let event_types = engine.types_from_outside();
+        let windows = WindowsTypes::of(engine.types_read(), &event_types);
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
         let timers =
@@ -380,6 +386,8 @@ impl Program {
         Ok(Self {
             engine,
             streams,
+            event_types,
+            windows,
             connectors,
             sources,
             sinks,
@@ -427,6 +435,42 @@ impl Program {
     /// The streams the program declares, in the order written.
     pub fn streams(&self) -> &[String] {
         &self.streams
+    }
+
+    /// The event types the program reads and does not make, in the order its
+    /// streams read them: what a host has to feed it.
+    ///
+    /// The names of its streams are not there, nor the types that one of them
+    /// makes (`.emit as`) or a timer. An event that a host feeds under such a
+    /// type is read all the same.
+    ///
+    /// ```
+    /// use varpulis_engine::Program;
+    ///
+    /// let program = Program::compile(
+    ///     "stream Failed = WindowsSecurity .where(EventID == 4625)\n\
+    ///      stream Then = Failed as f -> SysmonProcessCreate as p .within(1h)\n    .emit(image: p.Image)\n",
+    /// )
+    /// .unwrap();
+    /// assert_eq!(program.event_types(), ["WindowsSecurity", "SysmonProcessCreate"]);
+    /// ```
+    pub fn event_types(&self) -> &[String] {
+        &self.event_types
+    }
+
+    /// The types its streams read, those that the program makes too: what the
+    /// reader of an event file is told
+    /// ([`varpulis_runtime::StreamingEventReader::for_types`]).
+    #[doc(hidden)]
+    pub fn types_read(&self) -> &[String] {
+        self.engine.types_read()
+    }
+
+    /// Whether a stream reads events of this type, one that the program also
+    /// makes included.
+    #[doc(hidden)]
+    pub fn reads_type(&self, event_type: &str) -> bool {
+        self.engine.reads_type(event_type)
     }
 
     /// The program as a graph, for a host that draws it: a node for the
@@ -501,9 +545,12 @@ impl Program {
     /// the run's latest event (`sequence_steps_out_of_order`), events a
     /// stream read before what was due before them, once as many as may
     /// were waiting (`events_read_early`, see
-    /// [`Program::set_max_waiting`]), runs opened or moved on by an event
-    /// further behind than what their sequence has room to keep
-    /// (`late_runs_cut`), and payloads that a limit of an input cut
+    /// [`Program::set_max_waiting`]), runs of a sequence that came behind
+    /// others and went on, or ended, without all that was to come to them,
+    /// for want of room or because an event came late (`late_runs_cut`),
+    /// Windows events that streams read by
+    /// two names and that took one (`events_by_one_name`, see
+    /// [`Program::read_json`]), and payloads that a limit of an input cut
     /// (`inputs_cut`, see [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
@@ -524,6 +571,7 @@ impl Program {
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses.times_unreadable_replaced = self.times_unreadable_replaced;
         losses.inputs_cut = self.decoder.inputs_cut();
+        losses.events_by_one_name = self.windows.by_one_name();
         losses
     }
 
@@ -843,12 +891,16 @@ impl Program {
     /// The type is the text under `event_type`. Without one it is the text
     /// under `type`, or the name of a Windows event, which its `EventID` and
     /// its `Channel` give, as in a line of an event file
-    /// ([`varpulis_runtime::event_file`]); these stay fields of the event. A
-    /// payload that says none is an error, and so is one that is not a JSON
-    /// object. The rest is read as [`Program::feed_json`] reads it, the
-    /// event's time and the limits of an event included: one that a limit
-    /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
-    /// the host then feeds it or not.
+    /// ([`varpulis_runtime::event_file`]): the event's own name,
+    /// `WinEvent5145`, or that of its log, `WindowsSecurity`, when that one is
+    /// among [`Program::event_types`] and no stream reads the event's own. One
+    /// that streams read by both counts in [`LossCounters::events_by_one_name`]
+    /// when it is read. These stay fields of the event. A payload that says no
+    /// type is an error, and so is one that is not a JSON object. The rest is
+    /// read as [`Program::feed_json`] reads it, the event's time and the limits
+    /// of an event included: one that a limit cuts counts in
+    /// [`LossCounters::inputs_cut`] when it is read, whether the host then feeds
+    /// it or not.
     ///
     /// A payload without a time is placed at the time of this call. Fed with its
     /// arrival ([`Program::feed_at`]) it takes that, and counts in
@@ -867,12 +919,62 @@ impl Program {
     /// assert!(program.read_json(br#"{"user": "ana"}"#).is_err());
     /// ```
     pub fn read_json(&mut self, json: &[u8]) -> Result<Event, Error> {
+        let windows = &mut self.windows;
         let read = self
             .decoder
-            .decode_typed_by(json, TimeHint::None, other_event_type)
+            .decode_typed_by(json, TimeHint::None, |event| {
+                other_event_type(event, windows)
+            })
             .map_err(|e| Error::Event(e.to_string()))?;
         let (event, taken) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
         Ok(self.stamped(event, taken))
+    }
+
+    /// [`Program::read_json`], for a payload whose host knows when it came: an
+    /// event with no time takes `arrival`. The type is the payload's
+    /// `event_type`, else `default_event_type`, else what
+    /// [`Program::read_json`] gives it. The host then feeds the event with the
+    /// same arrival ([`Program::feed_at`]). An arrival outside the range the
+    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing of
+    /// the payload is read.
+    ///
+    /// ```
+    /// use varpulis_engine::{DateTime, Program};
+    ///
+    /// let mut program = Program::compile("stream Logins = Login\n    .emit(user: user)\n").unwrap();
+    /// let came = DateTime::from_timestamp_millis(1_764_583_200_000).unwrap();
+    /// let event = program
+    ///     .read_json_at(None, br#"{"event_type": "Login", "user": "ana"}"#, came)
+    ///     .unwrap();
+    /// assert_eq!(event.timestamp, came, "no time field: when it came");
+    /// assert_eq!(program.feed_at(event, came).unwrap().len(), 1);
+    /// let event = program
+    ///     .read_json_at(Some("Login"), br#"{"user": "bo"}"#, came)
+    ///     .unwrap();
+    /// assert_eq!(&*event.event_type, "Login");
+    /// ```
+    pub fn read_json_at(
+        &mut self,
+        default_event_type: Option<&str>,
+        json: &[u8],
+        arrival: DateTime<Utc>,
+    ) -> Result<Event, Error> {
+        in_range(arrival, "clocks")?;
+        let windows = &mut self.windows;
+        let read = match default_event_type {
+            Some(default) => self
+                .decoder
+                .decode_at(default, json, TimeHint::None, arrival)
+                .map(Some),
+            None => self
+                .decoder
+                .decode_typed_at(json, TimeHint::None, arrival, |event| {
+                    other_event_type(event, windows)
+                }),
+        };
+        let read = read.map_err(|e| Error::Event(e.to_string()))?;
+        let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
+        Ok(event)
     }
 
     /// `event`, read without its arrival: where its time was `taken` from
@@ -1173,7 +1275,7 @@ impl Program {
     /// What can change between the two: a condition, a `.not()`, an `.emit()`,
     /// an aggregate, a constant, the selection mode of a pattern (`.strict()`,
     /// `.stnm()`, `.stam()`) or its emission mode (`.each()`, `.longest()`,
-    /// `.subsets()`), a `.within()`, the period of a timer, the `.watermark()`
+    /// `.subsets()`), `.latest()`, a `.within()`, the period of a timer, the `.watermark()`
     /// or the `.allowed_lateness()` of a pattern or of a window, a stream
     /// added, a rule that holds nothing, or nothing but what it has read ahead,
     /// removed or changed; what has been let

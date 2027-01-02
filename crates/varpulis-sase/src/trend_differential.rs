@@ -23,6 +23,7 @@ use rustc_hash::FxHashMap;
 use varpulis_core::ast::{BinOp, Expr};
 use varpulis_core::{Event, Value};
 
+use crate::ahead::When;
 use crate::clock::set_now;
 use crate::{
     BackpressureStrategy, CompareOp, EmissionMode, ExprEvaluator, Fingerprint, MatchResult,
@@ -248,6 +249,12 @@ impl Pattern {
         }))
     }
 
+    /// One absence, or two.
+    fn absences(&self, rng: &mut Rng) -> Vec<SasePattern> {
+        let count = 1 + usize::from(rng.chance(30));
+        (0..count).map(|_| self.not(rng)).collect()
+    }
+
     fn trend(&mut self, rng: &mut Rng, alias: &'static str) -> SasePattern {
         let trend = SasePattern::KleenePlus(Box::new(SasePattern::Event {
             event_type: self.trend.into(),
@@ -271,8 +278,8 @@ impl Pattern {
         match rng.below(18) {
             // One anchor.
             0..=5 => vec![self.step(rng, "s")],
-            // An absence between the anchor and the trend.
-            6 | 7 => vec![self.step(rng, "s"), self.not(rng)],
+            // Absences between the anchor and the trend.
+            6 | 7 => [vec![self.step(rng, "s")], self.absences(rng)].concat(),
             // An `or` of single steps.
             8 | 9 => {
                 let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
@@ -280,14 +287,20 @@ impl Pattern {
             }
             10 => {
                 let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
-                vec![Self::or(s, r), self.not(rng)]
+                [vec![Self::or(s, r)], self.absences(rng)].concat()
             }
-            // A step before the anchor, one step or an `or`.
-            11 => vec![self.step(rng, "a"), self.step(rng, "s")],
-            12 => {
-                let a = self.step(rng, "a");
-                let (s, r) = (self.step(rng, "s"), self.step(rng, "r"));
-                vec![a, Self::or(s, r)]
+            // A step before the anchor, one step or an `or`, and absences between them.
+            at @ (11 | 12) => {
+                let mut steps = vec![self.step(rng, "a")];
+                if rng.chance(50) {
+                    steps.extend(self.absences(rng));
+                }
+                let s = self.step(rng, "s");
+                steps.push(match at {
+                    11 => s,
+                    _ => Self::or(s, self.step(rng, "r")),
+                });
+                steps
             }
             // Anchors of several events.
             13 => {
@@ -762,9 +775,9 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
 /// and in event time, and the state it leads to.
 type Absence<'r> = (&'r str, Option<Timestamp>, Option<DateTime<Utc>>, usize);
 
-/// The branches of an `and`: those that are done, their events, those that
-/// wait, and how many of these came before an event that the absence forbids.
-type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, Option<usize>);
+/// The branches of an `and`: those that are done, when their events were read, those
+/// that wait, and how many of these came before an event that the absence forbids.
+type Branches<'r> = (&'r [bool], &'r [When], Vec<i64>, Option<usize>);
 
 /// What a closure took: its alias, the events it lists, and how many it took
 /// past them.
@@ -787,6 +800,8 @@ struct Held<'r> {
     times: [Option<DateTime<Utc>>; 6],
     partition_key: Option<&'r Value>,
     invalidated: bool,
+    base_stays: bool,
+    aside: bool,
     absences: Vec<Absence<'r>>,
     and: Option<Branches<'r>>,
     and_from: Option<(Option<i64>, Option<DateTime<Utc>>)>,
@@ -807,12 +822,15 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         event_time_within,
         partition_key,
         invalidated,
+        base_stays,
+        aside,
         pending_negations,
         and_state,
         kleene_capture,
         seq: _,
         or_families,
         latest_event_time,
+        latest_event_place: _,
         earliest_event_time,
         forbidden_let_pass,
         absences_from,
@@ -837,6 +855,8 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         ],
         partition_key: partition_key.as_ref(),
         invalidated: *invalidated,
+        base_stays: *base_stays,
+        aside: *aside,
         absences: pending_negations
             .iter()
             .map(|n| {
@@ -845,10 +865,9 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
             })
             .collect(),
         and: and_state.as_ref().map(|and| {
-            let taken = and.branch_events.iter();
-            let branches = taken.map(|e| e.as_deref().map(id)).collect();
             let waiting = and.waiting.iter().map(|w| id(&w.event)).collect();
-            (&and.completed[..], branches, waiting, and.before_forbidden)
+            let before = and.before_forbidden;
+            (&and.completed[..], &and.taken[..], waiting, before)
         }),
         and_from: and_state
             .as_ref()

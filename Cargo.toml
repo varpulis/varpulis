@@ -16,6 +16,7 @@ members = [
     "crates/varpulis-simd",
     "crates/varpulis-engine",
     "crates/varpulis-engine-wasm",
+    "crates/varpulis-python",
 ]
 
 [workspace.package]

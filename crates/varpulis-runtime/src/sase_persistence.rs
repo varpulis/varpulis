@@ -11,8 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
-    AndState, Fingerprint, KleeneCapture, OrFamily, ReadAhead, Run, SaseEngine, StackEntry,
-    StepClocks, Timestamp, WaitingEvent,
+    AndState, Fingerprint, HadTaken, KleeneCapture, OrFamily, ReadAhead, Run, SaseEngine,
+    StackEntry, StepClocks, Timestamp, WaitingEvent,
 };
 
 use crate::event::SharedEvent;
@@ -108,7 +108,14 @@ pub(crate) fn as_the_runs_read<'a, 's>(
 
 impl RunCheckpointExt for Run {
     fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::RunCheckpoint {
-        let mut held = |event: &'a SharedEvent| HeldEvent::At(list.place(event));
+        let in_an_and = self.and_state.is_some();
+        let mut held = |event: &'a SharedEvent| {
+            HeldEvent::At(if in_an_and {
+                list.place_named_twice(event)
+            } else {
+                list.place(event)
+            })
+        };
         let stack = self.stack.iter();
         let stack = stack.map(|se| persistence::StackEntryCheckpoint {
             event: held(&se.event),
@@ -138,6 +145,15 @@ impl RunCheckpointExt for Run {
         let captured = captured.collect();
 
         let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
+        let had_taken = self.had_taken();
+        let had_taken = had_taken.map(|(count, past)| persistence::HadTakenCheckpoint {
+            count,
+            past: past.map(&mut held),
+        });
+        let and_had_taken: Vec<_> = had_taken.collect();
+        let and_closure_is_over = self.closure_is_over();
+        let and_had_taken =
+            (and_closure_is_over || !and_had_taken.is_empty()).then_some(and_had_taken);
 
         persistence::RunCheckpoint {
             current_state: self.current_state,
@@ -163,6 +179,7 @@ impl RunCheckpointExt for Run {
                     family: m.family,
                     forked: m.forked.clone(),
                     rank: m.rank,
+                    way: (m.way != 0).then_some(m.way),
                 })
                 .collect(),
             // Held to what nanoseconds in an `i64` hold, so that none is
@@ -186,6 +203,9 @@ impl RunCheckpointExt for Run {
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
+            in_a_trend: persistence::TrendCheckpoint::of(self, and_had_taken.is_some()),
+            and_had_taken,
+            and_closure_is_over,
         }
     }
 
@@ -279,6 +299,8 @@ impl RunCheckpointExt for Run {
                 .as_ref()
                 .map(|sv| persistence::ser_to_value(sv.clone())),
             invalidated: rc.invalidated,
+            base_stays: rc.in_a_trend.is_some_and(|trend| trend.base_stays),
+            aside: rc.in_a_trend.is_some_and(|trend| trend.aside),
             pending_negations: Vec::new(),
             and_state: restore_and_state(rc, events),
             kleene_capture: (!taken.is_empty()).then(|| Box::new(taken)),
@@ -289,18 +311,22 @@ impl RunCheckpointExt for Run {
                 .or_families
                 .iter()
                 .map(|m| {
-                    // Families formed after the restore must not take an id
-                    // a restored run carries.
-                    OrFamily::reserve_past(m.family);
+                    // Families and ways made after the restore must not take a
+                    // number a restored run carries.
+                    let way = m.way.unwrap_or(0);
+                    OrFamily::reserve_past(m.family.max(way));
                     OrFamily {
                         group: m.group,
                         family: m.family,
                         forked: m.forked.clone(),
                         rank: m.rank,
+                        way,
                     }
                 })
                 .collect(),
             latest_event_time,
+            // `SaseEngine::restore_read_ahead` says it, as it does for those that wait.
+            latest_event_place: 0,
             earliest_event_time,
             forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
             absences_from,
@@ -322,11 +348,19 @@ fn restore_and_state(
     }
     let mut and_state = AndState::from_completed(rc.and_completed.clone().unwrap_or_default());
     let waits_for = |at: usize| rc.and_waits_for.get(at).cloned().unwrap_or_default();
+    let had_taken = rc.and_had_taken.as_deref().unwrap_or_default();
     let waiting = rc.and_waiting.iter().enumerate();
     and_state.waiting = waiting
         .map(|(at, held)| WaitingEvent {
             event: held.of(events),
             options: waits_for(at),
+            // `SaseEngine::restore_read_ahead` says it, once every run is back.
+            place: 0,
+            // Or `SaseEngine::resume_after_restore`, where the run does not.
+            had_taken: had_taken.get(at).map(|had| HadTaken {
+                count: had.count,
+                past: had.past.as_ref().map(|event| event.of(events)),
+            }),
         })
         .collect();
     if rc.and_anchored {
@@ -334,6 +368,7 @@ fn restore_and_state(
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
     and_state.before_forbidden = rc.and_before_forbidden;
+    and_state.closure_is_over = rc.and_closure_is_over;
     Some(Box::new(and_state))
 }
 
@@ -368,6 +403,7 @@ impl SaseCheckpointExt for SaseEngine {
         // are those kept past their end. They are written in creation order,
         // which a restore keeps (`Run::seq`): it numbers the runs in the
         // order written, and the clock sorts out those past their end again.
+        // One that its trend's group set aside says it (`Run::aside`).
         let mut in_creation_order = |mut runs: Vec<&'a Run>| {
             runs.sort_by_key(|r| r.seq);
             runs.into_iter().map(|r| r.checkpoint(list)).collect()
@@ -421,8 +457,11 @@ impl SaseCheckpointExt for SaseEngine {
                     cut_ns: cut.map(time_range::nanos),
                 });
                 persistence::ReadAheadCheckpoint {
-                    events: events.map(|e| HeldEvent::At(list.place(e))).collect(),
+                    events: events
+                        .map(|e| HeldEvent::At(list.place_named_twice(e)))
+                        .collect(),
                     steps: steps.collect(),
+                    given: ahead.given,
                 }
             }),
         }
@@ -515,6 +554,7 @@ impl SaseCheckpointExt for SaseEngine {
             ReadAhead {
                 events: ahead.events.iter().map(|held| held.of(events)).collect(),
                 steps: steps.collect(),
+                given: ahead.given.clone(),
             }
         }));
         // Not in the checkpoint: rebuilt from the runs.

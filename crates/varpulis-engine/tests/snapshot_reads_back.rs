@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use chrono::{TimeZone, Utc};
+use chrono::{TimeDelta, TimeZone, Utc};
 use varpulis_engine::{Event, Program, Value};
 use varpulis_runtime::codec::{self, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
@@ -632,6 +632,252 @@ fn matches_come_back(source: &str, events: &[Event]) {
         given += expected.iter().map(Vec::len).sum::<usize>();
     }
     assert!(given > 0, "nothing given after any cut");
+}
+
+/// A trend that waits for its first point keeps its base once an event that
+/// the absence before it forbids has come. The run says so in a field that
+/// comes after one that has no value.
+#[test]
+fn a_trend_whose_base_an_absence_holds_comes_back() {
+    const SOURCE: &str = "
+pattern Rise =
+    A as a
+    -> NOT X
+    -> B as b
+    -> all C.increasing(v) as c
+    within 1h
+
+stream Rises = Rise
+    .each()
+    .emit(base: b.v, v: c.v)
+";
+    let events: Vec<Event> = [("A", 0), ("B", 10), ("X", 0), ("B", 5), ("C", 7), ("C", 12)]
+        .into_iter()
+        .zip(0..)
+        .map(|((of, v), second)| {
+            let at = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, second).unwrap();
+            Event::new_at(of, at).with_field("v", v)
+        })
+        .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(
+        given.concat().len(),
+        1,
+        "the rise from the first B: {given:?}"
+    );
+    matches_come_back(SOURCE, &events);
+}
+
+/// A closure goes on while the `and` after it only holds events. The run says, past a field
+/// that has nothing to say, how many it had taken as each of these was read: of two at one
+/// time, the one read first came first, and past its list the closure still has its last.
+#[test]
+fn what_a_closure_had_taken_as_an_event_waited_comes_back() {
+    const SOURCE: &str = "
+pattern P =
+    A as a
+    -> all B as b
+    -> (E as c and D where v == c.v as d)
+    within 1h
+
+stream S = P
+    .longest()
+    .emit(n: count(b), last: b.seq, d: d.seq, more: _kleene_truncated ?? 0)
+";
+    let at = |minute: u32| Utc.with_ymd_and_hms(2026, 12, 31, 7, minute, 0).unwrap();
+    let event = |of: &str, minute: u32, seq: i64, v: i64| {
+        let event = Event::new_at(of, at(minute));
+        event.with_field("seq", seq).with_field("v", v)
+    };
+    let one_time = [
+        event("A", 1, 1, 0),
+        event("B", 2, 2, 0),
+        event("D", 2, 3, 7),
+        event("B", 2, 4, 0),
+        event("E", 3, 5, 7),
+    ];
+    let mut past_the_list = vec![event("A", 1, 1, 0)];
+    past_the_list.extend((2..24).map(|seq| event("B", 2, seq, 0)));
+    past_the_list.extend([event("D", 2, 24, 7), event("B", 2, 25, 0)]);
+    past_the_list.push(event("E", 3, 26, 7));
+    for (events, expected) in [
+        (&one_time[..], [1, 2, 3, 0]),
+        (&past_the_list, [20, 23, 24, 2]),
+    ] {
+        let given = outputs(&mut compile(SOURCE), events).concat();
+        assert_eq!(given.len(), 1, "{given:?}");
+        let given: serde_json::Value = serde_json::from_str(&given[0].1).unwrap();
+        let given = ["n", "last", "d", "more"].map(|field| given[field].as_i64().unwrap());
+        assert_eq!(given, expected);
+        matches_come_back(SOURCE, events);
+    }
+}
+
+/// An event read late waits in the `and` too, and the closure had taken less by its time than as
+/// those that waited before it were read: it had all its events as the first was, or not. One
+/// of them without a usable time came after the late one, as it was read.
+#[test]
+fn what_a_closure_had_taken_by_the_time_of_an_event_read_late_comes_back() {
+    const SOURCE: &str = "
+pattern P =
+    A as a
+    -> all B as b
+    -> (E as c and D where v == c.v as d)
+    within 1h
+
+stream S = P
+    .longest()
+    .emit(n: count(b), last: b.seq, d: d.seq)
+";
+    let event = |of: &str, minute: u32, seq: i64, v: i64| {
+        let at = Utc.with_ymd_and_hms(2026, 12, 31, 7, minute, 0).unwrap();
+        let event = Event::new_at(of, at);
+        event.with_field("seq", seq).with_field("v", v)
+    };
+    let b = |minute: u32| event("B", minute, i64::from(minute), 0);
+    for (last, timed, more) in [
+        (5, true, true),
+        (5, true, false),
+        (5, false, true),
+        (5, false, false),
+        (28, true, true),
+        (28, true, false),
+    ] {
+        let mut events = vec![event("A", 1, 1, 0)];
+        events.extend((2..last).map(b));
+        events.push(if timed {
+            b(last)
+        } else {
+            b(last).with_field("@time_unreadable", true)
+        });
+        events.push(event("D", last, 101, 8));
+        // Right after the third from the last that the closure took.
+        events.push(event("D", last - 2, 102, 7));
+        if more {
+            events.push(b(last + 1));
+        }
+        events.push(event("E", last + 2, 103, 7));
+        let given = outputs(&mut compile(SOURCE), &events).concat();
+        assert_eq!(given.len(), 1, "{last} {timed} {more}: {given:?}");
+        let given: serde_json::Value = serde_json::from_str(&given[0].1).unwrap();
+        assert_eq!(given["d"], 102);
+        // Past its list of twenty the closure knows its last event alone.
+        if last < 20 {
+            assert_eq!((&given["n"], &given["last"]), (&2.into(), &3.into()));
+        }
+        matches_come_back(SOURCE, &events);
+    }
+}
+
+/// The second login comes past the hour of the first, which waits on for a
+/// reading: none has been read. The one read next is stamped past that hour and
+/// ends it. So the reading that comes after, stamped inside the hour, finds no
+/// login, in the program put back from a snapshot in between too.
+#[test]
+fn a_run_that_is_over_does_not_come_back() {
+    const SOURCE: &str = "
+pattern Rise =
+    Login as l
+    -> all Reading.increasing(v) as r
+    -> NOT Logout
+    within 1h
+
+stream Rises = Rise
+    .emit(login: l.v, v: r.v)
+";
+    let events: Vec<Event> = [
+        ("Login", 0, 1),
+        ("Login", 90, 2),
+        ("Reading", 95, 3),
+        ("Reading", 30, 5),
+        ("Logout", 200, 0),
+    ]
+    .into_iter()
+    .map(|(of, minute, v)| {
+        let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+        Event::new_at(of, start + TimeDelta::minutes(minute)).with_field("v", v)
+    })
+    .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(given.concat().len(), 1, "the second login's: {given:?}");
+    matches_come_back(SOURCE, &events);
+}
+
+/// The second login of a user comes past the hour of the first, which is of its
+/// group no more and waits on for a reading: none has been read. The one read next,
+/// of another user, is stamped past that hour, and ends it. So the reading of the
+/// first user that comes after, stamped inside the hour, finds no login: in the
+/// program put back from a snapshot in between too, though nothing the pattern
+/// reads has said that the hour was over when it was taken.
+#[test]
+fn a_run_set_aside_from_its_group_comes_back_aside() {
+    let by_key = "within 1h partition by user";
+    let by_group = "within 1h";
+    for (of_the_user, ends) in [("", by_key), (" and user == l.user", by_group)] {
+        let source = format!(
+            "
+pattern Rise =
+    Login as l
+    -> all Reading where v > r.v{of_the_user} as r
+    -> NOT Logout
+    {ends}
+
+stream Rises = Rise
+    .emit(login: l.v, v: r.v)
+"
+        );
+        let events: Vec<Event> = [
+            ("Login", 0, "one", 1),
+            ("Login", 90, "one", 2),
+            ("Login", 91, "two", 3),
+            ("Reading", 95, "two", 4),
+            ("Reading", 30, "one", 5),
+            ("Logout", 200, "one", 0),
+            ("Logout", 201, "two", 0),
+        ]
+        .into_iter()
+        .map(|(of, minute, user, v)| {
+            let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+            let event = Event::new_at(of, start + TimeDelta::minutes(minute));
+            event.with_field("user", user).with_field("v", v)
+        })
+        .collect();
+        let given = outputs(&mut compile(&source), &events);
+        assert_eq!(given.concat().len(), 1, "the other user's: {given:?}");
+        matches_come_back(&source, &events);
+    }
+}
+
+/// A run of an `and` that is over is written as long as the pattern keeps it: what is
+/// held for an absence at the time of an event of its `and` stands beside that one.
+#[test]
+fn a_run_of_an_and_that_is_over_is_written_with_what_stands_beside_it() {
+    const SOURCE: &str = "
+pattern Taken =
+    (Logon as l and Virus as v) -> Upload as u -> NOT Ack
+    within 10m
+
+stream Out = Taken
+    .emit(logon: l.v, virus: v.v, upload: u.v)
+";
+    let events: Vec<Event> = [
+        ("Logon", 5, 1),
+        ("Ack", 5, 2),
+        ("Logon", 17, 3),
+        ("Virus", 17, 4),
+        ("Ack", 20, 5),
+        ("Upload", 21, 6),
+        ("Ack", 40, 7),
+    ]
+    .into_iter()
+    .map(|(of, minute, v)| {
+        let start = Utc.with_ymd_and_hms(2026, 12, 31, 7, 0, 0).unwrap();
+        Event::new_at(of, start + TimeDelta::minutes(minute)).with_field("v", v)
+    })
+    .collect();
+    let given = outputs(&mut compile(SOURCE), &events);
+    assert_eq!(given.concat().len(), 1, "the second logon's: {given:?}");
+    matches_come_back(SOURCE, &events);
 }
 
 /// A pattern's matches of events that hold a value 64 levels deep, passed

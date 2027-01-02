@@ -22,10 +22,12 @@
 //!   be missed;
 //! - each of them has a value on both sides: a key without one is counted
 //!   (`SaseEngine::total_events_without_value`);
-//! - no other step the run can take reads events of the event's type
-//!   ([`Site::read_beside`]), and no absence the run watches forbids it;
-//! - the strategy is not strict contiguity, under which an event the run
-//!   does not take ends it.
+//! - no other step the run can take reads events of the event's type, nor
+//!   does an absence before the anchor of the trend that it waits for, nor the
+//!   end of the trend that it is in ([`Site::read_beside`]), and no absence the
+//!   run watches forbids it;
+//! - the run does not wait for the very next event ([`State::strict`]), where
+//!   an event it does not take ends it.
 //!
 //! [`TrendGroup`]: crate::nfa::TrendGroup
 
@@ -39,7 +41,7 @@ use crate::advance::{holder, of_the_group, read_in_event, read_in_held};
 use crate::nfa::{GroupKey, Nfa, State};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, hash_eq_value};
-use crate::types::{CompareOp, Predicate, SelectionStrategy};
+use crate::types::{CompareOp, Predicate};
 
 /// The fingerprint of a group at a trend: a hash of the values its keys
 /// hold, in a run at the trend or waiting for it, or in an event.
@@ -111,14 +113,16 @@ struct Keyed {
 #[derive(Debug)]
 struct Site {
     state: usize,
-    /// The event types that the other steps a run here can take read: it
-    /// reads events of these types.
+    /// The event types that the other steps a run here can take read, and
+    /// those that can hold its base where it is or end its trend: it reads
+    /// events of these types.
     read_beside: Box<[String]>,
 }
 
 impl Fingerprints {
     /// The trends of `nfa` with keys their condition reads first, each run
-    /// at a state being at, or waiting for, the trend `trend_of` gives.
+    /// at a state being at, or waiting for, the trend `trend_of` gives. A run at
+    /// a state marked [`State::strict`] reads every event.
     pub(crate) fn of(nfa: &Nfa, trend_of: impl Fn(usize) -> Option<usize>) -> Self {
         let mut trends: Vec<Keyed> = Vec::new();
         let mut untaken = vec![Fingerprint::NO_HASH; nfa.states.len()];
@@ -128,7 +132,7 @@ impl Fingerprints {
                 continue;
             }
             let sites: Vec<Site> = (0..nfa.states.len())
-                .filter(|&at| trend_of(at) == Some(trend))
+                .filter(|&at| trend_of(at) == Some(trend) && !nfa.states[at].strict)
                 .filter_map(|at| {
                     Some(Site {
                         state: at,
@@ -136,6 +140,9 @@ impl Fingerprints {
                     })
                 })
                 .collect();
+            if sites.is_empty() {
+                continue;
+            }
             for site in &sites {
                 untaken[site.state] = Fingerprint::NOT_YET;
             }
@@ -156,11 +163,10 @@ impl Fingerprints {
     }
 
     /// Start the pass of an event over `runs` runs. It leaves none alone
-    /// when no trend has a fingerprint, the strategy is strict contiguity,
-    /// or there is one run, which reads the event as soon.
-    pub(crate) fn start_pass(&mut self, strategy: SelectionStrategy, runs: usize) {
-        self.used =
-            !self.trends.is_empty() && runs > 1 && strategy != SelectionStrategy::StrictContiguous;
+    /// when no trend has a fingerprint, or there is one run, which reads the
+    /// event as soon.
+    pub(crate) fn start_pass(&mut self, runs: usize) {
+        self.used = !self.trends.is_empty() && runs > 1;
         if self.used {
             self.of_event.copy_from_slice(&self.untaken);
         }
@@ -314,9 +320,16 @@ fn keys_read_first(state: &State) -> Vec<GroupKey> {
 }
 
 /// The event types read by the steps a run at `state` can take besides
-/// `trend`, or `None` when one of them reads every type.
+/// `trend`, those that the absences before its anchor forbid
+/// ([`State::hold_the_base`]) and that of the event that ends the closure it is
+/// in ([`State::until`]), or `None` when one of these steps reads every type.
 fn types_read_beside(nfa: &Nfa, state: usize, trend: usize) -> Option<Vec<String>> {
     let mut types = Vec::new();
+    let hold_the_base = nfa.states[state].hold_the_base.iter();
+    let absences = hold_the_base.filter_map(|&at| nfa.states[at].negation_info.as_ref());
+    types.extend(absences.map(|absence| absence.forbidden_type.clone()));
+    let its_end = nfa.states[state].until.iter();
+    types.extend(its_end.map(|until| until.event_type.clone()));
     for step in nfa.steps_after(state) {
         if step == trend {
             continue;
@@ -345,7 +358,7 @@ mod tests {
 
     use super::*;
     use crate::clock::set_now;
-    use crate::{SaseEngine, SasePattern};
+    use crate::{SaseEngine, SasePattern, SelectionStrategy};
 
     fn cref(field: &str, op: CompareOp, alias: &str, ref_field: &str) -> Predicate {
         Predicate::CompareRef {
@@ -602,6 +615,41 @@ mod tests {
         }
         assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 0);
         assert_eq!(engine.runs.len(), 1, "the runs of the others ended");
+    }
+
+    /// So does one that the trend and the step after it do not take, where that step comes
+    /// after `strict`: a run at the trend reads the events of every group. One that waits
+    /// for the trend's first point does not.
+    #[test]
+    fn a_run_at_a_trend_that_a_strict_step_follows_reads_every_event() {
+        let next = SasePattern::Strict(Box::new(step("D", "d", None)));
+        let mut engine = three_groups(trend(and(rising(), key()), vec![next]));
+        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 2);
+        assert_eq!(engine.runs.len(), 3, "they wait for their first point");
+        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 1);
+        assert_eq!(engine.runs.len(), 2, "that of the first group ended");
+    }
+
+    /// `strict` before the step that a trend starts from asks nothing of the runs past it.
+    #[test]
+    fn a_strict_step_before_a_trend_leaves_the_other_groups_alone() {
+        let mut steps = vec![step("R", "r", None)];
+        steps.push(SasePattern::Strict(Box::new(step("S", "s", None))));
+        let condition = and(rising(), key());
+        steps.push(SasePattern::KleenePlus(Box::new(step(
+            "T",
+            "t",
+            Some(condition),
+        ))));
+        let mut engine = SaseEngine::new(SasePattern::Seq(steps)).with_processing_time();
+        for g in 1..=3 {
+            engine.process(&event("R", g, 0));
+            engine.process(&event("S", g, 0));
+        }
+        assert_eq!(engine.runs.len(), 3);
+        assert_eq!(left_alone(&mut engine, &event("T", 1, 1)), 2);
+        assert_eq!(left_alone(&mut engine, &event("T", 2, 2)), 2);
+        assert_eq!(engine.runs.len(), 3);
     }
 
     /// A run past its `within` by the clock, or that the event has just

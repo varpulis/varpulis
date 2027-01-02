@@ -252,6 +252,27 @@ const SAID: &[(&str, &str, &[&str], &[&str])] = &[
         &[],
     ),
     (
+        "a stream is judged when the event that ends its closure never comes",
+        "const OFF = false\nstream S = A as a -> all B as b until A where OFF\n    \
+         .within(1m)\n    .emit(x: \"a\" * b.v)\n",
+        &["E062"],
+        &[],
+    ),
+    (
+        "a stream is judged when the event that ends its first closure never comes",
+        "const OFF = false\nstream S = all A as a until B where OFF -> B as b\n    \
+         .within(1m)\n    .emit(x: \"a\" * b.v)\n",
+        &["E062"],
+        &[],
+    ),
+    (
+        "a pattern is judged when the event that ends its closure never comes",
+        "const OFF = false\n\
+         pattern P = all A where \"a\" * v > 1 as a until B where OFF within 1m\n",
+        &["E062"],
+        &[],
+    ),
+    (
         "a stream is judged when one branch of its merge is off",
         "const OFF = false\nstream S = merge(stream X = A .where(OFF), stream Y = B)\n    \
          .emit(x: \"a\" * v)\n",

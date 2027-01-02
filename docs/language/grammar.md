@@ -122,8 +122,9 @@ pattern_or      ::= pattern_and ('or' pattern_and)*        (* either *)
 pattern_and     ::= pattern_atom ('and' pattern_atom)*     (* both, any order: tightest *)
 pattern_atom    ::= '(' pattern_expr ')' | pattern_item
 
-pattern_item    ::= 'all'? 'NOT'? IDENTIFIER monotonic_op?
-                    ('where' expr)? ('as' IDENTIFIER)?
+pattern_item    ::= ('each' | 'strict' | 'strict'? 'all' 'strict'?)? 'NOT'? IDENTIFIER monotonic_op?
+                    ('where' expr)? ('as' IDENTIFIER)? until_clause?
+until_clause    ::= 'until' IDENTIFIER ('where' expr)?        (* after a closure *)
 monotonic_op    ::= '.' ('increasing' | 'decreasing') '(' IDENTIFIER ')'
 ```
 
@@ -133,6 +134,15 @@ after `where` is a whole expression, `and` and `or` included, so
 or end the step with its alias (`A where x > 1 as a and B`). The operands of
 an `and` are single events; `NOT` and `all` are steps of their own, outside
 `and` and `or` (see [SASE+ patterns](../guides/sase-patterns.md#both-in-any-order-and)).
+`each` stands before the event of a step that follows another: `A -> each B` goes on with
+[every B that follows](../guides/sase-patterns.md#every-event-that-follows-each). It is refused
+before another step (E095), and before a group in parentheses.
+`strict` stands there too: `A -> strict B` takes a B that is
+[the very next event](../guides/sase-patterns.md#the-very-next-event-strict), or the match is
+over, and beside `all`, on [either side of it](../guides/sase-patterns.md#in-a-closure).
+`until` stands after a closure, `all B as b until C`, and names
+[the event that ends it](../guides/sase-patterns.md#until-an-event-until). After a step that is
+no closure it is refused (E096).
 
 ### Types
 
@@ -160,10 +170,10 @@ stream_type     ::= 'Stream' '<' type '>'
 ### Stream Expressions
 
 ```ebnf
-stream_expr     ::= stream_source stream_op*
+stream_expr     ::= stream_source until_clause? stream_op*   (* `until` after an `all` source *)
 
 stream_source   ::= IDENTIFIER ('where' step_expr)? ('as' IDENTIFIER)?
-                  | 'all' IDENTIFIER ('as' IDENTIFIER)?
+                  | 'all' 'strict'? IDENTIFIER ('as' IDENTIFIER)?
                   | IDENTIFIER '.from' '(' IDENTIFIER (',' connector_params)? ')'
                   | 'merge' '(' merge_branch (',' merge_branch)* ')'
                   | 'join' '(' join_clause (',' join_clause)* ')'
@@ -182,8 +192,8 @@ join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
 
 sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' expr)?
 
-stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
-                    ('where' step_expr)? ('as' IDENTIFIER)?
+stream_op       ::= '->' ('each' | 'strict' | 'strict'? 'all' 'strict'?)? IDENTIFIER monotonic_op?
+                    ('where' step_expr)? ('as' IDENTIFIER)? until_clause?
                   | '.where' '(' expr ')'
                   | '.select' '(' select_list ')'
                   | '.window' '(' window_args ')'
@@ -195,6 +205,7 @@ stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
                   | '.not' '(' IDENTIFIER ('where' expr)? ')'
                   | '.strict' '(' ')' | '.stnm' '(' ')' | '.stam' '(' ')'
                   | '.each' '(' ')' | '.longest' '(' ')' | '.subsets' '(' ')'
+                  | '.latest' '(' ')'
                   | '.watermark' '(' named_args ')'
                   | '.allowed_lateness' '(' expr ')'
                   | '.pattern' '(' IDENTIFIER ':' lambda ')'

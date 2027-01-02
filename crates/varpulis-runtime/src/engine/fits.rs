@@ -123,7 +123,7 @@ impl Engine {
             if let Some(ahead) = &pattern.read_ahead {
                 let here = self.streams.get(name);
                 let here = here.and_then(|stream| stream.sase_engine.as_ref());
-                if !ahead_fits(ahead, pattern.layout, here, events) {
+                if !ahead_fits(ahead, pattern, here, events) {
                     return not_as_written(name, "had read ahead");
                 }
             }
@@ -753,21 +753,24 @@ fn pattern_fits(
     ))
 }
 
-/// Whether a pattern built as `layout` says can hold `ahead`, those of the
-/// snapshot's list being `events`: its events are in time order, each held for a
-/// step, and a step holds no more of them than it has room for, in that order.
+/// Whether the `pattern` of a snapshot can hold `ahead`, the events of the
+/// snapshot's list being `events`: its own are in time order, each held for a step
+/// or one that a match begun has in its `and`, and a step holds no more of them than
+/// it has room for, in that order.
 /// Where the pattern `here` is built so and holds events for its later steps,
 /// each is of the type of its step. A pattern that holds none, or that is built
-/// another way and has no match begun, leaves them out.
+/// another way and has no match begun, leaves them out. Those that have completed a
+/// match are among them, each said once.
 fn ahead_fits(
     ahead: &ReadAheadCheckpoint,
-    layout: Option<u64>,
+    pattern: &SaseCheckpoint,
     here: Option<&SaseEngine>,
     events: &[SerializableEvent],
 ) -> bool {
     let ReadAheadCheckpoint {
         events: held,
         steps,
+        given,
     } = ahead;
     let event_at = |at: usize| Some(&events[held.get(at)?.place()]);
     let times = (0..held.len()).map(|at| event_at(at)?.time());
@@ -779,7 +782,7 @@ fn ahead_fits(
             && holds.is_sorted_by(|one, next| one < next)
             && types.all(|of| of.is_some_and(|of| ty.is_none_or(|ty| of == ty)))
     };
-    let here = here.filter(|here| layout == Some(here.layout()));
+    let here = here.filter(|here| pattern.layout == Some(here.layout()));
     let types = here.and_then(SaseEngine::read_ahead_types);
     let types = types.map_or_else(
         || vec![None; steps.len()],
@@ -792,7 +795,29 @@ fn ahead_fits(
             .iter()
             .zip(types)
             .all(|(step, ty)| of_a_step(step, ty))
-        && places.len() == held.len()
+        && (places.len() == held.len() || the_others_are_of_ands(pattern, held, &places))
+        && given.is_sorted_by(|one, next| one < next)
+        && given.iter().all(|&at| at < held.len())
+}
+
+/// Whether each event of `held` that is at none of `places` is one that a match begun
+/// in `pattern` has in its `and`.
+fn the_others_are_of_ands(
+    pattern: &SaseCheckpoint,
+    held: &[HeldEvent],
+    places: &BTreeSet<usize>,
+) -> bool {
+    let partitions = pattern.partitioned_runs.values().flatten();
+    let runs = pattern.active_runs.iter().chain(partitions);
+    let in_an_and = runs.filter(|run| run.and_completed.is_some());
+    let of_ands: BTreeSet<usize> = in_an_and
+        .flat_map(|run| {
+            let taken = run.stack.iter().map(|entry| &entry.event);
+            taken.chain(&run.and_waiting).map(HeldEvent::place)
+        })
+        .collect();
+    let mut others = (0..).zip(held).filter(|(at, _)| !places.contains(at));
+    others.all(|(_, event)| of_ands.contains(&event.place()))
 }
 
 /// The events that `run` took, those of the snapshot's list being `events`, and
@@ -832,13 +857,17 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         and_anchored,
         and_waits_for,
         and_before_forbidden,
+        and_had_taken,
+        and_closure_is_over,
         or_families,
         // Says where it is (`stacked`).
         and_completed: _,
-        // The key of its partition; what it watches is its step's.
+        // The key of its partition; what it watches is its step's, and so is what it holds
+        // of its trend.
         partition_key: _,
         invalidated: _,
         pending_negation_count: _,
+        in_a_trend: _,
         // Its times are its own.
         event_time_started_at_ms: _,
         event_time_deadline_ms: _,
@@ -894,8 +923,13 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
                 .iter()
                 .all(|event| of_it.any(|place| place == event.place()))
     });
+    // Each is there once, whatever its alias.
+    let once = (1..closures.len()).all(|at| {
+        let before = &closures[..at];
+        before.iter().all(|one| one.alias != closures[at].alias)
+    });
     // An older snapshot does not say whose its events are, and has them alone.
-    let closures_fit = closures_fit && (closures.is_empty() || kleene_events.is_none());
+    let closures_fit = closures_fit && once && (closures.is_empty() || kleene_events.is_none());
 
     let waiting_fits = and_waits_for.len() <= and_waiting.len()
         && (!*and_anchored || !and_waiting.is_empty())
@@ -904,6 +938,32 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             let operands = and_waits_for.get(at).map_or(&[][..], Vec::as_slice);
             paths.wait(*current_state, type_of(event), operands)
         });
+    // Of the first events that wait, in their order: how many a closure had taken by then, not
+    // all for the last of these, and one of its events.
+    let and_had_taken = and_had_taken.as_deref().unwrap_or_default();
+    let of_a_closure = |closure: &ClosureCheckpoint| {
+        let all = closure
+            .truncated
+            .saturating_add(closure.events.len() as u32);
+        let mut past = and_had_taken.iter().filter_map(|had| had.past.as_ref());
+        and_had_taken
+            .iter()
+            .all(|had| (1..=all).contains(&had.count))
+            && and_had_taken.last().is_some_and(|had| had.count < all)
+            && closure
+                .events
+                .first()
+                .is_some_and(|first| past.all(|event| type_of(event) == type_of(first)))
+    };
+    let had_fits = and_had_taken.len() <= and_waiting.len()
+        && (and_had_taken.is_empty() || closures.iter().any(of_a_closure));
+    // The closure is the last that it took an event in: no operand has one.
+    let is_the_last = |closure: &ClosureCheckpoint| {
+        let last = stack.last().map(|entry| &entry.alias);
+        last == Some(&closure.alias)
+    };
+    let over_fits =
+        !and_closure_is_over || (!and_waiting.is_empty() && closures.iter().any(is_the_last));
 
     let families_fit = or_families.iter().all(|membership| {
         let OrFamilyCheckpoint {
@@ -911,8 +971,12 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             family,
             forked,
             rank,
+            way,
         } = membership;
-        i64::try_from(*family).is_ok() && paths.has_alternatives(*group, forked, *rank)
+        let numbered = |number: u64| i64::try_from(number).is_ok();
+        numbered(*family)
+            && way.is_none_or(numbered)
+            && paths.has_alternatives(*group, forked, *rank)
     });
-    captured_fits && closures_fit && waiting_fits && families_fit
+    captured_fits && closures_fit && waiting_fits && had_fits && over_fits && families_fit
 }

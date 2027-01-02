@@ -11,6 +11,7 @@ use super::builtins::{
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
+use super::session_reads::all_of;
 use super::shapes::{naming, Naming, Shape, Shapes, OF_A_MATCH};
 use super::suggest::did_you_mean;
 use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
@@ -294,6 +295,9 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
                     op_spans,
                     span,
                 );
+                super::at_load::check_latest(v, program, source, ops, op_spans, span);
+                super::step_words::check_stream(v, program, source, ops, op_spans, span);
+                super::until::check_stream(v, program, source, ops, op_spans, span);
                 super::names::check_stream(
                     v,
                     program,
@@ -426,9 +430,14 @@ fn check_stream_source(v: &mut Validator, source: &StreamSource, span: Span) {
             check_source_name(v, name, span);
         }
         StreamSource::IdentWithAlias { name, .. }
-        | StreamSource::IdentWithFilterAndAlias { name, .. }
-        | StreamSource::AllWithAlias { name, .. } => {
+        | StreamSource::IdentWithFilterAndAlias { name, .. } => {
             check_source_name(v, name, span);
+        }
+        StreamSource::AllWithAlias { name, until, .. } => {
+            check_source_name(v, name, span);
+            if let Some(end) = until {
+                check_source_name(v, &end.event_type, span);
+            }
         }
         StreamSource::FromConnector {
             connector_name,
@@ -543,7 +552,7 @@ fn check_stream_ops<'p>(
                 alias_to_event.insert(name.clone(), name.clone());
             }
         }
-        StreamSource::AllWithAlias { name, alias } => {
+        StreamSource::AllWithAlias { name, alias, .. } => {
             if let Some(a) = alias {
                 alias_to_event.insert(a.clone(), name.clone());
             } else {
@@ -1045,8 +1054,12 @@ fn check_stream_ops<'p>(
             // --- Sequence tracking ---
             StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
                 check_source_name(v, &clause.event_type, op_span);
+                if let Some(end) = &clause.until {
+                    check_source_name(v, &end.event_type, op_span);
+                }
                 if clause.match_all {
-                    warn_of_the_list_of_a_closure(v, &clause.event_type, op_span);
+                    let all = all_of(&clause.event_type, clause.all_strict);
+                    warn_of_the_list_of_a_closure(v, &all, op_span);
                 }
                 in_sequence = true;
             }
@@ -1294,7 +1307,8 @@ fn check_stream_ops<'p>(
             // SASE+ mode operators are validated by the runtime compiler;
             // they don't need pre-validation here.
             | StreamOp::SelectionMode(_)
-            | StreamOp::EmissionMode(_) => {}
+            | StreamOp::EmissionMode(_)
+            | StreamOp::Latest => {}
         }
     }
 }
@@ -2316,6 +2330,8 @@ fn check_aggregate_items(
 
 fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
     check_pattern_combinators(v, expr, span, false);
+    super::step_words::check_pattern(v, expr, span);
+    super::until::check_pattern(v, expr, span);
     check_negated_steps(v, expr, span);
     check_where_joins_event(v, expr, span);
     for item in expr.items() {
@@ -2325,26 +2341,29 @@ fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span
             .strip_prefix('!')
             .unwrap_or(&item.event_type);
         check_source_name(v, name, span);
+        if let Some(end) = &item.until {
+            check_source_name(v, &end.event_type, span);
+        }
 
         if matches!(
             item.kleene,
             Some(crate::ast::KleeneOp::Plus | crate::ast::KleeneOp::Star)
         ) {
-            warn_of_the_list_of_a_closure(v, name, span);
+            warn_of_the_list_of_a_closure(v, &all_of(name, item.all_strict), span);
         }
     }
 }
 
 /// A closure lists its first [`MAX_KLEENE_EVENTS`](crate::validate::MAX_KLEENE_EVENTS)
 /// events, as it enumerates up to 2^n combinations of them: what reads the
-/// list is a floor for a longer closure (W003).
-fn warn_of_the_list_of_a_closure(v: &mut Validator, event_type: &str, span: Span) {
+/// list is a floor for a longer closure (W003). `all`: the closure, as it is written.
+fn warn_of_the_list_of_a_closure(v: &mut Validator, all: &str, span: Span) {
     v.emit_with_hint(
         Severity::Warning,
         span,
         "W003",
         format!(
-            "`all {event_type}` lists at most {} events",
+            "`{all}` lists at most {} events",
             crate::validate::MAX_KLEENE_EVENTS,
         ),
         "a longer closure goes on, and under .longest() `b.x` reads the last event it \
@@ -2430,15 +2449,19 @@ fn check_pattern_combinators(
                         ),
                     );
                 } else if item.kleene.is_some() {
-                    v.emit_with_hint(
-                        Severity::Error,
-                        span,
-                        "E035",
-                        format!("`all {}` inside `and` / `or`", item.event_type),
-                        "a closure is a step of its own: put it before or after the `and` / \
-                         `or` with `->`"
-                            .to_string(),
-                    );
+                    let all = all_of(&item.event_type, item.all_strict);
+                    let apart = "a closure is a step of its own: put it before or after the \
+                                 `and` / `or` with `->`";
+                    let (closure, hint) = match item.until.as_deref() {
+                        Some(end) => {
+                            let either = super::until::EITHER;
+                            let closure = format!("{all} until {}", end.event_type);
+                            (closure, format!("{apart}. {either}"))
+                        }
+                        None => (all, apart.to_string()),
+                    };
+                    let message = format!("`{closure}` inside `and` / `or`");
+                    v.emit_with_hint(Severity::Error, span, "E035", message, hint);
                 }
             }
         }
@@ -2627,10 +2650,8 @@ fn check_partial_or_aliases(
     }
     let later_items: Vec<&SasePatternItem> = later.iter().flat_map(|p| p.items()).collect();
     for alias in partial {
-        if later_items
-            .iter()
-            .any(|i| i.filter.as_ref().is_some_and(|f| f.mentions_name(alias)))
-        {
+        let mut conditions = later_items.iter().flat_map(|item| item.expressions());
+        if conditions.any(|condition| condition.mentions_name(alias)) {
             v.emit_with_hint(
                 Severity::Warning,
                 span,
@@ -2658,6 +2679,23 @@ fn check_where_joins_event(v: &mut Validator, expr: &SasePatternExpr, span: Span
             }
             Expr::Unary { expr, .. } => bare_idents(expr, out),
             _ => {}
+        }
+    }
+    for end in expr.items().iter().filter_map(|item| item.until.as_deref()) {
+        let mut names = Vec::new();
+        if let Some(filter) = &end.filter {
+            bare_idents(filter, &mut names);
+        }
+        if let Some(event) = names.iter().find(|n| v.symbols.events.contains_key(**n)) {
+            let read = format!(
+                "the `where` of `until {}` reads `{event}`, an event type, as a value",
+                end.event_type
+            );
+            let hint = format!(
+                "a `where` takes `and` / `or` into its filter. {}",
+                super::until::EITHER
+            );
+            v.emit_with_hint(Severity::Warning, span, "W038", read, hint);
         }
     }
     for item in expr.items() {
