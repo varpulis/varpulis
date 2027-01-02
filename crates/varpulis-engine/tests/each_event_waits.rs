@@ -1318,23 +1318,31 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         let lines = format!("@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; {lines}");
         assert_eq!(open_runs(&vpl, &lines), runs, "{lines}\n{vpl}");
     }
-    // An event that comes late for a step counts when it fits one that waits.
-    for fits in ["k == b.k", "k + 0 == b.k"] {
+    // An event that comes late for the step after the closure is taken when it fits one that
+    // waits. Where that step stays hidden, for the pattern reads another `B` past it, it counts.
+    for (fits, then, hidden) in [
+        ("k == b.k", "", false),
+        ("k + 0 == b.k", "", false),
+        ("k == b.k", " -> B as d", true),
+        ("k + 0 == b.k", " -> B as d", true),
+    ] {
         let vpl = format!(
-            "stream S = A as a -> all B as b -> C where {fits} as c
+            "stream S = A as a -> all B as b -> C where {fits} as c{then}
                 .within(1h).not(M where k == b.k).emit(k: b.k)"
         );
-        for (k, counted) in [(1, 1), (2, 0), (9, 0)] {
-            let mut program = compile(&vpl);
+        for (k, waits) in [(1, true), (2, false), (9, false)] {
             let lines = format!(
                 "@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; @5s B {{ k: 3 }}; \
                  @6s M {{ k: 2 }}; @4s C {{ k: {k} }}"
             );
+            let wanted: &[&str] = if waits && !hidden { &["k=1 @4"] } else { &[] };
+            assert_eq!(given(&vpl, &lines), wanted, "{fits}{then}, {k}");
+            let mut program = compile(&vpl);
             for event in events(&lines) {
                 program.feed(event).unwrap();
             }
             let late = program.losses().sequence_steps_out_of_order;
-            assert_eq!(late, counted, "{fits}, {k}");
+            assert_eq!(late, u64::from(waits && hidden), "{fits}{then}, {k}");
         }
     }
 }
@@ -1394,6 +1402,36 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
     let given = events(later).into_iter().map(|event| after.feed(event));
     let given: Vec<String> = given.flat_map(|results| shown(&results.unwrap())).collect();
     assert_eq!(given, ["c=26 k=26 @33"]);
+}
+
+/// Past its list a closure knows the last event that it took, and after a restart too, where
+/// some of those listed wait no more: a step read late that comes before it finds the closure
+/// as it was then.
+#[test]
+fn a_step_read_late_finds_a_closure_put_back_past_its_list() {
+    let taken = |k: u32| format!("@{}s B {{ k: {k} }}", 2 * k);
+    let taken: Vec<String> = (1..=21).map(taken).collect();
+    let lines = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let given = |step: &str, ops: &str, late: &str| {
+        let vpl = format!(
+            "stream S = A as a -> all B as b -> C {step} as c
+                .within(1h) {ops} .emit(k: b.k)"
+        );
+        given(&vpl, &format!("{lines}; {late}"))
+    };
+    let all_but = |gone: u32| -> Vec<String> {
+        let wait = (1..=20).filter(|k| *k != gone);
+        wait.map(|k| format!("k={k} @41")).collect()
+    };
+    let late = "@41s C { k: 5 }";
+    assert_eq!(given("", ".where(b.k != 3)", late), all_but(3));
+    let forbidden = ".not(M where k == b.k)";
+    let after_an_m = format!("@42s M {{ k: 2 }}; {late}");
+    assert_eq!(given("", forbidden, &after_an_m), all_but(2));
+    assert_eq!(
+        given("where k == b.k", ".where(b.k != 3)", late),
+        ["k=5 @41"]
+    );
 }
 
 /// A program can change between a snapshot and its restore ([`Program::restore`]). An
@@ -1578,6 +1616,151 @@ fn an_event_taken_under_another_condition_waits_by_itself() {
             given.extend(shown(&after.feed(event).unwrap()));
         }
         assert_eq!(given, wanted, "{rest}");
+    }
+}
+
+/// A program put back with another condition on its closure. The key of the partition is one
+/// in all the events of a run, whatever the condition was: they stay together. Where the
+/// condition holds a field equal in them, those that it would not take wait for their own
+/// matches, and a run that began with one of them takes no more events in the closure: the
+/// next one opens a run. A run that a step before the closure opened goes on.
+#[test]
+fn a_run_taken_up_by_another_condition_goes_on_for_what_fits() {
+    let program = |first: &str, own: &str| {
+        format!(
+            "pattern P = {first}all Fail {own} as f -> NOT Stop where risk == f.risk -> Ok as o
+                within 1h partition by user
+            stream S = P.each().emit(f: f.n, fails: count(f))"
+        )
+    };
+    // `F1x9`: at 1 s, a Fail on the host `x`, of risk 9. `S2x0`: a Stop. `O3`: an Ok.
+    let event = |word: &str| {
+        let [what, n, rest @ ..] = word.as_bytes() else {
+            panic!("{word}");
+        };
+        let what = match what {
+            b'L' => "Login",
+            b'F' => "Fail",
+            b'S' => "Stop",
+            _ => "Ok",
+        };
+        let n = char::from(*n);
+        let host = rest.first().map_or('-', |host| char::from(*host));
+        let risk = rest.get(1).map_or('0', |risk| char::from(*risk));
+        format!("@{n}s {what} {{ user: \"a\", n: {n}, host: \"{host}\", risk: {risk} }}\n")
+    };
+    let given = |first: &str, before: &str, after: &str, words: &str| {
+        let (taken, rest) = words.split_once(" | ").unwrap();
+        let read = |words: &str| events(&words.split(' ').map(event).collect::<String>());
+        let mut former = compile(&program(first, before));
+        for event in read(taken) {
+            former.feed(event).unwrap();
+        }
+        let mut program = restarted(&former, &program(first, after));
+        let results = read(rest).into_iter();
+        let results = results.flat_map(|event| program.feed(event).unwrap());
+        shown(&results.collect::<Vec<_>>()).join(", ")
+    };
+
+    let login = "Login as l -> ";
+    let (any, risky) = ("", "where risk > 5");
+    let (on_x, on_y) = ("where host == \"x\"", "where host == \"y\"");
+    let (rises, rises_by_two) = (
+        "where host == \"x\" and risk > f.risk",
+        "where host == \"x\" and risk >= f.risk + 2",
+    );
+    for (first, before, after, words, wanted) in [
+        (
+            "",
+            any,
+            risky,
+            "F1x0 | O2 F3x9 O4",
+            "f=1 fails=1 @2, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            any,
+            risky,
+            "F1x0 | F3x9 O4",
+            "f=1 fails=1 @4, f=3 fails=2 @4, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            on_x,
+            on_y,
+            "F1x0 | O2 F3y0 O4",
+            "f=1 fails=1 @2, f=3 fails=1 @4",
+        ),
+        (
+            "",
+            on_x,
+            on_y,
+            "F1x0 | F3y0 O4",
+            "f=1 fails=1 @4, f=3 fails=1 @4",
+        ),
+        // The event that the run began with waits no more.
+        ("", on_x, on_y, "F1x0 S2x0 | F3y0 O4", "f=3 fails=1 @4"),
+        // One that it took next fits: it waits on in the run, and in its own.
+        (
+            "",
+            any,
+            on_y,
+            "F1x0 F2y0 | F3y0 O4",
+            "f=2 fails=2 @4, f=1 fails=1 @4, f=2 fails=1 @4, f=3 fails=2 @4, f=3 fails=1 @4",
+        ),
+        // The first of them would open a run still: it waits on in it, and what comes next is
+        // compared with it.
+        (
+            "",
+            rises,
+            rises_by_two,
+            "F1x1 F2x2 | F3x5 O4",
+            "f=1 fails=1 @4, f=3 fails=3 @4, f=2 fails=2 @4",
+        ),
+        (
+            login,
+            on_x,
+            on_y,
+            "L0 F1x0 | F3y0 O4",
+            "f=3 fails=2 @4, f=1 fails=1 @4",
+        ),
+        (
+            login,
+            on_x,
+            on_y,
+            "L0 F1x0 S2x0 | F3y0 O4",
+            "f=3 fails=2 @4",
+        ),
+    ] {
+        let given = given(first, before, after, words);
+        assert_eq!(given, wanted, "{before} > {after}, {words}");
+    }
+}
+
+/// X4 takes B1 out of the alternative that has not begun, F, which ends the other for B2 alone.
+/// So it does where the program is put back after the X with an absence that asks the run, and
+/// not each of its Bs: B1 goes on for its E.
+#[test]
+fn an_event_let_go_before_a_restart_goes_on_in_its_alternative() {
+    let program = |of: &str| {
+        format!(
+            "pattern P = A as a -> all B as b -> NOT X where v == {of}.v
+                -> ((D as d -> E as e) or F as f) within 1h
+            stream S = P.each().emit(b: b.n, e: e.n ?? 0, f: f.n ?? 0)"
+        )
+    };
+    let before =
+        "@0s A { v: 9 }; @1s B { n: 1, v: 7 }; @2s B { n: 2, v: 8 }; @3s D { }; @4s X { v: 7 }";
+    let mut former = compile(&program("b"));
+    for event in events(before) {
+        assert!(former.feed(event).unwrap().is_empty());
+    }
+    for of in ["a", "b"] {
+        let mut program = restarted(&former, &program(of));
+        let results = events("@5s F { n: 5 }; @6s E { n: 6 }").into_iter();
+        let results = results.flat_map(|event| program.feed(event).unwrap());
+        let results = shown(&results.collect::<Vec<_>>());
+        assert_eq!(results, ["b=2 e=0 f=5 @5", "b=1 e=6 f=0 @6"], "{of}.v");
     }
 }
 

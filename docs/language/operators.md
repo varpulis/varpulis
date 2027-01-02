@@ -387,10 +387,14 @@ A count that stops rising is not left unsaid:
   it directly. A closure that ends the pattern under `.each()` (the default)
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
-- Of the events past its list, a closure knows the last alone. The event of its `until`
-  that comes late, stamped before some of them, leaves that one out, and so does an
-  operand of the `and` after it: `_kleene_truncated` is then the most that it can be, and
-  the run counts in [`late_runs_cut`](syntax.md#conditions-without-a-value).
+- Of the events past its list, a closure knows the last alone. An event that comes late,
+  stamped before some of them, and ends the closure leaves that one out: the event of its
+  `until`, or one that the step after it takes, an operand of an `and` included.
+  `_kleene_truncated` is then the most that it can be, `b.x` reads the last event of the list,
+  and the run counts in
+  [`late_runs_cut`](syntax.md#conditions-without-a-value). So it does where the condition of
+  such an event reads the last event of the closure and does not hold: the one that it read may
+  not be the last before it.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
@@ -697,7 +701,9 @@ pattern Paid =
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows
   all of them at once: the first to complete ends the others, the leftmost
-  when several complete on one event. Past the first step of an alternative,
+  when several complete on one event. After a closure, an event that it had let go
+  [goes on in them](../guides/sase-patterns.md#either-or). Past the first step of an
+  alternative,
   [`each`](../guides/sase-patterns.md#every-event-that-follows-each) goes on with every
   event of its step. Only the one
   that matched binds its aliases; a shared alias (`p`) names whichever came.

@@ -140,7 +140,7 @@ fn meaning(counter: &str) -> &'static str {
             "events past the twenty that a closure lists: they wait for nothing"
         }
         "late_runs_cut" => {
-            "late pattern runs cut short for want of room: a match missing, with more or fewer events, or not forbidden in time"
+            "late pattern runs cut short, for want of room or by an event read late: a match missing, with more or fewer events, or not forbidden in time"
         }
         "events_by_one_name" => {
             "Windows events that streams read by two names: they came under one, their own if it is read"

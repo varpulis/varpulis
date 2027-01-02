@@ -258,6 +258,20 @@ impl Completed {
         all
     }
 
+    /// Of its matches, in their order, leave those that `stays` says: the event of the closure
+    /// that each other is for is in those of the events after it. `false` when none is left.
+    pub(crate) fn keep(&mut self, mut stays: impl Iterator<Item = bool>) -> bool {
+        let mut stays = || stays.next().unwrap_or(false);
+        let first = stays();
+        if let Some(Then::Longer(later)) = self.then.as_deref_mut() {
+            for later in later.iter_mut().rev().filter(|later| later.gives) {
+                later.gives = stays();
+                self.left -= usize::from(!later.gives);
+            }
+        }
+        first || self.advance()
+    }
+
     /// When the engine created the run, among the others.
     pub(crate) const fn seq(&self) -> u64 {
         self.seq

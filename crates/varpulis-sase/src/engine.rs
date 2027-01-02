@@ -9,11 +9,11 @@ use varpulis_core::validate::match_conditions::{Judged, Tied};
 use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
-    absence_follows_closure, complete_at_deadline, complete_run, could_take,
+    absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
-    takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, OrsLeft, RunAdvanceResult, Step,
-    Uncounted,
+    takes_on_first_entry, AndOffer, Effects, Fork, Listed, OnOtherTerms, OrLeft, OrsLeft,
+    RunAdvanceResult, Step, Uncounted,
 };
 use super::ahead::{apart, offer, Ahead, HeldAhead, LateRunsCut, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
@@ -31,6 +31,7 @@ use super::fits::{Held, Paths, Stands};
 use super::interval_tree::Slot;
 use super::kept::{KeptRuns, Late, Left, LetGo, PastEnd, Room, RoomFor, PART};
 use super::kleene::{KleeneCapture, KleeneLimits};
+use super::late_step::{back_to_its_time, AtItsTime};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{Nfa, NfaCompiler, Place, State, StateType};
@@ -480,6 +481,8 @@ fn sync_index(
 struct OrPass {
     forks: Vec<Fork>,
     left: Vec<OrLeft>,
+    /// What the closures of those that left list ([`Effects::listed`]).
+    listed: Vec<Listed>,
     /// From where on `left` is what the last run to have left an `or` left, and its copies.
     last: usize,
     released: Vec<Followed>,
@@ -502,6 +505,7 @@ impl OrPass {
         self.forks.append(&mut effects.forks);
         self.last = self.left.len();
         self.left.append(&mut effects.left);
+        self.listed.append(&mut effects.listed);
     }
 
     /// The members that win the `or`s left during the pass. In each, the leftmost
@@ -510,6 +514,8 @@ impl OrPass {
     /// `or` inside it, which they leave too; the one created first wins among equals. So
     /// the outcome depends neither on the order the pass visited them in nor on how the
     /// run forked, and one alternative wins every `or` that its members left.
+    ///
+    /// An event of a closure that some of them had let go has its winners among the others.
     fn winners(&self) -> OrsLeft {
         let all = &self.left;
         // The ranks of a member from an `or` it left inwards: what it left on
@@ -527,39 +533,136 @@ impl OrPass {
             let by_rank = || ranks(*one).cmp(ranks(*other)).then_with(by_seq);
             way(one).cmp(&way(other)).then_with(by_rank)
         });
+        let mut let_go: Vec<_> = self.listed.iter().filter(|listed| listed.gone).collect();
+        let_go.sort_unstable_by_key(|listed| listed.seq);
+        let all_in_order = if let_go.is_empty() {
+            Vec::new()
+        } else {
+            first.clone()
+        };
         first.dedup_by_key(|at| way(at));
         let mut winners = Vec::with_capacity(first.len());
         for ways in first.chunk_by(|one, next| or(one) == or(next)) {
-            let ways = ways.iter().map(|&at| all[at]);
-            let leftmost = ways.clone().map(|l| l.rank).min();
-            winners.extend(ways.filter(|l| Some(l.rank) == leftmost));
+            winners.extend(leftmost(ways.iter().map(|&at| all[at])));
         }
-        OrsLeft::new(winners)
+        let mut winners = OrsLeft::new(winners);
+        for left in all_in_order.chunk_by(|one, next| or(one) == or(next)) {
+            self.won_by_those_that_held(left, &let_go, &mut winners);
+        }
+        winners
+    }
+
+    /// Add to `winners`, for each event that a member had let go as it left one `or`, those
+    /// among the others: `left` are the places of all that left it, by way, the first on each
+    /// before those that it beats, and `let_go` the events that all of the pass had let go, by
+    /// the number of each run.
+    #[inline(never)]
+    fn won_by_those_that_held(&self, left: &[usize], let_go: &[&Listed], winners: &mut OrsLeft) {
+        let left: Vec<OrLeft> = left.iter().map(|&at| self.left[at]).collect();
+        let members: FxHashSet<u64> = left.iter().map(|l| l.seq).collect();
+        let mut by_event: FxHashMap<_, (&SharedEvent, FxHashSet<u64>)> = FxHashMap::default();
+        for seq in members {
+            let of_it = &let_go[let_go.partition_point(|listed| listed.seq < seq)..];
+            for listed in of_it.iter().take_while(|listed| listed.seq == seq) {
+                let of_the_event = by_event.entry(Arc::as_ptr(&listed.event));
+                let (_, by) = of_the_event.or_insert_with(|| (&listed.event, FxHashSet::default()));
+                by.insert(seq);
+            }
+        }
+        for (event, by) in by_event.into_values() {
+            let held = left.iter().copied().filter(|l| !by.contains(&l.seq));
+            let mut first: Vec<OrLeft> = held.collect();
+            first.dedup_by_key(|l| l.way);
+            let won = leftmost(first.iter().copied()).collect();
+            winners.add(left[0], Arc::clone(event), won);
+        }
     }
 
     /// End the families that the `winners` left ([`Self::winners`]). Every member that
-    /// this ends ([`OrFamily::is_left`]) is marked invalidated in `runs` (the caller
+    /// this ends ([`Run::others_left`]) is marked invalidated in `runs` (the caller
     /// sweeps them out), or dropped from the forks, where the copy that a loser left to
-    /// wait goes with it. Returns the `seq` of the members whose matches this pass must
-    /// take back, the losers of a tie.
-    fn settle(&mut self, nfa: &Nfa, runs: &mut [Run], winners: &OrsLeft) -> FxHashSet<u64> {
+    /// wait goes with it. What the losers of a tie gave goes from `completed`.
+    fn settle(
+        &mut self,
+        nfa: &Nfa,
+        runs: &mut [Run],
+        winners: &OrsLeft,
+        completed: &mut Vec<Completed>,
+    ) {
         if self.left.is_empty() {
-            return FxHashSet::default();
+            return;
         }
-        let losers = self.left.iter().filter(|l| !winners.holds(l));
-        let losers: FxHashSet<u64> = losers.map(|l| l.seq).collect();
-        for run in runs.iter_mut() {
-            run.others_left(nfa, winners);
-            run.invalidated |= losers.contains(&run.seq);
+        if winners.one_had_let_go() {
+            self.settle_for_each(nfa, runs, winners, completed);
+        } else {
+            let losers = self.left.iter().filter(|l| !winners.holds(l));
+            let losers: FxHashSet<u64> = losers.map(|l| l.seq).collect();
+            for run in runs.iter_mut() {
+                run.others_left(nfa, winners);
+                run.invalidated |= losers.contains(&run.seq);
+            }
+            let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(winners, None));
+            let lost = |f: &Fork| {
+                losers.contains(&f.run.seq) || (f.waits && losers.contains(&f.of)) || ends(&f.run)
+            };
+            self.forks.retain(|fork| !lost(fork));
+            if !losers.is_empty() {
+                completed.retain(|done| !losers.contains(&done.seq()));
+            }
         }
-        let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(winners));
-        let lost = |f: &Fork| {
-            losers.contains(&f.run.seq) || (f.waits && losers.contains(&f.of)) || ends(&f.run)
-        };
-        self.forks.retain(|fork| !lost(fork));
         self.left.clear();
+        self.listed.clear();
         self.last = 0;
-        losers
+    }
+
+    /// [`Self::settle`] where one of those that left had let go an event of its closure: each
+    /// member ends, and each loser, for the events that the winners held.
+    #[inline(never)]
+    fn settle_for_each(
+        &mut self,
+        nfa: &Nfa,
+        runs: &mut [Run],
+        winners: &OrsLeft,
+        completed: &mut Vec<Completed>,
+    ) {
+        // By its number, what each left, and the events of its closure that waited.
+        let mut own: FxHashMap<u64, (Vec<OrLeft>, Vec<&SharedEvent>)> = FxHashMap::default();
+        for left in &self.left {
+            own.entry(left.seq).or_default().0.push(*left);
+        }
+        for listed in self.listed.iter().filter(|listed| !listed.gone) {
+            let (_, waiting) = own.entry(listed.seq).or_default();
+            waiting.push(&listed.event);
+        }
+        let loses = |seq: u64, event: Option<&SharedEvent>| {
+            let of_it = own.get(&seq);
+            of_it.is_some_and(|(left, _)| left.iter().any(|l| winners.beat(l, event)))
+        };
+        // No copy waits where a run left an `or` at this event: a step that asks each event of
+        // the closure is in no alternative, and an `and` that only holds the event goes on.
+        let settle = |run: &mut Run| {
+            run.others_left(nfa, winners);
+            let seq = run.seq;
+            if own.contains_key(&seq) {
+                run.goes_on_without(nfa, |event| loses(seq, event));
+            }
+        };
+        for run in runs.iter_mut() {
+            settle(run);
+        }
+        self.forks.retain_mut(|fork| {
+            settle(&mut fork.run);
+            !fork.run.invalidated
+        });
+        completed.retain_mut(|done| {
+            let seq = done.seq();
+            match own.get(&seq) {
+                Some((_, waiting)) if !waiting.is_empty() => {
+                    done.keep(waiting.iter().map(|event| !loses(seq, Some(event))))
+                }
+                _ => !loses(seq, None),
+            }
+        });
     }
 
     /// Whether the run numbered `seq` left an `or` during this pass. Such a
@@ -595,6 +698,12 @@ impl OrPass {
         reopen_alternatives(nfa, runs, &self.forks, &self.released);
         self.released.clear();
     }
+}
+
+/// Of the first to leave one `or` on each `way`, those of the leftmost alternative.
+fn leftmost(ways: impl Iterator<Item = OrLeft> + Clone) -> impl Iterator<Item = OrLeft> {
+    let leftmost = ways.clone().map(|l| l.rank).min();
+    ways.filter(move |l| Some(l.rank) == leftmost)
 }
 
 /// The alternatives `run` follows in its `or` families. The run before an `or` follows
@@ -873,7 +982,7 @@ struct TrendSite {
     /// is: a run that arrives at a waiting site, completing the anchor
     /// step, takes the place of its group's run waiting for the trend
     /// ([`SaseEngine::settle_arrivals`]), and the group's run keeps the
-    /// group from any other ([`Offered::group_holds`]).
+    /// group from any other ([`Offered::keep_the_group`]).
     first: bool,
     /// Past the pattern's first step, an anchor step of one step, or an
     /// `or` of single steps: the range of [`Trends::rebinds`] that holds
@@ -1224,20 +1333,21 @@ struct Offered {
     /// A run took the event, to extend or complete it: under `.stnm()` it
     /// opens no run.
     consumed: bool,
-    /// A run of the event's group at a trend whose anchor step is the
-    /// pattern's first step, at the trend or waiting for its first point,
-    /// keeps the group: it took the event into its trend, or the event did
-    /// not continue the trend (a dip), says nothing about it (without the
-    /// value the trend compares) or is hidden from the run (stamped before
-    /// its latest event). The event opens no run that holds the trend's
-    /// base.
-    group_holds: bool,
+    /// The runs of the event's group, by `seq`, at a trend whose anchor step
+    /// is the pattern's first step, at the trend or waiting for its first
+    /// point, that keep the group: the run took the event into its trend, or
+    /// the event did not continue the trend (a dip), says nothing about it
+    /// (without the value the trend compares) or is hidden from the run
+    /// (stamped before its latest event). The event opens no run that holds
+    /// the trend's base while one of them is there
+    /// ([`SaseEngine::group_holds`]).
+    keep_the_group: Seqs,
     /// The runs, by `seq`, that hold only their trend's base, at the
     /// pattern's first step, and did not take the event, of their group, as
     /// the trend's first point: a run the event opens that holds the
     /// trend's base replaces them, so that a trend starts at the last event
     /// before its first point.
-    giving_way: GivingWay,
+    giving_way: Seqs,
     /// The runs, by `seq`, that the event moved into their trend's site
     /// from inside an anchor step that is the pattern's first step (the
     /// second half of an `and`, the last step of a sequence in an `or`):
@@ -1254,17 +1364,17 @@ struct Offered {
     late: Duration,
 }
 
-/// The runs of [`Offered::giving_way`]: a group has one run waiting for the
-/// trend, as a rule, and one run takes no list.
+/// Runs of the event's group, by `seq`: a group has one run at a trend or
+/// waiting for it, as a rule, and one run takes no list.
 #[derive(Debug, Default)]
-enum GivingWay {
+enum Seqs {
     #[default]
     None,
     One(u64),
     Several(Vec<u64>),
 }
 
-impl GivingWay {
+impl Seqs {
     fn push(&mut self, seq: u64) {
         match self {
             Self::None => *self = Self::One(seq),
@@ -1303,26 +1413,37 @@ impl Offered {
             return;
         };
         match advanced {
-            // Into the trend: its first point, or one more. Or in it still, a copy of
-            // the run having taken the event for the step after it.
-            RunAdvanceResult::Continue
-            | RunAdvanceResult::CompleteAndContinue
-            | RunAdvanceResult::Stays
-                if !site.waiting =>
+            // Into the trend: its first point, or one more.
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue
+                if !site.waiting
+                    && run
+                        .last_event()
+                        .is_some_and(|last| Arc::ptr_eq(last, event)) =>
             {
-                self.group_holds |= site.first;
+                if site.first {
+                    self.keep_the_group.push(run.seq);
+                }
                 run.base_stays = false;
             }
             // Out of an anchor step, the pattern's first, that it was in.
-            RunAdvanceResult::Continue if site.first && trends.site(before).is_none() => {
+            RunAdvanceResult::Continue
+                if site.waiting && site.first && trends.site(before).is_none() =>
+            {
                 self.arrived.push(run.seq);
             }
             // It took its anchor.
-            RunAdvanceResult::Continue => {
+            RunAdvanceResult::Continue if site.waiting => {
                 run.base_stays =
                     trends.holds_the_base(site, nfa, run, event, false, evaluator, parts);
             }
-            RunAdvanceResult::NoMatch => {
+            // The run did not take it. A copy may have, for a step after the trend, or hold
+            // it in an `and` there: for the run, which is in its trend still, it is an event
+            // like any other that the trend does not take.
+            RunAdvanceResult::Continue
+            | RunAdvanceResult::CompleteAndContinue
+            | RunAdvanceResult::Stays
+            | RunAdvanceResult::Held
+            | RunAdvanceResult::NoMatch => {
                 self.not_taken(trends, site, nfa, run, event, evaluator, parts);
             }
             _ => {}
@@ -1375,7 +1496,9 @@ impl Offered {
         }
         let base_only = site.waiting || (site.first_is_base && run.took_one_event());
         if !base_only || says_nothing(trend, event) {
-            self.group_holds |= site.first;
+            if site.first {
+                self.keep_the_group.push(run.seq);
+            }
             return;
         }
         if site.first {
@@ -1419,7 +1542,7 @@ impl Offered {
     ) {
         if let Some(site) = trends.site(run.current_state) {
             if site.first && of_the_group(&nfa.states[site.trend], run, event, evaluator) {
-                self.group_holds = true;
+                self.keep_the_group.push(run.seq);
             }
             run.base_stays |= trends.holds_the_base(site, nfa, run, event, true, evaluator, parts);
         }
@@ -1980,6 +2103,8 @@ impl SaseEngine {
             &mut self.global_negations,
         );
         (self.nfa).leave_closures_open(&key, &tied, &self.global_negations);
+        let once = !self.opens_after(true);
+        (self.nfa).let_steps_end_late(once, &key, &tied, &self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2215,8 +2340,10 @@ impl SaseEngine {
     /// left its place to another run, or was one too many past their deadline over all
     /// the keys ([`Self::end_lateness`]). An event that it did not find may have been the
     /// one that forbids its match. One whose closure ends at a late event, past the events
-    /// that it lists, goes on without knowing which of these came before it. Not in a
-    /// snapshot.
+    /// that it lists, goes on without knowing which of these came before it, and so does one
+    /// that a step refuses there by the last of them. And where an event that a run has taken
+    /// opens none, what leaves a closure for the late event that ends it is in no run. Not in
+    /// a snapshot.
     pub fn late_runs_cut(&self) -> u64 {
         self.late_runs_cut.runs()
     }
@@ -3479,10 +3606,12 @@ impl SaseEngine {
     ///
     /// An event that the closure's condition would not take now can differ from those it
     /// takes next where the condition holds a field equal in them all
-    /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
-    /// do not all wait, the alias of the closure names the last that does, unless the run
-    /// goes on in a closure that compares each event with the one before. What ends the
-    /// closure is compared with the last event that it took, but for those set apart.
+    /// ([`Self::with_fields_tied`]): it waits in a run of its own. The key of the partition
+    /// is one in them whatever the condition was. In a run whose events
+    /// do not all wait, the alias of the closure names the last that does. In a run that goes
+    /// on in the closure, it names the last that the closure took, and would take now, as in a
+    /// program that never stopped: where each event gives its match, where the closure
+    /// compares each event with the one before, and for what ends the closure.
     fn restore_what_each_waits_for(&mut self) {
         // As where some wait no more, until the runs have told.
         self.let_each_wait_where(true);
@@ -3494,32 +3623,41 @@ impl SaseEngine {
         let own = closure.predicate.as_ref();
         let compares_its_own =
             own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
-        let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
+        let key = self.partition_by.as_ref();
+        let tied_fields = self.tied.fields.iter().filter(|&field| Some(field) != key);
+        let is_tied = tied_fields.count() > 0 || !self.tied.times.is_empty();
         let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
         let mut some_are_gone = false;
         let mut families = FxHashMap::default();
         let mut settle = |runs: &mut Vec<Run>| {
             for run in std::mem::take(runs) {
-                let apart = own.map_or_else(Vec::new, |own| {
-                    taken_on_other_terms(own, &waited.alias, &run, evaluator)
-                });
+                let OnOtherTerms {
+                    waiting: apart,
+                    first: first_apart,
+                    last,
+                } = taken_on_other_terms(own, &waited.alias, &run, evaluator);
                 let first = runs.len();
-                if apart.is_empty() {
+                let ends = first_apart && waited.opened(&run);
+                if apart.is_empty() && !ends {
                     runs.push(run);
                 } else {
-                    runs.extend(waited.set_apart(nfa, run, &apart, &mut families));
+                    runs.extend(waited.set_apart(nfa, run, &apart, ends, &mut families));
                 }
                 for run in &mut runs[first..] {
                     if !waited.some_are_gone(run) {
                         continue;
                     }
                     some_are_gone = true;
-                    let is_compared = (compares_its_own && waited.is_open(run))
-                        || (apart.is_empty() && closure.end_reads_it() && waited.goes_on(nfa, run));
-                    if !is_compared && waited.has_the_alias(run) {
-                        waited.name_the_last(run);
+                    if !waited.has_the_alias(run) {
+                        continue;
                     }
+                    let goes_on = (waited.is_open(run) && (compares_its_own || waited.each))
+                        || (closure.end_reads_it() && waited.goes_on(nfa, run));
+                    match last.as_ref().filter(|_| goes_on) {
+                        Some(last) => waited.name(run, Arc::clone(last)),
+                        None => waited.name_the_last(run),
+                    };
                 }
             }
         };
@@ -3681,8 +3819,8 @@ impl SaseEngine {
             self.nfa.wait_for_the_next(|_, _| true);
             let trend_of = |at| self.trends.site(at).map(|site| site.trend);
             self.fingerprints = Fingerprints::of(&self.nfa, trend_of);
-            self.let_each_wait();
         }
+        self.let_each_wait();
         self
     }
 
@@ -4028,7 +4166,7 @@ impl SaseEngine {
     /// [`Self::total_events_without_value`] when a step's condition could
     /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
     /// waiting one, in [`Self::total_closure_events_unasked`], and in
-    /// [`Self::late_runs_cut`] the runs that it ended a closure of past its list.
+    /// [`Self::late_runs_cut`] the runs whose closure it ended late at a loss ([`note_cut`]).
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
@@ -4038,8 +4176,7 @@ impl SaseEngine {
         let past_the_list = take_past_the_list();
         self.total_closure_events_unasked += u64::from(past_the_list.unasked);
         if past_the_list.cut > 0 {
-            self.late_runs_cut
-                .note_past_a_list(past_the_list.cut.into());
+            self.late_runs_cut.note_a_late_end(past_the_list.cut.into());
         }
         self.total_and_events_evicted += u64::from(take_evicted());
         result
@@ -4167,7 +4304,7 @@ impl SaseEngine {
     /// ([`crate::nfa::TrendGroup`]) past the trend's anchor step: it starts
     /// at the last event before the trend's first point, and while the
     /// trend lasts an event that does not continue it opens no other run
-    /// there ([`Offered::group_holds`]). At the pattern's first step, a run
+    /// there ([`Self::group_holds`]). At the pattern's first step, a run
     /// that completes the anchor step takes the place of its group's run
     /// waiting for the trend ([`Offered::giving_way`],
     /// [`Self::settle_arrivals`]). A closure that starts and ends the
@@ -4193,11 +4330,12 @@ impl SaseEngine {
         // What the runs noted of the event's group is the group of the run
         // it opens, and no other run arrived at a trend's site.
         let noted = trend && offered.arrived.is_empty() && self.trends.keyed_by_event;
+        let group_holds = noted && self.group_holds(key, &offered);
         if trend {
-            if noted && offered.group_holds && self.trends.opens_at_sites {
+            if group_holds && self.trends.opens_at_sites {
                 return expired;
             }
-            if let GivingWay::One(waiting) = offered.giving_way {
+            if let Seqs::One(waiting) = offered.giving_way {
                 let moves =
                     noted && !self.trends.anchors.is_empty() && self.opens_after(offered.consumed);
                 if let Some(moved) = moves
@@ -4226,10 +4364,10 @@ impl SaseEngine {
             });
             let stays = if noted {
                 let giving_way = offered.giving_way.as_slice();
-                if at_site && !offered.group_holds && !giving_way.is_empty() {
+                if at_site && !group_holds && !giving_way.is_empty() {
                     self.give_way(key, giving_way);
                 }
-                !(at_site && offered.group_holds)
+                !(at_site && group_holds)
             } else if at_site || !offered.arrived.is_empty() {
                 let opening = first.as_ref().filter(|_| at_site);
                 let arrived = &offered.arrived;
@@ -4295,6 +4433,26 @@ impl SaseEngine {
         let advanced = reading.read_on(run, &mut effects);
         completed.append(&mut effects.completed);
         !Self::apply_advance(advanced, &mut false)
+    }
+
+    /// Whether one of the runs that keep the event's group ([`Offered::keep_the_group`]) is
+    /// there still, among those of the partition `key` (all runs without one): the event can
+    /// have ended it, as it completed another alternative of an `or`, and at the bound of open
+    /// runs its copy takes its place.
+    fn group_holds(&self, key: Option<&PartitionKey>, offered: &Offered) -> bool {
+        let keep = offered.keep_the_group.as_slice();
+        if keep.is_empty() {
+            return false;
+        }
+        let runs = match key {
+            Some(key) => self
+                .partitioned_runs
+                .get(key)
+                .map_or(&[][..], |partition| &partition.runs[..]),
+            None => &self.runs,
+        };
+        keep.iter()
+            .any(|seq| runs.binary_search_by_key(seq, |run| run.seq).is_ok())
     }
 
     /// At the pattern's first step ([`Trends::anchors`]), move the base of
@@ -5371,26 +5529,36 @@ impl SaseEngine {
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
-                if ordered
+                let visit = if ordered
                     && run.hides(event.timestamp)
                     && !Ahead::hides_no_more(&self.ahead, run)
                     && !ends_late(nfa, run, &event, evaluator, parts)
                 {
-                    if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
-                        if !run.or_families.is_empty() {
-                            pass.release(nfa, run.current_state, run);
+                    let then = back_to_its_time(nfa, run, &event, evaluator, parts, &mut hidden);
+                    let AtItsTime::Takes(after) = then else {
+                        if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
+                            if !run.or_families.is_empty() {
+                                pass.release(nfa, run.current_state, run);
+                            }
+                            leaving.end(i);
+                            continue;
                         }
-                        leaving.end(i);
+                        if trend {
+                            offered.hidden(trends, nfa, run, &event, evaluator, parts);
+                        }
+                        hidden = hidden
+                            || matches!(then, AtItsTime::NotAsked)
+                                && could_take(nfa, run, &event, evaluator, parts);
                         continue;
-                    }
-                    if trend {
-                        offered.hidden(trends, nfa, run, &event, evaluator, parts);
-                    }
-                    hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
-                    continue;
-                }
-
-                if advance(run, &mut pass, Some(deadlines), &mut offered) == Visit::Ended {
+                    };
+                    let copies = pass.forks.len();
+                    let visit = advance(run, &mut pass, Some(deadlines), &mut offered);
+                    after.goes_on(nfa, run, &mut pass.forks[copies..]);
+                    visit
+                } else {
+                    advance(run, &mut pass, Some(deadlines), &mut offered)
+                };
+                if visit == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -5474,16 +5642,14 @@ impl SaseEngine {
                 let left = pass.left_seqs();
                 let winners = pass.winners();
                 kept.end_families(&self.nfa, &winners);
-                let losers = pass.settle(&self.nfa, &mut partition.runs, &winners);
+                let completed = &mut effects.completed;
+                pass.settle(&self.nfa, &mut partition.runs, &winners, completed);
                 partition.runs.retain(|r| {
                     if r.invalidated {
                         deadlines.release(r, partition_key);
                     }
                     !r.invalidated
                 });
-                if !losers.is_empty() {
-                    effects.completed.retain(|run| !losers.contains(&run.seq()));
-                }
                 // IDX-03: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
                 if let Some(index) = partition.index.as_deref_mut() {
@@ -6091,8 +6257,11 @@ impl SaseEngine {
             // breaks it, nor cancels it unless an absence the run watches
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere. One that
-            // ends the closure of the run does so at its time (`ends_late`).
-            if event_time
+            // ends the closure of the run does so at its time (`ends_late`),
+            // and so does one that a step after it takes (`back_to_its_time`).
+            let seq = run.seq;
+            let was = run.held();
+            let advanced = if event_time
                 && run.hides(event.timestamp)
                 && !Ahead::hides_no_more(&self.ahead, run)
                 && !ends_late(
@@ -6101,57 +6270,79 @@ impl SaseEngine {
                     &event,
                     self.evaluator.as_deref(),
                     &self.parts,
-                )
-            {
-                if run.absence_ends_with(
+                ) {
+                let then = back_to_its_time(
                     &self.nfa,
+                    run,
                     &event,
-                    limits,
                     self.evaluator.as_deref(),
                     &self.parts,
-                ) {
-                    if !run.or_families.is_empty() {
-                        pass.release(&self.nfa, run.current_state, run);
+                    &mut hidden,
+                );
+                let AtItsTime::Takes(after) = then else {
+                    if run.absence_ends_with(
+                        &self.nfa,
+                        &event,
+                        limits,
+                        self.evaluator.as_deref(),
+                        &self.parts,
+                    ) {
+                        if !run.or_families.is_empty() {
+                            pass.release(&self.nfa, run.current_state, run);
+                        }
+                        leaving.end(i);
+                        continue;
                     }
-                    leaving.end(i);
+                    if trend {
+                        offered.hidden(
+                            &self.trends,
+                            &self.nfa,
+                            run,
+                            &event,
+                            self.evaluator.as_deref(),
+                            &self.parts,
+                        );
+                    }
+                    hidden = hidden
+                        || matches!(then, AtItsTime::NotAsked)
+                            && could_take(
+                                &self.nfa,
+                                run,
+                                &event,
+                                self.evaluator.as_deref(),
+                                &self.parts,
+                            );
                     continue;
-                }
-                if trend {
-                    offered.hidden(
-                        &self.trends,
-                        &self.nfa,
-                        run,
-                        &event,
-                        self.evaluator.as_deref(),
-                        &self.parts,
-                    );
-                }
-                hidden = hidden
-                    || could_take(
-                        &self.nfa,
-                        run,
-                        &event,
-                        self.evaluator.as_deref(),
-                        &self.parts,
-                    );
-                continue;
-            }
-
-            let seq = run.seq;
-            let was = run.held();
-            let advanced = offer(
-                &self.nfa,
-                run,
-                Arc::clone(&event),
-                limits,
-                &arrival,
-                self.evaluator.as_deref(),
-                &self.parts,
-                mode,
-                &mut effects,
-                ahead,
-                None,
-            );
+                };
+                // A pattern with a closure holds nothing ahead.
+                let advanced = advance_run_shared(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                );
+                after.goes_on(&self.nfa, run, &mut effects.forks);
+                advanced
+            } else {
+                offer(
+                    &self.nfa,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                    mode,
+                    &mut effects,
+                    ahead,
+                    None,
+                )
+            };
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
@@ -6292,12 +6483,10 @@ impl SaseEngine {
                 let left = pass.left_seqs();
                 let winners = pass.winners();
                 self.kept.end_families(&self.nfa, &winners);
-                let losers = pass.settle(&self.nfa, &mut self.runs, &winners);
+                let completed = &mut effects.completed;
+                pass.settle(&self.nfa, &mut self.runs, &winners, completed);
                 for run in self.runs.extract_if(.., |r| r.invalidated) {
                     self.listed_deadlines.release(&run);
-                }
-                if !losers.is_empty() {
-                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -6552,16 +6741,17 @@ impl SaseEngine {
         if let Some((_, mut first)) = family {
             if !rest.is_empty() {
                 let id = OrFamily::next_id();
-                let mut pass = OrPass::default();
+                let (mut pass, mut effects) = (OrPass::default(), Effects::default());
                 rest.insert(0, first);
                 for run in rest.iter_mut() {
                     for m in &mut run.or_families {
                         m.family = id;
                     }
-                    leave_or_families(&self.nfa, run, &mut pass.left);
+                    leave_or_families(&self.nfa, run, &mut effects);
                 }
+                pass.take(&mut effects);
                 let winners = pass.winners();
-                pass.settle(&self.nfa, rest, &winners);
+                pass.settle(&self.nfa, rest, &winners, &mut effects.completed);
                 rest.retain(|run| !run.invalidated);
                 first = rest.remove(0);
             }
@@ -6724,13 +6914,17 @@ impl SaseEngine {
             mode: self.resolved_emission_mode(),
         };
         // The `or` families a run completed here has left: no other member
-        // of them gives a match.
-        let mut settled: Vec<OrLeft> = Vec::new();
+        // of them gives a match, but for an event of a closure that it had let go.
+        let mut settled = OrPass::default();
         let mut end = |mut run: Run, completed: &mut Vec<Completed>| {
             let given = completed.len();
             ending.end(&mut run, completed);
-            if completed.len() > given {
-                settled.extend(run.or_families.iter().map(|m| m.left_by(run.seq)));
+            if completed.len() > given && !run.or_families.is_empty() {
+                let left = run.or_families.iter().map(|m| m.left_by(run.seq));
+                settled.left.extend(left);
+                if let Some(waited) = self.nfa.waited_in(&run) {
+                    waited.list(&run, &mut settled.listed);
+                }
             }
         };
         let ends = |r: &Run| {
@@ -6831,8 +7025,8 @@ impl SaseEngine {
                 by_key.push((key, of_key));
             }
         }
-        if !settled.is_empty() {
-            self.kept.end_families(&self.nfa, &OrsLeft::new(settled));
+        if !settled.left.is_empty() {
+            self.kept.end_families(&self.nfa, &settled.winners());
         }
         if visited {
             self.check_deadlines();
@@ -7250,7 +7444,7 @@ mod tests {
                     };
                     let own = |l: &&OrLeft| or(l) == (member.family, member.group);
                     let ends = left.iter().filter(own).any(|l| !beside(l));
-                    assert_eq!(member.is_left(found), ends, "{member:?} {left:?}");
+                    assert_eq!(member.is_left(found, None), ends, "{member:?} {left:?}");
                     ended += u32::from(ends);
                 }
             }
@@ -7550,8 +7744,18 @@ mod tests {
                 left: all.iter().map(|&(_, left)| left).collect(),
                 ..OrPass::default()
             };
+            let of = |run: &Vec<OrLeft>| {
+                Completed::whole(&mut Run {
+                    seq: run[0].seq,
+                    ..Run::default()
+                })
+            };
+            let mut completed: Vec<Completed> = runs.iter().map(of).collect();
             let winners = pass.winners();
-            let settled = pass.settle(&Nfa::new(), &mut [], &winners);
+            pass.settle(&Nfa::new(), &mut [], &winners, &mut completed);
+            let stays = |left: &OrLeft| completed.iter().any(|run| run.seq() == left.seq);
+            let settled = all.iter().filter(|(_, left)| !stays(left));
+            let settled: FxHashSet<u64> = settled.map(|(_, left)| left.seq).collect();
             assert_eq!(settled, expected, "{runs:?}");
             lost += expected.len();
         }

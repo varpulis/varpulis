@@ -137,6 +137,9 @@ pub struct State {
     pub(crate) unbroken: bool,
     /// For a closure with an end of its own (`all B until C`): the event that ends it.
     pub(crate) until: Option<Box<Until>>,
+    /// For a closure: what the steps after it do with an event of theirs that is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub(crate) late_steps: Box<[LateStep]>,
     /// For an `and`: the closure right before it, where that one goes on while the `and`
     /// only holds events ([`Nfa::leave_closures_open`]).
     pub(crate) closure: Option<usize>,
@@ -161,6 +164,22 @@ pub(crate) struct Until {
     pub predicate: Option<Predicate>,
     /// Its condition reads an event of the closure: it fits none before there is one.
     pub reads_the_closure: bool,
+    /// What the closure took after it is in no run, where it is read late
+    /// ([`Nfa::let_steps_end_late`]).
+    pub loses_the_later: bool,
+}
+
+/// What a step after a closure does with the events of a type that are read late, stamped before
+/// some that the closure has taken.
+#[derive(Debug, Clone)]
+pub(crate) struct LateStep {
+    /// The state of the step.
+    pub at: usize,
+    pub event_type: String,
+    /// One that it takes ends the closure at its own time. Otherwise it is hidden, and counted.
+    pub ends_it: bool,
+    /// Its condition reads the last event of the closure.
+    pub reads_it: bool,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -478,11 +497,17 @@ impl State {
             strict: false,
             unbroken: false,
             until: None,
+            late_steps: Box::default(),
             closure: None,
             asks: Asks::Nothing,
             gives: None,
             hold_the_base: Box::default(),
         }
+    }
+
+    /// Whether the run stays here for the events that it takes.
+    pub(crate) fn is_closure(&self) -> bool {
+        self.state_type == StateType::Kleene && self.self_loop
     }
 
     /// Whether an event can end this closure alone, the run going on without it
@@ -500,6 +525,11 @@ impl State {
     /// Whether the condition of the event that ends this closure reads the last that it took.
     pub(crate) fn end_reads_it(&self) -> bool {
         (self.until.as_deref()).is_some_and(|until| until.reads_the_closure)
+    }
+
+    /// Whether what leaves this closure for the event that ends it, read late, is in no run.
+    pub(crate) fn end_loses_the_later(&self) -> bool {
+        (self.until.as_deref()).is_some_and(|until| until.loses_the_later)
     }
 
     /// Whether `event` ends this closure ([`Until`]) in a run that captured `captured`, the
@@ -528,10 +558,26 @@ impl State {
     /// The types of the events it takes: its own, or those of the operands of
     /// its `and`.
     pub(crate) fn takes(&self) -> impl Iterator<Item = &str> {
+        self.takes_where().map(|(ty, _)| ty)
+    }
+
+    /// The same, each with the condition that it has to meet.
+    pub(crate) fn takes_where(&self) -> impl Iterator<Item = (&str, Option<&Predicate>)> {
         let operands = self.and_config.iter().flat_map(|and| &and.branches);
         let options = operands.flat_map(|operand| &operand.options);
         let own = self.event_type.as_deref().into_iter();
-        own.chain(options.map(|option| option.event_type.as_str()))
+        own.map(|ty| (ty, self.predicate.as_ref()))
+            .chain(options.map(|option| (option.event_type.as_str(), option.predicate.as_ref())))
+    }
+
+    /// The states that a run goes to from here: along the transitions and the epsilon
+    /// transitions, from a negated step to the step its absence confirms, and from an `and` to
+    /// its join.
+    pub(crate) fn leads_to(&self) -> impl Iterator<Item = usize> + '_ {
+        let along = self.transitions.iter().chain(&self.epsilon_transitions);
+        let confirmed = self.negation_info.as_ref().map(|info| info.continue_state);
+        let joined = self.and_config.as_ref().map(|config| config.join_state);
+        along.copied().chain(confirmed).chain(joined)
     }
 
     /// The type of the events that it reads, where that is one, and their
@@ -1298,6 +1344,7 @@ impl NfaCompiler {
                     event_type: event_type.unwrap_or_default(),
                     predicate,
                     reads_the_closure,
+                    loses_the_later: false,
                 }));
                 let Some(gap) = gap else {
                     return frag;
@@ -1546,9 +1593,8 @@ pub(crate) fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
 /// run captured, so a condition the state judges reads an earlier event
 /// only under one of them ([`Earlier`]).
 ///
-/// A run moves along the transitions and the epsilon transitions, from a
-/// negated step to the step its absence confirms, and from an `and` to its
-/// join. A loop brings the aliases after it back to its start.
+/// A run moves as [`State::leads_to`] says. A loop brings the aliases after it back to its
+/// start.
 pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
     let mut before: Vec<Vec<String>> = vec![Vec::new(); nfa.states.len()];
     let mut changed = true;
@@ -1561,14 +1607,7 @@ pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
                     out.push(alias.to_string());
                 }
             }
-            let next = state
-                .transitions
-                .iter()
-                .chain(&state.epsilon_transitions)
-                .copied()
-                .chain(state.negation_info.as_ref().map(|info| info.continue_state))
-                .chain(state.and_config.as_ref().map(|config| config.join_state));
-            for to in next {
+            for to in state.leads_to() {
                 for alias in &out {
                     if !before[to].contains(alias) {
                         before[to].push(alias.clone());

@@ -1879,6 +1879,27 @@ events:
 @5s E { id: "e2" }
 end
 
+statement: or after a closure, each of its events on its own
+program:
+pattern P = A as a -> all B as b -> NOT X where v == b.v -> ((D as d -> E as e) or F as f) within 1h
+stream S = P
+    .emit(a: a.id, b: b.id, e: e.id ?? "none", f: f.id ?? "none")
+says: Either: "take an A, a B with `v: 1`, a B with `v: 2`, a D, an X with
+  `v: 1`, then an F and an E. The F gives the second B its match. The X had
+  forbidden the first B to the alternative of F, not to that of the D read
+  before it: the E gives it its match."
+events:
+@0s A { id: "a1" }
+@1s B { id: "b1", v: 1 }
+@2s B { id: "b2", v: 2 }
+@3s D { id: "d1" }
+@4s X { v: 1 }
+@5s F { id: "f1" }
+=> S { a: "a1", b: "b2", e: "none", f: "f1" }
+@6s E { id: "e1" }
+=> S { a: "a1", b: "b1", e: "e1", f: "none" }
+end
+
 statement: or, two alternatives that start with the same event
 program:
 pattern P = X as x -> ((B -> C as c) or (B -> D as d)) within 1h
@@ -2403,6 +2424,189 @@ events:
 @120m Shipment { id: 7 }
 @60m Order { id: 7 }
 expect: nothing
+losses: none
+
+statement: the step after a closure, read behind it
+program:
+pattern P = A as a -> all B as b -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "In `A -> all B -> C`, where the Cs lag behind the Bs, a C ends the
+  closure at its own time: the Bs stamped after it leave, and the match is that of time order."
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
+statement: the same, where the pattern reads the closure's type again
+program:
+pattern P = A as a -> all B as b -> C as c -> B
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "So the C stays hidden, and counts in `sequence_steps_out_of_order`,
+  where the pattern makes something of those events: - past the C stands an absence, the event
+  of an `until`, or a step that takes Bs again, as in [...] `A -> all B -> C -> B`;"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+@7s B { }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: the same, with an absence past the step
+program:
+pattern P = A as a -> all B as b -> C as c -> NOT X -> D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "past the C stands an absence, the event of an `until`, or a step that
+  takes Bs again, as in `A -> all B -> C -> NOT X -> D` [...]" The X is read before the C.
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@4s X { }
+@2s C { n: 1 }
+@5s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, where a step past it is to take the next event
+program:
+pattern P = A as a -> all B as b -> C as c -> strict D
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "the closure is `all strict`, or the C or a step past it is to take the
+  next event, by `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;"
+events:
+@0s A { }
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@4s D { }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same, with an absence that reads the last event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "an absence before the C, or a `.not()`, reads the last B." The X came
+  after the B of 1 second, which it names, and was asked of the last.
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 1 }
+@2s C { n: 1 }
+expect: nothing
+losses: sequence_steps_out_of_order 1
+
+statement: the same under .each(), where the absence asks each event of the closure
+program:
+pattern P = A as a -> all B as b -> NOT X where n == b.n -> C as c
+    within 1m
+
+stream S = P
+    .each()
+    .emit(n: b.n, at: c.n)
+says: Timeout Handling: "Under `.each()`, one that asks each B of the last closure has asked
+  those that stay, and hides nothing;"
+events:
+@0s A { }
+@1s B { n: 1 }
+@3s B { n: 2 }
+@1500ms X { n: 2 }
+@2s C { n: 1 }
+expect:
+S { n: 1, at: 1 }
+losses: none
+
+statement: the same, where the pattern begins with the closure, under .stnm()
+program:
+pattern P = all B as b -> C as c
+    within 1m
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b), at: c.n)
+says: Timeout Handling: "It stays hidden too after a trend; under `.stnm()` where the pattern
+  begins with a B, as `all B -> C` does;"
+events:
+@1s B { }
+@3s B { }
+@2s C { n: 1 }
+@6s C { n: 2 }
+expect:
+S { n: 2, at: 2 }
+losses: sequence_steps_out_of_order 1
+
+statement: an absence after the closure that begins the pattern, read late, under .stnm()
+program:
+pattern P = all B as b -> NOT X
+    within 20s
+
+stream S = P
+    .stnm()
+    .longest()
+    .emit(n: count(b))
+says: Timeout Handling: "In `all B -> NOT X`, an X read late ends the run, and the Bs stamped
+  after it are in no run. No counter tells of either."
+events:
+@1s B { }
+@6s B { }
+@4s X { }
+@90s X { }
+@91s B { }
+@92s X { }
+expect: nothing
+losses: none
+
+statement: a step read before the late one that it follows, after a closure
+program:
+pattern P = A as a -> all B as b -> C as c -> D as d
+    within 1m
+
+stream S = P
+    .longest()
+    .emit(n: count(b), at: d.n)
+says: Timeout Handling: "a D read before the C that it follows is passed over. No counter
+  tells of these two."
+events:
+@0s A { }
+@1s B { }
+@4s B { }
+@3s D { n: 1 }
+@2s C { }
+@6s D { n: 2 }
+expect:
+S { n: 1, at: 2 }
 losses: none
 
 example: stream RisingTemp = TempReading
@@ -3563,7 +3767,7 @@ stream S = P
     .stnm()
     .longest()
     .emit(n: count(b))
-says: Until an event: "The Bs that leave open no run of their own where a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure."
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
 events:
 @1s B { }
 @3s B { }
@@ -3572,6 +3776,7 @@ events:
 @6s D { }
 expect:
 S { n: 1 }
+losses: late_runs_cut 1
 
 statement: the Bs that leave, in a pattern of one closure
 program:
@@ -3581,7 +3786,7 @@ pattern P = all B as b until C
 stream S = P
     .longest()
     .emit(n: count(b))
-says: Until an event: "The Bs that leave open no run of their own where a B that a run takes opens none: under `.stnm()`, and in a pattern that is one closure."
+says: Until an event: "Under `.stnm()` where the pattern begins with a B, and in a pattern that is one closure, the Bs that leave are in no run, and the run counts in `late_runs_cut`."
 events:
 @1s B { }
 @3s B { }
@@ -3590,6 +3795,7 @@ events:
 @9s C { }
 expect:
 S { n: 1 }
+losses: late_runs_cut 1
 
 statement: a C read late, past the twentieth B
 program:

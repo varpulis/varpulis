@@ -445,7 +445,10 @@ pub struct LossCounters {
     ///
     /// Past the events that it lists, a closure knows the last alone. Where one that comes
     /// late ends it, that last one leaves, and others that came after the late one can stay:
-    /// its run counts at each such event.
+    /// its run counts at each such event, and at one that a step refuses there by what it
+    /// reads of the closure. So does one whose closure ends at the event of its `until`, read
+    /// late, where an event that a run has taken opens none (`.stnm()`, or a pattern that is
+    /// one closure): what came after it is in no run.
     pub late_runs_cut: u64,
     /// Events that streams of the program read by another name than the one they took.
     ///

@@ -2194,9 +2194,9 @@ pub struct RunCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_a_trend: Option<TrendCheckpoint>,
     /// What the closure right before the `and`, which goes on while the `and` only holds
-    /// events, had taken as each event of `and_waiting` was read, in its order. Left out when
-    /// it has taken nothing since the last of them, and past one that no event of the closure
-    /// followed: it had taken all that it has. Absent from older checkpoints, whose runs
+    /// events, had taken as each event of `and_waiting` was read, in its order, or by the time
+    /// of one read late. Left out past the last that an event of the closure followed, and when
+    /// there is none: it had taken all that it has. Absent from older checkpoints, whose runs
     /// take the closure's next events from there.
     // Written too where the field after it is, as `in_a_trend`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
