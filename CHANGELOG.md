@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-02
+
+Rules that read several logs hold when one of them comes late, and the command
+runs a program over a live log. For a set of Sigma rules, take this version with
+version 0.5.0 of the [Sigma converter](https://pypi.org/project/pysigma-backend-varpulis/).
+
+Programs written for 0.12 load as they are, and this version reads the snapshots that
+0.12 wrote. To go back to 0.12.0 from here, start a program that has an `and` between
+steps without its snapshot: that version may refuse it.
+
 ### Added
 
 - **`varpulis run`**: a program over the events that come on the standard
   input, one JSON object per line, each alert printed as it comes. `tail -F
   app.jsonl | varpulis run -p rule.vpl` watches a log with nothing else to
   install. `--state <file>` keeps what is open from one run to the next
-  ([reference](docs/reference/cli-reference.md)).
+  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md)).
 - `varpulis simulate` says at its end, on stderr, how many events of JSON lines
   have none of the fields a time is read from, and what time they took.
 - A Windows event that names no type is read by the name of its log too,
@@ -21,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outside and not the event's own (`WinEvent5145`): `simulate`, `run`, the Python package,
   the browser build and `Program::read_json`. Where the program reads both, the
   event takes its own, and `LossCounters::events_by_one_name` counts it
-  ([reference](docs/reference/cli-reference.md#json-lines)).
+  ([reference](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/reference/cli-reference.md#json-lines)).
 - `varpulis simulate` and `varpulis run` say at their end, on stderr, which of
   the types the program reads had no event, and which types of their input it
   does not read. `Program::event_types` in `varpulis-engine` gives the types a
@@ -37,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It goes with every selection and emission mode, and is refused (E094) where it cannot
   keep the match that is meant. A flood of logons past the 10,000 open runs of a key
   leaves the last ones open.
-  [One Match per Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#latest-one-match-per-event).
+  [One Match per Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#latest-one-match-per-event).
 - `each` before a step of a pattern, `A -> each B`: every B that follows continues the
   match, by itself, where `A -> B` goes on with the first. A login and three transfers of
   its user give three alerts, and `Login as l -> each Download as d -> Upload where file ==
@@ -45,21 +55,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absence or a closure, and past the first step of an alternative of an `or`. Elsewhere it is
   refused, and before a group in parentheses, with what to write. An event type called `each`
   is still one.
-  [Every Event That Follows](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#every-event-that-follows-each).
+  [Every Event That Follows](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#every-event-that-follows-each).
 - `strict` before a step of a pattern, `A -> strict B`: the event that comes right after the
   one just taken, among those that the pattern reads in the match's key, fits the step, or the
   match is over. The other steps take the next event that fits them. An event type called
   `strict` is still one.
-  [The Very Next Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#the-very-next-event-strict).
+  [The Very Next Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#the-very-next-event-strict).
 - `strict` on either side of a closure's `all`: in `A -> strict all B` the first
   B comes right after the A, in `A -> all strict B` each next B comes right
   after the one before it, and `strict all strict` says both. After `all
   strict`, the first event that the closure does not take ends the closure, not
-  the match. [In a closure](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#in-a-closure).
+  the match. [In a closure](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#in-a-closure).
 - `until` after a closure, `A -> all B until C -> D`: the closure takes no B once a C has come,
   and the run goes on. It keeps out of a closure what comes after an event that closes it, as
   in `all FileRead as read until ScreenLocked`.
-  [Until an Event](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#until-an-event-until).
+  [Until an Event](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#until-an-event-until).
 - A path written as JSON has it, `"C:\\Windows\\cmd.exe"`, gives a warning where
   a condition compares with it or looks for it (W064): a string has no escapes,
   so it holds each backslash twice and no path does. The warning has the text to
@@ -79,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   something of what was read meanwhile, as `all strict B` does, and an absence, a `strict` or another
   step that takes Bs past the C. `late_runs_cut` counts a run that cannot tell which events leave,
   past the twenty that a closure lists, and one where those that leave for an `until` are in no run.
-  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - A pattern with an `and` gives the matches of time order whichever of its sources is
   read behind the others, as a sequence of steps does: alone, after a step, before one,
   or before an absence at the end. In `A and B`, an event read late finds the first
@@ -89,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing where the type that comes first decides what an operand takes: one that takes
   either of two types, or two operands for one type, the first of which reads a sibling
   that the second does not.
-  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - Once 64 open runs wait for a type alone, an event visits only those that wait for its
   type: runs that wait for a step that compares nothing with an earlier event, and for
   operands of an `and` that holds no event for later.
@@ -99,7 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have forbidden that match. It counts a run too whose closure, past the twenty events that
   it lists, ends at an operand of the `and` after it that comes late, or at the event of its
   `until`: of the others the closure knows the last alone.
-  [Timeout Handling](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#timeout-handling).
+  [Timeout Handling](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#timeout-handling).
 - At the maximum of open runs, an event that many open runs take into an alternative of
   an `or` is read in less time. The matches, their order and the counters are the same.
 - `varpulis simulate` reads its file as it goes. Whatever the size of the file,
@@ -126,7 +136,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that waits, and so does a closure of which an operand, an absence before the `and` or a
   `.not()` reads a field that can differ from one of its events to the next. An earlier
   version refuses a snapshot taken once a closure has gone on so, and reads the others.
-  [Where a closure ends](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#kleene-plus-all).
+  [Where a closure ends](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#kleene-plus-all).
 - An absence that reads each event of a closure forbids its event to those that it names
   alone, in the alternatives of an `or` as elsewhere: in `A -> all B as b -> NOT X where
   v == b.v -> ((C as c and D where w == c.w as d) or E)`, an X read after a D leaves each B,
@@ -150,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `((D -> A) or C)` begins the next trend of its key.
   At the bound of open runs the copy takes the place of its run: an A that begins the next
   trend then finds no room, and counts in `runs_dropped`.
-  [One run per trend](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#one-run-per-trend).
+  [One run per trend](https://github.com/varpulis/varpulis/blob/v0.13.0/docs/guides/sase-patterns.md#one-run-per-trend).
 
 ## [0.12.0] - 2026-12-27
 

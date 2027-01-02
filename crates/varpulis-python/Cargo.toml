@@ -23,9 +23,9 @@ doctest = false
 python = ["dep:pyo3"]
 
 [dependencies]
-varpulis-engine = { version = "0.12.0", path = "../varpulis-engine" }
+varpulis-engine = { version = "0.13.0", path = "../varpulis-engine" }
 # The targets of what a program logs.
-varpulis-runtime = { version = "0.12.0", path = "../varpulis-runtime", default-features = false }
+varpulis-runtime = { version = "0.13.0", path = "../varpulis-runtime", default-features = false }
 tracing = { workspace = true }
 # One package for each system serves every Python from 3.10 on.
 pyo3 = { version = "0.30", features = ["abi3-py310"], optional = true }

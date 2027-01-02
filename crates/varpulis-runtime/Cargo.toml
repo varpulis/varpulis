@@ -11,12 +11,12 @@ keywords = ["stream-processing", "streaming", "runtime", "real-time", "detection
 categories = ["science", "development-tools", "data-structures"]
 
 [dependencies]
-varpulis-core = { version = "0.12.0", path = "../varpulis-core" }
-varpulis-parser = { version = "0.12.0", path = "../varpulis-parser" }
-varpulis-sase = { version = "0.12.0", path = "../varpulis-sase" }
-varpulis-zdd = { version = "0.12.0", path = "../varpulis-zdd" }
-varpulis-hamlet = { version = "0.12.0", path = "../varpulis-hamlet" }
-varpulis-simd = { version = "0.12.0", path = "../varpulis-simd" }
+varpulis-core = { version = "0.13.0", path = "../varpulis-core" }
+varpulis-parser = { version = "0.13.0", path = "../varpulis-parser" }
+varpulis-sase = { version = "0.13.0", path = "../varpulis-sase" }
+varpulis-zdd = { version = "0.13.0", path = "../varpulis-zdd" }
+varpulis-hamlet = { version = "0.13.0", path = "../varpulis-hamlet" }
+varpulis-simd = { version = "0.13.0", path = "../varpulis-simd" }
 serde = { workspace = true }
 # `unbounded_depth`: a snapshot past serde_json's own limit of 128 levels
 # is read again with no limit, once the reader has checked its nesting
@@ -43,7 +43,7 @@ ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
 rmp-serde = { version = "1.3", optional = true }
 
 # WASM UDF support
-varpulis-wasm = { version = "0.12.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
+varpulis-wasm = { version = "0.13.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
 
 [features]
 default = []
