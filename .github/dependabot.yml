@@ -18,6 +18,9 @@ updates:
       # for two years, the others for two months. The next one is 60.
       - dependency-name: "wasmtime"
         update-types: ["version-update:semver-major"]
+      # Every 2.x of `ort` is a release candidate, which Dependabot takes for a
+      # patch of the one before. It moves by hand, with the code that uses it.
+      - dependency-name: "ort"
 
   - package-ecosystem: github-actions
     directory: /
