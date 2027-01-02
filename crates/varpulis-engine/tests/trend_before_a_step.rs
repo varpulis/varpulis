@@ -9,7 +9,9 @@
 
 mod common;
 
-use common::steps::given;
+use common::steps::{given, lines, shown, TYPES};
+use varpulis_engine::Program;
+use varpulis_runtime::StreamingEventReader;
 
 #[test]
 fn what_a_copy_of_the_run_takes_is_not_in_the_trend() {
@@ -99,5 +101,24 @@ fn what_a_copy_of_the_run_takes_is_not_in_the_trend() {
         (first(waits), "A5 A3 A4 A6 C7", &["b6 c7 n3 @5"]),
     ] {
         assert_eq!(given(&program, text), expected, "{program}{text}");
+    }
+}
+
+/// With room for one open run, the copy takes the place of its run, which leaves its trend, and
+/// its group: an A that begins the next trend there finds no room, and counts as the first does.
+#[test]
+fn at_the_bound_a_run_whose_copy_takes_its_place_leaves_its_group() {
+    for after in ["each A as c -> D as d", "((A as c -> D as d) or C as e)"] {
+        let vpl = format!(
+            "{TYPES}pattern P = A as a -> all B.increasing(x) as b -> {after} within 1m\n\n\
+             stream S = P\n    .longest()\n    .emit(a: a.x, b: b.x, c: c.x)\n"
+        );
+        let mut program = Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        program.set_max_runs(1);
+        let given: Vec<String> = StreamingEventReader::new(lines("A1 B2 A3 B4 D5").as_bytes())
+            .flat_map(|event| shown(&program.feed(event.unwrap()).unwrap()))
+            .collect();
+        assert_eq!(given, ["a1 b2 c3 @5"], "{vpl}");
+        assert_eq!(program.losses().runs_dropped, 2, "{vpl}");
     }
 }

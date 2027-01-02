@@ -148,6 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each A`, an A of another key opens the run of its own; in a pattern that starts with its
   trend, it becomes the base of a trend that has no first point; and the A that completes
   `((D -> A) or C)` begins the next trend of its key.
+  At the bound of open runs the copy takes the place of its run: an A that begins the next
+  trend then finds no room, and counts in `runs_dropped`.
   [One run per trend](https://github.com/varpulis/varpulis/blob/main/docs/guides/sase-patterns.md#one-run-per-trend).
 
 ## [0.12.0] - 2026-12-27

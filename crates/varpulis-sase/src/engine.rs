@@ -982,7 +982,7 @@ struct TrendSite {
     /// is: a run that arrives at a waiting site, completing the anchor
     /// step, takes the place of its group's run waiting for the trend
     /// ([`SaseEngine::settle_arrivals`]), and the group's run keeps the
-    /// group from any other ([`Offered::group_holds`]).
+    /// group from any other ([`Offered::keep_the_group`]).
     first: bool,
     /// Past the pattern's first step, an anchor step of one step, or an
     /// `or` of single steps: the range of [`Trends::rebinds`] that holds
@@ -1333,18 +1333,15 @@ struct Offered {
     /// A run took the event, to extend or complete it: under `.stnm()` it
     /// opens no run.
     consumed: bool,
-    /// A run of the event's group at a trend whose anchor step is the
-    /// pattern's first step, at the trend or waiting for its first point,
-    /// keeps the group: it took the event into its trend, or the event did
-    /// not continue the trend (a dip), says nothing about it (without the
-    /// value the trend compares) or is hidden from the run (stamped before
-    /// its latest event). The event opens no run that holds the trend's
-    /// base.
-    group_holds: bool,
-    /// The runs, by `seq`, that keep the group so and that follow an alternative
-    /// of an `or`, or have a copy that does: one that the event ended, as it
-    /// completed another alternative, keeps it no more ([`SaseEngine::holds`]).
-    hold_in_an_or: Seqs,
+    /// The runs of the event's group, by `seq`, at a trend whose anchor step
+    /// is the pattern's first step, at the trend or waiting for its first
+    /// point, that keep the group: the run took the event into its trend, or
+    /// the event did not continue the trend (a dip), says nothing about it
+    /// (without the value the trend compares) or is hidden from the run
+    /// (stamped before its latest event). The event opens no run that holds
+    /// the trend's base while one of them is there
+    /// ([`SaseEngine::group_holds`]).
+    keep_the_group: Seqs,
     /// The runs, by `seq`, that hold only their trend's base, at the
     /// pattern's first step, and did not take the event, of their group, as
     /// the trend's first point: a run the event opens that holds the
@@ -1396,15 +1393,6 @@ impl Seqs {
 }
 
 impl Offered {
-    /// `run`, of the event's group, keeps it ([`Self::group_holds`]).
-    fn keeps_its_group(&mut self, run: &Run) {
-        if run.or_families.is_empty() {
-            self.group_holds = true;
-        } else {
-            self.hold_in_an_or.push(run.seq);
-        }
-    }
-
     /// Note what `run`, of a pattern with a trend, at `before` until the
     /// event, did with `event` (`advanced`). The index parks no run at a
     /// trend or waiting for its first point ([`crate::run_index`]), so the
@@ -1433,7 +1421,7 @@ impl Offered {
                         .is_some_and(|last| Arc::ptr_eq(last, event)) =>
             {
                 if site.first {
-                    self.keeps_its_group(run);
+                    self.keep_the_group.push(run.seq);
                 }
                 run.base_stays = false;
             }
@@ -1509,7 +1497,7 @@ impl Offered {
         let base_only = site.waiting || (site.first_is_base && run.took_one_event());
         if !base_only || says_nothing(trend, event) {
             if site.first {
-                self.keeps_its_group(run);
+                self.keep_the_group.push(run.seq);
             }
             return;
         }
@@ -1554,7 +1542,7 @@ impl Offered {
     ) {
         if let Some(site) = trends.site(run.current_state) {
             if site.first && of_the_group(&nfa.states[site.trend], run, event, evaluator) {
-                self.keeps_its_group(run);
+                self.keep_the_group.push(run.seq);
             }
             run.base_stays |= trends.holds_the_base(site, nfa, run, event, true, evaluator, parts);
         }
@@ -4316,7 +4304,7 @@ impl SaseEngine {
     /// ([`crate::nfa::TrendGroup`]) past the trend's anchor step: it starts
     /// at the last event before the trend's first point, and while the
     /// trend lasts an event that does not continue it opens no other run
-    /// there ([`Offered::group_holds`]). At the pattern's first step, a run
+    /// there ([`Self::group_holds`]). At the pattern's first step, a run
     /// that completes the anchor step takes the place of its group's run
     /// waiting for the trend ([`Offered::giving_way`],
     /// [`Self::settle_arrivals`]). A closure that starts and ends the
@@ -4342,7 +4330,7 @@ impl SaseEngine {
         // What the runs noted of the event's group is the group of the run
         // it opens, and no other run arrived at a trend's site.
         let noted = trend && offered.arrived.is_empty() && self.trends.keyed_by_event;
-        let group_holds = noted && self.holds(key, &offered);
+        let group_holds = noted && self.group_holds(key, &offered);
         if trend {
             if group_holds && self.trends.opens_at_sites {
                 return expired;
@@ -4447,12 +4435,14 @@ impl SaseEngine {
         !Self::apply_advance(advanced, &mut false)
     }
 
-    /// Whether a run of the event's group keeps it ([`Offered::group_holds`]), among the runs
-    /// of the partition `key` (all runs without one): one in an `or` does while it is there.
-    fn holds(&self, key: Option<&PartitionKey>, offered: &Offered) -> bool {
-        let in_an_or = offered.hold_in_an_or.as_slice();
-        if offered.group_holds || in_an_or.is_empty() {
-            return offered.group_holds;
+    /// Whether one of the runs that keep the event's group ([`Offered::keep_the_group`]) is
+    /// there still, among those of the partition `key` (all runs without one): the event can
+    /// have ended it, as it completed another alternative of an `or`, and at the bound of open
+    /// runs its copy takes its place.
+    fn group_holds(&self, key: Option<&PartitionKey>, offered: &Offered) -> bool {
+        let keep = offered.keep_the_group.as_slice();
+        if keep.is_empty() {
+            return false;
         }
         let runs = match key {
             Some(key) => self
@@ -4461,8 +4451,7 @@ impl SaseEngine {
                 .map_or(&[][..], |partition| &partition.runs[..]),
             None => &self.runs,
         };
-        in_an_or
-            .iter()
+        keep.iter()
             .any(|seq| runs.binary_search_by_key(seq, |run| run.seq).is_ok())
     }
 
