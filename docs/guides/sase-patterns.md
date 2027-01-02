@@ -1475,7 +1475,8 @@ a login stamped 10:25 has been read by then.
   `B or C` ends once both clocks have, and so does one that holds one event of
   `B and C`. In `all A -> B` under `.stnm()`, an A that an open run takes opens
   none: the run ends once the clocks of B and of A both have, so an A that comes
-  late, but inside its `within`, is still taken by it.
+  late, but inside its `within`, is still taken by it. In `A -> all A -> B` there,
+  a run that holds its first A alone ends by the clock of A, whatever that of B.
 - In a pattern with a trend that time completes, a run that no event of its
   [group](#one-run-per-trend) has come past stays open, whichever step it is at,
   until the clocks that its match waits for have passed its deadline too: in
@@ -1665,7 +1666,8 @@ the same events in time order:
     again, as in `A -> all B -> C -> NOT X -> D` and `A -> all B -> C -> B`;
   - the closure is `all strict`, or the C or a step past it is to take the next event, by
     `strict`, `all strict` or `.strict()`: what is hidden breaks nothing;
-  - the step is for more than one event and takes Bs itself, as `each B` and `(C or B)`;
+  - the step is for more than one event and takes Bs itself, as `each B`, `(C or B)` and
+    `(C or (D -> B))`;
   - an absence before the C, or a `.not()`, reads the last B. Under `.each()`, one that
     asks each B of the last closure has asked those that stay, and hides nothing;
   - a `.not()` reads the C, or an event past it.
